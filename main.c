@@ -37,7 +37,7 @@
 /* Project headers */
 #include "hedley.h"
 #include "minigb_apu.h"
-#include "peanut_gb.h"
+#include "walnut_cgb.h"
 #include "sdcard.h"
 #include "i2s.h"
 #include "gbcolors.h"
@@ -266,8 +266,8 @@ while(true)
 
 	// MARK: - Initialise GB context
 	gb_alloc_ram();
-	ret = gb_init(&gb, &gb_rom_read, &gb_cart_ram_read,
-		      &gb_cart_ram_write, &gb_error, NULL);
+	ret = gb_init(&gb, &gb_rom_read, &gb_rom_read16, &gb_rom_read32,
+		      &gb_cart_ram_read, &gb_cart_ram_write, &gb_error, NULL);
 #if ENABLE_BOOTROM
 	printf("Setting Boorom");
 	gb_set_bootrom(&gb, dmg_bootrom_read); // attach boot ROM
@@ -281,16 +281,6 @@ while(true)
 		printf("Error: %d\n", ret);
 		goto out;
 	}
-
-	/* Use direct memory pointers for hot ROM/RAM accesses in the emulator core. */
-	gb_set_direct_memory(&gb, (const uint8_t *)rom, ram);
-
-	/* MBC7 accelerometer: wire up LSM6DSO via imu.h */
-	imu_init();
-	// Accel configuration
-    imu_set_accel(IMU_ODR_104_HZ, IMU_ACCEL_SCALE_4G);
-
-	gb_init_mbc7_accel(&gb, &mbc7_get_accel);
 
 	// MARK: - Auto Assign Palette
 	if (!palette) {

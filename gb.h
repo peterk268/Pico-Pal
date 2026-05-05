@@ -10,6 +10,18 @@ uint8_t __not_in_flash_func(gb_rom_read)(struct gb_s *gb, const uint_fast32_t ad
 	return rom[addr];
 }
 
+uint16_t __not_in_flash_func(gb_rom_read16)(struct gb_s *gb, const uint_fast32_t addr)
+{
+	(void) gb;
+	return *(const uint16_t *)(rom + addr);
+}
+
+uint32_t __not_in_flash_func(gb_rom_read32)(struct gb_s *gb, const uint_fast32_t addr)
+{
+	(void) gb;
+	return *(const uint32_t *)(rom + addr);
+}
+
 /**
  * Returns a byte from the cartridge RAM at the given address.
  */
@@ -27,21 +39,6 @@ void gb_cart_ram_write(struct gb_s *gb, const uint_fast32_t addr,
 {
 	ram[addr] = val;
 	ram_changed = true;
-}
-
-/* MBC7 accelerometer callback — reads X/Y from LSM6DSO for Kirby Tilt etc.
- * When board is flat (screen up):
- * ax ≈ 0 at rest, changes with forward/back tilt → MBC7 Y
- * ay ≈ 0 at rest, changes with left/right tilt  → MBC7 X
- * az ≈ +8192 at rest (full gravity), not a tilt axis (skip)
- * Note: if vertical tilt is inverted, change *y = ax to *y = -ax. */
-static void mbc7_get_accel(struct gb_s *gb_ctx, int16_t *x, int16_t *y)
-{
-	(void)gb_ctx;
-	int16_t ax, ay, az;
-	imu_read_accel_raw(&ax, &ay, &az);
-	*x = -ay;
-	*y = ax;
 }
 
 /**

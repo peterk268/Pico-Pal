@@ -335,7 +335,7 @@ typedef struct {
 
     uint8_t ram[32768];
 
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
     struct {
         uint8_t  cgbMode;
         uint8_t  doubleSpeed;
@@ -451,7 +451,7 @@ void write_cart_save_state(struct gb_s *gb, bool hold_sd_busy, int override_slot
     memcpy(s->oam,     gb->oam,     OAM_SIZE);
     memcpy(s->hram_io, gb->hram_io, HRAM_IO_SIZE);
 
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
     s->cgb.cgbMode         = gb->cgb.cgbMode;
     s->cgb.doubleSpeed     = gb->cgb.doubleSpeed;
     s->cgb.doubleSpeedPrep = gb->cgb.doubleSpeedPrep;
@@ -664,7 +664,7 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
     gb->gb_ime  = s->gb_ime;
     gb->gb_halt = s->gb_halt;
 
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
     gb->cgb.cgbMode          = s->cgb.cgbMode;
     gb->cgb.doubleSpeed      = s->cgb.doubleSpeed;
     gb->cgb.doubleSpeedPrep  = s->cgb.doubleSpeedPrep;
