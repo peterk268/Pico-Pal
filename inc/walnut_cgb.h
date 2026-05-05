@@ -2683,11 +2683,22 @@ static int compare_sprites(const struct sprite_data *const sd1, const struct spr
 
 PGB_HOT void __gb_draw_line(struct gb_s *gb)
 {
-	uint8_t pixels[160] = {0};
-	const uint8_t hram_io_ly = gb->hram_io[IO_LY];
+	/* Latch all scroll/window/LCDC registers once per scanline so that
+	 * mid-scanline HRAM writes (e.g. H-blank SCX updates) don't corrupt
+	 * the current line — fixes horizontal sliding in games like Zelda OoA. */
+	const uint8_t lcdc_now   = gb->hram_io[IO_LCDC];
+	const uint8_t ly         = gb->hram_io[IO_LY];
+	const uint8_t scx        = gb->hram_io[IO_SCX];
+	const uint8_t scy        = gb->hram_io[IO_SCY];
+	const uint8_t wx         = gb->hram_io[IO_WX];
+	const uint8_t wy         = gb->hram_io[IO_WY];
+	const bool bg_enable     = (lcdc_now & LCDC_BG_ENABLE) != 0;
+	const bool window_enable = (lcdc_now & LCDC_WINDOW_ENABLE) != 0;
 #if WALNUT_FULL_GBC_SUPPORT
-	const uint8_t cgbMode = gb->cgb.cgbMode;
+	const uint8_t cgbMode    = gb->cgb.cgbMode;
 #endif
+	uint8_t pixels[160] = {0};
+
 	/* If LCD not initialised by front-end, don't render anything. */
 	if(gb->display.lcd_draw_line == NULL)
 		return;
@@ -2699,45 +2710,34 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 	uint8_t pixelsPrio[160] = {0};  //do these pixels have priority over OAM?
 #endif
 	/* If interlaced mode is activated, check if we need to draw the current
-	 * line. */
+	 * line. Real HW only advances the window line counter when it draws —
+	 * do not increment window_clear on skipped lines. */
 	if(gb->direct.interlace)
 	{
-		if((!gb->display.interlace_count
-				&& (hram_io_ly & 1) == 0)
-				|| (gb->display.interlace_count
-				    && (hram_io_ly & 1) == 1))
+		if((!gb->display.interlace_count && (ly & 1) == 0) ||
+		   ( gb->display.interlace_count && (ly & 1) == 1))
 		{
-			/* Compensate for missing window draw if required. */
-			if(gb->hram_io[IO_LCDC] & LCDC_WINDOW_ENABLE
-					&& hram_io_ly >= gb->display.WY
-					&& gb->hram_io[IO_WX] <= 166)
-				gb->display.window_clear++;
-
 			return;
 		}
 	}
 
 	/* If background is enabled, draw it. */
 #if WALNUT_FULL_GBC_SUPPORT
-	if(cgbMode || gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE)
+	if(cgbMode || bg_enable)
 #else
-	if(gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE)
+	if(bg_enable)
 #endif
 	{
 		uint8_t bg_y, disp_x, bg_x, idx, py, px, t1, t2;
 		uint16_t bg_map, tile;
 
-		/* Calculate current background line to draw. Constant because
-		 * this function draws only this one line each time it is
-		 * called. */
-		bg_y = hram_io_ly + gb->hram_io[IO_SCY];
+		/* Calculate current background line to draw. */
+		bg_y = ly + scy;
 
 		/* Get selected background map address for first tile
-		 * corresponding to current line.
-		 * 0x20 (32) is the width of a background tile, and the bit
-		 * shift is to calculate the address. */
+		 * corresponding to current line. */
 		bg_map =
-			((gb->hram_io[IO_LCDC] & LCDC_BG_MAP) ?
+			((lcdc_now & LCDC_BG_MAP) ?
 			 VRAM_BMAP_2 : VRAM_BMAP_1)
 			+ (bg_y >> 3) * 0x20;
 
@@ -2746,7 +2746,7 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 		disp_x = LCD_WIDTH - 1;
 
 		/* The X coordinate to begin drawing the background at. */
-		bg_x = disp_x + gb->hram_io[IO_SCX];
+		bg_x = disp_x + scx;
 
 		/* Get tile index for current background tile. */
 		idx = gb->vram[bg_map + (bg_x >> 3)];
@@ -2759,10 +2759,10 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 		px = 7 - (bg_x & 0x07);
 
 		/* Select addressing mode. */
-		if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
+		if(lcdc_now & LCDC_TILE_SELECT)
 			tile = VRAM_TILES_1 + idx * 0x10;
 		else
-			tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
+			tile = VRAM_TILES_2 + ((idx + 0x80) & 0xFF) * 0x10;
 
 #if WALNUT_FULL_GBC_SUPPORT
 		if(cgbMode)
@@ -2802,15 +2802,15 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 			{
 				/* fetch next tile */
 				px = 0;
-				bg_x = disp_x + gb->hram_io[IO_SCX];
+				bg_x = disp_x + scx;
 				idx = gb->vram[bg_map + (bg_x >> 3)];
 #if WALNUT_FULL_GBC_SUPPORT
 				idxAtt = gb->vram[bg_map + (bg_x >> 3) + 0x2000];
 #endif
-				if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
+				if(lcdc_now & LCDC_TILE_SELECT)
 					tile = VRAM_TILES_1 + idx * 0x10;
 				else
-					tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
+					tile = VRAM_TILES_2 + ((idx + 0x80) & 0xFF) * 0x10;
 
 #if WALNUT_FULL_GBC_SUPPORT
 				if(cgbMode)
@@ -2871,20 +2871,18 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 	}
 
 	/* draw window */
-	if(gb->hram_io[IO_LCDC] & LCDC_WINDOW_ENABLE
-			&& hram_io_ly >= gb->display.WY
-			&& gb->hram_io[IO_WX] <= 166)
+	if(window_enable && ly >= wy && wx <= 166)
 	{
 		uint16_t win_line, tile;
 		uint8_t disp_x, win_x, py, px, idx, t1, t2, end;
 
 		/* Calculate Window Map Address. */
-		win_line = (gb->hram_io[IO_LCDC] & LCDC_WINDOW_MAP) ?
+		win_line = (lcdc_now & LCDC_WINDOW_MAP) ?
 				    VRAM_BMAP_2 : VRAM_BMAP_1;
 		win_line += (gb->display.window_clear >> 3) * 0x20;
 
 		disp_x = LCD_WIDTH - 1;
-		win_x = disp_x - gb->hram_io[IO_WX] + 7;
+		win_x = disp_x - wx + 7;
 
 		// look up tile
 		py = gb->display.window_clear & 0x07;
@@ -2894,10 +2892,10 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 		uint8_t idxAtt = gb->vram[win_line + (win_x >> 3) + 0x2000];
 #endif
 
-		if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
+		if(lcdc_now & LCDC_TILE_SELECT)
 			tile = VRAM_TILES_1 + idx * 0x10;
 		else
-			tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
+			tile = VRAM_TILES_2 + ((idx + 0x80) & 0xFF) * 0x10;
 
 #if WALNUT_FULL_GBC_SUPPORT
 		if(cgbMode)
@@ -2929,7 +2927,7 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 		t2 = gb->vram[tile + 1] >> px;
 #endif
 		// loop & copy window
-		end = (gb->hram_io[IO_WX] < 7 ? 0 : gb->hram_io[IO_WX] - 7) - 1;
+		end = (wx < 7 ? 0 : wx - 7) - 1;
 
 		for(; disp_x != end; disp_x--)
 		{
@@ -2939,16 +2937,16 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 			{
 				// fetch next tile
 				px = 0;
-				win_x = disp_x - gb->hram_io[IO_WX] + 7;
+				win_x = disp_x - wx + 7;
 				idx = gb->vram[win_line + (win_x >> 3)];
 #if WALNUT_FULL_GBC_SUPPORT
 				idxAtt = gb->vram[win_line + (win_x >> 3) + 0x2000];
 #endif
 
-				if(gb->hram_io[IO_LCDC] & LCDC_TILE_SELECT)
+				if(lcdc_now & LCDC_TILE_SELECT)
 					tile = VRAM_TILES_1 + idx * 0x10;
 				else
-					tile = VRAM_TILES_2 + ((idx + 0x80) % 0x100) * 0x10;
+					tile = VRAM_TILES_2 + ((idx + 0x80) & 0xFF) * 0x10;
 
 #if WALNUT_FULL_GBC_SUPPORT
 				if(cgbMode)
@@ -3007,11 +3005,12 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 			px++;
 		}
 
-		gb->display.window_clear++; // advance window line
+		gb->display.window_clear++;
+		if(gb->display.window_clear > 143) gb->display.window_clear = 143;
 	}
 
 	// draw sprites
-	if(gb->hram_io[IO_LCDC] & LCDC_OBJ_ENABLE)
+	if(lcdc_now & LCDC_OBJ_ENABLE)
 	{
 		uint8_t sprite_number;
 #if WALNUT_GB_HIGH_LCD_ACCURACY
@@ -3032,9 +3031,8 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 			uint8_t OX = gb->oam[4 * sprite_number + 1];
 
 			/* If sprite isn't on this line, continue. */
-			if(hram_io_ly +
-				(gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE ? 0 : 8) >= OY
-					|| hram_io_ly + 16 < OY)
+			if(ly + (lcdc_now & LCDC_OBJ_SIZE ? 0 : 8) >= OY
+					|| ly + 16 < OY)
 				continue;
 
 #if WALNUT_FULL_GBC_SUPPORT
@@ -3097,15 +3095,14 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 			uint8_t OX = gb->oam[4 * s + 1];
 			/* Sprite Tile/Pattern Number. */
 			uint8_t OT = gb->oam[4 * s + 2]
-				     & (gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE ? 0xFE : 0xFF);
+				     & (lcdc_now & LCDC_OBJ_SIZE ? 0xFE : 0xFF);
 			/* Additional attributes. */
 			uint8_t OF = gb->oam[4 * s + 3];
 
 #if !WALNUT_GB_HIGH_LCD_ACCURACY
 			/* If sprite isn't on this line, continue. */
-			if(hram_io_ly +
-					(gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE ? 0 : 8) >= OY ||
-					hram_io_ly + 16 < OY)
+			if(ly + (lcdc_now & LCDC_OBJ_SIZE ? 0 : 8) >= OY ||
+					ly + 16 < OY)
 				continue;
 #endif
 
@@ -3114,10 +3111,10 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 				continue;
 
 			// y flip
-			py = hram_io_ly - OY + 16;
+			py = ly - OY + 16;
 
 			if(OF & OBJ_FLIP_Y)
-				py = (gb->hram_io[IO_LCDC] & LCDC_OBJ_SIZE ? 15 : 7) - py;
+				py = (lcdc_now & LCDC_OBJ_SIZE ? 15 : 7) - py;
 
 			// fetch the tile
 #if WALNUT_FULL_GBC_SUPPORT
@@ -3163,7 +3160,7 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 #if WALNUT_FULL_GBC_SUPPORT
 				if(cgbMode)
 				{
-					uint8_t isBackgroundDisabled = c && !(gb->hram_io[IO_LCDC] & LCDC_BG_ENABLE);
+					uint8_t isBackgroundDisabled = c && !bg_enable;
 					uint8_t isPixelPriorityNonConflicting = c &&
 															!(pixelsPrio[disp_x] && (pixels[disp_x] & 0x3)) &&
 															!((OF & OBJ_PRIORITY) && (pixels[disp_x] & 0x3));
@@ -3197,7 +3194,7 @@ PGB_HOT void __gb_draw_line(struct gb_s *gb)
 		}
 	}
 	
-	gb->display.lcd_draw_line(gb, pixels, gb->hram_io[IO_LY]);
+	gb->display.lcd_draw_line(gb, pixels, ly);
 }
 #endif
 
