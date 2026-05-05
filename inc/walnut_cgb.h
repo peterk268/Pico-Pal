@@ -587,7 +587,8 @@ struct count_s
 	uint_fast16_t tima_count;	/* Timer Counter */
 	uint_fast16_t serial_count;	/* Serial Counter */
 	uint_fast32_t rtc_count;	/* RTC Counter */
-	uint_fast32_t lcd_off_count;	/* Cycles LCD has been disabled */
+	uint_fast32_t lcd_off_count;	/* Cycles LCD has been disabled (wraps per frame) */
+	uint_fast32_t lcd_off_elapsed;	/* Cycles in the current LCD-off period (resets on each disable) */
 };
 
 #if ENABLE_LCD
@@ -1967,7 +1968,11 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 			/* Check if LCD is going to be switched on. */
 			if (!lcd_enabled && (val & LCDC_ENABLE))
 			{
-				gb->lcd_blank = true;
+				/* Only blank the first frame if the LCD was off long enough
+				 * to have missed visible scanlines. Brief off/on during VBlank
+				 * (common in GB Studio and many other games) must NOT trigger
+				 * a blank frame or every frame would be suppressed. */
+				gb->lcd_blank = (gb->counter.lcd_off_elapsed >= (LCD_LINE_CYCLES * 15));
 			}
 			/* Check if LCD is being switched off. */
 			else if (lcd_enabled && !(val & LCDC_ENABLE))
@@ -1985,6 +1990,9 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 				/* Keep track of lcd_count to correctly track
 				 * passing time. */
 				gb->counter.lcd_off_count += gb->counter.lcd_count;
+				/* Reset elapsed counter for this new off period so we can
+				 * measure how long the LCD stays off before the next enable. */
+				gb->counter.lcd_off_elapsed = gb->counter.lcd_count;
 				/* Reset LCD timer, since the LCD starts from
 				 * the beginning on power on. */
 				gb->counter.lcd_count = 0;
@@ -5301,6 +5309,7 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 		if(!(gb->hram_io[IO_LCDC] & LCDC_ENABLE))
 		{
 			gb->counter.lcd_off_count += inst_cycles;
+			gb->counter.lcd_off_elapsed += inst_cycles;
 			if(gb->counter.lcd_off_count >= LCD_FRAME_CYCLES)
 			{
 				gb->counter.lcd_off_count -= LCD_FRAME_CYCLES;
@@ -7230,6 +7239,7 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 		if(!(gb->hram_io[IO_LCDC] & LCDC_ENABLE))
 		{
 			gb->counter.lcd_off_count += inst_cycles;
+			gb->counter.lcd_off_elapsed += inst_cycles;
 			if(gb->counter.lcd_off_count >= LCD_FRAME_CYCLES)
 			{
 				gb->counter.lcd_off_count -= LCD_FRAME_CYCLES;
@@ -7570,6 +7580,7 @@ void gb_reset(struct gb_s *gb)
 	gb->counter.serial_count = 0;
 	gb->counter.rtc_count = 0;
 	gb->counter.lcd_off_count = 0;
+	gb->counter.lcd_off_elapsed = LCD_FRAME_CYCLES; /* Treat first enable as a cold start */
 
 	gb->direct.joypad = 0xFF;
 	gb->hram_io[IO_JOYP] = 0xCF;
@@ -9741,6 +9752,7 @@ PGB_HOT void __gb_step_cpu_x(struct gb_s *gb)
 		if(!(gb->hram_io[IO_LCDC] & LCDC_ENABLE))
 		{
 			gb->counter.lcd_off_count += inst_cycles;
+			gb->counter.lcd_off_elapsed += inst_cycles;
 			if(gb->counter.lcd_off_count >= LCD_FRAME_CYCLES)
 			{
 				gb->counter.lcd_off_count -= LCD_FRAME_CYCLES;
