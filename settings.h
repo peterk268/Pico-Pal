@@ -1,4 +1,4 @@
-// Peanut-GB emulator settings
+// Walnut-CGB emulator settings
 #define ENABLE_LCD	1
 #define ENABLE_RTC 0
 #define ENABLE_SOUND	1
@@ -7,11 +7,10 @@
 #define ENABLE_SAVE_ON_POWER_OFF 1
 #define ENABLE_AUTO_SAVE 0
 #define ENABLE_BOOTROM 0
-#define PEANUT_GB_HIGH_LCD_ACCURACY 0
-#define PEANUT_GB_USE_BIOS 0
-#define PEANUT_FULL_GBC_SUPPORT 1
+#define WALNUT_GB_HIGH_LCD_ACCURACY 0
+#define WALNUT_FULL_GBC_SUPPORT 1
 // Place hot emulation functions in SRAM to avoid XIP flash cache misses
-#define PGB_HOT __attribute__((hot, section(".time_critical.peanut_gb")))
+#define PGB_HOT __attribute__((hot, section(".time_critical.walnut_cgb")))
 /* Use DMA for all drawing to LCD. Benefits aren't fully realised at the moment
  * due to busy loops waiting for DMA completion. */
 #define USE_DMA		0

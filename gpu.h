@@ -54,7 +54,7 @@ static void frame_update_logic();
 static void scanline_update_logic();
 static void render_scanline(struct scanvideo_scanline_buffer *dest, const uint16_t *fb);
 uint16_t shift_components(uint16_t pixel);
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
 static inline void refresh_cgb_palette_cache(struct gb_s *gb);
 #endif
 extern uint8_t wash_out_level; // defined later in this file
@@ -97,7 +97,7 @@ static inline uint8_t crt_compensated_brightness(uint8_t base) {
 }
 
 // Cached conversion of CGB 15-bit palette entries to output RGB565.
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
 static uint16_t cgb_palette_rgb565_cache[0x40];
 static uint8_t cgb_palette_wash_cache = 0xFF;
 static uint32_t cgb_palette_epoch_cache = UINT32_MAX;
@@ -558,7 +558,7 @@ void lcd_draw_line(struct gb_s *gb, const uint8_t pixels[LCD_WIDTH],
     // Write THIS line into the current write buffer (core0-only pointer)
     uint16_t *dst = write_fb->data[line];
 
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
     if (gb->cgb.cgbMode) {
         if (manual_palette_selected == -1) {
             refresh_cgb_palette_cache(gb);
@@ -811,11 +811,21 @@ uint16_t shift_components(uint16_t pixel) {
     return ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
 }
 
-#if PEANUT_FULL_GBC_SUPPORT
+#if WALNUT_FULL_GBC_SUPPORT
+// walnut pre-converts fixPalette entries to RGB565; apply wash_out directly on RGB565
+static inline uint16_t cgb_wash_rgb565(uint16_t px) {
+    if (wash_out_level == 0) return px;
+    uint8_t r8 = ((px >> 11) & 0x1F); r8 = (r8 << 3) | (r8 >> 2);
+    uint8_t g8 = ((px >>  5) & 0x3F); g8 = (g8 << 2) | (g8 >> 4);
+    uint8_t b8 = ( px        & 0x1F); b8 = (b8 << 3) | (b8 >> 2);
+    washed_desaturate_level(&r8, &g8, &b8, wash_out_level);
+    return ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
+}
+
 static inline void refresh_cgb_palette_cache(struct gb_s *gb) {
     if (!cgb_palette_cache_valid || cgb_palette_wash_cache != wash_out_level) {
         for (uint8_t i = 0; i < 0x40; i++) {
-            cgb_palette_rgb565_cache[i] = shift_components(gb->cgb.fixPalette[i]);
+            cgb_palette_rgb565_cache[i] = cgb_wash_rgb565(gb->cgb.fixPalette[i]);
         }
         gb->cgb.paletteDirtyMask = 0;
         cgb_palette_wash_cache = wash_out_level;
@@ -836,7 +846,7 @@ static inline void refresh_cgb_palette_cache(struct gb_s *gb) {
 
     while (dirty) {
         uint8_t i = (uint8_t)__builtin_ctzll(dirty);
-        cgb_palette_rgb565_cache[i] = shift_components(gb->cgb.fixPalette[i]);
+        cgb_palette_rgb565_cache[i] = cgb_wash_rgb565(gb->cgb.fixPalette[i]);
         dirty &= (dirty - 1);
     }
 
