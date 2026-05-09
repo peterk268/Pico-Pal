@@ -558,7 +558,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     drflac *flac_dec = NULL;
     bool is_wav = false;
     bool is_flac = false;
-    int16_t *pcm_buf = NULL;
+    i2s_sample_t *pcm_buf = NULL;
     enum { ALARM_AUDIO_PATH_MAX = 64 };
     char *audio_path = (char *)calloc(ALARM_AUDIO_PATH_MAX, sizeof(char));
     bool audio_available = false;
@@ -636,7 +636,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 if (is_wav) {
                                     wav_dec = (drwav *)calloc(1, sizeof(drwav));
                                     if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek, wav_fatfs_tell, &stream->file, NULL)) {
-                                        pcm_buf = (int16_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(int16_t));
+                                        pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -648,7 +648,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 } else if (is_flac) {
                                     flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek, flac_fatfs_tell, &stream->file, NULL);
                                     if (flac_dec) {
-                                        pcm_buf = (int16_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(int16_t));
+                                        pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -667,7 +667,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                         if (mp3_dec && drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
                                                        stream, &s_drmp3_alloc)) {
                                             mp3_dec_inited = true;
-                                            pcm_buf = (int16_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(int16_t));
+                                            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                             if (pcm_buf) {
                                                 audio_available = true;
                                                 audio_open = true;
@@ -715,6 +715,15 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
 
                 // Decode and play one buffer (~139ms at 44.1kHz)
                 uint64_t frames;
+#if USE_I2S_32BIT
+                if (is_wav) {
+                    frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
+                } else if (is_flac) {
+                    frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
+                } else {
+                    frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
+                }
+#else
                 if (is_wav) {
                     frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
                 } else if (is_flac) {
@@ -722,6 +731,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 } else {
                     frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
                 }
+#endif
                 if (frames == 0) {
                     if (is_wav) {
                         // EOF — seek back to start and loop
@@ -763,7 +773,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 }
                 uint8_t ch = is_wav ? (uint8_t)wav_dec->channels : (is_flac ? (uint8_t)flac_dec->channels : (uint8_t)mp3_dec->channels);
                 mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, ch);
-                i2s_dma_write(&i2s_config, (const uint16_t *)pcm_buf);
+                i2s_dma_write(&i2s_config, pcm_buf);
                 // DMA write blocks ~139ms — that's our update rate during audio phase
                 continue;  // skip the sleep_ms below when audio is running
             }

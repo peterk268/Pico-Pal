@@ -9,7 +9,11 @@
 #else
 #define DAC_MCLK_FS_RATIO 256 // 256×Fs MCLK: MDAC=2, DOSR=128 → 256 DSP cycles/sample
 #endif
-#define DAC_BCLK_FS_RATIO 32  // valid values: 32 or 64
+#if USE_I2S_32BIT
+#define DAC_BCLK_FS_RATIO 64  // 32-bit I2S: 64 BCLKs per stereo frame
+#else
+#define DAC_BCLK_FS_RATIO 32  // 16-bit I2S: 32 BCLKs per stereo frame
+#endif
 
 uint16_t current_volume_level = 0;
 bool is_muted = false;
@@ -412,7 +416,11 @@ void setup_dac() {
     dac3101_clock_from_bclk_autotrack();
 #endif
 
+#if USE_I2S_32BIT
+    dac_i2c_write(0, 0x1b, 0b00110000); // Interface Control: I2S, 32-bit
+#else
     dac_i2c_write(0, 0x1b, 0b00000000); // Interface Control: I2S, 16-bit
+#endif
 
 #if ENABLE_DRC
     dac_i2c_write(0, 0x3c, 0x19); // PRB 25: Filter A, Stereo, 5 biquads, IIR, DRC, 3D, Beep

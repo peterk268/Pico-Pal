@@ -821,7 +821,7 @@ static void flac_estimate_track_duration(drflac *flac) {
            g_total_duration_ms, (unsigned long long)flac->totalPCMFrameCount, flac->sampleRate);
 }
 
-static inline void mp3_zero_pcm_tail(int16_t *pcm,
+static inline void mp3_zero_pcm_tail(i2s_sample_t *pcm,
                                      drmp3_uint64 frames_decoded,
                                      uint32_t frame_capacity,
                                      uint8_t channels) {
@@ -829,8 +829,36 @@ static inline void mp3_zero_pcm_tail(int16_t *pcm,
 
     size_t start = (size_t)frames_decoded * channels;
     size_t total = (size_t)frame_capacity * channels;
-    memset(pcm + start, 0, (total - start) * sizeof(int16_t));
+    memset(pcm + start, 0, (total - start) * sizeof(i2s_sample_t));
 }
+
+#if USE_I2S_32BIT
+// dr_mp3 has no native int32 read API. Decode in float chunks and saturate to int32.
+static inline int32_t mp3_f32_to_s32(float s) {
+    if (s >= 1.0f) return INT32_MAX;
+    if (s <= -1.0f) return INT32_MIN;
+    return (int32_t)(s * 2147483647.0f);
+}
+
+static inline drmp3_uint64 mp3_read_pcm_frames_s32(drmp3 *mp3, drmp3_uint64 frames_to_read, int32_t *out_s32) {
+    enum { CHUNK_FRAMES = 256 };
+    static float chunk[CHUNK_FRAMES * 2]; // stereo max
+    drmp3_uint64 total = 0;
+    uint32_t channels = mp3->channels ? mp3->channels : 2;
+    while (total < frames_to_read) {
+        drmp3_uint64 want = frames_to_read - total;
+        if (want > CHUNK_FRAMES) want = CHUNK_FRAMES;
+        drmp3_uint64 got = drmp3_read_pcm_frames_f32(mp3, want, chunk);
+        if (got == 0) break;
+        size_t n = (size_t)got * channels;
+        int32_t *dst = out_s32 + (size_t)total * channels;
+        for (size_t i = 0; i < n; i++) dst[i] = mp3_f32_to_s32(chunk[i]);
+        total += got;
+        if (got < want) break;
+    }
+    return total;
+}
+#endif
 
 
 // ===================================================================
@@ -1634,8 +1662,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
     static uint8_t  *s_mp3_ring_buf = NULL;
     // PCM decode buffers — persistent to prevent PSRAM spill on subsequent tracks.
     // Always allocate max size (stereo) so mono tracks can reuse without realloc.
-    static int16_t  *s_pcmA = NULL;
-    static int16_t  *s_pcmB = NULL;
+    static i2s_sample_t *s_pcmA = NULL;
+    static i2s_sample_t *s_pcmB = NULL;
     static const uint32_t PCM_BUF_MAX = PCM_FRAME_COUNT * 2; // stereo max
 
 
@@ -1893,8 +1921,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
     uint8_t channels = track_channels;
     // Persistent decode buffers — allocated once at max (stereo) size, reused across tracks.
-    if (!s_pcmA) s_pcmA = (int16_t *)malloc(PCM_BUF_MAX * sizeof(int16_t));
-    if (!s_pcmB) s_pcmB = (int16_t *)malloc(PCM_BUF_MAX * sizeof(int16_t));
+    if (!s_pcmA) s_pcmA = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+    if (!s_pcmB) s_pcmB = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
     // Pre-allocate drmp3 pData buffer to guarantee SRAM placement.
     if (!s_drmp3_pdata) {
         s_drmp3_pdata = (uint8_t *)malloc(DRMP3_PDATA_INIT_SIZE);
@@ -1902,11 +1930,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
     }
 
     // Zero decode buffers so new track starts silent (no stale audio).
-    if (s_pcmA) memset(s_pcmA, 0, PCM_BUF_MAX * sizeof(int16_t));
-    if (s_pcmB) memset(s_pcmB, 0, PCM_BUF_MAX * sizeof(int16_t));
+    if (s_pcmA) memset(s_pcmA, 0, PCM_BUF_MAX * sizeof(i2s_sample_t));
+    if (s_pcmB) memset(s_pcmB, 0, PCM_BUF_MAX * sizeof(i2s_sample_t));
 
-    int16_t *pcmA = s_pcmA;
-    int16_t *pcmB = s_pcmB;
+    i2s_sample_t *pcmA = s_pcmA;
+    i2s_sample_t *pcmB = s_pcmB;
 
     if (!pcmA || !pcmB) {
         printf("pcm malloc fail\n");
@@ -1914,8 +1942,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
         goto CLEANUP_MP3;
     }
 
-    int16_t *buf_play     = pcmA;
-    int16_t *buf_decoding = pcmB;
+    i2s_sample_t *buf_play     = pcmA;
+    i2s_sample_t *buf_decoding = pcmB;
 
     // Extra prefill for MP3 ring buffer (WAV/FLAC reads directly from FatFS)
     if (!is_wav && !is_flac) {
@@ -1924,10 +1952,17 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
     }
 
+#if USE_I2S_32BIT
+#define DECODE_FRAMES(dst) \
+    (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
+     : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
+               : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst)))
+#else
 #define DECODE_FRAMES(dst) \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s16(wav,   PCM_FRAME_COUNT, (dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s16(flac, PCM_FRAME_COUNT, (drflac_int16 *)(dst)) \
                : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst)))
+#endif
 
     printf("Starting %s stream...\n", is_wav ? "WAV" : is_flac ? "FLAC" : "MP3");
     if (is_flac && flac)
@@ -1941,7 +1976,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (frames_play > 0) played_frames += frames_play;
     mp3_zero_pcm_tail(buf_play, frames_play, PCM_FRAME_COUNT, channels);
     if (paused) i2s_dma_write_silence(&i2s_config);
-    else        i2s_dma_write(&i2s_config, (const uint16_t *)buf_play);
+    else        i2s_dma_write(&i2s_config, buf_play);
 
     if (!is_wav && !is_flac) {
         for (int i = 0; i < 4 && !stream->eof; i++) mp3_refill(stream);
@@ -2025,13 +2060,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
             if (paused) {
                 dma_accepted = i2s_dma_write_silence_non_blocking(&i2s_config);
             } else {
-                const uint16_t *dma_src;
+                const i2s_sample_t *dma_src;
                 if (fill_ready) {
-                    dma_src = (const uint16_t *)buf_decoding;
+                    dma_src = buf_decoding;
                     rotate_audio_buffers = true;
                 } else {
                     // Decoder fell behind: replay last known-good audio.
-                    dma_src = (const uint16_t *)buf_play;
+                    dma_src = buf_play;
                     replay_previous_chunk = true;
                 }
                 dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
@@ -2040,7 +2075,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             if (dma_accepted) {
                 if (rotate_audio_buffers) {
                     // DMA accepted buf_decoding; swap so old buf_play becomes new decode target.
-                    int16_t *old = buf_play;
+                    i2s_sample_t *old = buf_play;
                     buf_play     = buf_decoding;
                     buf_decoding = old;
 

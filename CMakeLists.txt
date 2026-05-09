@@ -75,6 +75,11 @@ pico_enable_stdio_usb(RP2350_GBC 1)
 
 target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s)
 
+# Mirror USE_I2S_32BIT from settings.h as a compile definition so i2s.h/c can
+# see it without including settings.h (which is not header-guarded and has
+# function definitions). Keep these in sync if changing the default.
+target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=0)
+
 
 # Add the standard library to the build
 target_link_libraries(RP2350_GBC

@@ -52,11 +52,29 @@ bitloop0:
 public entry_point:
     set x, 14         side 0b11
 
+; 32-bit-per-channel variant. Same waveform shape, but each half-frame is 32 BCLKs
+; instead of 16. One 32-bit FIFO word per channel (autopull threshold stays at 32).
+.program audio_i2s_32
+.side_set 2
+
+bitloop1_32:
+    out pins, 1          side 0b10
+    jmp x-- bitloop1_32  side 0b11
+    out pins, 1          side 0b00
+    set x, 30            side 0b01
+
+bitloop0_32:
+    out pins, 1          side 0b00
+    jmp x-- bitloop0_32  side 0b01
+    out pins, 1          side 0b10
+public entry_point_32:
+    set x, 30            side 0b11
+
 % c-sdk {
 
 static inline void audio_i2s_program_init(PIO pio, uint sm, uint offset, uint data_pin, uint clock_pin_base) {
     pio_sm_config sm_config = audio_i2s_program_get_default_config(offset);
-    
+
     sm_config_set_out_pins(&sm_config, data_pin, 1);
     sm_config_set_sideset_pins(&sm_config, clock_pin_base);
     sm_config_set_out_shift(&sm_config, false, true, 32);
@@ -68,6 +86,22 @@ static inline void audio_i2s_program_init(PIO pio, uint sm, uint offset, uint da
     pio_sm_set_pins(pio, sm, 0); // clear pins
 
     pio_sm_exec(pio, sm, pio_encode_jmp(offset + audio_i2s_offset_entry_point));
+}
+
+static inline void audio_i2s_32_program_init(PIO pio, uint sm, uint offset, uint data_pin, uint clock_pin_base) {
+    pio_sm_config sm_config = audio_i2s_32_program_get_default_config(offset);
+
+    sm_config_set_out_pins(&sm_config, data_pin, 1);
+    sm_config_set_sideset_pins(&sm_config, clock_pin_base);
+    sm_config_set_out_shift(&sm_config, false, true, 32);
+
+    pio_sm_init(pio, sm, offset, &sm_config);
+
+    uint pin_mask = (1u << data_pin) | (3u << clock_pin_base);
+    pio_sm_set_pindirs_with_mask(pio, sm, pin_mask, pin_mask);
+    pio_sm_set_pins(pio, sm, 0); // clear pins
+
+    pio_sm_exec(pio, sm, pio_encode_jmp(offset + audio_i2s_32_offset_entry_point_32));
 }
 
 static inline void pio_i2s_MCLK_program_init(PIO pio, uint sm, uint offset, uint MCLK_pin) {
