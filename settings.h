@@ -59,6 +59,14 @@
 #define ENABLE_DRC 1
 #endif
 
+// 1 = 32-bit I2S word length (full-precision FLAC/24-bit WAV, ~+74KB SRAM)
+// 0 = 16-bit I2S (legacy path)
+// NOTE: This is mirrored as a compile definition in CMakeLists.txt so that
+// i2s.h/c can see it without including settings.h. Keep both in sync.
+#ifndef USE_I2S_32BIT
+#define USE_I2S_32BIT 0
+#endif
+
 #define SKIP_FRAMES 0
 // Its not stable unfortunately.. processor ain't fast enough.. yet. I might overclock more
 #define ENABLE_120FPS_FASTFORWARD 0

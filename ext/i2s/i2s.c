@@ -9,7 +9,7 @@
 #define GPIO_I2S_LRCLK       22
 #define GPIO_I2S_DIN         23
 
-#define I2S_SM_CYCLES_PER_FRAME 64u
+// I2S_SM_CYCLES_PER_FRAME is defined in i2s.h based on USE_I2S_32BIT (64 for 16-bit, 128 for 32-bit)
 #define MCLK_SM_CYCLES_PER_CLOCK 2u
 // NEED INTEGER LOCKED CLOCKS OR ELSE HELLA JITTER WILL COME FROM FRACTIONAL DIV
 // Fractional DIV - "It acts as a sigma-delta modulator, switching between two integer divisors to achieve a desired, non-integer average frequency"
@@ -123,9 +123,13 @@ void i2s_init(i2s_config_t *i2s_config) {
     }
 
     
+#if USE_I2S_32BIT
+    uint offset = pio_add_program(i2s_config->pio, &audio_i2s_32_program);
+    audio_i2s_32_program_init(i2s_config->pio, i2s_config->sm, offset, i2s_config->data_pin, i2s_config->clock_pin_base);
+#else
     uint offset = pio_add_program(i2s_config->pio, &audio_i2s_program);
-
-    audio_i2s_program_init(i2s_config->pio, i2s_config->sm , offset, i2s_config->data_pin , i2s_config->clock_pin_base);
+    audio_i2s_program_init(i2s_config->pio, i2s_config->sm, offset, i2s_config->data_pin, i2s_config->clock_pin_base);
+#endif
     
     i2s_configure_clocks(i2s_config, i2s_config->sample_freq);
 
@@ -166,7 +170,7 @@ void i2s_init(i2s_config_t *i2s_config) {
  *             one for the left channel and one for the right channel
  *        len: length of sample in 32 bits words
  */
-void i2s_write(const i2s_config_t *i2s_config,const int16_t *samples,const size_t len) {
+void i2s_write(const i2s_config_t *i2s_config, const i2s_sample_t *samples, const size_t len) {
     for(size_t i=0;i<len;i++) {
             pio_sm_put_blocking(i2s_config->pio, i2s_config->sm, (uint32_t)samples[i]);
     }
@@ -177,7 +181,7 @@ void i2s_write(const i2s_config_t *i2s_config,const int16_t *samples,const size_
  * i2s_config: I2S context obtained by i2s_get_default_config()
  *     sample: pointer to an array of dma_trans_count x 32 bits samples
  */
-void i2s_dma_write(i2s_config_t *i2s_config, const uint16_t *samples) {
+void i2s_dma_write(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
     if (!i2s_config || !samples || !i2s_config->dma_buf) return;
 
     // Wait for previous DMA transfer to finish
@@ -229,8 +233,8 @@ bool i2s_dma_write_silence_non_blocking(i2s_config_t *i2s_config) {
  *   - Caller should retry until true is returned.
  *   - `samples` must contain dma_trans_count 32-bit I2S words.
  */
-bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const uint16_t *samples) {
-    if (!i2s_config || !samples || !i2s_config->dma_buf) 
+bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
+    if (!i2s_config || !samples || !i2s_config->dma_buf)
         return true; // treat invalid state as "ready" to avoid locking
 
     // If DMA is still transferring the previous buffer, don't block.

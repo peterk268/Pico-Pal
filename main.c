@@ -211,7 +211,7 @@ int main(void)
 	// Initialize I2S sound driver
 	i2s_config = i2s_get_default_config();
 	i2s_config.sample_freq=AUDIO_SAMPLE_RATE;
-	i2s_config.dma_trans_count = is_mp3_app ? PCM_FRAME_COUNT : AUDIO_SAMPLES;
+	i2s_config.dma_trans_count = (is_mp3_app ? PCM_FRAME_COUNT : AUDIO_SAMPLES) * I2S_DMA_WORDS_PER_FRAME;
 	i2s_config.mclk_enabled = (USE_MCLK != 0);
 	// Keep MCLK aligned with codec clock tree in setup_dac().
 	i2s_config.mclk_mult = DAC_MCLK_FS_RATIO;
@@ -460,8 +460,19 @@ while(true)
 			// if its not frame skip and not skipping audio frame and not enabling skipping then play audio
 			if (!should_skip_audio_frame || !gb.direct.frame_skip || !SKIP_AUDIO_FRAMES_IN_FRAME_SKIP) {
 				read_volume(&i2s_config);
-				audio_callback(NULL, stream, AUDIO_BUFFER_SIZE_BYTES);
-				i2s_dma_write(&i2s_config, stream);
+				audio_callback(NULL, (int16_t *)stream, AUDIO_BUFFER_SIZE_BYTES);
+#if USE_I2S_32BIT
+				static int32_t *gb_stream_int32 = NULL;
+				if (!gb_stream_int32) gb_stream_int32 = (int32_t *)malloc(AUDIO_SAMPLES * 2 * sizeof(int32_t));
+				if (gb_stream_int32) {
+					const int16_t *src = (const int16_t *)stream;
+					for (uint32_t i = 0; i < AUDIO_SAMPLES * 2; i++)
+						gb_stream_int32[i] = (int32_t)src[i] << 16;
+					i2s_dma_write(&i2s_config, gb_stream_int32);
+				}
+#else
+				i2s_dma_write(&i2s_config, (const int16_t *)stream);
+#endif
 			}
 # if SKIP_AUDIO_FRAMES_IN_FRAME_SKIP
 			should_skip_audio_frame = !should_skip_audio_frame;
