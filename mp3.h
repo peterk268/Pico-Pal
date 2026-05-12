@@ -2248,6 +2248,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 printf("MP3 → inactive mode\n");
             }
 
+            // Wake LCD before any combo/button handler runs so UI-touching
+            // combos (e.g. SELECT+START opens the menu) are safe on the same
+            // tick the device wakes from inactive.
+            if (g_mp3_inactive && ANY_BUTTON_PRESSED) {
+                g_mp3_inactive = false;
+                last_interaction_us = now_us;
+                woke_from_inactive_this_tick = true;
+                if (prev_inactive) {
+                    start_lcd(true, false);
+                    prev_inactive = false;
+                }
+            }
+
             // ==================================================================
             // NEW: SELECT combos (brightness + lock) + SELECT tap handling
             // ==================================================================
@@ -2355,18 +2368,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // (We still got here, so START+SELECT can always unlock.)
             if (g_buttons_locked || select_was_combo) {
                 goto STORE_PREV_BUTTONS;
-            }
-
-            // -------------- MP3 Inactivity Detection --------------
-            if (g_mp3_inactive && ANY_BUTTON_PRESSED) {
-                // Wake LCD immediately, but continue processing this same button press.
-                g_mp3_inactive = false;
-                last_interaction_us = now_us;
-                woke_from_inactive_this_tick = true;
-                if (prev_inactive) {
-                    start_lcd(true, false);
-                    prev_inactive = false;
-                }
             }
 
             // --------- "Now Playing" auto swap (ONLY UP/DOWN/A) ---------
