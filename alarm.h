@@ -934,10 +934,17 @@ void run_alarm_clock(void) {
             lv_obj_set_style_text_color(sleep_lbl, lv_color_hex(ALARM_COLOR_AMBER), 0);
             lv_obj_align(sleep_lbl, LV_ALIGN_CENTER, 0, 0);
             lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
-            lv_tick_inc(1);
-            lv_timer_handler();
             __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
-            sleep_ms(2500);
+            // Pump LVGL for the full 2.5s so the refresh timer (60ms period) actually fires.
+            uint64_t sleep_start_us = time_us_64();
+            uint64_t last_tick_us   = sleep_start_us;
+            while ((time_us_64() - sleep_start_us) < 2500000ULL) {
+                uint64_t now_us = time_us_64();
+                lv_tick_inc((uint32_t)((now_us - last_tick_us) / 1000u));
+                last_tick_us = now_us;
+                lv_timer_handler();
+                sleep_ms(100);
+            }
 
             // Save alarm (holds power during SD write)
             alarm_save(&alarm);
