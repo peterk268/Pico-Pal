@@ -22,7 +22,7 @@
 
 // ── Constants ───────────────────────────────────────────────────
 
-#define ALARM_MAGIC          0xA1A4C10Cu
+#define ALARM_MAGIC          0xA1A4C10Du
 #define ALARM_AUDIO_DIR      "/alarm"
 #define ALARM_AUDIO_FILE     "/alarm/dawn.mp3"
 
@@ -60,8 +60,10 @@
 
 typedef struct {
     uint32_t magic;
-    uint8_t  hour;    // 0-23 in 24h; 0xFF = never set
-    uint8_t  minute;  // 0-59
+    uint8_t  hour;                  // 0-23 in 24h; 0xFF = never set
+    uint8_t  minute;                // 0-59
+    uint8_t  brightness_preset;     // 0=Low, 1=Med, 2=High
+    uint8_t  sleep_sound_minutes;   // 0=Off, 5..60 in 5-min steps
 } alarm_settings_t;
 
 typedef enum {
@@ -76,6 +78,7 @@ typedef enum {
     ALARM_FIELD_MINUTE,
     ALARM_FIELD_AMPM,
     ALARM_FIELD_BRIGHTNESS,
+    ALARM_FIELD_SLEEP_SOUND,
     ALARM_FIELD_COUNT
 } alarm_field_t;
 
@@ -237,6 +240,7 @@ typedef struct {
     lv_obj_t *min_lbl;
     lv_obj_t *ampm_lbl;
     lv_obj_t *brightness_lbl;
+    lv_obj_t *sleep_sound_lbl;
     lv_obj_t *cur_time_lbl;
 } alarm_ui_t;
 
@@ -305,11 +309,6 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
         lv_color_hex(field == ALARM_FIELD_AMPM ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_align(ui.ampm_lbl, LV_ALIGN_CENTER, 32, 0);
 
-    lv_obj_t *note = lv_label_create(scr);
-    lv_label_set_text(note, "Dawn starts 15 min before");
-    lv_obj_set_style_text_color(note, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(note, LV_ALIGN_CENTER, 0, 40);
-
     // Brightness field
     ui.brightness_lbl = lv_label_create(scr);
     lv_label_set_text_fmt(ui.brightness_lbl, "Brightness: %s",
@@ -317,6 +316,16 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
     lv_obj_set_style_text_color(ui.brightness_lbl,
         lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_align(ui.brightness_lbl, LV_ALIGN_CENTER, 0, 22);
+
+    // Sleep sound duration field
+    ui.sleep_sound_lbl = lv_label_create(scr);
+    if (s->sleep_sound_minutes == 0)
+        lv_label_set_text(ui.sleep_sound_lbl, "Sleep Sound: Off");
+    else
+        lv_label_set_text_fmt(ui.sleep_sound_lbl, "Sleep Sound: %u min", s->sleep_sound_minutes);
+    lv_obj_set_style_text_color(ui.sleep_sound_lbl,
+        lv_color_hex(field == ALARM_FIELD_SLEEP_SOUND ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+    lv_obj_align(ui.sleep_sound_lbl, LV_ALIGN_CENTER, 0, 40);
 
     lv_obj_t *hint2 = lv_label_create(scr);
     lv_label_set_text(hint2, "START: set alarm & sleep");
@@ -348,6 +357,11 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
     lv_label_set_text_fmt(ui->brightness_lbl, "Brightness: %s",
         brightness_preset_name(g_alarm_brightness_preset));
 
+    if (s->sleep_sound_minutes == 0)
+        lv_label_set_text(ui->sleep_sound_lbl, "Sleep Sound: Off");
+    else
+        lv_label_set_text_fmt(ui->sleep_sound_lbl, "Sleep Sound: %u min", s->sleep_sound_minutes);
+
     lv_obj_set_style_text_color(ui->hour_lbl,
         lv_color_hex(field == ALARM_FIELD_HOUR   ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_set_style_text_color(ui->min_lbl,
@@ -356,6 +370,8 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
         lv_color_hex(field == ALARM_FIELD_AMPM    ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_set_style_text_color(ui->brightness_lbl,
         lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+    lv_obj_set_style_text_color(ui->sleep_sound_lbl,
+        lv_color_hex(field == ALARM_FIELD_SLEEP_SOUND ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
 
     if (now && ui->cur_time_lbl) {
         lv_label_set_text_fmt(ui->cur_time_lbl, "Now: %02u:%02u %s",
@@ -800,11 +816,226 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     // (Never reached — user powers off with switch)
 }
 
+// ── Sleep Sound (White Noise) ─────────────────────────────────────
+// Plays /alarm/whitenoise.{mp3,wav,flac} for `duration_min` minutes
+// with volume driven live by the analog volume knob. Returns early
+// on START press. LEDs are expected to be off before entry; this
+// function does not touch them. Returns immediately if no file found.
+
+static void alarm_play_sleep_sound(uint8_t duration_min) {
+    if (duration_min == 0) return;
+
+    FATFS *fs = (FATFS *)calloc(1, sizeof(FATFS));
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (!fs || !pSD) {
+        if (fs) free(fs);
+        return;
+    }
+    if (f_mount(fs, pSD->pcName, 1) != FR_OK) {
+        free(fs);
+        return;
+    }
+
+    // Probe candidate paths in priority order
+    static const char *candidates[] = {
+        "/alarm/whitenoise.mp3",
+        "/alarm/whitenoise.wav",
+        "/alarm/whitenoise.flac",
+    };
+    const char *audio_path = NULL;
+    bool is_wav = false, is_flac = false;
+    mp3_stream_t *stream = (mp3_stream_t *)calloc(1, sizeof(mp3_stream_t));
+    if (!stream) goto unmount_and_return;
+
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (f_open(&stream->file, candidates[i], FA_READ) == FR_OK) {
+            audio_path = candidates[i];
+            is_wav  = has_wav_extension(audio_path);
+            is_flac = has_flac_extension(audio_path);
+            break;
+        }
+    }
+    if (!audio_path) {
+        printf("Sleep sound: no /alarm/whitenoise.* file found\n");
+        free(stream);
+        goto unmount_and_return;
+    }
+    printf("Sleep sound: opening %s for %u min\n", audio_path, duration_min);
+
+    // Init decoder
+    drmp3  *mp3_dec  = NULL;
+    drwav  *wav_dec  = NULL;
+    drflac *flac_dec = NULL;
+    bool mp3_dec_inited = false;
+    i2s_sample_t *pcm_buf = NULL;
+    bool ok = false;
+
+    if (is_wav) {
+        wav_dec = (drwav *)calloc(1, sizeof(drwav));
+        if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek,
+                                  wav_fatfs_tell, &stream->file, NULL)) {
+            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            if (pcm_buf) {
+                i2s_set_sample_freq(&i2s_config, wav_dec->sampleRate, false);
+                ok = true;
+            }
+        }
+    } else if (is_flac) {
+        flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek,
+                               flac_fatfs_tell, &stream->file, NULL);
+        if (flac_dec) {
+            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            if (pcm_buf) {
+                i2s_set_sample_freq(&i2s_config, flac_dec->sampleRate, false);
+                ok = true;
+            }
+        }
+    } else {
+        stream->buf = (uint8_t *)malloc(MP3_STREAM_BUF_SIZE);
+        if (stream->buf) {
+            for (int i = 0; i < 4; i++) mp3_refill(stream);
+            mp3_dec = (drmp3 *)calloc(1, sizeof(drmp3));
+            if (mp3_dec && drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
+                                       stream, &s_drmp3_alloc)) {
+                mp3_dec_inited = true;
+                pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                if (pcm_buf) {
+                    i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
+                    ok = true;
+                }
+            }
+        }
+    }
+
+    if (!ok) {
+        printf("Sleep sound: decoder init failed\n");
+        goto cleanup;
+    }
+
+    // Make sure audio path is energized and start silent — read_volume() will
+    // ramp to wherever the knob is sitting on the very first call.
+    gpio_write(IOX_AUDIO_EN, 1);
+    set_volume(0, 0);
+    current_volume_level = 0;
+
+    uint64_t start_us    = time_us_64();
+    uint64_t duration_us = (uint64_t)duration_min * 60ULL * 1000000ULL;
+
+    // Drain any stale IOX interrupt from the prior UI loop so we don't
+    // falsely register a "START press" on the very first iteration.
+    if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+    bool btn_start  = gpio_read(IOX_B_START);
+    bool prev_start = btn_start;
+
+    while (true) {
+        watchdog_update();
+
+        // Time check
+        if ((time_us_64() - start_us) >= duration_us) break;
+
+        // Button check (IOX nINT asserts low on any button change)
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            btn_start = gpio_read(IOX_B_START);
+        }
+        if (!btn_start && prev_start) {
+            printf("Sleep sound: aborted by START\n");
+            break;
+        }
+        prev_start = btn_start;
+
+        // Live volume from knob
+        read_volume();
+
+        // Decode one PCM_FRAME_COUNT chunk
+        uint64_t frames;
+#if USE_I2S_32BIT
+        if (is_wav) {
+            frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
+        } else if (is_flac) {
+            frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
+        } else {
+            frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
+        }
+#else
+        if (is_wav) {
+            frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
+        } else if (is_flac) {
+            frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
+        } else {
+            frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
+        }
+#endif
+        if (frames == 0) {
+            // EOF — seek back and loop the file
+            if (is_wav) {
+                drwav_seek_to_pcm_frame(wav_dec, 0);
+                continue;
+            } else if (is_flac) {
+                drflac_seek_to_pcm_frame(flac_dec, 0);
+                continue;
+            }
+            f_lseek(&stream->file, 0);
+            stream->rd = stream->wr = stream->count = 0;
+            stream->eof = false;
+            if (mp3_dec_inited) {
+                drmp3_uninit(mp3_dec);
+                mp3_dec_inited = false;
+            }
+            memset(mp3_dec, 0, sizeof(*mp3_dec));
+            for (int i = 0; i < 4; i++) mp3_refill(stream);
+            if (!drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
+                            stream, &s_drmp3_alloc)) {
+                printf("Sleep sound: MP3 re-init failed; stopping\n");
+                break;
+            }
+            mp3_dec_inited = true;
+            continue;
+        }
+
+        uint8_t ch = is_wav  ? (uint8_t)wav_dec->channels
+                   : (is_flac ? (uint8_t)flac_dec->channels
+                              : (uint8_t)mp3_dec->channels);
+        mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, ch);
+        i2s_dma_write(&i2s_config, pcm_buf);  // blocks ~139 ms — paces the loop
+    }
+
+    // Fade audio to silent before leaving so we don't pop into shutdown
+    set_volume(0, 0);
+    current_volume_level = 0;
+
+cleanup:
+    if (pcm_buf) free(pcm_buf);
+    if (mp3_dec_inited) drmp3_uninit(mp3_dec);
+    if (mp3_dec)  free(mp3_dec);
+    if (wav_dec)  { drwav_uninit(wav_dec); free(wav_dec); }
+    if (flac_dec) drflac_close(flac_dec);
+    if (stream) {
+        if (stream->buf) free(stream->buf);
+        f_close(&stream->file);
+        free(stream);
+    }
+
+unmount_and_return:
+    f_mount(NULL, pSD->pcName, 0);
+    free(fs);
+}
+
 // ── Entry Point ───────────────────────────────────────────────────
 
 void run_alarm_clock(void) {
     alarm_settings_t alarm = {0};
-    alarm_load(&alarm);  // hour=0xFF if never set
+    bool loaded = alarm_load(&alarm);  // hour=0xFF if never set
+    if (loaded) {
+        // Restore persisted brightness preset (validate enum range)
+        if (alarm.brightness_preset < ALARM_BRIGHTNESS_PRESET_COUNT) {
+            g_alarm_brightness_preset = (alarm_brightness_preset_t)alarm.brightness_preset;
+        }
+    } else {
+        // First-run defaults — alarm.hour stays 0xFF; user must still set a time
+        alarm.brightness_preset   = (uint8_t)g_alarm_brightness_preset;  // MEDIUM
+        alarm.sleep_sound_minutes = 30;
+    }
 
     // Init LVGL for UI
     alarm_lvgl_init();
@@ -897,6 +1128,18 @@ void run_alarm_clock(void) {
                     g_alarm_brightness_preset = (alarm_brightness_preset_t)p;
                     break;
                 }
+                case ALARM_FIELD_SLEEP_SOUND: {
+                    int v = (int)alarm.sleep_sound_minutes;
+                    if (delta > 0) {
+                        if (v == 0)       v = 5;
+                        else if (v < 60)  v += 5;
+                    } else {
+                        if (v <= 5)       v = 0;
+                        else              v -= 5;
+                    }
+                    alarm.sleep_sound_minutes = (uint8_t)v;
+                    break;
+                }
                 default: break;
             }
             alarm.magic  = ALARM_MAGIC;
@@ -946,10 +1189,29 @@ void run_alarm_clock(void) {
                 sleep_ms(100);
             }
 
+            // Sync persisted-only fields from globals before write
+            alarm.brightness_preset = (uint8_t)g_alarm_brightness_preset;
+
             // Save alarm (holds power during SD write)
             alarm_save(&alarm);
 
 #if !ALARM_DEBUG
+            // ── Sleep sound (white noise) phase ───────────────────
+            // Done BEFORE peripheral shutdown so audio path stays
+            // powered. LEDs go off here so it actually feels like
+            // bedtime; the LCD backlight at 0 hides the framebuffer.
+            lcd_led_duty_cycle = 0;
+            adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+            button_led_duty_cycle = 0;
+            adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+            pwr_led_duty_cycle = 0;
+            adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 0, true, false);
+            alarm_fill_screen_rgb(0, 0, 0);
+
+            if (alarm.sleep_sound_minutes > 0) {
+                alarm_play_sleep_sound(alarm.sleep_sound_minutes);
+            }
+
             // ── Peripheral shutdown (mirrors sleep_and_shutdown_peripherals) ──
             shutdown_lcd(true, true);
             decrease_pwr_brightness(MAX_BRIGHTNESS);
