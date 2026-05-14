@@ -77,8 +77,8 @@ typedef enum {
     ALARM_FIELD_HOUR = 0,
     ALARM_FIELD_MINUTE,
     ALARM_FIELD_AMPM,
-    ALARM_FIELD_BRIGHTNESS,
     ALARM_FIELD_SLEEP_SOUND,
+    ALARM_FIELD_BRIGHTNESS,
     ALARM_FIELD_COUNT
 } alarm_field_t;
 
@@ -309,14 +309,6 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
         lv_color_hex(field == ALARM_FIELD_AMPM ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_align(ui.ampm_lbl, LV_ALIGN_CENTER, 32, 0);
 
-    // Brightness field
-    ui.brightness_lbl = lv_label_create(scr);
-    lv_label_set_text_fmt(ui.brightness_lbl, "Brightness: %s",
-        brightness_preset_name(g_alarm_brightness_preset));
-    lv_obj_set_style_text_color(ui.brightness_lbl,
-        lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.brightness_lbl, LV_ALIGN_CENTER, 0, 22);
-
     // Sleep sound duration field
     ui.sleep_sound_lbl = lv_label_create(scr);
     if (s->sleep_sound_minutes == 0)
@@ -325,7 +317,15 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
         lv_label_set_text_fmt(ui.sleep_sound_lbl, "Sleep Sound: %u min", s->sleep_sound_minutes);
     lv_obj_set_style_text_color(ui.sleep_sound_lbl,
         lv_color_hex(field == ALARM_FIELD_SLEEP_SOUND ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.sleep_sound_lbl, LV_ALIGN_CENTER, 0, 40);
+    lv_obj_align(ui.sleep_sound_lbl, LV_ALIGN_CENTER, 0, 22);
+
+    // Brightness field
+    ui.brightness_lbl = lv_label_create(scr);
+    lv_label_set_text_fmt(ui.brightness_lbl, "Brightness: %s",
+        brightness_preset_name(g_alarm_brightness_preset));
+    lv_obj_set_style_text_color(ui.brightness_lbl,
+        lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+    lv_obj_align(ui.brightness_lbl, LV_ALIGN_CENTER, 0, 40);
 
     lv_obj_t *hint2 = lv_label_create(scr);
     lv_label_set_text(hint2, "START: set alarm & sleep");
