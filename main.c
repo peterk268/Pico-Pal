@@ -167,7 +167,7 @@ int main(void)
 
 	last_filename_init();
 	watchdog_update();
-	read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode);
+	read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode, &battery_resume_pending);
 #if TIE_PWR_LED_TO_LCD
 	pwr_target_brightness = lcd_target_brightness;
 #endif
@@ -254,10 +254,17 @@ int main(void)
 while(true)
 {
 	read_io_expander_states(0);
-	bool force_auto_load = !gpio_read(IOX_B_START);
+	bool force_auto_load = !gpio_read(IOX_B_START) || battery_resume_pending;
 	// MARK: - ROM File selector
 #if ENABLE_SDCARD && ENABLE_ROM_SELECTOR
-	rom_file_selector();
+	if (battery_resume_pending && last_filename_raw[0] != '\0') {
+		// Battery died mid-game then recharged: bypass picker, jump straight back in.
+		load_cart_rom_file(last_filename_raw, true);
+	} else {
+		rom_file_selector();
+	}
+	// Consume the one-shot flag; next save persists it cleared.
+	battery_resume_pending = false;
 #endif
 
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
@@ -378,12 +385,12 @@ while(true)
 			in_game_save_auto_state(true);
 #endif			
 #if LED_PHASE_OUT_PWR_DOWN
-			save_system_settings_if_changed(temp_lcd_led, temp_button_led, temp_pwr_led, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, );
+			save_system_settings_if_changed(temp_lcd_led, temp_button_led, temp_pwr_led, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, );
 #else
 # if TIE_PWR_LED_TO_LCD
 			pwr_led_duty_cycle = temp_lcd_led;
 # endif
-			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, true);
+			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, true);
 #endif
 			printf("Done");
 
@@ -428,10 +435,12 @@ while(true)
 #if ENABLE_SDCARD
 			write_cart_ram_file(&gb, true);
 			in_game_save_auto_state(true);
+			// Mark that we died mid-game so next boot auto-resumes the previous ROM + state.
+			battery_resume_pending = true;
 # if TIE_PWR_LED_TO_LCD
 			pwr_led_duty_cycle = temp_lcd_led;
 # endif
-			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, true);
+			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, true);
 #endif
 			release_power(); // Cut power hold
 			sleep_ms(1);

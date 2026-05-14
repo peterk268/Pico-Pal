@@ -183,7 +183,8 @@ bool read_system_settings(uint8_t *lcd_brightness,
                           uint8_t *wash_out_level,
                           char last_filename_raw[FILENAME_MAX_LEN],
                           bool *auto_load_state,
-                          uint8_t *out_crt_mode);
+                          uint8_t *out_crt_mode,
+                          bool *battery_resume_pending);
 
 void save_system_settings(uint8_t lcd_brightness,
                           uint8_t button_brightness,
@@ -193,6 +194,7 @@ void save_system_settings(uint8_t lcd_brightness,
                           char last_filename_raw[FILENAME_MAX_LEN],
                           bool auto_load_state,
                           uint8_t in_crt_mode,
+                          bool battery_resume_pending,
                           bool hold_sd_busy);
 
 // --- ROM settings ---
