@@ -175,6 +175,7 @@ int main(void)
 	// Doesn't work :P will crash.. sike changing i2c pull up to 1k from 5.1k fixed it :)
 	printf("Setting RTC\n");
 	mcp7940n_set_time_if_unset(RTC_I2C_PORT, &default_rtc);
+	sync_aon_from_mcp7940n();  // FatFs reads aon_timer for SD file timestamps
 
 	watchdog_update();
 	// SD WILL HANDLE SPI INIT
