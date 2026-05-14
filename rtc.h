@@ -1,4 +1,5 @@
 #include <time.h>
+#include "pico/aon_timer.h"
 
 // Example: Default value to indicate unset RTC
 #define RTC_UNSET_VALUE 0
@@ -314,4 +315,17 @@ void sync_gb_rtc(struct gb_s *gb) {
 	} else {
 		printf("Failed to read RTC\n");
 	}
+}
+
+// Push MCP7940N wall-clock into the on-chip aon_timer so FatFs's
+// get_fattime() returns real timestamps for SD card files.
+bool sync_aon_from_mcp7940n(void) {
+	rtc_time_t now;
+	if (!mcp7940n_get_time(RTC_I2C_PORT, &now)) return false;
+	struct tm t;
+	rtc_to_tm(&now, &t);
+	if (aon_timer_is_running()) {
+		return aon_timer_set_time_calendar(&t);
+	}
+	return aon_timer_start_calendar(&t);
 }
