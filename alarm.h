@@ -921,6 +921,13 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     uint64_t start_us    = time_us_64();
     uint64_t duration_us = (uint64_t)duration_min * 60ULL * 1000000ULL;
 
+    // Fade-out window: 60s, but never more than half the total duration so
+    // short sleep sounds still play at full volume for a meaningful chunk.
+    uint64_t fade_window_us = 60ULL * 1000000ULL;
+    if (fade_window_us > duration_us / 2) fade_window_us = duration_us / 2;
+    bool    fading = false;
+    uint8_t fade_start_volume = 0;
+
     // Drain any stale IOX interrupt from the prior UI loop so we don't
     // falsely register a "START press" on the very first iteration.
     if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
@@ -931,7 +938,9 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         watchdog_update();
 
         // Time check
-        if ((time_us_64() - start_us) >= duration_us) break;
+        uint64_t elapsed_us = time_us_64() - start_us;
+        if (elapsed_us >= duration_us) break;
+        uint64_t remaining_us = duration_us - elapsed_us;
 
         // Button check (IOX nINT asserts low on any button change)
         if (!gpio_read(GPIO_IOX_nINT)) {
@@ -944,8 +953,21 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         }
         prev_start = btn_start;
 
-        // Live volume from knob
-        read_volume();
+        // Volume: live-tracked from knob until we enter the fade window,
+        // then linearly ramped down from the captured volume to 0.
+        if (remaining_us <= fade_window_us && fade_window_us > 0) {
+            if (!fading) {
+                fade_start_volume = (uint8_t)current_volume_level;
+                fading = true;
+            }
+            uint8_t fade_vol = (uint8_t)(((uint64_t)fade_start_volume * remaining_us) / fade_window_us);
+            if (fade_vol != current_volume_level) {
+                current_volume_level = fade_vol;
+                set_volume(fade_vol, fade_vol);
+            }
+        } else {
+            read_volume();
+        }
 
         // Decode one PCM_FRAME_COUNT chunk
         uint64_t frames;
