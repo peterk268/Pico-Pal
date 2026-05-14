@@ -2387,6 +2387,7 @@ typedef struct {
     char last_filename_raw[FILENAME_MAX_LEN];
     bool auto_load_state;
     uint8_t crt_mode;
+    bool battery_resume_pending;
 } system_settings_t;
 
 system_settings_t g_saved_settings = {0};
@@ -2425,7 +2426,8 @@ static bool ensure_settings_dir(void) {
 bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
                           uint8_t *power_brightness, int8_t *selected_palette,
                           uint8_t *wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
-                          bool *auto_load_state, uint8_t *out_crt_mode) {
+                          bool *auto_load_state, uint8_t *out_crt_mode,
+                          bool *battery_resume_pending) {
     FIL fil;
     UINT br;
     system_settings_t s = {0};
@@ -2456,6 +2458,7 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     last_filename_raw[FILENAME_MAX_LEN - 1] = '\0'; // ensure null termination
     *auto_load_state   = s.auto_load_state;
     *out_crt_mode      = s.crt_mode;
+    *battery_resume_pending = s.battery_resume_pending;
 
     // Save to global
     g_saved_settings = s;
@@ -2467,6 +2470,7 @@ void save_system_settings(uint8_t lcd_brightness, uint8_t button_brightness,
                           uint8_t power_brightness, int8_t selected_palette,
                           uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                           bool auto_load_state, uint8_t in_crt_mode,
+                          bool battery_resume_pending,
                           bool hold_sd_busy) {
 
     shutdown_lcd(false, false);
@@ -2479,7 +2483,8 @@ void save_system_settings(uint8_t lcd_brightness, uint8_t button_brightness,
         .selected_palette = selected_palette,
         .wash_out_level = wash_out_level,
         .auto_load_state = auto_load_state,
-        .crt_mode = in_crt_mode
+        .crt_mode = in_crt_mode,
+        .battery_resume_pending = battery_resume_pending
     };
     // Properly copy the filename into the struct
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
@@ -2522,6 +2527,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->wash_out_level     == b->wash_out_level &&
            a->auto_load_state    == b->auto_load_state &&
            a->crt_mode           == b->crt_mode &&
+           a->battery_resume_pending == b->battery_resume_pending &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
@@ -2529,6 +2535,7 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
                                      uint8_t power_brightness, int8_t selected_palette,
                                      uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                                      bool auto_load_state, uint8_t in_crt_mode,
+                                     bool battery_resume_pending,
                                      bool hold_sd_busy) {
 
 	system_settings_t current = {
@@ -2539,7 +2546,8 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
         .selected_palette = selected_palette,
         .wash_out_level = wash_out_level,
         .auto_load_state = auto_load_state,
-        .crt_mode = in_crt_mode
+        .crt_mode = in_crt_mode,
+        .battery_resume_pending = battery_resume_pending
     };
     // Properly copy the filename into the struct
     strncpy(current.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
@@ -2556,6 +2564,7 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
                              last_filename_raw,
                              auto_load_state,
                              in_crt_mode,
+                             battery_resume_pending,
                              hold_sd_busy);
         g_saved_settings = current;
     }
