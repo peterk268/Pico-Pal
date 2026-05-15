@@ -1146,7 +1146,9 @@ static int mp3_scan_dir(const char *dir) {
         else
             snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s", name);
 
+#ifdef MP3_PLAYLIST_DEBUG_LOG
         printf("Found track: %s\n", g_playlist[g_track_count]);
+#endif
         g_track_count++;
         added++;
     }
@@ -3186,7 +3188,12 @@ void play_mp3_stream(const char *start_filename) {
     }
 
     // Build playlist from /music, then root fallback
+    uint64_t t_scan_start = time_us_64();
     mp3_build_playlist();
+    uint64_t t_scan_end = time_us_64();
+    printf("Playlist scan: %llu ms for %d tracks\n",
+           (unsigned long long)((t_scan_end - t_scan_start) / 1000ULL),
+           g_track_count);
 
     if (g_track_count == 0) {
         printf("No MP3 files found on SD.\n");
