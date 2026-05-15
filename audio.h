@@ -56,7 +56,7 @@ typedef enum { EQ_FLAT=0, EQ_BASS_PLUS, EQ_TREBLE_PLUS, EQ_V_CURVE, EQ_VOCAL, EQ
 typedef enum { SPK_GAIN_6DB=0, SPK_GAIN_12DB, SPK_GAIN_18DB, SPK_GAIN_24DB } spk_gain_t;
 
 eq_preset_t g_eq_preset = EQ_FLAT;
-spk_gain_t  g_spk_gain  = SPK_GAIN_6DB;
+spk_gain_t  g_spk_gain  = SPK_GAIN_12DB;
 
 #define DAC_L_EQ_BASE     0x02   // L channel, BQA starts at Page 8 reg 0x02
 #define DAC_R_EQ_BASE     0x42   // R channel, BQA starts at Page 8 reg 0x42

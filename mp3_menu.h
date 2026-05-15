@@ -122,7 +122,7 @@ static void mp3_reset_audio_defaults(void) {
     g_3d_enabled  = true;
     audio_mode    = AUDIO_AUTO;
     g_eq_preset   = EQ_FLAT;
-    g_spk_gain    = SPK_GAIN_6DB;
+    g_spk_gain    = SPK_GAIN_12DB;
 
     set_gain(g_analog_gain);
     set_spk_driver_gain(g_spk_gain);
