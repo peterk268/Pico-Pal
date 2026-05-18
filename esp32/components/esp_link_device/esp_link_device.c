@@ -1,0 +1,183 @@
+/*
+ * esp_link_device.c - classic ESP32 implementation of the RP2350 link.
+ *
+ * Talks the shared esp_link_proto.h framing over UART0 (the ROM/download
+ * UART, default pins GPIO1 TX / GPIO3 RX), which is wired to RP2350 uart1.
+ *
+ * IMPORTANT: the IDF console MUST be disabled on UART0
+ * (CONFIG_ESP_CONSOLE_UART_NONE=y) so log text cannot corrupt the binary
+ * protocol. The ROM bootloader's own banner is unavoidable but the RP2350
+ * parser resynchronises on the SYNC preamble.
+ */
+
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/uart.h"
+#include "esp_mac.h"
+#include "esp_rom_sys.h"
+#include "soc/rtc_cntl_reg.h"
+
+#include "esp_link_device.h"
+#include "esp_link_proto.h"
+
+#define LINK_UART       UART_NUM_0
+#define LINK_RX_BUFSZ   512
+#define LINK_TX_BUFSZ   512
+
+static const esp_link_device_cfg_t *s_cfg;
+
+/* ------------------------------------------------------------- framing */
+
+static bool rx_byte(uint8_t *b, uint32_t timeout_ms)
+{
+    return uart_read_bytes(LINK_UART, b, 1, pdMS_TO_TICKS(timeout_ms)) == 1;
+}
+
+static void send_frame(uint8_t cmd, const uint8_t *payload, uint8_t len)
+{
+    uint8_t frame[ESP_LINK_MAX_FRAME];
+    size_t i = 0;
+    frame[i++] = ESP_LINK_SYNC0;
+    frame[i++] = ESP_LINK_SYNC1;
+    frame[i++] = cmd;
+    frame[i++] = len;
+    for (uint8_t k = 0; k < len; ++k) {
+        frame[i++] = payload[k];
+    }
+    frame[i] = esp_link_crc8(&frame[2], (size_t)(2 + len));
+    i++;
+    uart_write_bytes(LINK_UART, frame, i);
+}
+
+/* Hunt for a complete, CRC-valid request frame. Blocks (1s byte timeout). */
+static bool recv_frame(uint8_t *cmd_out, uint8_t *payload, uint8_t *len_out)
+{
+    uint8_t b;
+
+    for (;;) {
+        if (!rx_byte(&b, 1000)) return false;
+        if (b != ESP_LINK_SYNC0) continue;
+        if (!rx_byte(&b, 50)) continue;
+        if (b != ESP_LINK_SYNC1) continue;
+
+        uint8_t cmd, len;
+        if (!rx_byte(&cmd, 50)) continue;
+        if (!rx_byte(&len, 50)) continue;
+        if (len > ESP_LINK_MAX_PAYLOAD) continue;
+
+        uint8_t buf[ESP_LINK_MAX_PAYLOAD];
+        bool ok = true;
+        for (uint8_t k = 0; k < len; ++k) {
+            if (!rx_byte(&buf[k], 50)) { ok = false; break; }
+        }
+        if (!ok) continue;
+
+        uint8_t crc;
+        if (!rx_byte(&crc, 50)) continue;
+
+        uint8_t chk[2 + ESP_LINK_MAX_PAYLOAD];
+        chk[0] = cmd;
+        chk[1] = len;
+        memcpy(&chk[2], buf, len);
+        if (esp_link_crc8(chk, (size_t)(2 + len)) != crc) {
+            continue;
+        }
+
+        *cmd_out = cmd;
+        *len_out = len;
+        memcpy(payload, buf, len);
+        return true;
+    }
+}
+
+/* ------------------------------------------------------- command impl */
+
+static void handle_get_info(void)
+{
+    /* Single-slot design: always the factory app, never pending rollback. */
+    esp_link_info_payload_t info = {0};
+    info.proto_ver    = ESP_LINK_PROTO_VERSION;
+    info.running_part = ESP_LINK_PART_FACTORY;
+    info.fw_major     = s_cfg->fw_major;
+    info.fw_minor     = s_cfg->fw_minor;
+    info.ota_pending  = 0;
+    info.reserved     = 0;
+    esp_read_mac(info.mac, ESP_MAC_WIFI_STA);
+    send_frame(ESP_LINK_RESP_INFO, (const uint8_t *)&info, sizeof(info));
+}
+
+static void handle_ping(void)
+{
+    const uint8_t pong[5] = {
+        ESP_LINK_MAGIC0, ESP_LINK_MAGIC1, ESP_LINK_MAGIC2, ESP_LINK_MAGIC3,
+        ESP_LINK_PROTO_VERSION
+    };
+    send_frame(ESP_LINK_RESP_PONG, pong, sizeof(pong));
+}
+
+static void handle_reboot_to_download(void)
+{
+    /* ACK first - an ACK tells the host "I am entering download mode now". */
+    send_frame(ESP_LINK_RESP_ACK, NULL, 0);
+    uart_wait_tx_done(LINK_UART, pdMS_TO_TICKS(200));
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    /* Force the mask ROM into UART download mode WITHOUT the GPIO0 strap:
+     * the FORCE_DOWNLOAD_BOOT flag lives in the RTC domain, and an RTC
+     * software *system* reset (esp_rom_software_reset_system) preserves it.
+     * NOTE: do NOT use esp_restart() here - recent IDF clears OPTION1 on
+     * that path. */
+    REG_SET_BIT(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    esp_rom_software_reset_system();
+
+    for (;;) { } /* unreachable */
+}
+
+/* ---------------------------------------------------------------- run */
+
+void esp_link_device_run(const esp_link_device_cfg_t *cfg)
+{
+    s_cfg = cfg;
+
+    const uart_config_t uc = {
+        .baud_rate = ESP_LINK_BAUD_HINT,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    uart_driver_install(LINK_UART, LINK_RX_BUFSZ, LINK_TX_BUFSZ, 0, NULL, 0);
+    uart_param_config(LINK_UART, &uc);
+    /* Default UART0 pins on classic ESP32: TX=GPIO1, RX=GPIO3. */
+    uart_set_pin(LINK_UART, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
+                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    uint8_t cmd, len;
+    uint8_t payload[ESP_LINK_MAX_PAYLOAD];
+
+    for (;;) {
+        if (!recv_frame(&cmd, payload, &len)) {
+            continue;
+        }
+        switch (cmd) {
+        case ESP_LINK_CMD_PING:
+            handle_ping();
+            break;
+        case ESP_LINK_CMD_GET_INFO:
+            handle_get_info();
+            break;
+        case ESP_LINK_CMD_REBOOT_TO_DOWNLOAD:
+            handle_reboot_to_download();
+            break;
+        default:
+            send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+            break;
+        }
+        if (s_cfg->on_command) {
+            s_cfg->on_command(cmd);
+        }
+    }
+}

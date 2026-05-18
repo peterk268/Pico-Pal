@@ -51,6 +51,8 @@ set(RP2350_GBC_APP_SOURCES
     main.c
     ext/minigb_apu/minigb_apu.c
     ext/i2s/i2s.c
+    esp_link.c
+    esp_serial_flasher_port.c
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
@@ -63,6 +65,32 @@ add_subdirectory(ext/sparkfun_pico)
 set(PICO_HDMI_RUNTIME_MODES ON CACHE BOOL "Use runtime video mode switching" FORCE)
 add_subdirectory(ext/pico_hdmi)
 
+# --- ESP32 co-processor link: esp-serial-flasher (UART, MD5, custom port) ---
+set(PORT USER_DEFINED)
+set(SERIAL_FLASHER_INTERFACE_UART true)
+set(MD5_ENABLED 1)
+add_subdirectory(ext/esp-serial-flasher)
+
+# Embed the ESP-IDF test app binary as a C array. Regenerated at configure
+# time: re-run cmake after building esp32/esp-link-testapp. Writes a 0-size
+# stub when the .bin is absent so the firmware still builds (the bring-up
+# test then just skips the reflash step).
+set(ESP_TESTAPP_BIN ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build/esp-link.bin)
+set(ESP_TESTAPP_HDR ${CMAKE_BINARY_DIR}/esp_link_testapp_image.h)
+if(EXISTS ${ESP_TESTAPP_BIN})
+    file(READ ${ESP_TESTAPP_BIN} _esp_hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _esp_arr ${_esp_hex})
+    file(WRITE  ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
+    file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  esp_link_testapp_bin[] = {${_esp_arr}};\n")
+    file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t esp_link_testapp_bin_size = sizeof(esp_link_testapp_bin);\n")
+    message(STATUS "esp_link: embedded test app ${ESP_TESTAPP_BIN}")
+else()
+    file(WRITE  ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
+    file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  esp_link_testapp_bin[1] = {0};\n")
+    file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t esp_link_testapp_bin_size = 0;\n")
+    message(STATUS "esp_link: no ESP image yet (build esp32/esp-link, then re-run cmake)")
+endif()
+
 pico_set_program_name(RP2350_GBC "RP2350_GBC")
 pico_set_program_version(RP2350_GBC "0.1")
 
@@ -73,7 +101,7 @@ pico_generate_pio_header(RP2350_GBC ${CMAKE_CURRENT_LIST_DIR}/ext/i2s/audio_i2s.
 pico_enable_stdio_uart(RP2350_GBC 1)
 pico_enable_stdio_usb(RP2350_GBC 1)
 
-target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s)
+target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s ${CMAKE_BINARY_DIR})
 
 # Mirror USE_I2S_32BIT from settings.h as a compile definition so i2s.h/c can
 # see it without including settings.h (which is not header-guarded and has
@@ -85,6 +113,7 @@ target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=0)
 target_link_libraries(RP2350_GBC
         FatFs_SPI
         lvgl
+        flasher
         pico_hdmi
         pico_stdlib pico_stdio pico_bootrom pico_multicore pico_stdio  pico_multicore
         hardware_clocks hardware_pio hardware_vreg hardware_pio hardware_pwm
