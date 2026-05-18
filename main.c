@@ -33,6 +33,7 @@
 // Essential headers
 #include "settings.h"
 #include "gpio.h"
+#include "esp_link.h"
 
 /* Project headers */
 #include "hedley.h"
@@ -118,6 +119,14 @@ int main(void)
 	sleep_ms(10);
 
 	watchdog_update();
+
+#if ESP_LINK_ENABLE
+	// ESP32 co-processor link bring-up test. No-op unless ESP_LINK_BRINGUP_TEST.
+	// Runs here (after I2C/IOX init, before SPI/SD/LCD) so it touches only
+	// uart1 + the I2C IO-expander and cannot disturb the SPI0 bus.
+	esp_link_bringup_test();
+	watchdog_update();
+#endif
 
 #if ENABLE_BAT_MONITORING && BAT_IMMEDIATE_CHECK
 	// Trigger the battery check immediately

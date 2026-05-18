@@ -1,0 +1,23 @@
+# Classic ESP32 target. The board uses an ESP32-MINI-1 (ESP32-U4WDH chip):
+# classic ESP32, Xtensa DUAL-core LX6, 4 MB in-package flash. Standard
+# dual-core IDF config applies (do NOT force CONFIG_FREERTOS_UNICORE).
+CONFIG_IDF_TARGET="esp32"
+
+# CRITICAL: the IDF console must NOT use UART0 - that line carries the binary
+# link protocol to the RP2350. Any stray log text would corrupt framing.
+CONFIG_ESP_CONSOLE_UART_NONE=y
+
+# Single application slot (app @ 0x10000). No OTA: the dev loop reflashes the
+# app in place; brick-proofing is the planned GPIO0 hardware line + the
+# one-time bench bootstrap (see esp32/README.md, docs/esp-gpio0-hw-note.md).
+CONFIG_PARTITION_TABLE_SINGLE_APP=y
+
+# Adjust if the module's flash differs.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_FREERTOS_HZ=1000
+
+# Brown-out can false-trip during the RP2350-driven EN power cycle; keep it
+# but at the lowest threshold so a normal reset isn't misread.
+CONFIG_ESP_BROWNOUT_DET_LVL_SEL_0=y
