@@ -3091,7 +3091,7 @@ launcher_app_t run_launcher(void) {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
     // Load optional background + icons from SD (one mount, all five PNGs).
-    shutdown_lcd(false, false);
+    // shutdown_lcd(false, false);
     sd_card_t *pSD = sd_get_by_num(0);
     bool mounted = (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK);
     char path[PATH_MAX_LEN];
@@ -3132,7 +3132,7 @@ launcher_app_t run_launcher(void) {
         }
         f_unmount(pSD->pcName);
     }
-    start_lcd(false, false);
+    // start_lcd(false, false);
 
     // Reuse the existing top + bottom bars.
     lv_obj_t *status_label, *hint_left, *hint_right;
@@ -3231,6 +3231,15 @@ launcher_app_t run_launcher(void) {
         sleep_ms(3);
     }
 
+    // Quick black transition so the next app doesn't visibly glitch in:
+    // blank the displayed framebuffer and hold it briefly before tearing down.
+    // The chosen app then draws over black instead of over stale launcher pixels.
+    memset(lvgl_fb, 0, lvgl_fb_bytes);
+    sleep_ms(90);
+
+    launcher_free_images();
+    lv_obj_clean(lv_scr_act());
+
     // Persist choice and tear down.
     last_used_app = (uint8_t)result;
     save_system_settings_if_changed(lcd_target_brightness, button_target_brightness,
@@ -3238,7 +3247,5 @@ launcher_app_t run_launcher(void) {
                                     wash_out_level, last_filename_raw, auto_load_state,
                                     crt_mode, battery_resume_pending, last_used_app, false);
 
-    lv_obj_clean(lv_scr_act());
-    launcher_free_images();
     return result;
 }
