@@ -1945,6 +1945,320 @@ static bool png_load_rgb565_from_fatfs(const char *path,
     return true;
 }
 
+// ============================================================================
+// Streaming PNG -> RGB565 decoder (real DEFLATE inflate).
+//
+// Handles standard compressed PNGs as exported by normal image tools:
+//   - bit_depth = 8, color_type = 2 (RGB) or 6 (RGBA, alpha ignored)
+//   - interlace = 0, all PNG filter types (0..4)
+//   - zlib/DEFLATE: stored, fixed-Huffman and dynamic-Huffman blocks
+//
+// Memory-frugal: the compressed IDAT bytes are streamed straight from the
+// FatFs file (never buffered whole), inflate uses a 32 KB sliding window,
+// and pixels are unfiltered + converted row-by-row directly into the output
+// RGB565 buffer. Peak RAM ~= out (w*h*2) + 32 KB window + ~2 small rows.
+// Used for the launcher background + icons; the old uncompressed-only
+// png_load_rgb565_from_fatfs above is kept for screenshots.
+// ============================================================================
+
+#define PNG_WND_SIZE 32768u
+
+typedef struct {
+    FIL     *f;
+    uint32_t chunk_remaining;   // bytes left in current IDAT chunk
+    bool     ended;             // hit IEND / EOF / error
+    uint8_t  buf[512];
+    uint32_t buf_pos, buf_len;
+} png_src_t;
+
+// Advance to the next IDAT payload bytes, skipping ancillary chunks.
+static int png_src_fill(png_src_t *s) {
+    if (s->ended) return -1;
+    while (s->chunk_remaining == 0) {
+        uint8_t lb[4], tp[4];
+        if (!read_exact(s->f, lb, 4) || !read_exact(s->f, tp, 4)) { s->ended = true; return -1; }
+        uint32_t len = be32_u(lb);
+        if (memcmp(tp, "IDAT", 4) == 0) {
+            if (len == 0) { uint8_t crc[4]; if (!read_exact(s->f, crc, 4)) { s->ended = true; return -1; } continue; }
+            s->chunk_remaining = len;
+        } else if (memcmp(tp, "IEND", 4) == 0) {
+            s->ended = true; return -1;
+        } else {
+            if (f_lseek(s->f, f_tell(s->f) + len + 4) != FR_OK) { s->ended = true; return -1; }
+        }
+    }
+    UINT want = s->chunk_remaining < sizeof(s->buf) ? s->chunk_remaining : (UINT)sizeof(s->buf);
+    UINT br = 0;
+    if (f_read(s->f, s->buf, want, &br) != FR_OK || br == 0) { s->ended = true; return -1; }
+    s->buf_pos = 0; s->buf_len = br; s->chunk_remaining -= br;
+    if (s->chunk_remaining == 0) { uint8_t crc[4]; read_exact(s->f, crc, 4); } // skip IDAT CRC
+    return 0;
+}
+
+static inline int png_src_byte(png_src_t *s) {
+    if (s->buf_pos >= s->buf_len) { if (png_src_fill(s) < 0) return -1; }
+    return s->buf[s->buf_pos++];
+}
+
+typedef struct { png_src_t *s; uint32_t bitbuf; int bitcnt; } png_br_t;
+
+static int png_br_get(png_br_t *b, int n) {
+    while (b->bitcnt < n) {
+        int c = png_src_byte(b->s);
+        if (c < 0) return -1;
+        b->bitbuf |= (uint32_t)c << b->bitcnt;
+        b->bitcnt += 8;
+    }
+    int v = (int)(b->bitbuf & ((1u << n) - 1));
+    b->bitbuf >>= n;
+    b->bitcnt -= n;
+    return v;
+}
+
+typedef struct { uint16_t count[16]; uint16_t symbol[288]; } png_huff_t;
+
+static int png_huff_build(png_huff_t *h, const uint8_t *lengths, int n) {
+    for (int i = 0; i < 16; i++) h->count[i] = 0;
+    for (int i = 0; i < n; i++) h->count[lengths[i]]++;
+    h->count[0] = 0;
+    int left = 1;
+    for (int len = 1; len <= 15; len++) { left <<= 1; left -= h->count[len]; if (left < 0) return -1; }
+    uint16_t offs[16];
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++) offs[len + 1] = offs[len] + h->count[len];
+    for (int sym = 0; sym < n; sym++) if (lengths[sym]) h->symbol[offs[lengths[sym]]++] = (uint16_t)sym;
+    return 0;
+}
+
+static int png_huff_decode(png_br_t *b, const png_huff_t *h) {
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= 15; len++) {
+        int bit = png_br_get(b, 1);
+        if (bit < 0) return -1;
+        code |= bit;
+        int cnt = h->count[len];
+        if (code - first < cnt) return h->symbol[index + (code - first)];
+        index += cnt;
+        first = (first + cnt) << 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+// Per-decode state for the row sink.
+typedef struct {
+    uint16_t *out;          // w*h RGB565
+    uint32_t  w, h;
+    int       bpp;          // 3 (RGB) or 4 (RGBA)
+    uint32_t  stride;       // w*bpp
+    uint8_t  *line;         // 1 + stride (filter byte + row)
+    uint8_t  *prev;         // stride (previous unfiltered row)
+    uint32_t  lfill;        // bytes collected into line
+    uint32_t  cur_y;
+    uint8_t  *wnd;          // 32 KB sliding window
+    uint32_t  wpos;
+    bool      done;         // all h rows produced
+    bool      error;
+} png_sink_t;
+
+static inline uint8_t png_paeth(int a, int b, int c) {
+    int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    return (pb <= pc) ? (uint8_t)b : (uint8_t)c;
+}
+
+static void png_sink_row(png_sink_t *k) {
+    uint8_t  ft   = k->line[0];
+    uint8_t *d    = k->line + 1;
+    uint8_t *prev = k->prev;
+    int bpp = k->bpp;
+    uint32_t st = k->stride;
+    for (uint32_t i = 0; i < st; i++) {
+        int a = (i >= (uint32_t)bpp) ? d[i - bpp] : 0;
+        int b = prev[i];
+        int c = (i >= (uint32_t)bpp) ? prev[i - bpp] : 0;
+        switch (ft) {
+            case 0: break;
+            case 1: d[i] = (uint8_t)(d[i] + a); break;
+            case 2: d[i] = (uint8_t)(d[i] + b); break;
+            case 3: d[i] = (uint8_t)(d[i] + ((a + b) >> 1)); break;
+            case 4: d[i] = (uint8_t)(d[i] + png_paeth(a, b, c)); break;
+            default: k->error = true; return;
+        }
+    }
+    uint16_t *orow = k->out + (size_t)k->cur_y * k->w;
+    for (uint32_t x = 0; x < k->w; x++)
+        orow[x] = pack_rgb565(d[x * bpp + 0], d[x * bpp + 1], d[x * bpp + 2]);
+    memcpy(prev, d, st);
+    k->cur_y++;
+    k->lfill = 0;
+    if (k->cur_y >= k->h) k->done = true;
+}
+
+static inline void png_sink_byte(png_sink_t *k, uint8_t v) {
+    k->wnd[k->wpos & (PNG_WND_SIZE - 1)] = v;
+    k->wpos++;
+    if (k->done) return;
+    k->line[k->lfill++] = v;
+    if (k->lfill == 1 + k->stride) png_sink_row(k);
+}
+
+// DEFLATE length/distance base + extra-bit tables.
+static const uint16_t PNG_LBASE[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+static const uint8_t  PNG_LEXT[29]  = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+static const uint16_t PNG_DBASE[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+static const uint8_t  PNG_DEXT[30]  = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+
+static bool png_inflate_block(png_br_t *b, png_sink_t *k,
+                              const png_huff_t *lit, const png_huff_t *dist) {
+    for (;;) {
+        int sym = png_huff_decode(b, lit);
+        if (sym < 0) return false;
+        if (sym < 256) {
+            png_sink_byte(k, (uint8_t)sym);
+            if (k->error) return false;
+            if (k->done) return true;
+        } else if (sym == 256) {
+            return true;                       // end of block
+        } else {
+            sym -= 257;
+            if (sym >= 29) return false;
+            int eb = png_br_get(b, PNG_LEXT[sym]); if (eb < 0) return false;
+            int length = PNG_LBASE[sym] + eb;
+            int dsym = png_huff_decode(b, dist);
+            if (dsym < 0 || dsym >= 30) return false;
+            int db = png_br_get(b, PNG_DEXT[dsym]); if (db < 0) return false;
+            uint32_t d = PNG_DBASE[dsym] + db;
+            if (d > k->wpos) return false;
+            while (length-- > 0) {
+                uint8_t v = k->wnd[(k->wpos - d) & (PNG_WND_SIZE - 1)];
+                png_sink_byte(k, v);
+                if (k->error) return false;
+                if (k->done) return true;
+            }
+        }
+    }
+}
+
+static bool png_inflate(png_br_t *b, png_sink_t *k) {
+    // zlib header (CMF/FLG) — 2 bytes, ignore (no preset dict for PNG).
+    if (png_br_get(b, 8) < 0 || png_br_get(b, 8) < 0) return false;
+
+    png_huff_t lit, dist;
+    for (;;) {
+        int bfinal = png_br_get(b, 1);
+        int btype  = png_br_get(b, 2);
+        if (bfinal < 0 || btype < 0) return false;
+
+        if (btype == 0) {                                  // stored
+            b->bitbuf = 0; b->bitcnt = 0;                  // align to byte
+            int l0 = png_src_byte(b->s), l1 = png_src_byte(b->s);
+            int n0 = png_src_byte(b->s), n1 = png_src_byte(b->s);
+            if (l0 < 0 || l1 < 0 || n0 < 0 || n1 < 0) return false;
+            uint16_t len = (uint16_t)(l0 | (l1 << 8));
+            uint16_t nlen = (uint16_t)(n0 | (n1 << 8));
+            if ((uint16_t)~len != nlen) return false;
+            for (uint16_t i = 0; i < len; i++) {
+                int c = png_src_byte(b->s);
+                if (c < 0) return false;
+                png_sink_byte(k, (uint8_t)c);
+                if (k->error) return false;
+                if (k->done) return true;
+            }
+        } else if (btype == 1) {                           // fixed Huffman
+            uint8_t ll[288], dl[30];
+            for (int i = 0;   i < 144; i++) ll[i] = 8;
+            for (int i = 144; i < 256; i++) ll[i] = 9;
+            for (int i = 256; i < 280; i++) ll[i] = 7;
+            for (int i = 280; i < 288; i++) ll[i] = 8;
+            for (int i = 0;   i < 30;  i++) dl[i] = 5;
+            if (png_huff_build(&lit, ll, 288) < 0) return false;
+            if (png_huff_build(&dist, dl, 30) < 0) return false;
+            if (!png_inflate_block(b, k, &lit, &dist)) return k->done;
+        } else if (btype == 2) {                           // dynamic Huffman
+            int hlit  = png_br_get(b, 5); if (hlit  < 0) return false; hlit  += 257;
+            int hdist = png_br_get(b, 5); if (hdist < 0) return false; hdist += 1;
+            int hclen = png_br_get(b, 4); if (hclen < 0) return false; hclen += 4;
+            static const uint8_t ord[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+            uint8_t cl[19] = {0};
+            for (int i = 0; i < hclen; i++) { int v = png_br_get(b, 3); if (v < 0) return false; cl[ord[i]] = (uint8_t)v; }
+            png_huff_t clh;
+            if (png_huff_build(&clh, cl, 19) < 0) return false;
+            uint8_t lens[288 + 30] = {0};
+            int n = 0, total = hlit + hdist;
+            while (n < total) {
+                int sym = png_huff_decode(b, &clh);
+                if (sym < 0) return false;
+                if (sym < 16) { lens[n++] = (uint8_t)sym; }
+                else if (sym == 16) { if (n == 0) return false; int r = png_br_get(b, 2); if (r < 0) return false; r += 3; while (r-- && n < total) { lens[n] = lens[n-1]; n++; } }
+                else if (sym == 17) { int r = png_br_get(b, 3); if (r < 0) return false; r += 3;  while (r-- && n < total) lens[n++] = 0; }
+                else                { int r = png_br_get(b, 7); if (r < 0) return false; r += 11; while (r-- && n < total) lens[n++] = 0; }
+            }
+            if (png_huff_build(&lit, lens, hlit) < 0) return false;
+            if (png_huff_build(&dist, lens + hlit, hdist) < 0) return false;
+            if (!png_inflate_block(b, k, &lit, &dist)) return k->done;
+        } else {
+            return false;                                  // btype 3 invalid
+        }
+
+        if (k->done) return true;
+        if (bfinal) return k->done;
+    }
+}
+
+// Decode any standard PNG to a freshly malloc'd RGB565 buffer.
+static bool png_load_rgb565_inflate(const char *path,
+                                    uint16_t **out_pixels, int *out_w, int *out_h) {
+    if (!out_pixels || !out_w || !out_h) return false;
+    *out_pixels = NULL; *out_w = *out_h = 0;
+
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) return false;
+
+    uint8_t sig[8];
+    static const uint8_t png_sig[8] = {137,80,78,71,13,10,26,10};
+    if (!read_exact(&f, sig, 8) || memcmp(sig, png_sig, 8) != 0) { f_close(&f); return false; }
+
+    // IHDR must be the first chunk.
+    uint8_t lb[4], tp[4], ihdr[13], crc[4];
+    if (!read_exact(&f, lb, 4) || !read_exact(&f, tp, 4) ||
+        be32_u(lb) != 13 || memcmp(tp, "IHDR", 4) != 0 ||
+        !read_exact(&f, ihdr, 13) || !read_exact(&f, crc, 4)) { f_close(&f); return false; }
+
+    uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
+    uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
+    if (bd != 8 || (ct != 2 && ct != 6) || interlace != 0 ||
+        w == 0 || h == 0 || w > 4096 || h > 4096) {
+        printf("E png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
+        f_close(&f);
+        return false;
+    }
+    int bpp = (ct == 6) ? 4 : 3;
+
+    uint16_t *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
+    uint8_t  *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
+    uint8_t  *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
+    uint8_t  *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
+    if (!out || !wnd || !ln || !pv) { free(out); free(wnd); free(ln); free(pv); f_close(&f); return false; }
+
+    png_src_t src = { .f = &f, .chunk_remaining = 0, .ended = false, .buf_pos = 0, .buf_len = 0 };
+    png_br_t  br  = { .s = &src, .bitbuf = 0, .bitcnt = 0 };
+    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .stride = w * bpp,
+                      .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
+                      .wnd = wnd, .wpos = 0, .done = false, .error = false };
+
+    bool ok = png_inflate(&br, &k) && k.done && !k.error;
+
+    free(wnd); free(ln); free(pv);
+    f_close(&f);
+
+    if (!ok) { free(out); return false; }
+    *out_pixels = out;
+    *out_w = (int)w;
+    *out_h = (int)h;
+    return true;
+}
+
 static int str_endswith_ci(const char *s, const char *suffix) {
     size_t ls = strlen(s), lf = strlen(suffix);
     if (lf > ls) return 0;
@@ -2377,6 +2691,16 @@ void rom_file_selector() {
 // MARK: SETTINGS
 // --- System settings ---
 
+// Apps shown on the 320x288 home/launcher screen (2x2 grid order:
+// row 1 = Games, Music ; row 2 = Alarm, G-Meter).
+typedef enum {
+    APP_GAMES  = 0,
+    APP_MUSIC  = 1,
+    APP_ALARM  = 2,
+    APP_GMETER = 3,
+    APP_COUNT  = 4
+} launcher_app_t;
+
 typedef struct {
     uint32_t magic;
     uint8_t lcd_brightness;
@@ -2388,6 +2712,7 @@ typedef struct {
     bool auto_load_state;
     uint8_t crt_mode;
     bool battery_resume_pending;
+    uint8_t last_used_app;   // launcher_app_t; appended (old files fail size check -> defaults)
 } system_settings_t;
 
 system_settings_t g_saved_settings = {0};
@@ -2427,7 +2752,8 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
                           uint8_t *power_brightness, int8_t *selected_palette,
                           uint8_t *wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                           bool *auto_load_state, uint8_t *out_crt_mode,
-                          bool *battery_resume_pending) {
+                          bool *battery_resume_pending,
+                          uint8_t *out_last_used_app) {
     FIL fil;
     UINT br;
     system_settings_t s = {0};
@@ -2459,6 +2785,7 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     *auto_load_state   = s.auto_load_state;
     *out_crt_mode      = s.crt_mode;
     *battery_resume_pending = s.battery_resume_pending;
+    if (out_last_used_app) *out_last_used_app = s.last_used_app;
 
     // Save to global
     g_saved_settings = s;
@@ -2471,6 +2798,7 @@ void save_system_settings(uint8_t lcd_brightness, uint8_t button_brightness,
                           uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                           bool auto_load_state, uint8_t in_crt_mode,
                           bool battery_resume_pending,
+                          uint8_t last_used_app,
                           bool hold_sd_busy) {
 
     shutdown_lcd(false, false);
@@ -2484,7 +2812,8 @@ void save_system_settings(uint8_t lcd_brightness, uint8_t button_brightness,
         .wash_out_level = wash_out_level,
         .auto_load_state = auto_load_state,
         .crt_mode = in_crt_mode,
-        .battery_resume_pending = battery_resume_pending
+        .battery_resume_pending = battery_resume_pending,
+        .last_used_app = last_used_app
     };
     // Properly copy the filename into the struct
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
@@ -2528,6 +2857,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->auto_load_state    == b->auto_load_state &&
            a->crt_mode           == b->crt_mode &&
            a->battery_resume_pending == b->battery_resume_pending &&
+           a->last_used_app      == b->last_used_app &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
@@ -2536,6 +2866,7 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
                                      uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                                      bool auto_load_state, uint8_t in_crt_mode,
                                      bool battery_resume_pending,
+                                     uint8_t last_used_app,
                                      bool hold_sd_busy) {
 
 	system_settings_t current = {
@@ -2547,7 +2878,8 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
         .wash_out_level = wash_out_level,
         .auto_load_state = auto_load_state,
         .crt_mode = in_crt_mode,
-        .battery_resume_pending = battery_resume_pending
+        .battery_resume_pending = battery_resume_pending,
+        .last_used_app = last_used_app
     };
     // Properly copy the filename into the struct
     strncpy(current.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
@@ -2565,6 +2897,7 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
                              auto_load_state,
                              in_crt_mode,
                              battery_resume_pending,
+                             last_used_app,
                              hold_sd_busy);
         g_saved_settings = current;
     }
@@ -2665,4 +2998,247 @@ void print_sd_free_space(void) {
     printf("SD free space:  %lu KB\n", fre_sect / 2);
 
     f_unmount(pSD->pcName);
+}
+
+// ============================================================================
+// Home / launcher screen (standard 160x144, hardware-upscaled like every
+// other screen). Single-icon carousel: one app shown at a time, Left/Right
+// switches the selection (no wrap), Left/Right arrows hide at the ends.
+// Optional faded user background; last-used app pre-selected & persisted.
+// ============================================================================
+
+#ifndef LAUNCHER_BG_PATH
+#define LAUNCHER_BG_PATH      "homescreen/bg.png"
+#endif
+
+static lv_img_dsc_t *g_launcher_icon_dsc[APP_COUNT] = {0};
+static uint16_t     *g_launcher_icon_pix[APP_COUNT] = {0};
+
+static const char *launcher_icon_file[APP_COUNT] = {
+    "homescreen/games.png", "homescreen/music.png",
+    "homescreen/alarm.png", "homescreen/gmeter.png"
+};
+static const char *launcher_label[APP_COUNT]   = { "Games", "Music", "Alarm", "G-Meter" };
+static const char *launcher_hint[APP_COUNT]    = { "Play a game", "Listen to music",
+                                                   "Go to bed", "Drive your car" };
+static const uint32_t launcher_fallback_col[APP_COUNT] =
+    { 0x3070D0, 0x30A050, 0xD06030, 0x9040C0 };
+
+static void launcher_free_images(void) {
+    lvgl_bg_free_current();
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (g_launcher_icon_dsc[i]) { free(g_launcher_icon_dsc[i]); g_launcher_icon_dsc[i] = NULL; }
+        if (g_launcher_icon_pix[i]) { free(g_launcher_icon_pix[i]); g_launcher_icon_pix[i] = NULL; }
+    }
+}
+
+// Wrap a decoded RGB565 buffer in an LVGL image descriptor.
+static lv_img_dsc_t *launcher_wrap_img(uint16_t *pix, int w, int h) {
+    lv_img_dsc_t *dsc = (lv_img_dsc_t *)malloc(sizeof(lv_img_dsc_t));
+    if (!dsc) return NULL;
+    memset(dsc, 0, sizeof(*dsc));
+    dsc->header.cf = LV_IMG_CF_TRUE_COLOR;
+    dsc->header.w  = (uint32_t)w;
+    dsc->header.h  = (uint32_t)h;
+    dsc->data_size = (uint32_t)(w * h * sizeof(lv_color_t));
+    dsc->data      = (const uint8_t *)pix;
+    return dsc;
+}
+
+// Update the carousel to show app `sel`: icon (or fallback square), name,
+// context hint, and the two edge arrows (hidden at the ends).
+static void launcher_show(int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
+                          lv_obj_t *name_lbl, lv_obj_t *hint_lbl,
+                          lv_obj_t *arrow_l, lv_obj_t *arrow_r) {
+    if (g_launcher_icon_dsc[sel]) {
+        lv_img_set_src(icon_img, g_launcher_icon_dsc[sel]);
+        lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(icon_sq, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_set_style_bg_color(icon_sq, lv_color_hex(launcher_fallback_col[sel]), 0);
+        lv_obj_clear_flag(icon_sq, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(name_lbl, launcher_label[sel]);
+    lv_label_set_text(hint_lbl, launcher_hint[sel]);
+
+    if (sel <= 0)              lv_obj_add_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
+    else                       lv_obj_clear_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
+    if (sel >= APP_COUNT - 1)  lv_obj_add_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
+    else                       lv_obj_clear_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Returns the chosen launcher_app_t. Blocks until the user picks an app.
+launcher_app_t run_launcher(void) {
+    // Standard 160x144 LVGL screen (hardware-upscaled like every other UI).
+    lv_init();
+    memset(lvgl_fb, 0, lvgl_fb_bytes);
+
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res  = DISP_HOR_RES;
+    disp_drv.ver_res  = DISP_VER_RES;
+    disp_drv.flush_cb = lvgl_flush_cb;
+    disp_drv.draw_buf = &draw_buf;
+    lv_disp_drv_register(&disp_drv);
+
+    lv_obj_t *cont = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_center(cont);
+    lv_obj_set_style_bg_color(cont, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
+
+    // Load optional background + icons from SD (one mount, all five PNGs).
+    shutdown_lcd(false, false);
+    sd_card_t *pSD = sd_get_by_num(0);
+    bool mounted = (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK);
+    char path[PATH_MAX_LEN];
+
+    if (mounted) {
+        uint16_t *pix = NULL; int w = 0, h = 0;
+        snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
+        if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
+            lvgl_bg_free_current();
+            if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
+            if (!g_bg_fade) {
+                g_bg_fade = lv_obj_create(cont);
+                lv_obj_remove_style_all(g_bg_fade);
+                lv_obj_set_size(g_bg_fade, LV_PCT(100), LV_PCT(100));
+                lv_obj_align(g_bg_fade, LV_ALIGN_CENTER, 0, 0);
+                lv_obj_set_style_bg_color(g_bg_fade, lv_color_black(), 0);
+                lv_obj_clear_flag(g_bg_fade, LV_OBJ_FLAG_SCROLLABLE);
+            }
+            lv_obj_set_style_bg_opa(g_bg_fade, LV_OPA_40, 0);
+            lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
+            if (bdsc) {
+                g_bg_dsc = bdsc; g_bg_pix = pix;
+                lv_img_set_src(g_bg_img, bdsc);
+                lv_obj_center(g_bg_img);
+                lv_obj_move_background(g_bg_img);
+                lv_obj_move_to_index(g_bg_fade, 1);
+                lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+            } else { free(pix); }
+        }
+        for (int i = 0; i < APP_COUNT; i++) {
+            uint16_t *ip = NULL; int iw = 0, ih = 0;
+            snprintf(path, sizeof(path), "%s/%s", pSD->pcName, launcher_icon_file[i]);
+            if (png_load_rgb565_inflate(path, &ip, &iw, &ih)) {
+                lv_img_dsc_t *d = launcher_wrap_img(ip, iw, ih);
+                if (d) { g_launcher_icon_dsc[i] = d; g_launcher_icon_pix[i] = ip; }
+                else   { free(ip); }
+            }
+        }
+        f_unmount(pSD->pcName);
+    }
+    start_lcd(false, false);
+
+    // Reuse the existing top + bottom bars.
+    lv_obj_t *status_label, *hint_left, *hint_right;
+    lv_obj_t *top_bar = create_top_bar(cont, &status_label);
+    update_status_label(status_label);
+    (void)top_bar;
+    create_bottom_bar(cont, &hint_left, &hint_right);
+    lv_label_set_text(hint_right, "");
+
+    // Carousel: single centered icon + name, with edge arrows.
+    lv_obj_t *icon_img = lv_img_create(cont);
+    lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(icon_img, LV_ALIGN_CENTER, 0, -8);
+
+    lv_obj_t *icon_sq = lv_obj_create(cont);
+    lv_obj_set_size(icon_sq, 64, 64);
+    lv_obj_set_style_radius(icon_sq, 0, 0);
+    lv_obj_set_style_border_width(icon_sq, 0, 0);
+    lv_obj_clear_flag(icon_sq, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(icon_sq, LV_ALIGN_CENTER, 0, -8);
+
+    lv_obj_t *name_lbl = lv_label_create(cont);
+    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(name_lbl, lv_color_hex(0x101010), 0);
+    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, 36);
+
+    lv_obj_t *arrow_l = lv_label_create(cont);
+    lv_label_set_text(arrow_l, LV_SYMBOL_LEFT);
+    lv_obj_set_style_text_font(arrow_l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(arrow_l, lv_color_hex(0x101010), 0);
+    lv_obj_align(arrow_l, LV_ALIGN_LEFT_MID, 2, 0);
+
+    lv_obj_t *arrow_r = lv_label_create(cont);
+    lv_label_set_text(arrow_r, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_font(arrow_r, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(arrow_r, lv_color_hex(0x101010), 0);
+    lv_obj_align(arrow_r, LV_ALIGN_RIGHT_MID, -2, 0);
+
+    int sel = last_used_app;
+    if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
+    launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
+
+    // Input loop (mirrors rom_file_selector cadence + battery handling).
+    bool up = true, down = true, left = true, right = true, a = true, b = true, start = true;
+    static bool prev_left = true, prev_right = true, prev_a = true, prev_start = true;
+    start = gpio_read(IOX_B_START);
+    print_memory_usage();
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+
+    launcher_app_t result = APP_GAMES;
+    while (true) {
+#if ENABLE_BAT_MONITORING
+        if (battery_task_flag) {
+            battery_task_flag = false;
+            process_bat_percent();
+            update_status_label(status_label);
+        }
+        if (low_power_shutdown) {
+            release_power();
+            sleep_ms(1);
+            watchdog_disable();
+            shutdown_screen(1500);
+            shutdown_peripherals(true);
+            sleep_ms(10);
+        }
+        while (low_power_shutdown) {
+            process_bat_percent();
+            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
+        }
+#endif
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            up    = gpio_read(IOX_B_UP);
+            down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);
+            right = gpio_read(IOX_B_RIGHT);
+            a     = gpio_read(IOX_B_A);
+            b     = gpio_read(IOX_B_B);
+            start = gpio_read(IOX_B_START);
+        }
+
+        if (!left && prev_left   && sel > 0)             { sel--; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r); }
+        if (!right && prev_right && sel < APP_COUNT - 1) { sel++; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r); }
+
+        if ((!a && prev_a) || (!start && prev_start)) {
+            result = (launcher_app_t)sel;
+            break;
+        }
+
+        prev_left = left; prev_right = right;
+        prev_a = a; prev_start = start;
+        (void)up; (void)down; (void)b;
+
+        lv_tick_inc(5);
+        lv_timer_handler();
+        sleep_ms(3);
+    }
+
+    // Persist choice and tear down.
+    last_used_app = (uint8_t)result;
+    save_system_settings_if_changed(lcd_target_brightness, button_target_brightness,
+                                    pwr_target_brightness, manual_palette_selected,
+                                    wash_out_level, last_filename_raw, auto_load_state,
+                                    crt_mode, battery_resume_pending, last_used_app, false);
+
+    lv_obj_clean(lv_scr_act());
+    launcher_free_images();
+    return result;
 }

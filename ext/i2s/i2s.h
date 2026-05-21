@@ -46,6 +46,11 @@ typedef struct i2s_config
 
 i2s_config_t i2s_get_default_config(void);
 void i2s_init(i2s_config_t *i2s_config);
+// Resize the DMA buffer/transfer count after init without re-claiming the PIO
+// SM or DMA channel. Safe only while no transfer is in flight (e.g. at boot
+// before audio starts). Used to switch the buffer to the MP3 size when Music
+// is chosen from the launcher (the boot-time size was for GBC).
+void i2s_resize_dma(i2s_config_t *i2s_config, uint32_t dma_trans_count);
 void i2s_write(const i2s_config_t *i2s_config, const i2s_sample_t *samples, size_t len);
 void i2s_dma_write(i2s_config_t *i2s_config, const i2s_sample_t *samples);
 bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *samples);

@@ -74,6 +74,11 @@ uint8_t crt_mode = 0;
 bool gb_active = false; // true only during GB gameplay, not in mp3/imu modes
 bool is_mp3_app = false; // set to true if mp3 app is selected at boot (IOX_B_B state)
 
+// Last app launched from the home screen (launcher_app_t value, defined in
+// sd.h which is included after this header). Persisted in system settings;
+// used to pre-select an icon on the launcher. 0 == APP_GAMES default.
+uint8_t last_used_app = 0;
+
 static struct
 {
 	bool a	: 1;
