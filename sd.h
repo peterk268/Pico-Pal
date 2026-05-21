@@ -1964,7 +1964,10 @@ static bool png_load_rgb565_from_fatfs(const char *path,
 #define PNG_WND_SIZE 32768u
 
 typedef struct {
-    FIL     *f;
+    FIL     *f;                 // file source (use_mem == false)
+    const uint8_t *mem;         // memory source (use_mem == true)
+    size_t   mem_len, mem_pos;
+    bool     use_mem;
     uint32_t chunk_remaining;   // bytes left in current IDAT chunk
     bool     ended;             // hit IEND / EOF / error
     uint8_t  buf[512];
@@ -1974,6 +1977,32 @@ typedef struct {
 // Advance to the next IDAT payload bytes, skipping ancillary chunks.
 static int png_src_fill(png_src_t *s) {
     if (s->ended) return -1;
+
+    if (s->use_mem) {
+        while (s->chunk_remaining == 0) {
+            if (s->mem_pos + 8 > s->mem_len) { s->ended = true; return -1; }
+            uint32_t len = be32_u(s->mem + s->mem_pos);
+            const uint8_t *tp = s->mem + s->mem_pos + 4;
+            s->mem_pos += 8;
+            if (memcmp(tp, "IDAT", 4) == 0) {
+                if (len == 0) { s->mem_pos += 4; continue; }   // skip CRC of empty IDAT
+                s->chunk_remaining = len;
+            } else if (memcmp(tp, "IEND", 4) == 0) {
+                s->ended = true; return -1;
+            } else {
+                s->mem_pos += (size_t)len + 4;                 // skip data + CRC
+            }
+        }
+        uint32_t want = s->chunk_remaining < sizeof(s->buf) ? s->chunk_remaining : (uint32_t)sizeof(s->buf);
+        if (s->mem_pos + want > s->mem_len) want = (uint32_t)(s->mem_len - s->mem_pos);
+        if (want == 0) { s->ended = true; return -1; }
+        memcpy(s->buf, s->mem + s->mem_pos, want);
+        s->mem_pos += want;
+        s->buf_pos = 0; s->buf_len = want; s->chunk_remaining -= want;
+        if (s->chunk_remaining == 0) s->mem_pos += 4;          // skip IDAT CRC
+        return 0;
+    }
+
     while (s->chunk_remaining == 0) {
         uint8_t lb[4], tp[4];
         if (!read_exact(s->f, lb, 4) || !read_exact(s->f, tp, 4)) { s->ended = true; return -1; }
@@ -2252,6 +2281,51 @@ static bool png_load_rgb565_inflate(const char *path,
     free(wnd); free(ln); free(pv);
     f_close(&f);
 
+    if (!ok) { free(out); return false; }
+    *out_pixels = out;
+    *out_w = (int)w;
+    *out_h = (int)h;
+    return true;
+}
+
+// Same decoder, but reading a PNG already in memory (e.g. embedded in flash).
+static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
+                                        uint16_t **out_pixels, int *out_w, int *out_h) {
+    if (!out_pixels || !out_w || !out_h || !data) return false;
+    *out_pixels = NULL; *out_w = *out_h = 0;
+
+    static const uint8_t png_sig[8] = {137,80,78,71,13,10,26,10};
+    if (len < 8 + 8 + 13 + 4 || memcmp(data, png_sig, 8) != 0) return false;
+
+    // IHDR must be the first chunk.
+    const uint8_t *p = data + 8;
+    if (be32_u(p) != 13 || memcmp(p + 4, "IHDR", 4) != 0) return false;
+    const uint8_t *ihdr = p + 8;
+    uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
+    uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
+    if (bd != 8 || (ct != 2 && ct != 6) || interlace != 0 ||
+        w == 0 || h == 0 || w > 4096 || h > 4096) {
+        printf("E embedded png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
+        return false;
+    }
+    int bpp = (ct == 6) ? 4 : 3;
+
+    uint16_t *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
+    uint8_t  *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
+    uint8_t  *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
+    uint8_t  *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
+    if (!out || !wnd || !ln || !pv) { free(out); free(wnd); free(ln); free(pv); return false; }
+
+    png_src_t src = { .use_mem = true, .mem = data, .mem_len = len,
+                      .mem_pos = (size_t)(ihdr + 13 + 4 - data),  // just past IHDR + CRC
+                      .chunk_remaining = 0, .ended = false, .buf_pos = 0, .buf_len = 0 };
+    png_br_t  br  = { .s = &src, .bitbuf = 0, .bitcnt = 0 };
+    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .stride = w * bpp,
+                      .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
+                      .wnd = wnd, .wpos = 0, .done = false, .error = false };
+
+    bool ok = png_inflate(&br, &k) && k.done && !k.error;
+    free(wnd); free(ln); free(pv);
     if (!ok) { free(out); return false; }
     *out_pixels = out;
     *out_w = (int)w;
@@ -3007,17 +3081,66 @@ void print_sd_free_space(void) {
 // Optional faded user background; last-used app pre-selected & persisted.
 // ============================================================================
 
+// App-icon PNG bytes embedded from the project's images/ folder at build time
+// (generated into the build dir by tools/embed_pngs.cmake). Missing files
+// simply don't define their HAVE_* macro -> NULL entry -> colored-square
+// fallback for that app. The background is NOT embedded — it stays on the SD
+// card so it remains user-editable.
+#include "launcher_assets.h"
+
 #ifndef LAUNCHER_BG_PATH
-#define LAUNCHER_BG_PATH      "homescreen/bg.png"
+#define LAUNCHER_BG_PATH      "homescreen/bg.png"   // user-editable, on the SD card
 #endif
 
 static lv_img_dsc_t *g_launcher_icon_dsc[APP_COUNT] = {0};
 static uint16_t     *g_launcher_icon_pix[APP_COUNT] = {0};
 
-static const char *launcher_icon_file[APP_COUNT] = {
-    "homescreen/games.png", "homescreen/music.png",
-    "homescreen/alarm.png", "homescreen/gmeter.png"
+// Per-app embedded icon PNG (NULL if not provided in images/).
+static const unsigned char *const launcher_icon_data[APP_COUNT] = {
+#ifdef HAVE_launcher_icon_games_png
+    launcher_icon_games_png,
+#else
+    NULL,
+#endif
+#ifdef HAVE_launcher_icon_music_png
+    launcher_icon_music_png,
+#else
+    NULL,
+#endif
+#ifdef HAVE_launcher_icon_alarm_png
+    launcher_icon_alarm_png,
+#else
+    NULL,
+#endif
+#ifdef HAVE_launcher_icon_gmeter_png
+    launcher_icon_gmeter_png,
+#else
+    NULL,
+#endif
 };
+static const unsigned launcher_icon_data_len[APP_COUNT] = {
+#ifdef HAVE_launcher_icon_games_png
+    launcher_icon_games_png_len,
+#else
+    0,
+#endif
+#ifdef HAVE_launcher_icon_music_png
+    launcher_icon_music_png_len,
+#else
+    0,
+#endif
+#ifdef HAVE_launcher_icon_alarm_png
+    launcher_icon_alarm_png_len,
+#else
+    0,
+#endif
+#ifdef HAVE_launcher_icon_gmeter_png
+    launcher_icon_gmeter_png_len,
+#else
+    0,
+#endif
+};
+
 static const char *launcher_label[APP_COUNT]   = { "Games", "Music", "Alarm", "G-Meter" };
 static const char *launcher_hint[APP_COUNT]    = { "Play a game", "Listen to music",
                                                    "Go to bed", "Drive your car" };
@@ -3090,49 +3213,49 @@ launcher_app_t run_launcher(void) {
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
-    // Load optional background + icons from SD (one mount, all five PNGs).
-    // shutdown_lcd(false, false);
-    sd_card_t *pSD = sd_get_by_num(0);
-    bool mounted = (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK);
-    char path[PATH_MAX_LEN];
-
-    if (mounted) {
-        uint16_t *pix = NULL; int w = 0, h = 0;
-        snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
-        if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
-            lvgl_bg_free_current();
-            if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
-            if (!g_bg_fade) {
-                g_bg_fade = lv_obj_create(cont);
-                lv_obj_remove_style_all(g_bg_fade);
-                lv_obj_set_size(g_bg_fade, LV_PCT(100), LV_PCT(100));
-                lv_obj_align(g_bg_fade, LV_ALIGN_CENTER, 0, 0);
-                lv_obj_set_style_bg_color(g_bg_fade, lv_color_black(), 0);
-                lv_obj_clear_flag(g_bg_fade, LV_OBJ_FLAG_SCROLLABLE);
+    // Background stays on the SD card (user-editable): /homescreen/bg.png.
+    {
+        sd_card_t *pSD = sd_get_by_num(0);
+        if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+            uint16_t *pix = NULL; int w = 0, h = 0;
+            char path[PATH_MAX_LEN];
+            snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
+            if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
+                lvgl_bg_free_current();
+                if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
+                if (!g_bg_fade) {
+                    g_bg_fade = lv_obj_create(cont);
+                    lv_obj_remove_style_all(g_bg_fade);
+                    lv_obj_set_size(g_bg_fade, LV_PCT(100), LV_PCT(100));
+                    lv_obj_align(g_bg_fade, LV_ALIGN_CENTER, 0, 0);
+                    lv_obj_set_style_bg_color(g_bg_fade, lv_color_black(), 0);
+                    lv_obj_clear_flag(g_bg_fade, LV_OBJ_FLAG_SCROLLABLE);
+                }
+                lv_obj_set_style_bg_opa(g_bg_fade, LV_OPA_40, 0);
+                lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
+                if (bdsc) {
+                    g_bg_dsc = bdsc; g_bg_pix = pix;
+                    lv_img_set_src(g_bg_img, bdsc);
+                    lv_obj_center(g_bg_img);
+                    lv_obj_move_background(g_bg_img);
+                    lv_obj_move_to_index(g_bg_fade, 1);
+                    lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+                } else { free(pix); }
             }
-            lv_obj_set_style_bg_opa(g_bg_fade, LV_OPA_40, 0);
-            lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
-            if (bdsc) {
-                g_bg_dsc = bdsc; g_bg_pix = pix;
-                lv_img_set_src(g_bg_img, bdsc);
-                lv_obj_center(g_bg_img);
-                lv_obj_move_background(g_bg_img);
-                lv_obj_move_to_index(g_bg_fade, 1);
-                lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
-            } else { free(pix); }
+            f_unmount(pSD->pcName);
         }
-        for (int i = 0; i < APP_COUNT; i++) {
-            uint16_t *ip = NULL; int iw = 0, ih = 0;
-            snprintf(path, sizeof(path), "%s/%s", pSD->pcName, launcher_icon_file[i]);
-            if (png_load_rgb565_inflate(path, &ip, &iw, &ih)) {
-                lv_img_dsc_t *d = launcher_wrap_img(ip, iw, ih);
-                if (d) { g_launcher_icon_dsc[i] = d; g_launcher_icon_pix[i] = ip; }
-                else   { free(ip); }
-            }
-        }
-        f_unmount(pSD->pcName);
     }
-    // start_lcd(false, false);
+
+    // App icons are embedded at build time from the project's images/ folder.
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (!launcher_icon_data[i] || launcher_icon_data_len[i] == 0) continue;
+        uint16_t *ip = NULL; int iw = 0, ih = 0;
+        if (png_load_rgb565_inflate_mem(launcher_icon_data[i], launcher_icon_data_len[i], &ip, &iw, &ih)) {
+            lv_img_dsc_t *d = launcher_wrap_img(ip, iw, ih);
+            if (d) { g_launcher_icon_dsc[i] = d; g_launcher_icon_pix[i] = ip; }
+            else   { free(ip); }
+        }
+    }
 
     // Reuse the existing top + bottom bars.
     lv_obj_t *status_label, *hint_left, *hint_right;
