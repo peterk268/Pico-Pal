@@ -2078,7 +2078,8 @@ static int png_huff_decode(png_br_t *b, const png_huff_t *h) {
 typedef struct {
     uint16_t *out;          // w*h RGB565
     uint32_t  w, h;
-    int       bpp;          // 3 (RGB) or 4 (RGBA)
+    int       bpp;          // bytes per pixel = channels * bps (filter distance)
+    int       bps;          // bytes per sample: 1 (8-bit) or 2 (16-bit, MSB used)
     uint32_t  stride;       // w*bpp
     uint8_t  *line;         // 1 + stride (filter byte + row)
     uint8_t  *prev;         // stride (previous unfiltered row)
@@ -2115,9 +2116,12 @@ static void png_sink_row(png_sink_t *k) {
             default: k->error = true; return;
         }
     }
+    // For 16-bit samples (bps==2) the channels are big-endian; we use the MSB
+    // at offset c*bps. For 8-bit (bps==1) this is just d[x*bpp + c].
+    int bps = k->bps;
     uint16_t *orow = k->out + (size_t)k->cur_y * k->w;
     for (uint32_t x = 0; x < k->w; x++)
-        orow[x] = pack_rgb565(d[x * bpp + 0], d[x * bpp + 1], d[x * bpp + 2]);
+        orow[x] = pack_rgb565(d[x * bpp + 0 * bps], d[x * bpp + 1 * bps], d[x * bpp + 2 * bps]);
     memcpy(prev, d, st);
     k->cur_y++;
     k->lfill = 0;
@@ -2256,13 +2260,14 @@ static bool png_load_rgb565_inflate(const char *path,
 
     uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
     uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
-    if (bd != 8 || (ct != 2 && ct != 6) || interlace != 0 ||
+    if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6) || interlace != 0 ||
         w == 0 || h == 0 || w > 4096 || h > 4096) {
         printf("E png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
         f_close(&f);
         return false;
     }
-    int bpp = (ct == 6) ? 4 : 3;
+    int bps = (bd == 16) ? 2 : 1;          // 16-bit samples: keep the MSB
+    int bpp = ((ct == 6) ? 4 : 3) * bps;   // bytes per pixel
 
     uint16_t *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
     uint8_t  *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
@@ -2272,7 +2277,7 @@ static bool png_load_rgb565_inflate(const char *path,
 
     png_src_t src = { .f = &f, .chunk_remaining = 0, .ended = false, .buf_pos = 0, .buf_len = 0 };
     png_br_t  br  = { .s = &src, .bitbuf = 0, .bitcnt = 0 };
-    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .stride = w * bpp,
+    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
                       .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
                       .wnd = wnd, .wpos = 0, .done = false, .error = false };
 
@@ -2303,12 +2308,13 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
     const uint8_t *ihdr = p + 8;
     uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
     uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
-    if (bd != 8 || (ct != 2 && ct != 6) || interlace != 0 ||
+    if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6) || interlace != 0 ||
         w == 0 || h == 0 || w > 4096 || h > 4096) {
         printf("E embedded png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
         return false;
     }
-    int bpp = (ct == 6) ? 4 : 3;
+    int bps = (bd == 16) ? 2 : 1;          // 16-bit samples: keep the MSB
+    int bpp = ((ct == 6) ? 4 : 3) * bps;   // bytes per pixel
 
     uint16_t *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
     uint8_t  *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
@@ -2320,7 +2326,7 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
                       .mem_pos = (size_t)(ihdr + 13 + 4 - data),  // just past IHDR + CRC
                       .chunk_remaining = 0, .ended = false, .buf_pos = 0, .buf_len = 0 };
     png_br_t  br  = { .s = &src, .bitbuf = 0, .bitcnt = 0 };
-    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .stride = w * bpp,
+    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
                       .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
                       .wnd = wnd, .wpos = 0, .done = false, .error = false };
 
@@ -3268,11 +3274,13 @@ launcher_app_t run_launcher(void) {
     // Carousel: single centered icon + name, with edge arrows.
     lv_obj_t *icon_img = lv_img_create(cont);
     lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(icon_img, 12, 0);
+    lv_obj_set_style_clip_corner(icon_img, true, 0);   // clip the PNG to rounded corners
     lv_obj_align(icon_img, LV_ALIGN_CENTER, 0, -8);
 
     lv_obj_t *icon_sq = lv_obj_create(cont);
     lv_obj_set_size(icon_sq, 64, 64);
-    lv_obj_set_style_radius(icon_sq, 0, 0);
+    lv_obj_set_style_radius(icon_sq, 12, 0);
     lv_obj_set_style_border_width(icon_sq, 0, 0);
     lv_obj_clear_flag(icon_sq, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_align(icon_sq, LV_ALIGN_CENTER, 0, -8);
