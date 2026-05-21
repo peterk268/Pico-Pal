@@ -252,6 +252,11 @@ int main(void)
 	// Held-button fast-boot shortcuts BYPASS the home screen entirely:
 	//   UP = Alarm, DOWN = G-Meter, B = Music, A = Games, START = resume state.
 	if (!gpio_read(IOX_B_UP)) {
+		// Alarm sleep sound decodes PCM_FRAME_COUNT frames/chunk; the boot-time
+		// I2S DMA was sized for GBC, so give it the larger MP3-sized buffer.
+#if ENABLE_SOUND
+		i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
+#endif
 		run_alarm_clock();
 		while (1) { tight_loop_contents(); }
 	}
@@ -272,7 +277,13 @@ int main(void)
 	// No bypass shortcut held: show the 320x288 home / launcher screen.
 	if (!(hold_games || hold_start || battery_resume_pending)) {
 		launcher_app_t chosen = run_launcher();
-		if (chosen == APP_ALARM)  { run_alarm_clock();                          while (1) { tight_loop_contents(); } }
+		if (chosen == APP_ALARM)  {
+#if ENABLE_SOUND
+			i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
+#endif
+			run_alarm_clock();
+			while (1) { tight_loop_contents(); }
+		}
 		if (chosen == APP_MUSIC)  {
 			// Boot-time I2S DMA was sized for GBC; MP3 needs the larger buffer.
 			is_mp3_app = true;

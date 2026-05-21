@@ -103,6 +103,28 @@ pico_enable_stdio_usb(RP2350_GBC 1)
 
 target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s ${CMAKE_BINARY_DIR})
 
+# Embed launcher icons/background from images/*.png into a generated header.
+# Drop PNGs (games.png, music.png, alarm.png, gmeter.png, optional bg.png) into
+# images/ and rebuild — they are baked into the firmware (no SD card needed).
+# 8-bit RGB or RGBA PNGs; icons ~64x64, bg 160x144.
+set(LAUNCHER_ASSETS_H ${CMAKE_BINARY_DIR}/launcher_assets.h)
+file(GLOB LAUNCHER_PNGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/images/*.png)
+# Generate once at configure time so the header always exists for the first build.
+execute_process(COMMAND ${CMAKE_COMMAND}
+    -DOUT=${LAUNCHER_ASSETS_H}
+    -DIMG_DIR=${CMAKE_CURRENT_LIST_DIR}/images
+    -P ${CMAKE_CURRENT_LIST_DIR}/tools/embed_pngs.cmake)
+# Regenerate at build time whenever a PNG (or the generator) changes.
+add_custom_command(OUTPUT ${LAUNCHER_ASSETS_H}
+    COMMAND ${CMAKE_COMMAND}
+        -DOUT=${LAUNCHER_ASSETS_H}
+        -DIMG_DIR=${CMAKE_CURRENT_LIST_DIR}/images
+        -P ${CMAKE_CURRENT_LIST_DIR}/tools/embed_pngs.cmake
+    DEPENDS ${LAUNCHER_PNGS} ${CMAKE_CURRENT_LIST_DIR}/tools/embed_pngs.cmake
+    COMMENT "Embedding launcher PNGs from images/")
+add_custom_target(launcher_assets DEPENDS ${LAUNCHER_ASSETS_H})
+add_dependencies(RP2350_GBC launcher_assets)
+
 # Mirror USE_I2S_32BIT from settings.h as a compile definition so i2s.h/c can
 # see it without including settings.h (which is not header-guarded and has
 # function definitions). Keep these in sync if changing the default.
