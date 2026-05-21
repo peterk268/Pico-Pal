@@ -1525,7 +1525,7 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
 #if TIE_PWR_LED_TO_LCD
     pwr_led_duty_cycle = temp_lcd_led;
 #endif
-    save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, true);
+    save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, true);
 
     // Save MP3 audio settings (gain, speaker gain, EQ, 3D, output mode) to SD
     save_mp3_audio_settings(true);  // hold_sd_busy=true (power-off sequence)

@@ -827,7 +827,7 @@ void in_game_menu() {
 #endif
 
 #if LED_PHASE_OUT_PWR_DOWN
-        save_system_settings_if_changed(temp_lcd_led, temp_button_led, temp_pwr_led, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, );
+        save_system_settings_if_changed(temp_lcd_led, temp_button_led, temp_pwr_led, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, );
 #else
 # if TIE_PWR_LED_TO_LCD
         pwr_led_duty_cycle = temp_lcd_led;
@@ -837,7 +837,7 @@ void in_game_menu() {
 #else
         uint8_t eff_btn_brightness = saved_button_brightness;
 #endif
-        save_system_settings_if_changed(temp_lcd_led, eff_btn_brightness, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, true);
+        save_system_settings_if_changed(temp_lcd_led, eff_btn_brightness, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, true);
 #endif
 
 

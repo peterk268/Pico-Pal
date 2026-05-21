@@ -176,7 +176,7 @@ int main(void)
 
 	last_filename_init();
 	watchdog_update();
-	read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode, &battery_resume_pending);
+	read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode, &battery_resume_pending, &last_used_app);
 #if TIE_PWR_LED_TO_LCD
 	pwr_target_brightness = lcd_target_brightness;
 #endif
@@ -216,7 +216,11 @@ int main(void)
 	// If the mp3 application is selected we need to switch dma_trans_count to 2048.
 	read_io_expander_states(0);
 
-	is_mp3_app = gpio_read(IOX_B_B) ^ GBC_MAIN_APP;
+	// Buttons are active-low (held = 0), so "B held" is !gpio_read(IOX_B_B).
+	// Without the '!', is_mp3_app was true on a normal boot (B released) and
+	// the device jumped straight into MP3, only reaching the launcher when B
+	// was held. GBC_MAIN_APP still flips the default if MP3 is the main app.
+	is_mp3_app = (!gpio_read(IOX_B_B)) ^ GBC_MAIN_APP;
 
 	// Initialize I2S sound driver
 	i2s_config = i2s_get_default_config();
@@ -245,11 +249,13 @@ int main(void)
     // MARK: - PWM Set up
 	fade_in_leds_startup();
 
+	// Held-button fast-boot shortcuts BYPASS the home screen entirely:
+	//   UP = Alarm, DOWN = G-Meter, B = Music, A = Games, START = resume state.
 	if (!gpio_read(IOX_B_UP)) {
 		run_alarm_clock();
 		while (1) { tight_loop_contents(); }
 	}
-	if (!gpio_read(IOX_B_A)) {
+	if (!gpio_read(IOX_B_DOWN)) {
 		underclock_cpu(true); // 10mA saved
 		run_gmeter_dashboard();
 		while (1) { tight_loop_contents(); }
@@ -258,6 +264,26 @@ int main(void)
 		// hyper_underclock_cpu(true); // ~52mA consumed, 62mA with regular underclock, 75mA with overclock
 		play_mp3_stream(NULL);
 		while (1) { tight_loop_contents(); }
+	}
+
+	bool hold_games = !gpio_read(IOX_B_A);     // A held -> straight to ROM picker
+	bool hold_start = !gpio_read(IOX_B_START); // START held -> resume saved game state
+
+	// No bypass shortcut held: show the 320x288 home / launcher screen.
+	if (!(hold_games || hold_start || battery_resume_pending)) {
+		launcher_app_t chosen = run_launcher();
+		if (chosen == APP_ALARM)  { run_alarm_clock();                          while (1) { tight_loop_contents(); } }
+		if (chosen == APP_MUSIC)  {
+			// Boot-time I2S DMA was sized for GBC; MP3 needs the larger buffer.
+			is_mp3_app = true;
+#if ENABLE_SOUND
+			i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
+#endif
+			play_mp3_stream(NULL);
+			while (1) { tight_loop_contents(); }
+		}
+		if (chosen == APP_GMETER) { underclock_cpu(true); run_gmeter_dashboard(); while (1) { tight_loop_contents(); } }
+		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
 	}
 
 // MARK: - Infinite Loop
@@ -395,12 +421,12 @@ while(true)
 			in_game_save_auto_state(true);
 #endif			
 #if LED_PHASE_OUT_PWR_DOWN
-			save_system_settings_if_changed(temp_lcd_led, temp_button_led, temp_pwr_led, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, );
+			save_system_settings_if_changed(temp_lcd_led, temp_button_led, temp_pwr_led, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, );
 #else
 # if TIE_PWR_LED_TO_LCD
 			pwr_led_duty_cycle = temp_lcd_led;
 # endif
-			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, true);
+			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, true);
 #endif
 			printf("Done");
 
@@ -450,7 +476,7 @@ while(true)
 # if TIE_PWR_LED_TO_LCD
 			pwr_led_duty_cycle = temp_lcd_led;
 # endif
-			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, true);
+			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, true);
 #endif
 			release_power(); // Cut power hold
 			sleep_ms(1);

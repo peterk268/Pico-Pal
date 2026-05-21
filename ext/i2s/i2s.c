@@ -162,6 +162,20 @@ void i2s_init(i2s_config_t *i2s_config) {
     }
 }
 
+void i2s_resize_dma(i2s_config_t *i2s_config, uint32_t dma_trans_count) {
+    if (!i2s_config || dma_trans_count == 0) return;
+    if (i2s_config->dma_buf && i2s_config->dma_trans_count == dma_trans_count) return;
+
+    if (i2s_config->dma_buf) free(i2s_config->dma_buf);
+    i2s_config->dma_trans_count = dma_trans_count;
+    i2s_config->dma_buf = malloc(dma_trans_count * sizeof(uint32_t));
+    if (!i2s_config->dma_buf) return;
+    memset(i2s_config->dma_buf, 0, dma_trans_count * sizeof(uint32_t));
+
+    dma_channel_set_read_addr(i2s_config->dma_channel, i2s_config->dma_buf, false);
+    dma_channel_set_trans_count(i2s_config->dma_channel, dma_trans_count, false);
+}
+
 /**
  * Write samples to I2S directly and wait for completion (blocking)
  * i2s_config: I2S context obtained by i2s_get_default_config()
