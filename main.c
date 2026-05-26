@@ -277,6 +277,7 @@ int main(void)
 	// No bypass shortcut held: show the 320x288 home / launcher screen.
 	if (!(hold_games || hold_start || battery_resume_pending)) {
 		launcher_app_t chosen = run_launcher();
+		sleep_ms(10); // let the launcher clean up
 		if (chosen == APP_ALARM)  {
 #if ENABLE_SOUND
 			i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
