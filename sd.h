@@ -3220,6 +3220,10 @@ launcher_app_t run_launcher(void) {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
     // Background stays on the SD card (user-editable): /homescreen/bg.png.
+    // Dimming is applied to the image itself (img_recolor) rather than a
+    // separate overlay box, so it always covers the whole image edge-to-edge.
+    bool have_bg = false;
+#if LAUNCHER_ENABLE_BG
     {
         sd_card_t *pSD = sd_get_by_num(0);
         if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
@@ -3229,28 +3233,24 @@ launcher_app_t run_launcher(void) {
             if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
                 lvgl_bg_free_current();
                 if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
-                if (!g_bg_fade) {
-                    g_bg_fade = lv_obj_create(cont);
-                    lv_obj_remove_style_all(g_bg_fade);
-                    lv_obj_set_size(g_bg_fade, LV_PCT(100), LV_PCT(100));
-                    lv_obj_align(g_bg_fade, LV_ALIGN_CENTER, 0, 0);
-                    lv_obj_set_style_bg_color(g_bg_fade, lv_color_black(), 0);
-                    lv_obj_clear_flag(g_bg_fade, LV_OBJ_FLAG_SCROLLABLE);
-                }
-                lv_obj_set_style_bg_opa(g_bg_fade, LV_OPA_40, 0);
                 lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
                 if (bdsc) {
                     g_bg_dsc = bdsc; g_bg_pix = pix;
                     lv_img_set_src(g_bg_img, bdsc);
                     lv_obj_center(g_bg_img);
+                    // Darken the image so the white UI text stays readable.
+                    lv_obj_set_style_img_recolor(g_bg_img, lv_color_black(), 0);
+                    lv_obj_set_style_img_recolor_opa(g_bg_img, LV_OPA_10/2, 0);
                     lv_obj_move_background(g_bg_img);
-                    lv_obj_move_to_index(g_bg_fade, 1);
                     lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+                    have_bg = true;
                 } else { free(pix); }
             }
             f_unmount(pSD->pcName);
         }
     }
+#endif // LAUNCHER_ENABLE_BG
+    lv_color_t ui_text = have_bg ? lv_color_white() : lv_color_hex(0x101010);
 
     // App icons are embedded at build time from the project's images/ folder.
     for (int i = 0; i < APP_COUNT; i++) {
@@ -3263,13 +3263,21 @@ launcher_app_t run_launcher(void) {
         }
     }
 
-    // Reuse the existing top + bottom bars.
+    // Reuse the existing top + bottom bars. With a background, make them
+    // translucent and recolor their text white so the image shows through.
     lv_obj_t *status_label, *hint_left, *hint_right;
     lv_obj_t *top_bar = create_top_bar(cont, &status_label);
     update_status_label(status_label);
-    (void)top_bar;
-    create_bottom_bar(cont, &hint_left, &hint_right);
+    lv_obj_t *bot_bar = create_bottom_bar(cont, &hint_left, &hint_right);
     lv_label_set_text(hint_right, "");
+    if (have_bg) {
+        lv_obj_set_style_bg_opa(top_bar, LV_OPA_10/2, 0);
+        lv_obj_set_style_bg_opa(bot_bar, LV_OPA_10/2, 0);
+        for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
+            lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), lv_color_white(), 0);
+        for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
+            lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), lv_color_white(), 0);
+    }
 
     // Carousel: single centered icon + name, with edge arrows.
     lv_obj_t *icon_img = lv_img_create(cont);
@@ -3287,19 +3295,19 @@ launcher_app_t run_launcher(void) {
 
     lv_obj_t *name_lbl = lv_label_create(cont);
     lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(name_lbl, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_text_color(name_lbl, ui_text, 0);
     lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, 36);
 
     lv_obj_t *arrow_l = lv_label_create(cont);
     lv_label_set_text(arrow_l, LV_SYMBOL_LEFT);
     lv_obj_set_style_text_font(arrow_l, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(arrow_l, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_text_color(arrow_l, ui_text, 0);
     lv_obj_align(arrow_l, LV_ALIGN_LEFT_MID, 2, 0);
 
     lv_obj_t *arrow_r = lv_label_create(cont);
     lv_label_set_text(arrow_r, LV_SYMBOL_RIGHT);
     lv_obj_set_style_text_font(arrow_r, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(arrow_r, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_text_color(arrow_r, ui_text, 0);
     lv_obj_align(arrow_r, LV_ALIGN_RIGHT_MID, -2, 0);
 
     int sel = last_used_app;
