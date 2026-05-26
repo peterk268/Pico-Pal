@@ -105,6 +105,11 @@
 
 #define SHOW_PICS_IN_MENU 0
 
+// Home/launcher background image (/homescreen/bg.png on the SD card).
+// 1 = load & show it (dimmed, with translucent bars + white text);
+// 0 = always use the plain white launcher background.
+#define LAUNCHER_ENABLE_BG 1
+
 #include <malloc.h>
 
 
