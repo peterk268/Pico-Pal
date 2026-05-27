@@ -3103,6 +3103,15 @@ void print_sd_free_space(void) {
 #define LAUNCHER_BG_FADE_MS   150
 #endif
 
+// Carousel icon crossfade when switching apps: the icon dips to transparent
+// (revealing the background) and back. Tuned for a quick glimpse, not a crawl.
+#ifndef LAUNCHER_ICON_FADE_STEPS
+#define LAUNCHER_ICON_FADE_STEPS   10
+#endif
+#ifndef LAUNCHER_ICON_FADE_STEP_MS
+#define LAUNCHER_ICON_FADE_STEP_MS 12
+#endif
+
 static lv_img_dsc_t *g_launcher_icon_dsc[APP_COUNT] = {0};
 static uint16_t     *g_launcher_icon_pix[APP_COUNT] = {0};
 
@@ -3181,9 +3190,28 @@ static lv_img_dsc_t *launcher_wrap_img(uint16_t *pix, int w, int h) {
 
 // Update the carousel to show app `sel`: icon (or fallback square), name,
 // context hint, and the two edge arrows (hidden at the ends).
+// Step the carousel icon's opacity in/out, ticking LVGL each step so the
+// transition renders. Both icon objects are driven together; only the visible
+// one shows the fade, so callers don't have to track which is active.
+static void launcher_fade_icon(lv_obj_t *icon_img, lv_obj_t *icon_sq, bool fade_in) {
+    for (int s = 1; s <= LAUNCHER_ICON_FADE_STEPS; s++) {
+        int n = fade_in ? s : (LAUNCHER_ICON_FADE_STEPS - s);
+        lv_opa_t o = (lv_opa_t)(LV_OPA_COVER * n / LAUNCHER_ICON_FADE_STEPS);
+        lv_obj_set_style_opa(icon_img, o, 0);
+        lv_obj_set_style_opa(icon_sq,  o, 0);
+        lv_tick_inc(LAUNCHER_ICON_FADE_STEP_MS);
+        lv_timer_handler();
+        sleep_ms(LAUNCHER_ICON_FADE_STEP_MS);
+    }
+}
+
 static void launcher_show(int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
                           lv_obj_t *name_lbl, lv_obj_t *hint_lbl,
-                          lv_obj_t *arrow_l, lv_obj_t *arrow_r) {
+                          lv_obj_t *arrow_l, lv_obj_t *arrow_r, bool animate) {
+    // Fade the outgoing icon out (down to transparent) so the background shows
+    // through during the switch, then swap and fade the new icon back in.
+    if (animate) launcher_fade_icon(icon_img, icon_sq, false);
+
     if (g_launcher_icon_dsc[sel]) {
         lv_img_set_src(icon_img, g_launcher_icon_dsc[sel]);
         lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
@@ -3200,6 +3228,13 @@ static void launcher_show(int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
     else                       lv_obj_clear_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
     if (sel >= APP_COUNT - 1)  lv_obj_add_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
     else                       lv_obj_clear_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
+
+    if (animate) {
+        // New icon starts transparent, then fades up to full.
+        lv_obj_set_style_opa(icon_img, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_opa(icon_sq,  LV_OPA_TRANSP, 0);
+        launcher_fade_icon(icon_img, icon_sq, true);
+    }
 }
 
 // Returns the chosen launcher_app_t. Blocks until the user picks an app.
@@ -3292,7 +3327,7 @@ launcher_app_t run_launcher(void) {
 
     int sel = last_used_app;
     if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
-    launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
+    launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, false);
 
     // Reveal the white theme immediately: flush it once before touching the SD
     // card so the async backlight ramp fades in over the UI (white + centered
@@ -3390,8 +3425,8 @@ launcher_app_t run_launcher(void) {
             start = gpio_read(IOX_B_START);
         }
 
-        if (!left && prev_left   && sel > 0)             { sel--; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r); }
-        if (!right && prev_right && sel < APP_COUNT - 1) { sel++; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r); }
+        if (!left && prev_left   && sel > 0)             { sel--; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
+        if (!right && prev_right && sel < APP_COUNT - 1) { sel++; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
 
         if ((!a && prev_a) || (!start && prev_start)) {
             result = (launcher_app_t)sel;
