@@ -2054,6 +2054,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
             if (!gpio_read(GPIO_SW_OUT)) {
                 mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream);
 
+#if ENABLE_SDCARD
+                sd_settle_for_power_off(); // let the card finish committing before Vcc drops
+#endif
                 release_power();
 
                 // if we reach here, something went wrong
