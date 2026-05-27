@@ -512,6 +512,11 @@ static inline void run_gmeter_dashboard(void) {
     // Accel configuration
     imu_set_accel(IMU_ODR_104_HZ, IMU_ACCEL_SCALE_4G);
 
+    // Build the LVGL screen with the backlight off (and core1 parked) so
+    // LVGL's default white screen never flashes on this dark UI. Flush the
+    // finished dark screen, then set_sd_busy(false) restores the backlight
+    // (its sleep_ms(20) lets core1 render one frame before the light returns).
+    set_sd_busy(true);
     gmeter_create_screen();
 
     float filt_gx = 0.0f;
@@ -671,6 +676,10 @@ static inline void run_gmeter_dashboard(void) {
                 offset_gz = filt_gz;
                 offset_gx = filt_gx;
                 auto_cal_done = true;
+
+                // Display backlight is ready to be back on.
+                set_sd_busy(false);
+
                 printf("G-meter AUTO calibrated after 1s!\n");
             }
         }
