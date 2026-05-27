@@ -1833,6 +1833,25 @@ static play_result_t mp3_play_single_track(const char *filepath,
     } else {
         printf("Streaming MP3 file (%lu bytes)...\n", (unsigned long)file_size);
 
+        // Container sniff: some files carry a .mp3 extension but are actually MP4/AAC
+        // (e.g. "....ftypdash" / m4a) or Ogg. dr_mp3 has no demuxer and will scan
+        // megabytes of binary hunting for a frame sync, eventually hitting a false
+        // sync that corrupts the decode loop and hangs/crashes the device. Detect the
+        // common container magics up front and skip the track gracefully.
+        {
+            uint8_t hdr12[12]; UINT hdr_br = 0;
+            if (f_read(&stream->file, hdr12, sizeof(hdr12), &hdr_br) == FR_OK && hdr_br >= 12) {
+                bool is_mp4 = (hdr12[4]=='f' && hdr12[5]=='t' && hdr12[6]=='y' && hdr12[7]=='p');
+                bool is_ogg = (hdr12[0]=='O' && hdr12[1]=='g' && hdr12[2]=='g' && hdr12[3]=='S');
+                if (is_mp4 || is_ogg) {
+                    printf("E not an MP3: %s container (skipping)\n", is_mp4 ? "MP4/AAC" : "Ogg");
+                    result = PLAY_RESULT_NEXT;
+                    goto CLEANUP_FILE;
+                }
+            }
+            f_lseek(&stream->file, 0);
+        }
+
         // Seek from power down state; otherwise skip past ID3 tag for fast init
         if (g_byte_offset > 0) {
             if (!mp3_resume_open(stream, g_byte_offset)) {
