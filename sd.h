@@ -3098,6 +3098,11 @@ void print_sd_free_space(void) {
 #define LAUNCHER_BG_PATH      "homescreen/bg.png"   // user-editable, on the SD card
 #endif
 
+// How long the homescreen picture takes to fade in over the white theme (ms).
+#ifndef LAUNCHER_BG_FADE_MS
+#define LAUNCHER_BG_FADE_MS   150
+#endif
+
 static lv_img_dsc_t *g_launcher_icon_dsc[APP_COUNT] = {0};
 static uint16_t     *g_launcher_icon_pix[APP_COUNT] = {0};
 
@@ -3219,38 +3224,13 @@ launcher_app_t run_launcher(void) {
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
-    // Background stays on the SD card (user-editable): /homescreen/bg.png.
-    // Dimming is applied to the image itself (img_recolor) rather than a
-    // separate overlay box, so it always covers the whole image edge-to-edge.
-    bool have_bg = false;
-#if LAUNCHER_ENABLE_BG
-    {
-        sd_card_t *pSD = sd_get_by_num(0);
-        if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
-            uint16_t *pix = NULL; int w = 0, h = 0;
-            char path[PATH_MAX_LEN];
-            snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
-            if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
-                lvgl_bg_free_current();
-                if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
-                lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
-                if (bdsc) {
-                    g_bg_dsc = bdsc; g_bg_pix = pix;
-                    lv_img_set_src(g_bg_img, bdsc);
-                    lv_obj_center(g_bg_img);
-                    // Darken the image so the white UI text stays readable.
-                    lv_obj_set_style_img_recolor(g_bg_img, lv_color_black(), 0);
-                    lv_obj_set_style_img_recolor_opa(g_bg_img, LV_OPA_10/2, 0);
-                    lv_obj_move_background(g_bg_img);
-                    lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
-                    have_bg = true;
-                } else { free(pix); }
-            }
-            f_unmount(pSD->pcName);
-        }
-    }
-#endif // LAUNCHER_ENABLE_BG
-    lv_color_t ui_text = have_bg ? lv_color_white() : lv_color_hex(0x101010);
+    // The homescreen picture (/homescreen/bg.png) is loaded *after* the first
+    // flush below so the backlight fade reveals the white theme immediately
+    // instead of black. We build optimistically in the with-picture style
+    // (translucent bars + white text over an opaque white cont); the picture
+    // then fades up over that white. If no picture loads we fall back to the
+    // readable dark-on-white theme so the white text isn't invisible on white.
+    lv_color_t ui_text = lv_color_white();
 
     // App icons are embedded at build time from the project's images/ folder.
     for (int i = 0; i < APP_COUNT; i++) {
@@ -3270,14 +3250,14 @@ launcher_app_t run_launcher(void) {
     update_status_label(status_label);
     lv_obj_t *bot_bar = create_bottom_bar(cont, &hint_left, &hint_right);
     lv_label_set_text(hint_right, "");
-    if (have_bg) {
-        lv_obj_set_style_bg_opa(top_bar, LV_OPA_10/2, 0);
-        lv_obj_set_style_bg_opa(bot_bar, LV_OPA_10/2, 0);
-        for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
-            lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), lv_color_white(), 0);
-        for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
-            lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), lv_color_white(), 0);
-    }
+    // Translucent bars + white text from the start; the picture fades up behind
+    // them. (Fallback below restyles these if no picture loads.)
+    lv_obj_set_style_bg_opa(top_bar, LV_OPA_10/2, 0);
+    lv_obj_set_style_bg_opa(bot_bar, LV_OPA_10/2, 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
+        lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), lv_color_white(), 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
+        lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), lv_color_white(), 0);
 
     // Carousel: single centered icon + name, with edge arrows.
     lv_obj_t *icon_img = lv_img_create(cont);
@@ -3314,12 +3294,69 @@ launcher_app_t run_launcher(void) {
     if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
     launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
 
+    // Reveal the white theme immediately: flush it once before touching the SD
+    // card so the async backlight ramp fades in over the UI (white + centered
+    // icon) instead of a black screen.
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    lv_tick_inc(1);
+    lv_timer_handler();
+
+    // Now load /homescreen/bg.png (blocking ~20ms) and fade it up over the
+    // white theme. The backlight keeps ramping on its timer meanwhile.
+    bool have_bg = false;
+#if LAUNCHER_ENABLE_BG
+    {
+        sd_card_t *pSD = sd_get_by_num(0);
+        if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+            uint16_t *pix = NULL; int w = 0, h = 0;
+            char path[PATH_MAX_LEN];
+            snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
+            if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
+                lvgl_bg_free_current();
+                if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
+                lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
+                if (bdsc) {
+                    g_bg_dsc = bdsc; g_bg_pix = pix;
+                    lv_img_set_src(g_bg_img, bdsc);
+                    lv_obj_center(g_bg_img);
+                    // Darken the image so the white UI text stays readable.
+                    lv_obj_set_style_img_recolor(g_bg_img, lv_color_black(), 0);
+                    lv_obj_set_style_img_recolor_opa(g_bg_img, LV_OPA_10/2, 0);
+                    lv_obj_move_background(g_bg_img);
+                    // Start hidden and fade up over the white cont. Bars/labels
+                    // (full opacity, white text) become readable as it rises.
+                    lv_obj_set_style_opa(g_bg_img, LV_OPA_TRANSP, 0);
+                    lv_obj_fade_in(g_bg_img, LAUNCHER_BG_FADE_MS, 0);
+                    have_bg = true;
+                } else { free(pix); }
+            }
+            f_unmount(pSD->pcName);
+        }
+    }
+#endif // LAUNCHER_ENABLE_BG
+
+    // No picture: fall back to the readable dark-on-white theme so the white
+    // bar/label text isn't invisible on the white background.
+    if (!have_bg) {
+        lv_color_t dark = lv_color_hex(0x101010);
+        lv_obj_set_style_text_color(name_lbl, dark, 0);
+        lv_obj_set_style_text_color(arrow_l, dark, 0);
+        lv_obj_set_style_text_color(arrow_r, dark, 0);
+        lv_obj_set_style_bg_opa(top_bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(bot_bar, LV_OPA_COVER, 0);
+        for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
+            lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), dark, 0);
+        for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
+            lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), dark, 0);
+        lv_tick_inc(1);
+        lv_timer_handler();
+    }
+
     // Input loop (mirrors rom_file_selector cadence + battery handling).
     bool up = true, down = true, left = true, right = true, a = true, b = true, start = true;
     static bool prev_left = true, prev_right = true, prev_a = true, prev_start = true;
     start = gpio_read(IOX_B_START);
     print_memory_usage();
-    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
 
     launcher_app_t result = APP_GAMES;
     while (true) {
