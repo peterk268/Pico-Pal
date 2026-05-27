@@ -3381,10 +3381,14 @@ launcher_app_t run_launcher(void) {
 
     // Persist choice and tear down.
     last_used_app = (uint8_t)result;
-    save_system_settings_if_changed(lcd_target_brightness, button_target_brightness,
-                                    pwr_target_brightness, manual_palette_selected,
-                                    wash_out_level, last_filename_raw, auto_load_state,
-                                    crt_mode, battery_resume_pending, last_used_app, false);
+    // this causes issues with music app where red screen glitch persists.. 
+    // it's also not super necassary since it's already called on power downs in music and gameplay
+    // and it's fine that it doesn't save for alarm and g-meter since those are kinda 1 off cases
+    // and not primary/consistent uses of Pico Pal.
+    // save_system_settings_if_changed(lcd_target_brightness, button_target_brightness,
+    //                                 pwr_target_brightness, manual_palette_selected,
+    //                                 wash_out_level, last_filename_raw, auto_load_state,
+    //                                 crt_mode, battery_resume_pending, last_used_app, false);
 
     return result;
 }
