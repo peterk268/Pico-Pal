@@ -1190,6 +1190,36 @@ int sd_init(sd_card_t *pSD) {
     // Return the disk status
     return pSD->m_Status;
 }
+
+// Wait until the card has finished its internal programming and reports ready.
+//
+// sd_cmd() already calls sd_wait_ready() before issuing any command, so a
+// successful CMD13 (SEND_STATUS) implies the busy (DO) line has been released
+// and the card is done programming the last write. We poll it until ready or
+// the timeout elapses. Intended to be called right before cutting power so the
+// card's FTL commit isn't interrupted mid-flight (which corrupts the FAT).
+//
+// Returns true if the card confirmed ready, false on timeout / no card.
+bool sd_card_wait_idle(sd_card_t *pSD, int timeout_ms) {
+    if (!pSD) return false;
+    // Nothing pending if the card was never initialized or isn't present.
+    if (pSD->m_Status & (STA_NOINIT | STA_NODISK)) return true;
+
+    sd_acquire(pSD);
+    bool idle = false;
+    absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+    do {
+        uint32_t resp = 0;
+        if (SD_BLOCK_DEVICE_ERROR_NONE ==
+            sd_cmd(pSD, CMD13_SEND_STATUS, 0x0, false, &resp)) {
+            idle = true;
+            break;
+        }
+    } while (0 < absolute_time_diff_us(get_absolute_time(), deadline));
+    sd_release(pSD);
+    return idle;
+}
+
 bool sd_init_driver() {
     static bool initialized;
     auto_init_mutex(sd_init_driver_mutex);

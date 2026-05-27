@@ -57,6 +57,23 @@ void set_sd_busy(bool is_sd_busy) {
 }
 
 
+// Call right before release_power() at the end of a save->power-off sequence.
+// Confirms the SD card finished its internal programming/FTL commit so cutting
+// Vcc doesn't corrupt the FAT (the slow-card-until-First-Aid symptom). Poll the
+// card via CMD13; if it doesn't report ready in time, fall back to a fixed
+// delay. A small unconditional margin covers post-busy FTL housekeeping that the
+// SPI busy line doesn't expose. Safe to call after f_unmount: the card stays
+// initialized and, in power-off paths, the LCD is held off so SPI0 is free.
+void sd_settle_for_power_off(void) {
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (sd_card_wait_idle(pSD, 500)) {
+        sleep_ms(15);   // small FTL-commit margin beyond the busy line
+    } else {
+        printf("W SD not idle before power off; using fallback delay\n");
+        sleep_ms(100);  // fallback if the card never reported ready
+    }
+}
+
 typedef enum {
     SAVE_BATTERY,   // .sav
     SAVE_STATE,     // .sta

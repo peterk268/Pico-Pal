@@ -84,6 +84,9 @@ int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
                    uint32_t ulSectorCount);
 bool sd_card_detect(sd_card_t *pSD);
 uint64_t sd_sectors(sd_card_t *pSD);
+// Poll the card until it reports ready (done programming) or timeout_ms elapses.
+// Returns true if ready was confirmed. Call before cutting power after a write.
+bool sd_card_wait_idle(sd_card_t *pSD, int timeout_ms);
 
 #ifdef __cplusplus
 }
