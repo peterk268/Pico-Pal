@@ -1046,6 +1046,12 @@ unmount_and_return:
 // ── Entry Point ───────────────────────────────────────────────────
 
 void run_alarm_clock(void) {
+    // Dim the backlight (and park core1) while we read settings and build the
+    // LVGL UI, so LVGL's default white screen never flashes on this dark UI.
+    // set_sd_busy(false) after the first UI flush restores brightness (its
+    // sleep_ms(20) lets core1 render one frame before the light returns).
+    set_sd_busy(true);
+
     alarm_settings_t alarm = {0};
     bool loaded = alarm_load(&alarm);  // hour=0xFF if never set
     if (loaded) {
@@ -1074,6 +1080,9 @@ void run_alarm_clock(void) {
     bool    disp_pm    = (alarm.hour != 0xFF) ? is_pm(alarm.hour)   : false;
 
     alarm_ui_t ui = alarm_create_ui(&alarm, field, rtc_ok ? &rtc_now : NULL);
+
+    // UI is built and flushed (dark) — reveal it and restore the backlight.
+    set_sd_busy(false);
 
     uint32_t last_rtc_refresh = 0;
     uint64_t last_lvgl_tick   = time_us_64();
