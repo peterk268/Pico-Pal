@@ -3479,8 +3479,11 @@ launcher_app_t run_launcher(void) {
     // The chosen app then draws over black instead of over stale launcher pixels.
     launcher_free_images(st);
     free(st);
+    // this ensure that we are not pulling lvgl_fb in core1 anymore and thus protecting the core
+    // from any race conditions while other parts of the code potentially mess with lvgl_fb.
+    __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
     sleep_ms(20);
-    
+        
     // Prev here I was memsetting the lvgl_fb and thus yanking it from core1 not even parking.
     // this is very bad and wrong practice and caused race conditions where core1 froze up.
     // next time if you'd like to do that you need to wrap it around the shutdown and start lcd
