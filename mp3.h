@@ -1157,6 +1157,22 @@ static int mp3_scan_dir(const char *dir) {
     return added;
 }
 
+// Case-insensitive ASCII compare on filename only (ignores directory prefix).
+// Used for alphabetical playlist sort across the combined music/ + root list.
+static int mp3_playlist_cmp(const void *a, const void *b) {
+    const char *pa = basename_from_path((const char *)a);
+    const char *pb = basename_from_path((const char *)b);
+    while (*pa && *pb) {
+        unsigned char ca = (unsigned char)*pa;
+        unsigned char cb = (unsigned char)*pb;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        pa++; pb++;
+    }
+    return (int)(unsigned char)*pa - (int)(unsigned char)*pb;
+}
+
 // Build playlist: scan MUSIC_DIR and root, combining all results
 static void mp3_build_playlist(void) {
     if (!mp3_playlist_init()) {
@@ -1171,6 +1187,15 @@ static void mp3_build_playlist(void) {
     int from_root  = mp3_scan_dir("");
     printf("Playlist: %d from '%s', %d from root, %d total\n",
            from_music, MUSIC_DIR, from_root, g_track_count);
+
+    // Sort combined list alphabetically by filename (case-insensitive).
+    uint64_t t_sort_start = time_us_64();
+    qsort(g_playlist, g_track_count, MP3_MAX_PATH_LEN, mp3_playlist_cmp);
+    uint64_t t_sort_us = time_us_64() - t_sort_start;
+    printf("Playlist sort: %llu us (%llu ms) for %d tracks\n",
+           (unsigned long long)t_sort_us,
+           (unsigned long long)(t_sort_us / 1000ULL),
+           g_track_count);
 }
 
 
