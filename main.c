@@ -310,13 +310,14 @@ int main(void)
 while(true)
 {
 	read_io_expander_states(0);
-	bool force_auto_load = !gpio_read(IOX_B_START) || battery_resume_pending;
+	force_auto_load = !gpio_read(IOX_B_START) || battery_resume_pending;
 	// MARK: - ROM File selector
 #if ENABLE_SDCARD && ENABLE_ROM_SELECTOR
 	if (battery_resume_pending && last_filename_raw[0] != '\0') {
 		// Battery died mid-game then recharged: bypass picker, jump straight back in.
 		load_cart_rom_file(last_filename_raw, true);
 	} else {
+		// Picker may set force_auto_load = true if the user presses START there.
 		rom_file_selector();
 	}
 	// Consume the one-shot flag; next save persists it cleared.

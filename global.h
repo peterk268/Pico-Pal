@@ -69,6 +69,10 @@ void last_filename_deinit(void) {
 
 bool auto_load_state = false;
 bool battery_resume_pending = false;
+// Request to load the auto-save state when entering a game. Recomputed each
+// games-loop iteration from live START state + battery_resume_pending, and
+// also set by the ROM selector when the user presses START there (resume).
+bool force_auto_load = false;
 // CRT mode: 0=off, 1=scanlines only, 2=BFI only, 3=both (reduced strobe)
 uint8_t crt_mode = 0;
 bool gb_active = false; // true only during GB gameplay, not in mp3/imu modes
