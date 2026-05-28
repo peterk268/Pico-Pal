@@ -251,7 +251,10 @@ int main(void)
 
 	// Held-button fast-boot shortcuts BYPASS the home screen entirely:
 	//   UP = Alarm, DOWN = G-Meter, B = Music, A = Games, START = resume state.
+	// Each path updates last_used_app so the app's save-on-shutdown persists it
+	// (the launcher uses it to pre-select and drive the boot-time auto-launch).
 	if (!gpio_read(IOX_B_UP)) {
+		last_used_app = APP_ALARM;
 		// Alarm sleep sound decodes PCM_FRAME_COUNT frames/chunk; the boot-time
 		// I2S DMA was sized for GBC, so give it the larger MP3-sized buffer.
 #if ENABLE_SOUND
@@ -261,11 +264,13 @@ int main(void)
 		while (1) { tight_loop_contents(); }
 	}
 	if (!gpio_read(IOX_B_DOWN)) {
+		last_used_app = APP_GMETER;
 		underclock_cpu(true); // 10mA saved
 		run_gmeter_dashboard();
 		while (1) { tight_loop_contents(); }
 	}
 	if (is_mp3_app) {
+		last_used_app = APP_MUSIC;
 		// hyper_underclock_cpu(true); // ~52mA consumed, 62mA with regular underclock, 75mA with overclock
 		play_mp3_stream(NULL);
 		while (1) { tight_loop_contents(); }
@@ -273,6 +278,9 @@ int main(void)
 
 	bool hold_games = !gpio_read(IOX_B_A);     // A held -> straight to ROM picker
 	bool hold_start = !gpio_read(IOX_B_START); // START held -> resume saved game state
+	if (hold_games || hold_start || battery_resume_pending) {
+		last_used_app = APP_GAMES;
+	}
 
 	// No bypass shortcut held: show the 320x288 home / launcher screen.
 	if (!(hold_games || hold_start || battery_resume_pending)) {
