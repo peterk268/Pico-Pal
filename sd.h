@@ -1788,18 +1788,21 @@ static bool png_load_rgb565_from_fatfs(const char *path,
     *out_pixels = NULL;
     *out_w = *out_h = 0;
 
-    FIL f;
-    FRESULT fr = f_open(&f, path, FA_READ);
+    // FatFs FIL is ~500+ bytes — push it to the heap to keep the stack lean.
+    FIL *fp = (FIL *)malloc(sizeof(FIL));
+    if (!fp) return false;
+    FRESULT fr = f_open(fp, path, FA_READ);
     if (fr != FR_OK) {
         printf("E png open %s: %s (%d)\n", path, FRESULT_str(fr), fr);
+        free(fp);
         return false;
     }
 
     // PNG signature
     uint8_t sig[8];
-    if (!read_exact(&f, sig, 8)) { f_close(&f); return false; }
+    if (!read_exact(fp, sig, 8)) { f_close(fp); free(fp); return false; }
     static const uint8_t png_sig[8] = {137,80,78,71,13,10,26,10};
-    if (memcmp(sig, png_sig, 8) != 0) { f_close(&f); return false; }
+    if (memcmp(sig, png_sig, 8) != 0) { f_close(fp); free(fp); return false; }
 
     // PASS 1: read IHDR and sum IDAT sizes
     uint32_t w=0, h=0;
@@ -1809,14 +1812,14 @@ static bool png_load_rgb565_from_fatfs(const char *path,
 
     for (;;) {
         uint8_t len_be[4], type[4];
-        if (!read_exact(&f, len_be, 4)) break;
-        if (!read_exact(&f, type, 4)) break;
+        if (!read_exact(fp, len_be, 4)) break;
+        if (!read_exact(fp, type, 4)) break;
 
         uint32_t len = be32_u(len_be);
 
         if (memcmp(type, "IHDR", 4) == 0) {
             uint8_t ihdr[13];
-            if (len != 13 || !read_exact(&f, ihdr, 13)) { f_close(&f); return false; }
+            if (len != 13 || !read_exact(fp, ihdr, 13)) { f_close(fp); free(fp); return false; }
             w = be32_u(&ihdr[0]);
             h = be32_u(&ihdr[4]);
             bit_depth = ihdr[8];
@@ -1828,62 +1831,63 @@ static bool png_load_rgb565_from_fatfs(const char *path,
 
             // skip CRC
             uint8_t crc[4];
-            if (!read_exact(&f, crc, 4)) { f_close(&f); return false; }
+            if (!read_exact(fp, crc, 4)) { f_close(fp); free(fp); return false; }
         } else if (memcmp(type, "IDAT", 4) == 0) {
             idat_total += len;
             // skip data + CRC
-            if (f_lseek(&f, f_tell(&f) + len + 4) != FR_OK) { f_close(&f); return false; }
+            if (f_lseek(fp, f_tell(fp) + len + 4) != FR_OK) { f_close(fp); free(fp); return false; }
         } else if (memcmp(type, "IEND", 4) == 0) {
             // skip CRC (len should be 0)
-            if (f_lseek(&f, f_tell(&f) + len + 4) != FR_OK) { f_close(&f); return false; }
+            if (f_lseek(fp, f_tell(fp) + len + 4) != FR_OK) { f_close(fp); free(fp); return false; }
             break;
         } else {
             // skip chunk + CRC
-            if (f_lseek(&f, f_tell(&f) + len + 4) != FR_OK) { f_close(&f); return false; }
+            if (f_lseek(fp, f_tell(fp) + len + 4) != FR_OK) { f_close(fp); free(fp); return false; }
         }
     }
 
-    if (!got_ihdr) { f_close(&f); return false; }
+    if (!got_ihdr) { f_close(fp); free(fp); return false; }
 
     // Validate it matches YOUR writer
     if (bit_depth != 8 || color_type != 2 || comp != 0 || filt != 0 || interlace != 0) {
         printf("E png format unsupported: bd=%u ct=%u c=%u f=%u i=%u\n",
                bit_depth, color_type, comp, filt, interlace);
-        f_close(&f);
+        f_close(fp); free(fp);
         return false;
     }
 
     // PASS 2: re-scan and collect IDAT bytes into one buffer
-    fr = f_lseek(&f, 8);
-    if (fr != FR_OK) { f_close(&f); return false; }
+    fr = f_lseek(fp, 8);
+    if (fr != FR_OK) { f_close(fp); free(fp); return false; }
 
     uint8_t *idat = (uint8_t*)malloc(idat_total);
-    if (!idat) { f_close(&f); return false; }
+    if (!idat) { f_close(fp); free(fp); return false; }
     uint32_t idat_off = 0;
 
     for (;;) {
         uint8_t len_be[4], type[4];
-        if (!read_exact(&f, len_be, 4)) break;
-        if (!read_exact(&f, type, 4)) break;
+        if (!read_exact(fp, len_be, 4)) break;
+        if (!read_exact(fp, type, 4)) break;
 
         uint32_t len = be32_u(len_be);
 
         if (memcmp(type, "IDAT", 4) == 0) {
-            if (idat_off + len > idat_total) { free(idat); f_close(&f); return false; }
-            if (!read_exact(&f, &idat[idat_off], len)) { free(idat); f_close(&f); return false; }
+            if (idat_off + len > idat_total) { free(idat); f_close(fp); free(fp); return false; }
+            if (!read_exact(fp, &idat[idat_off], len)) { free(idat); f_close(fp); free(fp); return false; }
             idat_off += len;
 
             // skip CRC
             uint8_t crc[4];
-            if (!read_exact(&f, crc, 4)) { free(idat); f_close(&f); return false; }
+            if (!read_exact(fp, crc, 4)) { free(idat); f_close(fp); free(fp); return false; }
         } else {
             // skip chunk data + CRC
-            if (f_lseek(&f, f_tell(&f) + len + 4) != FR_OK) { free(idat); f_close(&f); return false; }
+            if (f_lseek(fp, f_tell(fp) + len + 4) != FR_OK) { free(idat); f_close(fp); free(fp); return false; }
             if (memcmp(type, "IEND", 4) == 0) break;
         }
     }
 
-    f_close(&f);
+    f_close(fp);
+    free(fp);
 
     if (idat_off != idat_total) {
         free(idat);
@@ -2190,70 +2194,89 @@ static bool png_inflate_block(png_br_t *b, png_sink_t *k,
     }
 }
 
+// Heap scratch for the inflate state machine. Holds the two Huffman tables
+// (~576 bytes each) plus the code-length buffer. We reuse `lit` as the
+// temporary code-length Huffman during dynamic-block setup (it gets rebuilt
+// before use) and reuse `lens` for fixed-block ll/dl, so this is the only
+// large allocation the decoder needs.
+typedef struct {
+    png_huff_t lit;
+    png_huff_t dist;
+    uint8_t    lens[288 + 30];
+} png_inflate_scratch_t;
+
 static bool png_inflate(png_br_t *b, png_sink_t *k) {
     // zlib header (CMF/FLG) — 2 bytes, ignore (no preset dict for PNG).
     if (png_br_get(b, 8) < 0 || png_br_get(b, 8) < 0) return false;
 
-    png_huff_t lit, dist;
+    png_inflate_scratch_t *sc = (png_inflate_scratch_t *)malloc(sizeof(*sc));
+    if (!sc) return false;
+    bool ok = false;
+
     for (;;) {
         int bfinal = png_br_get(b, 1);
         int btype  = png_br_get(b, 2);
-        if (bfinal < 0 || btype < 0) return false;
+        if (bfinal < 0 || btype < 0) goto out;
 
         if (btype == 0) {                                  // stored
             b->bitbuf = 0; b->bitcnt = 0;                  // align to byte
             int l0 = png_src_byte(b->s), l1 = png_src_byte(b->s);
             int n0 = png_src_byte(b->s), n1 = png_src_byte(b->s);
-            if (l0 < 0 || l1 < 0 || n0 < 0 || n1 < 0) return false;
+            if (l0 < 0 || l1 < 0 || n0 < 0 || n1 < 0) goto out;
             uint16_t len = (uint16_t)(l0 | (l1 << 8));
             uint16_t nlen = (uint16_t)(n0 | (n1 << 8));
-            if ((uint16_t)~len != nlen) return false;
+            if ((uint16_t)~len != nlen) goto out;
             for (uint16_t i = 0; i < len; i++) {
                 int c = png_src_byte(b->s);
-                if (c < 0) return false;
+                if (c < 0) goto out;
                 png_sink_byte(k, (uint8_t)c);
-                if (k->error) return false;
-                if (k->done) return true;
+                if (k->error) goto out;
+                if (k->done) { ok = true; goto out; }
             }
         } else if (btype == 1) {                           // fixed Huffman
-            uint8_t ll[288], dl[30];
+            uint8_t *ll = sc->lens;          // 288 entries
+            uint8_t *dl = sc->lens + 288;    // 30 entries (fits in lens[318])
             for (int i = 0;   i < 144; i++) ll[i] = 8;
             for (int i = 144; i < 256; i++) ll[i] = 9;
             for (int i = 256; i < 280; i++) ll[i] = 7;
             for (int i = 280; i < 288; i++) ll[i] = 8;
             for (int i = 0;   i < 30;  i++) dl[i] = 5;
-            if (png_huff_build(&lit, ll, 288) < 0) return false;
-            if (png_huff_build(&dist, dl, 30) < 0) return false;
-            if (!png_inflate_block(b, k, &lit, &dist)) return k->done;
+            if (png_huff_build(&sc->lit,  ll, 288) < 0) goto out;
+            if (png_huff_build(&sc->dist, dl, 30)  < 0) goto out;
+            if (!png_inflate_block(b, k, &sc->lit, &sc->dist)) { ok = k->done; goto out; }
         } else if (btype == 2) {                           // dynamic Huffman
-            int hlit  = png_br_get(b, 5); if (hlit  < 0) return false; hlit  += 257;
-            int hdist = png_br_get(b, 5); if (hdist < 0) return false; hdist += 1;
-            int hclen = png_br_get(b, 4); if (hclen < 0) return false; hclen += 4;
+            int hlit  = png_br_get(b, 5); if (hlit  < 0) goto out; hlit  += 257;
+            int hdist = png_br_get(b, 5); if (hdist < 0) goto out; hdist += 1;
+            int hclen = png_br_get(b, 4); if (hclen < 0) goto out; hclen += 4;
             static const uint8_t ord[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
             uint8_t cl[19] = {0};
-            for (int i = 0; i < hclen; i++) { int v = png_br_get(b, 3); if (v < 0) return false; cl[ord[i]] = (uint8_t)v; }
-            png_huff_t clh;
-            if (png_huff_build(&clh, cl, 19) < 0) return false;
-            uint8_t lens[288 + 30] = {0};
+            for (int i = 0; i < hclen; i++) { int v = png_br_get(b, 3); if (v < 0) goto out; cl[ord[i]] = (uint8_t)v; }
+            // Build the code-length Huffman into sc->lit; it's overwritten
+            // with the real literal/length table once `lens` is decoded.
+            if (png_huff_build(&sc->lit, cl, 19) < 0) goto out;
+            memset(sc->lens, 0, sizeof(sc->lens));
             int n = 0, total = hlit + hdist;
             while (n < total) {
-                int sym = png_huff_decode(b, &clh);
-                if (sym < 0) return false;
-                if (sym < 16) { lens[n++] = (uint8_t)sym; }
-                else if (sym == 16) { if (n == 0) return false; int r = png_br_get(b, 2); if (r < 0) return false; r += 3; while (r-- && n < total) { lens[n] = lens[n-1]; n++; } }
-                else if (sym == 17) { int r = png_br_get(b, 3); if (r < 0) return false; r += 3;  while (r-- && n < total) lens[n++] = 0; }
-                else                { int r = png_br_get(b, 7); if (r < 0) return false; r += 11; while (r-- && n < total) lens[n++] = 0; }
+                int sym = png_huff_decode(b, &sc->lit);
+                if (sym < 0) goto out;
+                if (sym < 16) { sc->lens[n++] = (uint8_t)sym; }
+                else if (sym == 16) { if (n == 0) goto out; int r = png_br_get(b, 2); if (r < 0) goto out; r += 3; while (r-- && n < total) { sc->lens[n] = sc->lens[n-1]; n++; } }
+                else if (sym == 17) { int r = png_br_get(b, 3); if (r < 0) goto out; r += 3;  while (r-- && n < total) sc->lens[n++] = 0; }
+                else                { int r = png_br_get(b, 7); if (r < 0) goto out; r += 11; while (r-- && n < total) sc->lens[n++] = 0; }
             }
-            if (png_huff_build(&lit, lens, hlit) < 0) return false;
-            if (png_huff_build(&dist, lens + hlit, hdist) < 0) return false;
-            if (!png_inflate_block(b, k, &lit, &dist)) return k->done;
+            if (png_huff_build(&sc->lit,  sc->lens,        hlit)  < 0) goto out;
+            if (png_huff_build(&sc->dist, sc->lens + hlit, hdist) < 0) goto out;
+            if (!png_inflate_block(b, k, &sc->lit, &sc->dist)) { ok = k->done; goto out; }
         } else {
-            return false;                                  // btype 3 invalid
+            goto out;                                      // btype 3 invalid
         }
 
-        if (k->done) return true;
-        if (bfinal) return k->done;
+        if (k->done) { ok = true; goto out; }
+        if (bfinal)  { ok = k->done; goto out; }
     }
+out:
+    free(sc);
+    return ok;
 }
 
 // Decode any standard PNG to a freshly malloc'd RGB565 buffer.
@@ -2262,46 +2285,51 @@ static bool png_load_rgb565_inflate(const char *path,
     if (!out_pixels || !out_w || !out_h) return false;
     *out_pixels = NULL; *out_w = *out_h = 0;
 
-    FIL f;
-    if (f_open(&f, path, FA_READ) != FR_OK) return false;
+    // FatFs FIL is ~500+ bytes — heap-allocate to keep the stack lean.
+    FIL *fp = (FIL *)malloc(sizeof(FIL));
+    if (!fp) return false;
+    if (f_open(fp, path, FA_READ) != FR_OK) { free(fp); return false; }
 
     uint8_t sig[8];
     static const uint8_t png_sig[8] = {137,80,78,71,13,10,26,10};
-    if (!read_exact(&f, sig, 8) || memcmp(sig, png_sig, 8) != 0) { f_close(&f); return false; }
+    if (!read_exact(fp, sig, 8) || memcmp(sig, png_sig, 8) != 0) { f_close(fp); free(fp); return false; }
 
     // IHDR must be the first chunk.
     uint8_t lb[4], tp[4], ihdr[13], crc[4];
-    if (!read_exact(&f, lb, 4) || !read_exact(&f, tp, 4) ||
+    if (!read_exact(fp, lb, 4) || !read_exact(fp, tp, 4) ||
         be32_u(lb) != 13 || memcmp(tp, "IHDR", 4) != 0 ||
-        !read_exact(&f, ihdr, 13) || !read_exact(&f, crc, 4)) { f_close(&f); return false; }
+        !read_exact(fp, ihdr, 13) || !read_exact(fp, crc, 4)) { f_close(fp); free(fp); return false; }
 
     uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
     uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
     if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6) || interlace != 0 ||
         w == 0 || h == 0 || w > 4096 || h > 4096) {
         printf("E png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
-        f_close(&f);
+        f_close(fp); free(fp);
         return false;
     }
     int bps = (bd == 16) ? 2 : 1;          // 16-bit samples: keep the MSB
     int bpp = ((ct == 6) ? 4 : 3) * bps;   // bytes per pixel
 
-    uint16_t *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
-    uint8_t  *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
-    uint8_t  *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
-    uint8_t  *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
-    if (!out || !wnd || !ln || !pv) { free(out); free(wnd); free(ln); free(pv); f_close(&f); return false; }
+    uint16_t  *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
+    uint8_t   *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
+    uint8_t   *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
+    uint8_t   *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
+    png_src_t *src = (png_src_t *)calloc(1, sizeof(*src));  // off the stack: 512-byte buf
+    if (!out || !wnd || !ln || !pv || !src) {
+        free(out); free(wnd); free(ln); free(pv); free(src); f_close(fp); free(fp); return false;
+    }
+    src->f = fp;
 
-    png_src_t src = { .f = &f, .chunk_remaining = 0, .ended = false, .buf_pos = 0, .buf_len = 0 };
-    png_br_t  br  = { .s = &src, .bitbuf = 0, .bitcnt = 0 };
-    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
-                      .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
-                      .wnd = wnd, .wpos = 0, .done = false, .error = false };
+    png_br_t  br = { .s = src, .bitbuf = 0, .bitcnt = 0 };
+    png_sink_t k = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
+                     .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
+                     .wnd = wnd, .wpos = 0, .done = false, .error = false };
 
     bool ok = png_inflate(&br, &k) && k.done && !k.error;
 
-    free(wnd); free(ln); free(pv);
-    f_close(&f);
+    free(src); free(wnd); free(ln); free(pv);
+    f_close(fp); free(fp);
 
     if (!ok) { free(out); return false; }
     *out_pixels = out;
@@ -2333,22 +2361,26 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
     int bps = (bd == 16) ? 2 : 1;          // 16-bit samples: keep the MSB
     int bpp = ((ct == 6) ? 4 : 3) * bps;   // bytes per pixel
 
-    uint16_t *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
-    uint8_t  *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
-    uint8_t  *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
-    uint8_t  *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
-    if (!out || !wnd || !ln || !pv) { free(out); free(wnd); free(ln); free(pv); return false; }
+    uint16_t  *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
+    uint8_t   *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
+    uint8_t   *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
+    uint8_t   *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
+    png_src_t *src = (png_src_t *)calloc(1, sizeof(*src));  // off the stack: 512-byte buf
+    if (!out || !wnd || !ln || !pv || !src) {
+        free(out); free(wnd); free(ln); free(pv); free(src); return false;
+    }
+    src->use_mem = true;
+    src->mem     = data;
+    src->mem_len = len;
+    src->mem_pos = (size_t)(ihdr + 13 + 4 - data);   // just past IHDR + CRC
 
-    png_src_t src = { .use_mem = true, .mem = data, .mem_len = len,
-                      .mem_pos = (size_t)(ihdr + 13 + 4 - data),  // just past IHDR + CRC
-                      .chunk_remaining = 0, .ended = false, .buf_pos = 0, .buf_len = 0 };
-    png_br_t  br  = { .s = &src, .bitbuf = 0, .bitcnt = 0 };
-    png_sink_t k  = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
-                      .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
-                      .wnd = wnd, .wpos = 0, .done = false, .error = false };
+    png_br_t  br = { .s = src, .bitbuf = 0, .bitcnt = 0 };
+    png_sink_t k = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
+                     .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
+                     .wnd = wnd, .wpos = 0, .done = false, .error = false };
 
     bool ok = png_inflate(&br, &k) && k.done && !k.error;
-    free(wnd); free(ln); free(pv);
+    free(src); free(wnd); free(ln); free(pv);
     if (!ok) { free(out); return false; }
     *out_pixels = out;
     *out_w = (int)w;
