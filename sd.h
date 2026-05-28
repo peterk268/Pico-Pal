@@ -3129,66 +3129,22 @@ void print_sd_free_space(void) {
 #define LAUNCHER_ICON_FADE_STEP_MS 12
 #endif
 
-static lv_img_dsc_t *g_launcher_icon_dsc[APP_COUNT] = {0};
-static uint16_t     *g_launcher_icon_pix[APP_COUNT] = {0};
+typedef struct {
+    lv_img_dsc_t *icon_dsc[APP_COUNT];
+    uint16_t     *icon_pix[APP_COUNT];
+    const unsigned char *icon_data[APP_COUNT];
+    unsigned icon_data_len[APP_COUNT];
+    const char *label[APP_COUNT];
+    const char *hint[APP_COUNT];
+    uint32_t fallback_col[APP_COUNT];
+} launcher_state_t;
 
-// Per-app embedded icon PNG (NULL if not provided in images/).
-static const unsigned char *const launcher_icon_data[APP_COUNT] = {
-#ifdef HAVE_launcher_icon_games_png
-    launcher_icon_games_png,
-#else
-    NULL,
-#endif
-#ifdef HAVE_launcher_icon_music_png
-    launcher_icon_music_png,
-#else
-    NULL,
-#endif
-#ifdef HAVE_launcher_icon_alarm_png
-    launcher_icon_alarm_png,
-#else
-    NULL,
-#endif
-#ifdef HAVE_launcher_icon_gmeter_png
-    launcher_icon_gmeter_png,
-#else
-    NULL,
-#endif
-};
-static const unsigned launcher_icon_data_len[APP_COUNT] = {
-#ifdef HAVE_launcher_icon_games_png
-    launcher_icon_games_png_len,
-#else
-    0,
-#endif
-#ifdef HAVE_launcher_icon_music_png
-    launcher_icon_music_png_len,
-#else
-    0,
-#endif
-#ifdef HAVE_launcher_icon_alarm_png
-    launcher_icon_alarm_png_len,
-#else
-    0,
-#endif
-#ifdef HAVE_launcher_icon_gmeter_png
-    launcher_icon_gmeter_png_len,
-#else
-    0,
-#endif
-};
-
-static const char *launcher_label[APP_COUNT]   = { "Games", "Music", "Alarm", "G-Meter" };
-static const char *launcher_hint[APP_COUNT]    = { "Play a game", "Listen to music",
-                                                   "Go to bed", "Drive your car" };
-static const uint32_t launcher_fallback_col[APP_COUNT] =
-    { 0x3070D0, 0x30A050, 0xD06030, 0x9040C0 };
-
-static void launcher_free_images(void) {
+static void launcher_free_images(launcher_state_t *st) {
     lvgl_bg_free_current();
+    if (!st) return;
     for (int i = 0; i < APP_COUNT; i++) {
-        if (g_launcher_icon_dsc[i]) { free(g_launcher_icon_dsc[i]); g_launcher_icon_dsc[i] = NULL; }
-        if (g_launcher_icon_pix[i]) { free(g_launcher_icon_pix[i]); g_launcher_icon_pix[i] = NULL; }
+        if (st->icon_dsc[i]) { free(st->icon_dsc[i]); st->icon_dsc[i] = NULL; }
+        if (st->icon_pix[i]) { free(st->icon_pix[i]); st->icon_pix[i] = NULL; }
     }
 }
 
@@ -3222,24 +3178,24 @@ static void launcher_fade_icon(lv_obj_t *icon_img, lv_obj_t *icon_sq, bool fade_
     }
 }
 
-static void launcher_show(int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
+static void launcher_show(launcher_state_t *st, int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
                           lv_obj_t *name_lbl, lv_obj_t *hint_lbl,
                           lv_obj_t *arrow_l, lv_obj_t *arrow_r, bool animate) {
     // Fade the outgoing icon out (down to transparent) so the background shows
     // through during the switch, then swap and fade the new icon back in.
     if (animate) launcher_fade_icon(icon_img, icon_sq, false);
 
-    if (g_launcher_icon_dsc[sel]) {
-        lv_img_set_src(icon_img, g_launcher_icon_dsc[sel]);
+    if (st->icon_dsc[sel]) {
+        lv_img_set_src(icon_img, st->icon_dsc[sel]);
         lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(icon_sq, LV_OBJ_FLAG_HIDDEN);
     } else {
-        lv_obj_set_style_bg_color(icon_sq, lv_color_hex(launcher_fallback_col[sel]), 0);
+        lv_obj_set_style_bg_color(icon_sq, lv_color_hex(st->fallback_col[sel]), 0);
         lv_obj_clear_flag(icon_sq, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
     }
-    lv_label_set_text(name_lbl, launcher_label[sel]);
-    lv_label_set_text(hint_lbl, launcher_hint[sel]);
+    lv_label_set_text(name_lbl, st->label[sel]);
+    lv_label_set_text(hint_lbl, st->hint[sel]);
 
     if (sel <= 0)              lv_obj_add_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
     else                       lv_obj_clear_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
@@ -3284,13 +3240,38 @@ launcher_app_t run_launcher(void) {
     // readable dark-on-white theme so the white text isn't invisible on white.
     lv_color_t ui_text = lv_color_white();
 
+    // Heap-allocated launcher state (moved off static .bss to ease RAM pressure).
+    launcher_state_t *st = (launcher_state_t *)calloc(1, sizeof(launcher_state_t));
+
+#ifdef HAVE_launcher_icon_games_png
+    st->icon_data[0]     = launcher_icon_games_png;
+    st->icon_data_len[0] = launcher_icon_games_png_len;
+#endif
+#ifdef HAVE_launcher_icon_music_png
+    st->icon_data[1]     = launcher_icon_music_png;
+    st->icon_data_len[1] = launcher_icon_music_png_len;
+#endif
+#ifdef HAVE_launcher_icon_alarm_png
+    st->icon_data[2]     = launcher_icon_alarm_png;
+    st->icon_data_len[2] = launcher_icon_alarm_png_len;
+#endif
+#ifdef HAVE_launcher_icon_gmeter_png
+    st->icon_data[3]     = launcher_icon_gmeter_png;
+    st->icon_data_len[3] = launcher_icon_gmeter_png_len;
+#endif
+
+    st->label[0] = "Games";   st->label[1] = "Music";          st->label[2] = "Alarm";     st->label[3] = "G-Meter";
+    st->hint[0]  = "Play a game"; st->hint[1] = "Listen to music"; st->hint[2] = "Go to bed"; st->hint[3] = "Drive your car";
+    st->fallback_col[0] = 0x3070D0; st->fallback_col[1] = 0x30A050;
+    st->fallback_col[2] = 0xD06030; st->fallback_col[3] = 0x9040C0;
+
     // App icons are embedded at build time from the project's images/ folder.
     for (int i = 0; i < APP_COUNT; i++) {
-        if (!launcher_icon_data[i] || launcher_icon_data_len[i] == 0) continue;
+        if (!st->icon_data[i] || st->icon_data_len[i] == 0) continue;
         uint16_t *ip = NULL; int iw = 0, ih = 0;
-        if (png_load_rgb565_inflate_mem(launcher_icon_data[i], launcher_icon_data_len[i], &ip, &iw, &ih)) {
+        if (png_load_rgb565_inflate_mem(st->icon_data[i], st->icon_data_len[i], &ip, &iw, &ih)) {
             lv_img_dsc_t *d = launcher_wrap_img(ip, iw, ih);
-            if (d) { g_launcher_icon_dsc[i] = d; g_launcher_icon_pix[i] = ip; }
+            if (d) { st->icon_dsc[i] = d; st->icon_pix[i] = ip; }
             else   { free(ip); }
         }
     }
@@ -3344,7 +3325,7 @@ launcher_app_t run_launcher(void) {
 
     int sel = last_used_app;
     if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
-    launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, false);
+    launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, false);
 
     // Reveal the white theme immediately: flush it once before touching the SD
     // card so the async backlight ramp fades in over the UI (white + centered
@@ -3442,8 +3423,8 @@ launcher_app_t run_launcher(void) {
             start = gpio_read(IOX_B_START);
         }
 
-        if (!left && prev_left   && sel > 0)             { sel--; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
-        if (!right && prev_right && sel < APP_COUNT - 1) { sel++; launcher_show(sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
+        if (!left && prev_left   && sel > 0)             { sel--; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
+        if (!right && prev_right && sel < APP_COUNT - 1) { sel++; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
 
         if ((!a && prev_a) || (!start && prev_start)) {
             result = (launcher_app_t)sel;
@@ -3459,15 +3440,24 @@ launcher_app_t run_launcher(void) {
         sleep_ms(3);
     }
 
+    // So essential you don't even know...
+    lv_deinit();
     // Quick black transition so the next app doesn't visibly glitch in:
     // blank the displayed framebuffer and hold it briefly before tearing down.
     // The chosen app then draws over black instead of over stale launcher pixels.
-    memset(lvgl_fb, 0, lvgl_fb_bytes);
-    sleep_ms(90);
-
-    launcher_free_images();
-    lv_obj_clean(lv_scr_act());
-
+    launcher_free_images(st);
+    free(st);
+    sleep_ms(20);
+    
+    // Prev here I was memsetting the lvgl_fb and thus yanking it from core1 not even parking.
+    // this is very bad and wrong practice and caused race conditions where core1 froze up.
+    // next time if you'd like to do that you need to wrap it around the shutdown and start lcd
+    // I don't need to do this anymore because I went into in_game_menu and found my prev solution
+    // to this issue of transistioning lvgl screens and tearing down the memory heavy UIs
+    // because we were getting stack issues as well so we solved that by moving to heap and freeing
+    // and also the biggest thing is to also deinit lvgl because it gets init everywhere else 
+    // and takes up so much memory you don't even know. SO be careful. and keep this in mind pls.
+    
     // Persist choice and tear down.
     last_used_app = (uint8_t)result;
     // this causes issues with music app where red screen glitch persists.. 
