@@ -578,6 +578,9 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     enum { ALARM_AUDIO_PATH_MAX = 64 };
     char *audio_path = (char *)calloc(ALARM_AUDIO_PATH_MAX, sizeof(char));
     bool audio_available = false;
+    // Latched once Phase 3 audio is streaming from SD. While true, GPIO_SW_OUT
+    // going low no longer cuts Vcc directly — we tear the stream down first.
+    bool power_held = false;
 
     // Mount SD once for potential audio use later
     FATFS *fs_audio = (FATFS *)calloc(1, sizeof(FATFS));
@@ -588,6 +591,14 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
 
     while (true) {
         watchdog_update();
+
+        // User flipped the power switch off during the dawn audio. We've been
+        // holding power since the SD mount, so Vcc is still up — break out and
+        // unmount cleanly before releasing the latch (see main.c power-off).
+        if (power_held && !gpio_read(GPIO_SW_OUT)) {
+            break;
+        }
+
 
         // Compute current elapsed seconds in dawn window
         int64_t us_elapsed = absolute_time_diff_us(phase_start, get_absolute_time());
@@ -719,6 +730,13 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
             }
 
             if (audio_available && stream && pcm_buf && (mp3_dec || wav_dec || flac_dec)) {
+                // SD is mounted and we're about to start streaming. Latch the
+                // power hold so a switch toggle can't cut Vcc mid-f_read; the
+                // top-of-loop check handles the graceful exit instead.
+                if (!power_held) {
+                    hold_power();
+                    power_held = true;
+                }
                 // Ramp volume over phase 3
                 int phase3_s = cur_s - ALARM_PHASE2_END_S;
                 int phase3_dur = ALARM_PHASE3_END_S - ALARM_PHASE2_END_S;
@@ -813,7 +831,27 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
         sleep_ms(200);
     }
 
-    // (Never reached — user powers off with switch)
+    // ── Power-switch shutdown path ────────────────────────────────
+    // Reached only when the user flips GPIO_SW_OUT off during Phase 3
+    // audio (power_held == true). Vcc is about to drop, so don't bother
+    // freeing structs / uninit-ing decoders — just fade the DAC so we
+    // don't pop, unmount the SD, let the card finish its FTL commit,
+    // then drop the latch.
+    set_volume(0, 0);
+    current_volume_level = 0;
+
+#if ENABLE_SDCARD
+    // The stream was read-only so there's nothing dirty to flush, but
+    // unmount anyway for symmetry / future-proofing if writes ever get added.
+    // EOF-retry / no-file-found paths already unmounted and cleared audio_available.
+    if (audio_available) f_mount(NULL, pSD->pcName, 0);
+    sd_settle_for_power_off(); // let the card finish committing before Vcc drops
+#endif
+    release_power();
+
+    // Fallback if Vcc somehow didn't drop (e.g. switch bounced back on).
+    sleep_ms(100);
+    watchdog_reboot(0, 0, 0);
 }
 
 // ── Sleep Sound (White Noise) ─────────────────────────────────────
