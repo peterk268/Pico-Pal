@@ -1723,7 +1723,7 @@ lv_obj_t *create_bottom_bar(lv_obj_t *parent, lv_obj_t **left_out, lv_obj_t **ri
 
     // Right label
     lv_obj_t *right = lv_label_create(bottom_bar);
-    lv_label_set_text(right, "Start: Recent");
+    lv_label_set_text(right, "Start: Resume");
     lv_obj_set_style_text_font(right, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(right, lv_color_hex(0x202020), 0);
     lv_obj_align(right, LV_ALIGN_RIGHT_MID, -5, 0);
@@ -1739,7 +1739,7 @@ void update_bottom_bar(lv_obj_t *left, lv_obj_t *right, bool show_settings) {
         lv_label_set_text(right,  "Start: Save");
     } else {
         lv_label_set_text(left,  "A: Load");
-        lv_label_set_text(right, "Start: Recent");
+        lv_label_set_text(right, "Start: Resume");
     }
 }
 
@@ -2703,6 +2703,9 @@ void rom_file_selector() {
                 bool launched = false;
 #if ENABLE_PSRAM && !ROM_FLASH
                 if (last_filename_raw[0] != '\0') {
+                    // START = resume: load the last ROM and force the auto-save
+                    // state load (matches power-on hold-START behavior).
+                    force_auto_load = true;
                     load_cart_rom_file(last_filename_raw, true);
                     launched = true;
                 }
