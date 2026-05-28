@@ -3355,6 +3355,25 @@ launcher_app_t run_launcher(void) {
     lv_obj_set_style_text_color(arrow_r, ui_text, 0);
     lv_obj_align(arrow_r, LV_ALIGN_RIGHT_MID, -2, 0);
 
+    // Overlay that fades in over the pre-selected icon during the 1s before
+    // auto-launch to telegraph that something is about to happen. Only created
+    // when Music or Games is pre-selected — otherwise auto-launch can't fire.
+    bool auto_launch_eligible = (last_used_app == APP_MUSIC || last_used_app == APP_GAMES);
+    lv_obj_t *auto_launch_overlay = NULL;
+    if (auto_launch_eligible) {
+        auto_launch_overlay = lv_obj_create(cont);
+        lv_obj_set_size(auto_launch_overlay, 64, 64);
+        lv_obj_align(auto_launch_overlay, LV_ALIGN_CENTER, 0, -8);
+        lv_obj_set_style_radius(auto_launch_overlay, 12, 0);
+        lv_obj_set_style_border_width(auto_launch_overlay, 0, 0);
+        lv_obj_set_style_pad_all(auto_launch_overlay, 0, 0);
+        lv_obj_set_style_bg_color(auto_launch_overlay, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(auto_launch_overlay, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(auto_launch_overlay, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(auto_launch_overlay);
+    }
+
     int sel = last_used_app;
     if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
     launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, false);
@@ -3420,8 +3439,16 @@ launcher_app_t run_launcher(void) {
     // Input loop (mirrors rom_file_selector cadence + battery handling).
     bool up = true, down = true, left = true, right = true, a = true, b = true, start = true;
     static bool prev_left = true, prev_right = true, prev_a = true, prev_start = true;
+    bool prev_up = true, prev_down = true, prev_b = true;
     start = gpio_read(IOX_B_START);
     print_memory_usage();
+
+    // Pocket use case: if Music or Games was the last app used (so it's
+    // pre-selected on boot) and the user doesn't touch any button for 3s,
+    // auto-launch it. Edge-detected so holding the power button at boot doesn't count.
+    const uint64_t auto_launch_us = 3000000ULL;
+    uint64_t launcher_entry_us = time_us_64();
+    bool user_interacted = false;
 
     launcher_app_t result = APP_GAMES;
     while (true) {
@@ -3455,17 +3482,43 @@ launcher_app_t run_launcher(void) {
             start = gpio_read(IOX_B_START);
         }
 
-        if (!left && prev_left   && sel > 0)             { sel--; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
-        if (!right && prev_right && sel < APP_COUNT - 1) { sel++; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
+        if (((!left && prev_left) || (!up && prev_up))     && sel > 0)             { sel--; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
+        if (((!right && prev_right) || (!down && prev_down)) && sel < APP_COUNT - 1) { sel++; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
 
         if ((!a && prev_a) || (!start && prev_start)) {
             result = (launcher_app_t)sel;
             break;
         }
 
+        if (!user_interacted) {
+            if ((!up && prev_up) || (!down && prev_down) ||
+                (!left && prev_left) || (!right && prev_right) ||
+                (!a && prev_a) || (!b && prev_b) || (!start && prev_start)) {
+                user_interacted = true;
+                if (auto_launch_overlay) {
+                    lv_obj_add_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_set_style_bg_opa(auto_launch_overlay, LV_OPA_TRANSP, 0);
+                }
+            } else if (auto_launch_eligible && sel == last_used_app) {
+                uint64_t elapsed = time_us_64() - launcher_entry_us;
+                if (elapsed >= auto_launch_us) {
+                    result = (launcher_app_t)last_used_app;
+                    break;
+                }
+                if (auto_launch_overlay && elapsed >= 2000000ULL) {
+                    if (lv_obj_has_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN))
+                        lv_obj_clear_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN);
+                    uint64_t f = elapsed - 2000000ULL;
+                    if (f > 1000000ULL) f = 1000000ULL;
+                    lv_obj_set_style_bg_opa(auto_launch_overlay,
+                        (lv_opa_t)((LV_OPA_60 * f) / 1000000ULL), 0);
+                }
+            }
+        }
+
         prev_left = left; prev_right = right;
         prev_a = a; prev_start = start;
-        (void)up; (void)down; (void)b;
+        prev_up = up; prev_down = down; prev_b = b;
 
         lv_tick_inc(5);
         lv_timer_handler();
