@@ -2784,6 +2784,10 @@ void rom_file_selector() {
     g_rom_selector_has_bg = lvgl_set_last_exit_bg_from_sd(cont);
     if (g_rom_selector_has_bg) {
         lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+        // Hide the default theme's grey rounded frame without changing the
+        // content area (border_opa instead of border_width keeps layout
+        // math identical to the no-bg path).
+        // lv_obj_set_style_border_opa(cont, LV_OPA_TRANSP, 0);
     }
 #endif
 
