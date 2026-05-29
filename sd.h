@@ -1678,6 +1678,35 @@ static const char* basename_from_path(const char *path);
 // to translucent so the screenshot shows through.
 static bool g_rom_selector_has_bg = false;
 
+// ============================================================
+// Rom-selector backdrop theme (only applied when bg image loads)
+// 1 = cinematic dark wash + white text  (black fade @ LV_OPA_70)
+// 0 = bright readable + black text      (white fade @ LV_OPA_80)
+// Either ROM_SELECTOR_BG_FADE_COLOR or ROM_SELECTOR_BG_FADE can
+// be overridden individually from settings.h to fine-tune.
+// ============================================================
+#ifndef ROM_SELECTOR_DARK_THEME
+#define ROM_SELECTOR_DARK_THEME 1
+#endif
+
+#if ROM_SELECTOR_DARK_THEME
+#  ifndef ROM_SELECTOR_BG_FADE_COLOR
+#    define ROM_SELECTOR_BG_FADE_COLOR 0x000000
+#  endif
+#  ifndef ROM_SELECTOR_BG_FADE
+#    define ROM_SELECTOR_BG_FADE LV_OPA_70
+#  endif
+#  define ROM_SELECTOR_FG_HEX 0xFFFFFF
+#else
+#  ifndef ROM_SELECTOR_BG_FADE_COLOR
+#    define ROM_SELECTOR_BG_FADE_COLOR 0xFFFFFF
+#  endif
+#  ifndef ROM_SELECTOR_BG_FADE
+#    define ROM_SELECTOR_BG_FADE LV_OPA_80
+#  endif
+#  define ROM_SELECTOR_FG_HEX 0x202020
+#endif
+
 void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uint16_t selected, uint16_t page_start) {
     lv_obj_clean(list);
     if (show_settings) {
@@ -1687,15 +1716,16 @@ void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uin
     for (uint16_t i = 0; i < VISIBLE_ITEMS && (i + page_start) < num_file; i++) {
         lv_obj_t *list_title = lv_list_add_text(list, basename_from_path(filenames[i + page_start]));
         lv_obj_set_style_text_font(list_title, LV_FONT_DEFAULT, 0); // &lv_font_dejavu_16_persian_hebrew
-        lv_obj_set_style_text_color(list_title, lv_color_black(), 0);
+        lv_obj_set_style_text_color(list_title,
+            g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_black(), 0);
         lv_obj_set_style_bg_color(list_title, lv_color_hex(0xFFFFFF), 0);
 
 #if SHOW_PICS_IN_MENU
         lv_obj_set_style_bg_opa(list_title, LV_OPA_80, LV_PART_MAIN);
 #else
         if (g_rom_selector_has_bg) {
-            // Item bg transparent so the fullscreen white fade panel is the
-            // sole controller of how much screenshot shows through.
+            // Item bg transparent so the fullscreen fade panel is the sole
+            // controller of how much screenshot shows through.
             lv_obj_set_style_bg_opa(list_title, LV_OPA_TRANSP, LV_PART_MAIN);
         }
 #endif
@@ -1743,19 +1773,22 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     // Bottom border line
     lv_obj_set_style_border_width(top_bar, 1, 0);
     lv_obj_set_style_border_side(top_bar, LV_BORDER_SIDE_BOTTOM, 0);
-    lv_obj_set_style_border_color(top_bar, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_border_color(top_bar,
+        g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x000000), 0);
+
+    lv_color_t bar_text = g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x202020);
 
     // Left label (title)
     lv_obj_t *title_label = lv_label_create(top_bar);
     lv_label_set_text(title_label, "Pico Pal");
     lv_obj_set_style_text_font(title_label, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(title_label, lv_color_hex(0x202020), 0);
+    lv_obj_set_style_text_color(title_label, bar_text, 0);
     lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 5, 0);
 
     // Right label (time + battery)
     lv_obj_t *status_label = lv_label_create(top_bar);
     lv_obj_set_style_text_font(status_label, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(status_label, lv_color_hex(0x202020), 0);
+    lv_obj_set_style_text_color(status_label, bar_text, 0);
     lv_obj_align(status_label, LV_ALIGN_RIGHT_MID, -5, 0);
 
     if (status_label_out) *status_label_out = status_label;
@@ -1798,20 +1831,23 @@ lv_obj_t *create_bottom_bar(lv_obj_t *parent, lv_obj_t **left_out, lv_obj_t **ri
     // Top border line
     lv_obj_set_style_border_width(bottom_bar, 1, 0);
     lv_obj_set_style_border_side(bottom_bar, LV_BORDER_SIDE_TOP, 0);
-    lv_obj_set_style_border_color(bottom_bar, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_border_color(bottom_bar,
+        g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x000000), 0);
+
+    lv_color_t bot_text = g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x202020);
 
     // Left label
     lv_obj_t *left = lv_label_create(bottom_bar);
     lv_label_set_text(left, "A: Load");
     lv_obj_set_style_text_font(left, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(left, lv_color_hex(0x202020), 0);
+    lv_obj_set_style_text_color(left, bot_text, 0);
     lv_obj_align(left, LV_ALIGN_LEFT_MID, 5, 0);
 
     // Right label
     lv_obj_t *right = lv_label_create(bottom_bar);
     lv_label_set_text(right, "Start: Resume");
     lv_obj_set_style_text_font(right, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(right, lv_color_hex(0x202020), 0);
+    lv_obj_set_style_text_color(right, bot_text, 0);
     lv_obj_align(right, LV_ALIGN_RIGHT_MID, -5, 0);
 
     if (left_out)  *left_out  = left;
@@ -2799,20 +2835,22 @@ void rom_file_selector() {
     // lv_obj_set_scrollbar_mode(title, LV_SCROLLBAR_MODE_OFF);
 
 
-    // Full-screen white panel sitting above the bg image and below all the
-    // UI. Its opacity is the single knob for how much of the screenshot
-    // bleeds through to the launcher — 0 = bg image at full intensity,
-    // LV_OPA_COVER = no bg at all (plain white). Tweak ROM_SELECTOR_BG_FADE
-    // to taste.
+    // Full-screen tint panel sitting above the bg image and below all the
+    // UI. Color + opacity together control how the screenshot reads —
+    // black/30 = cinematic dark wash (pair with white text), white/80 =
+    // bright readable launcher (pair with black text).
+#ifndef ROM_SELECTOR_BG_FADE_COLOR
+#define ROM_SELECTOR_BG_FADE_COLOR 0x000000
+#endif
 #ifndef ROM_SELECTOR_BG_FADE
-#define ROM_SELECTOR_BG_FADE LV_OPA_80
+#define ROM_SELECTOR_BG_FADE LV_OPA_70
 #endif
     if (g_rom_selector_has_bg) {
         lv_obj_t *bg_fade = lv_obj_create(cont);
         lv_obj_remove_style_all(bg_fade);
         lv_obj_set_size(bg_fade, DISP_HOR_RES, DISP_VER_RES);
         lv_obj_align(bg_fade, LV_ALIGN_TOP_MID, 0, -15);
-        lv_obj_set_style_bg_color(bg_fade, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_color(bg_fade, lv_color_hex(ROM_SELECTOR_BG_FADE_COLOR), 0);
         lv_obj_set_style_bg_opa(bg_fade, ROM_SELECTOR_BG_FADE, 0);
         lv_obj_clear_flag(bg_fade, LV_OBJ_FLAG_SCROLLABLE);
     }
@@ -3020,6 +3058,11 @@ void rom_file_selector() {
 		lv_timer_handler();
 		sleep_ms(3);
 	}
+
+    // Clear the bg-loaded flag on exit so create_top_bar / create_bottom_bar /
+    // draw_rom_list don't carry the rom-selector's bg-styled look into the
+    // in-game menu (or any other LVGL screen that reuses these helpers).
+    g_rom_selector_has_bg = false;
 }
 
 #endif
