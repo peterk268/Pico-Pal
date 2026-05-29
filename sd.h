@@ -1113,6 +1113,69 @@ cleanup:
     return ok;
 }
 
+// ------------------------------------------------------------
+// Raw RGB565 dump of the current game framebuffer, used as the
+// rom-selector background. Single fixed file — overwritten each
+// time the player auto-saves on exit/power-off so the launcher
+// always shows the most recent paused frame (matches the
+// Start = resume behavior).
+// ------------------------------------------------------------
+#ifndef ROM_SELECTOR_BG_PATH
+#define ROM_SELECTOR_BG_PATH "GBC/last_exit.rgb565"
+#endif
+
+bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
+    if (!fb) return false;
+
+    shutdown_lcd(false, false);
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
+    if (fr != FR_OK) {
+        printf("E last_exit f_mount error: %s (%d)\n", FRESULT_str(fr), fr);
+        if (!hold_sd_busy) start_lcd(false, false);
+        return false;
+    }
+
+    char *path = (char *)malloc(PATH_MAX_LEN);
+    if (!path) {
+        printf("E last_exit malloc path failed\n");
+        f_unmount(pSD->pcName);
+        if (!hold_sd_busy) start_lcd(false, false);
+        return false;
+    }
+    snprintf(path, PATH_MAX_LEN, "%s/%s", pSD->pcName, ROM_SELECTOR_BG_PATH);
+
+    bool ok = false;
+    FIL fil;
+    fr = f_open(&fil, path, FA_CREATE_ALWAYS | FA_WRITE);
+    if (fr == FR_OK) {
+        const size_t total = (size_t)LCD_WIDTH * (size_t)LCD_HEIGHT * sizeof(uint16_t);
+        size_t written = 0;
+        const uint8_t *src = (const uint8_t *)fb->data;
+        while (written < total) {
+            UINT chunk = (UINT)((total - written) > 4096 ? 4096 : (total - written));
+            UINT bw = 0;
+            fr = f_write(&fil, src + written, chunk, &bw);
+            if (fr != FR_OK || bw != chunk) break;
+            written += bw;
+            watchdog_update();
+        }
+        f_close(&fil);
+        ok = (fr == FR_OK && written == total);
+        if (ok) printf("I last_exit rgb565 saved: %s\n", path);
+        else    printf("E last_exit rgb565 write failed: %s (%d) bw_total=%u\n",
+                       FRESULT_str(fr), fr, (unsigned)written);
+    } else {
+        printf("E last_exit f_open(%s): %s (%d)\n", path, FRESULT_str(fr), fr);
+    }
+
+    free(path);
+    f_unmount(pSD->pcName);
+    if (!hold_sd_busy) start_lcd(false, false);
+    return ok;
+}
+
 /**
  * Load a .gb rom file in flash from the SD card 
  */ 
@@ -1610,6 +1673,11 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
 }
 
 static const char* basename_from_path(const char *path);
+// Runtime flag: when the rom selector has a backdrop image loaded
+// (auto-saved last-exit frame), the list bg + top/bottom bars switch
+// to translucent so the screenshot shows through.
+static bool g_rom_selector_has_bg = false;
+
 void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uint16_t selected, uint16_t page_start) {
     lv_obj_clean(list);
     if (show_settings) {
@@ -1624,12 +1692,22 @@ void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uin
 
 #if SHOW_PICS_IN_MENU
         lv_obj_set_style_bg_opa(list_title, LV_OPA_80, LV_PART_MAIN);
+#else
+        if (g_rom_selector_has_bg) {
+            // Item bg transparent so the fullscreen white fade panel is the
+            // sole controller of how much screenshot shows through.
+            lv_obj_set_style_bg_opa(list_title, LV_OPA_TRANSP, LV_PART_MAIN);
+        }
 #endif
         // lv_obj_set_width(list_title, DISP_HOR_RES - 30); // important for clipping/ellipsis
         // lv_label_set_long_mode(list_title, LV_LABEL_LONG_CLIP); // clip/ellipsis for others
 
         if ((i + page_start) == selected) {
             lv_obj_set_style_bg_color(list_title, lv_color_hex(0x33CC66), LV_PART_MAIN); // faint green.. pure = 0x00C000
+            // Re-enable bg opacity on the selected row — we forced all rows
+            // to TRANSP above so the bg-image fade panel controls the look,
+            // but the highlight needs a solid fill to actually show.
+            lv_obj_set_style_bg_opa(list_title, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_text_color(list_title, lv_color_black(), 0);
             lv_label_set_long_mode(list_title, LV_LABEL_LONG_SCROLL_CIRCULAR); // enable scroll
             lv_obj_set_style_anim_speed(list_title, 20, 0); // adjust speed
@@ -1654,6 +1732,10 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     lv_obj_set_style_bg_color(top_bar, lv_color_hex(0xE0E0E0), 0);
 #if SHOW_PICS_IN_MENU
     lv_obj_set_style_bg_opa(top_bar, LV_OPA_80, 0);
+#else
+    if (g_rom_selector_has_bg) {
+        lv_obj_set_style_bg_opa(top_bar, LV_OPA_TRANSP, 0);
+    }
 #endif
     lv_obj_set_style_border_width(top_bar, 0, 0);
     lv_obj_set_scrollbar_mode(top_bar, LV_SCROLLBAR_MODE_OFF);
@@ -1707,6 +1789,10 @@ lv_obj_t *create_bottom_bar(lv_obj_t *parent, lv_obj_t **left_out, lv_obj_t **ri
 
 #if SHOW_PICS_IN_MENU
     lv_obj_set_style_bg_opa(bottom_bar, LV_OPA_80, 0);
+#else
+    if (g_rom_selector_has_bg) {
+        lv_obj_set_style_bg_opa(bottom_bar, LV_OPA_TRANSP, 0);
+    }
 #endif
 
     // Top border line
@@ -2569,6 +2655,89 @@ bool lvgl_set_random_gbc_screenshot_background_from_sd(lv_obj_t *parent,
         return false;
 }
 
+// Load the auto-saved last-exit frame (raw RGB565, LCD_WIDTH x LCD_HEIGHT)
+// from SD and apply it as the rom-selector background. The file is the same
+// pixel format as lvgl_fb / front_fb->data so no decode/conversion is needed.
+// Returns true on success; on failure the caller should fall back to the
+// plain white theme.
+static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
+    sd_card_t *pSD = sd_get_by_num(0);
+    FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
+    if (fr != FR_OK) {
+        return false;
+    }
+
+    char *path = (char *)malloc(PATH_MAX_LEN);
+    if (!path) {
+        f_unmount(pSD->pcName);
+        start_lcd(false, false);
+        return false;
+    }
+    snprintf(path, PATH_MAX_LEN, "%s/%s", pSD->pcName, ROM_SELECTOR_BG_PATH);
+
+    bool ok = false;
+    FIL fil;
+    fr = f_open(&fil, path, FA_READ);
+    if (fr == FR_OK) {
+        const size_t total = (size_t)LCD_WIDTH * (size_t)LCD_HEIGHT * sizeof(uint16_t);
+        if ((size_t)f_size(&fil) == total) {
+            uint16_t *pix = (uint16_t *)malloc(total);
+            if (pix) {
+                size_t got = 0;
+                while (got < total) {
+                    UINT chunk = (UINT)((total - got) > 4096 ? 4096 : (total - got));
+                    UINT br = 0;
+                    fr = f_read(&fil, ((uint8_t *)pix) + got, chunk, &br);
+                    if (fr != FR_OK || br == 0) break;
+                    got += br;
+                }
+                if (fr == FR_OK && got == total) {
+                    // g_bg_img / g_bg_fade are file-static globals that may
+                    // be left over from a previous LVGL context (e.g. the
+                    // launcher's bg.png). lv_init has since been called so
+                    // those pointers are dangling — null them first so
+                    // lvgl_bg_free_current doesn't lv_img_set_src into dead
+                    // memory and we re-create a fresh image below.
+                    g_bg_img  = NULL;
+                    g_bg_fade = NULL;
+                    lvgl_bg_free_current();
+                    if (!g_bg_img) {
+                        g_bg_img = lv_img_create(parent);
+                        lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE);
+                    }
+                    lv_img_dsc_t *dsc = (lv_img_dsc_t *)malloc(sizeof(lv_img_dsc_t));
+                    if (dsc) {
+                        memset(dsc, 0, sizeof(*dsc));
+                        dsc->header.cf = LV_IMG_CF_TRUE_COLOR;
+                        dsc->header.w  = LCD_WIDTH;
+                        dsc->header.h  = LCD_HEIGHT;
+                        dsc->data_size = (uint32_t)total;
+                        dsc->data      = (const uint8_t *)pix;
+                        g_bg_dsc = dsc;
+                        g_bg_pix = pix;
+                        lv_img_set_src(g_bg_img, dsc);
+                        lv_obj_center(g_bg_img);
+                        lv_obj_move_background(g_bg_img);
+                        ok = true;
+                    } else {
+                        free(pix);
+                    }
+                } else {
+                    free(pix);
+                }
+            }
+        } else {
+            printf("W last_exit bg unexpected size: %u (expected %u)\n",
+                   (unsigned)f_size(&fil), (unsigned)total);
+        }
+        f_close(&fil);
+    }
+
+    free(path);
+    f_unmount(pSD->pcName);
+    return ok;
+}
+
 void rom_file_selector() {	
     if (!sd_filename_init()) return;
     char (*names)[256] = filename;
@@ -2607,6 +2776,15 @@ void rom_file_selector() {
 #endif
 #if !SHOW_PICS_IN_MENU
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);  // match your container
+
+    // Try to load the auto-saved last-exit frame as the launcher backdrop.
+    // If it loads, drop the container's white fill so the image shows through;
+    // create_top_bar / create_bottom_bar / draw_rom_list pick up the runtime
+    // flag and switch their styling to translucent.
+    g_rom_selector_has_bg = lvgl_set_last_exit_bg_from_sd(cont);
+    if (g_rom_selector_has_bg) {
+        lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
+    }
 #endif
 
 	// // Title label
@@ -2616,6 +2794,24 @@ void rom_file_selector() {
 	// lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 5);
     // lv_obj_set_scrollbar_mode(title, LV_SCROLLBAR_MODE_OFF);
 
+
+    // Full-screen white panel sitting above the bg image and below all the
+    // UI. Its opacity is the single knob for how much of the screenshot
+    // bleeds through to the launcher — 0 = bg image at full intensity,
+    // LV_OPA_COVER = no bg at all (plain white). Tweak ROM_SELECTOR_BG_FADE
+    // to taste.
+#ifndef ROM_SELECTOR_BG_FADE
+#define ROM_SELECTOR_BG_FADE LV_OPA_80
+#endif
+    if (g_rom_selector_has_bg) {
+        lv_obj_t *bg_fade = lv_obj_create(cont);
+        lv_obj_remove_style_all(bg_fade);
+        lv_obj_set_size(bg_fade, DISP_HOR_RES, DISP_VER_RES);
+        lv_obj_align(bg_fade, LV_ALIGN_TOP_MID, 0, -15);
+        lv_obj_set_style_bg_color(bg_fade, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(bg_fade, ROM_SELECTOR_BG_FADE, 0);
+        lv_obj_clear_flag(bg_fade, LV_OBJ_FLAG_SCROLLABLE);
+    }
 
     // === ROM List ===
     lv_obj_t *list = lv_list_create(cont);
@@ -2627,6 +2823,10 @@ void rom_file_selector() {
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
 #if SHOW_PICS_IN_MENU
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, LV_PART_MAIN);
+#else
+    if (g_rom_selector_has_bg) {
+        lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, LV_PART_MAIN);
+    }
 #endif
 
     draw_rom_list(list, names, num_file, selected, page_start);
