@@ -865,6 +865,9 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 
     FATFS *fs = (FATFS *)calloc(1, sizeof(FATFS));
     sd_card_t *pSD = sd_get_by_num(0);
+    // Latched once we're streaming from SD. Declared up here so the goto
+    // paths below don't skip the initializer.
+    bool power_held = false;
     if (!fs || !pSD) {
         if (fs) free(fs);
         return;
@@ -956,6 +959,12 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     set_volume(0, 0);
     current_volume_level = 0;
 
+    // SD is mounted and we're about to start streaming. Latch the power
+    // hold so a switch toggle can't cut Vcc mid-f_read; the top-of-loop
+    // check handles the graceful exit instead.
+    hold_power();
+    power_held = true;
+
     uint64_t start_us    = time_us_64();
     uint64_t duration_us = (uint64_t)duration_min * 60ULL * 1000000ULL;
 
@@ -974,6 +983,11 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 
     while (true) {
         watchdog_update();
+
+        // User flipped the power switch off during playback. We've been
+        // holding power since the SD mount, so Vcc is still up — break out
+        // and unmount cleanly before releasing the latch.
+        if (power_held && !gpio_read(GPIO_SW_OUT)) break;
 
         // Time check
         uint64_t elapsed_us = time_us_64() - start_us;
@@ -1079,6 +1093,22 @@ cleanup:
 unmount_and_return:
     f_mount(NULL, pSD->pcName, 0);
     free(fs);
+
+    // If the user flipped GPIO_SW_OUT off during playback, Vcc has been
+    // held up by us — finish the shutdown here so the SD card gets its
+    // settle window before the rail drops. Otherwise just drop the latch
+    // and return to the alarm-set flow, which handles its own power-down.
+    if (power_held) {
+        if (!gpio_read(GPIO_SW_OUT)) {
+            sd_settle_for_power_off();
+            release_power();
+            // Fallback if Vcc somehow didn't drop (e.g. switch bounced back on).
+            sleep_ms(100);
+            watchdog_reboot(0, 0, 0);
+        } else {
+            release_power();
+        }
+    }
 }
 
 // ── Entry Point ───────────────────────────────────────────────────
