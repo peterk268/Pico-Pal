@@ -70,7 +70,11 @@ void in_game_load_state() {
 
 // since this happens on power down we need to hold sd busy
 void in_game_save_auto_state(bool hold_sd_busy) {
-    write_cart_save_state(&gb, hold_sd_busy, 0);
+    write_cart_save_state(&gb, true, 0);
+    // Also dump the last game frame as the rom-selector backdrop so the
+    // launcher shows the scene the Start = resume button will jump back to.
+    // Single fixed file (overwritten each time), raw RGB565 for speed.
+    write_last_exit_screen_rgb565(front_fb, hold_sd_busy);
 }
 void in_game_load_auto_state() {
     read_cart_save_state(&gb, 0, false);
