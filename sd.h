@@ -1485,6 +1485,40 @@ void modify_draft_tm(struct tm *draft_tm, uint8_t selected_date_value, int8_t in
     mktime(draft_tm);
 }
 
+// Runtime flag: when the rom selector has a backdrop image loaded
+// (auto-saved last-exit frame), the list bg + top/bottom bars switch
+// to translucent so the screenshot shows through.
+static bool g_rom_selector_has_bg = false;
+
+// ============================================================
+// Rom-selector backdrop theme (only applied when bg image loads)
+// 1 = cinematic dark wash + white text  (black fade @ LV_OPA_70)
+// 0 = bright readable + black text      (white fade @ LV_OPA_80)
+// Either ROM_SELECTOR_BG_FADE_COLOR or ROM_SELECTOR_BG_FADE can
+// be overridden individually from settings.h to fine-tune.
+// ============================================================
+#ifndef ROM_SELECTOR_DARK_THEME
+#define ROM_SELECTOR_DARK_THEME 1
+#endif
+
+#if ROM_SELECTOR_DARK_THEME
+#  ifndef ROM_SELECTOR_BG_FADE_COLOR
+#    define ROM_SELECTOR_BG_FADE_COLOR 0x000000
+#  endif
+#  ifndef ROM_SELECTOR_BG_FADE
+#    define ROM_SELECTOR_BG_FADE LV_OPA_70
+#  endif
+#  define ROM_SELECTOR_FG_HEX 0xFFFFFF
+#else
+#  ifndef ROM_SELECTOR_BG_FADE_COLOR
+#    define ROM_SELECTOR_BG_FADE_COLOR 0xFFFFFF
+#  endif
+#  ifndef ROM_SELECTOR_BG_FADE
+#    define ROM_SELECTOR_BG_FADE LV_OPA_80
+#  endif
+#  define ROM_SELECTOR_FG_HEX 0x202020
+#endif
+
 void draw_settings(lv_obj_t *list) {
     lv_obj_clean(list);
 
@@ -1496,7 +1530,10 @@ void draw_settings(lv_obj_t *list) {
 
     struct tm now = draft_tm;
 
-    lv_color_t normal_color = lv_color_hex(0x202020);
+    // Translucent backdrop active → white text so it reads over the
+    // screenshot; otherwise the usual dark text on the opaque white list.
+    lv_color_t normal_color = g_rom_selector_has_bg
+        ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x202020);
     lv_color_t highlight_color = lv_color_hex(0x33CC66);
 
     int y_offset = 6;
@@ -1673,39 +1710,6 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
 }
 
 static const char* basename_from_path(const char *path);
-// Runtime flag: when the rom selector has a backdrop image loaded
-// (auto-saved last-exit frame), the list bg + top/bottom bars switch
-// to translucent so the screenshot shows through.
-static bool g_rom_selector_has_bg = false;
-
-// ============================================================
-// Rom-selector backdrop theme (only applied when bg image loads)
-// 1 = cinematic dark wash + white text  (black fade @ LV_OPA_70)
-// 0 = bright readable + black text      (white fade @ LV_OPA_80)
-// Either ROM_SELECTOR_BG_FADE_COLOR or ROM_SELECTOR_BG_FADE can
-// be overridden individually from settings.h to fine-tune.
-// ============================================================
-#ifndef ROM_SELECTOR_DARK_THEME
-#define ROM_SELECTOR_DARK_THEME 1
-#endif
-
-#if ROM_SELECTOR_DARK_THEME
-#  ifndef ROM_SELECTOR_BG_FADE_COLOR
-#    define ROM_SELECTOR_BG_FADE_COLOR 0x000000
-#  endif
-#  ifndef ROM_SELECTOR_BG_FADE
-#    define ROM_SELECTOR_BG_FADE LV_OPA_70
-#  endif
-#  define ROM_SELECTOR_FG_HEX 0xFFFFFF
-#else
-#  ifndef ROM_SELECTOR_BG_FADE_COLOR
-#    define ROM_SELECTOR_BG_FADE_COLOR 0xFFFFFF
-#  endif
-#  ifndef ROM_SELECTOR_BG_FADE
-#    define ROM_SELECTOR_BG_FADE LV_OPA_80
-#  endif
-#  define ROM_SELECTOR_FG_HEX 0x202020
-#endif
 
 void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uint16_t selected, uint16_t page_start) {
     lv_obj_clean(list);
