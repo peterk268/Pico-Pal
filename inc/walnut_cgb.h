@@ -7710,7 +7710,7 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 	} while(gb->gb_halt && (gb->hram_io[IO_IF] & gb->hram_io[IO_IE]) == 0);
 }
 
-PGB_HOT void gb_run_frame(struct gb_s *gb)
+void gb_run_frame(struct gb_s *gb)
 {
 	gb->gb_frame = false;
 	gb->counter.apu_count = 0; /* timestamps for this frame's APU writes start at 0 */
@@ -8342,7 +8342,7 @@ void gb_set_bootrom(struct gb_s *gb,
 	uint8_t (*gb_bootrom_read)(struct gb_s*, const uint_fast16_t));
 
 /* Steps the cpu by one instruction, this is the original Peanut-GB dispatch method here for compatibility, or for burning cycles inefficiently if doing preemptive execution */
-PGB_HOT void __gb_step_cpu_x(struct gb_s *gb)
+void __gb_step_cpu_x(struct gb_s *gb)
 {
 	uint8_t opcode;
 	uint_fast16_t inst_cycles;
