@@ -68,3 +68,52 @@ static uint8_t dmg_bootrom_read(struct gb_s *gb, const uint_fast16_t addr) {
 }
 #endif
 
+/* ============================================================================
+ * MBC7 accelerometer glue (Kirby Tilt 'n' Tumble, Command Master, ...)
+ *
+ * The handheld is held FLAT (screen up) for tilt games, so gravity rests on the
+ * IMU Z axis at neutral and the two in-screen-plane axes carry the tilt:
+ *   - MBC7 X (left/right roll)    <- IMU Y
+ *   - MBC7 Y (forward/back pitch) <- IMU X
+ * Raw IMU counts (~8192 per g at +/-4g) are passed straight through; the walnut
+ * MBC7 core scales them into cart units (center 0x81D0, ~0x70 per g) and a flat
+ * device therefore reads as neutral, exactly like a real MBC7 cartridge.
+ *
+ * If tilt feels swapped or inverted in-game, tweak the axis/sign defines below
+ * (axis index: 0 = IMU X, 1 = IMU Y, 2 = IMU Z). imu_read_accel_raw() is
+ * declared in prototypes.h (included before this header) and lives in imu.h.
+ * ==========================================================================*/
+#ifndef MBC7_TILT_X_AXIS
+#define MBC7_TILT_X_AXIS  1        /* IMU Y -> MBC7 X (left/right)   */
+#endif
+#ifndef MBC7_TILT_X_SIGN
+#define MBC7_TILT_X_SIGN  (+1)     /* empirically correct on this hardware */
+#endif
+#ifndef MBC7_TILT_Y_AXIS
+#define MBC7_TILT_Y_AXIS  0        /* IMU X -> MBC7 Y (forward/back) */
+#endif
+#ifndef MBC7_TILT_Y_SIGN
+#define MBC7_TILT_Y_SIGN  (+1)     /* empirically correct on this hardware */
+#endif
+#ifndef MBC7_ACCEL_DEBUG
+#define MBC7_ACCEL_DEBUG  0        /* set to 1 to print raw/mapped tilt */
+#endif
+
+static void mbc7_get_accel(struct gb_s *gb, int16_t *x, int16_t *y)
+{
+    (void)gb;
+    int16_t a[3];
+    imu_read_accel_raw(&a[0], &a[1], &a[2]);   /* a[0]=X, a[1]=Y, a[2]=Z */
+
+    *x = (int16_t)(MBC7_TILT_X_SIGN * a[MBC7_TILT_X_AXIS]);
+    *y = (int16_t)(MBC7_TILT_Y_SIGN * a[MBC7_TILT_Y_AXIS]);
+
+#if MBC7_ACCEL_DEBUG
+    /* Rate-limited: this fires on every accel latch (~once per frame). */
+    { static unsigned _c = 0;
+      if((_c++ & 0x1F) == 0)
+          printf("[MBC7] LATCH raw X=%d Y=%d Z=%d -> tiltX=%d tiltY=%d\n",
+                 a[0], a[1], a[2], *x, *y); }
+#endif
+}
+

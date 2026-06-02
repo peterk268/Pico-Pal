@@ -771,6 +771,29 @@ struct gb_s
 
 	union cart_rtc rtc_latched, rtc_real;
 
+	/* MBC7: accelerometer + 93LC56 EEPROM (cartridge type 0x22).
+	 * e.g. Kirby Tilt 'n' Tumble, Command Master. */
+	struct {
+		/* Front-end supplies tilt as raw IMU units: 0 = flat/neutral,
+		 * ~8192 per g at the IMU's +/-4g scale. NULL -> report flat. */
+		void (*get_accel)(struct gb_s*, int16_t *x, int16_t *y);
+		uint8_t  regs_enabled;    /* 1 after 0x40->0x4000 second-stage enable */
+		uint8_t  latch_ready;     /* set by 0x55 erase, cleared by 0xAA latch  */
+		uint16_t accel_x;         /* latched X (center 0x81D0)                 */
+		uint16_t accel_y;         /* latched Y                                 */
+		/* 93LC56 EEPROM serial interface state */
+		uint8_t  eeprom_cs;       /* current CS level                          */
+		uint8_t  eeprom_clk;      /* previous CLK level (rising-edge detect)   */
+		uint8_t  eeprom_di;       /* current DI level (for status read-back)   */
+		uint8_t  eeprom_do;       /* DO output bit                             */
+		uint8_t  eeprom_we;       /* write-enable latch (EWEN/EWDS)            */
+		uint8_t  eeprom_state;    /* state machine (MBC7_EEP_* constants)      */
+		uint8_t  eeprom_bit_cnt;  /* bits received/sent so far                 */
+		uint16_t eeprom_cmd;      /* command shift register                    */
+		uint16_t eeprom_data;     /* 16-bit data shift register                */
+		uint8_t  eeprom_addr;     /* decoded 7-bit word address                */
+	} mbc7;
+
 	struct cpu_registers_s cpu_reg;
 	//struct gb_registers_s gb_reg;
 	struct count_s counter;
@@ -1517,6 +1540,171 @@ uint32_t __gb_read32(struct gb_s *gb, uint16_t addr)
  * Internal function used to read bytes.
  * addr is host platform endian.
  */
+/* ── MBC7 accelerometer latch format ───────────────────────────────────── */
+/* Real MBC7 carts read flat (neutral) as 0x81D0 on each axis, with roughly
+ * 0x70 (112) counts of deviation per 1 g of tilt. The IMU supplies raw counts
+ * (~8192 per g at +/-4 g scale), so we scale raw -> MBC7 units here.          */
+#ifndef WALNUT_MBC7_ACCEL_CENTER
+#define WALNUT_MBC7_ACCEL_CENTER  0x81D0
+#endif
+#ifndef WALNUT_MBC7_COUNTS_PER_G
+#define WALNUT_MBC7_COUNTS_PER_G  0x70
+#endif
+#ifndef WALNUT_MBC7_IMU_COUNTS_PER_G
+#define WALNUT_MBC7_IMU_COUNTS_PER_G  8192
+#endif
+/* ── MBC7 EEPROM (93LC56, 128 x 16-bit words) state machine ────────────── */
+#define MBC7_EEP_IDLE   0  /* waiting for CS high                           */
+#define MBC7_EEP_CMD    1  /* clocking in start bit + command               */
+#define MBC7_EEP_READ   2  /* shifting out 16 data bits                     */
+#define MBC7_EEP_WRITE  3  /* shifting in 16 data bits (single address)     */
+#define MBC7_EEP_WRAL   4  /* shifting in 16 data bits (write-all)          */
+#define MBC7_EEP_DONE   5  /* operation complete, DO=1                      */
+
+/* Called on every CLK rising edge while CS=1. Backing store is the cart RAM
+ * buffer: word N occupies bytes [N*2] (MSB) and [N*2+1] (LSB). */
+static void __gb_mbc7_eeprom_clock(struct gb_s *gb, uint8_t di)
+{
+	di &= 1;
+	switch(gb->mbc7.eeprom_state)
+	{
+	case MBC7_EEP_CMD:
+		/* Ignore leading zeros until the start bit (a 1) arrives. */
+		if(gb->mbc7.eeprom_bit_cnt == 0 && di == 0)
+			break;
+		gb->mbc7.eeprom_cmd = (uint16_t)((gb->mbc7.eeprom_cmd << 1) | di);
+		gb->mbc7.eeprom_bit_cnt++;
+		/* 93LC56 command frame: start bit + 2 opcode bits + 8 address bits
+		 * = 11 bits. Only the low 7 address bits are meaningful (128 x 16-bit
+		 * words); the 8th (MSB) is a required don't-care. Reading only 7
+		 * address bits here desynchronises every following data bit, which
+		 * silently corrupts WRITEs (READs of a blank 0xFFFF EEPROM still look
+		 * fine, hiding the bug). Matches SameBoy's layout exactly. */
+		if(gb->mbc7.eeprom_bit_cnt == 11)
+		{
+			uint8_t opcode = (gb->mbc7.eeprom_cmd >> 8) & 0x03;
+			uint8_t addr   =  gb->mbc7.eeprom_cmd & 0x7F;
+			gb->mbc7.eeprom_addr      = addr;
+			gb->mbc7.eeprom_bit_cnt   = 0;
+			gb->mbc7.eeprom_data      = 0;
+
+			if(opcode == 2) /* READ */
+			{
+				/* Load word (big-endian: MSB at addr*2) */
+				gb->mbc7.eeprom_data =
+					(uint16_t)((gb->gb_cart_ram_read(gb, addr * 2u) << 8) |
+					            gb->gb_cart_ram_read(gb, addr * 2u + 1u));
+				gb->mbc7.eeprom_state = MBC7_EEP_READ;
+				/* 93LC56 reads emit a leading dummy 0 bit before the 16
+				 * data bits (D15..D0). Present the dummy now; the data is
+				 * shifted out on the following clocks. */
+				gb->mbc7.eeprom_do = 0;
+			}
+			else if(opcode == 1) /* WRITE */
+			{
+				gb->mbc7.eeprom_state = MBC7_EEP_WRITE;
+			}
+			else if(opcode == 3) /* ERASE single word */
+			{
+				if(gb->mbc7.eeprom_we)
+				{
+					gb->gb_cart_ram_write(gb, addr * 2u,      0xFF);
+					gb->gb_cart_ram_write(gb, addr * 2u + 1u, 0xFF);
+				}
+				gb->mbc7.eeprom_state = MBC7_EEP_DONE;
+				gb->mbc7.eeprom_do    = 1;
+			}
+			else /* opcode == 0: extended commands (sub = top 2 address bits a7,a6) */
+			{
+				uint8_t sub = (gb->mbc7.eeprom_cmd >> 6) & 0x03;
+				if(sub == 3)      /* EWEN: write/erase enable */
+				{
+					gb->mbc7.eeprom_we = 1;
+					gb->mbc7.eeprom_state = MBC7_EEP_DONE;
+					gb->mbc7.eeprom_do    = 1;
+				}
+				else if(sub == 0) /* EWDS: write/erase disable */
+				{
+					gb->mbc7.eeprom_we = 0;
+					gb->mbc7.eeprom_state = MBC7_EEP_DONE;
+					gb->mbc7.eeprom_do    = 1;
+				}
+				else if(sub == 2) /* ERAL: erase all */
+				{
+					if(gb->mbc7.eeprom_we)
+					{
+						uint8_t i;
+						for(i = 0; i < 128u; i++)
+						{
+							gb->gb_cart_ram_write(gb, i * 2u,      0xFF);
+							gb->gb_cart_ram_write(gb, i * 2u + 1u, 0xFF);
+						}
+					}
+					gb->mbc7.eeprom_state = MBC7_EEP_DONE;
+					gb->mbc7.eeprom_do    = 1;
+				}
+				else              /* WRAL: write all */
+				{
+					gb->mbc7.eeprom_state = MBC7_EEP_WRAL;
+				}
+			}
+		}
+		break;
+
+	case MBC7_EEP_READ:
+		/* Dummy 0 was presented at command completion; now shift out
+		 * D15..D0, one bit per clock. */
+		if(gb->mbc7.eeprom_bit_cnt < 16)
+		{
+			gb->mbc7.eeprom_do =
+				(gb->mbc7.eeprom_data >> (15u - gb->mbc7.eeprom_bit_cnt)) & 1;
+			gb->mbc7.eeprom_bit_cnt++;
+		}
+		else
+		{
+			gb->mbc7.eeprom_do    = 0;
+			gb->mbc7.eeprom_state = MBC7_EEP_DONE;
+		}
+		break;
+
+	case MBC7_EEP_WRITE:
+	case MBC7_EEP_WRAL:
+		gb->mbc7.eeprom_data = (uint16_t)((gb->mbc7.eeprom_data << 1) | di);
+		gb->mbc7.eeprom_bit_cnt++;
+		if(gb->mbc7.eeprom_bit_cnt == 16)
+		{
+			if(gb->mbc7.eeprom_we)
+			{
+				if(gb->mbc7.eeprom_state == MBC7_EEP_WRITE)
+				{
+					uint8_t a = gb->mbc7.eeprom_addr;
+					gb->gb_cart_ram_write(gb, a * 2u,
+						(gb->mbc7.eeprom_data >> 8) & 0xFF);
+					gb->gb_cart_ram_write(gb, a * 2u + 1u,
+						gb->mbc7.eeprom_data & 0xFF);
+				}
+				else /* WRAL */
+				{
+					uint8_t i;
+					for(i = 0; i < 128u; i++)
+					{
+						gb->gb_cart_ram_write(gb, i * 2u,
+							(gb->mbc7.eeprom_data >> 8) & 0xFF);
+						gb->gb_cart_ram_write(gb, i * 2u + 1u,
+							gb->mbc7.eeprom_data & 0xFF);
+					}
+				}
+			}
+			gb->mbc7.eeprom_state = MBC7_EEP_DONE;
+			gb->mbc7.eeprom_do    = 1;
+		}
+		break;
+
+	default:
+		break;
+	}
+}
+
 PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 {
 	switch(WALNUT_GB_GET_MSN16(addr))
@@ -1559,6 +1747,27 @@ PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 #endif
 	case 0xA:
 	case 0xB:
+		if(gb->mbc == 7)
+		{
+			/* Registers only accessible after both enable stages. */
+			if(!(gb->enable_cart_ram && gb->mbc7.regs_enabled))
+				return 0xFF;
+			/* Register select: bits 7:4 of the low address byte. */
+			switch((addr >> 4) & 0xF)
+			{
+			case 0x2: return  gb->mbc7.accel_x & 0xFF;
+			case 0x3: return (gb->mbc7.accel_x >> 8) & 0xFF;
+			case 0x4: return  gb->mbc7.accel_y & 0xFF;
+			case 0x5: return (gb->mbc7.accel_y >> 8) & 0xFF;
+			case 0x6: return 0x00;
+			case 0x8: /* EEPROM status: DO|DI<<1|CLK<<6|CS<<7 */
+				return  (gb->mbc7.eeprom_do  & 1)        |
+					((gb->mbc7.eeprom_di  & 1) << 1) |
+					((gb->mbc7.eeprom_clk & 1) << 6) |
+					((gb->mbc7.eeprom_cs  & 1) << 7);
+			default:  return 0xFF;
+			}
+		}
 		if(gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
 		{
 			return gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08];
@@ -1758,6 +1967,8 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 		}
 		else if(gb->mbc == 5)
 			gb->selected_rom_bank = (val & 0x01) << 8 | (gb->selected_rom_bank & 0xFF);
+		else if(gb->mbc == 7)
+			gb->selected_rom_bank = val & 0x7F;
 
 		gb->selected_rom_bank = gb->selected_rom_bank & gb->num_rom_banks_mask;
 #if WALNUT_GB_SAFE_DUALFETCH_MBC
@@ -1767,6 +1978,12 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 
 	case 0x4:
 	case 0x5:
+		if(gb->mbc == 7)
+		{
+			/* MBC7 second-stage register enable: write 0x40 here. */
+			gb->mbc7.regs_enabled = (val == 0x40) ? 1 : 0;
+			return;
+		}
 		if(gb->mbc == 1)
 		{
 			gb->cart_ram_bank = (val & 3);
@@ -1814,6 +2031,77 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 
 	case 0xA:
 	case 0xB:
+		if(gb->mbc == 7)
+		{
+			if(!(gb->enable_cart_ram && gb->mbc7.regs_enabled))
+				return;
+			switch((addr >> 4) & 0xF)
+			{
+			case 0x0: /* Accelerometer latch erase: write 0x55 */
+				if(val == 0x55)
+				{
+					gb->mbc7.latch_ready = 1;
+					gb->mbc7.accel_x = 0x8000;
+					gb->mbc7.accel_y = 0x8000;
+				}
+				break;
+			case 0x1: /* Accelerometer latch capture: write 0xAA */
+				if(val == 0xAA && gb->mbc7.latch_ready)
+				{
+					int16_t ix = 0, iy = 0;
+					int32_t x, y;
+					if(gb->mbc7.get_accel)
+						gb->mbc7.get_accel(gb, &ix, &iy);
+					x = (int32_t)WALNUT_MBC7_ACCEL_CENTER +
+						((int32_t)ix * WALNUT_MBC7_COUNTS_PER_G /
+						 WALNUT_MBC7_IMU_COUNTS_PER_G);
+					y = (int32_t)WALNUT_MBC7_ACCEL_CENTER +
+						((int32_t)iy * WALNUT_MBC7_COUNTS_PER_G /
+						 WALNUT_MBC7_IMU_COUNTS_PER_G);
+					if(x < 0)      x = 0;
+					if(x > 0xFFFF) x = 0xFFFF;
+					if(y < 0)      y = 0;
+					if(y > 0xFFFF) y = 0xFFFF;
+					gb->mbc7.accel_x = (uint16_t)x;
+					gb->mbc7.accel_y = (uint16_t)y;
+					gb->mbc7.latch_ready = 0;
+				}
+				break;
+			case 0x8: /* EEPROM serial interface */
+			{
+				uint8_t new_cs  = (val >> 7) & 1;
+				uint8_t new_clk = (val >> 6) & 1;
+				uint8_t di      = (val >> 1) & 1;
+				gb->mbc7.eeprom_di = di;
+
+				/* CS falling edge: reset EEPROM to idle. */
+				if(gb->mbc7.eeprom_cs && !new_cs)
+				{
+					gb->mbc7.eeprom_state   = MBC7_EEP_IDLE;
+					gb->mbc7.eeprom_do      = 1;
+					gb->mbc7.eeprom_bit_cnt = 0;
+				}
+				/* CS rising edge: start receiving a command. */
+				if(!gb->mbc7.eeprom_cs && new_cs)
+				{
+					gb->mbc7.eeprom_state   = MBC7_EEP_CMD;
+					gb->mbc7.eeprom_cmd     = 0;
+					gb->mbc7.eeprom_bit_cnt = 0;
+					gb->mbc7.eeprom_do      = 0;
+				}
+				/* CLK rising edge while CS=1: clock one data bit. */
+				if(new_cs && !gb->mbc7.eeprom_clk && new_clk)
+					__gb_mbc7_eeprom_clock(gb, di);
+
+				gb->mbc7.eeprom_cs  = new_cs;
+				gb->mbc7.eeprom_clk = new_clk;
+				break;
+			}
+			default:
+				break;
+			}
+			return;
+		}
 		if(gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
 		{
 			const uint8_t rtc_reg_mask[5] = {
@@ -7454,6 +7742,14 @@ int gb_get_save_size_s(struct gb_s *gb, size_t *ram_size)
 		return 0;
 	}
 
+	/* MBC7 stores saves in a 93LC56 EEPROM: 128 x 16-bit words = 256 bytes.
+	 * The header RAM-size byte is 0, so special-case it here. */
+	if(gb->mbc == 7)
+	{
+		*ram_size = 0x100;
+		return 0;
+	}
+
 	/* Return -1 on invalid or unsupported RAM size. */
 	if(ram_size_code >= WALNUT_GB_ARRAYSIZE(ram_sizes))
 		return -1;
@@ -7479,6 +7775,10 @@ uint_fast32_t gb_get_save_size(struct gb_s *gb)
 	if(gb->mbc == 2)
 		return 0x200;
 
+	/* MBC7 93LC56 EEPROM = 256 bytes (see gb_get_save_size_s). */
+	if(gb->mbc == 7)
+		return 0x100;
+
 	/* Return 0 on invalid or unsupported RAM size. */
 	if(ram_size_code >= WALNUT_GB_ARRAYSIZE(ram_sizes))
 		return 0;
@@ -7493,6 +7793,19 @@ void gb_init_serial(struct gb_s *gb,
 {
 	gb->gb_serial_tx = gb_serial_tx;
 	gb->gb_serial_rx = gb_serial_rx;
+}
+
+/**
+ * Register the MBC7 accelerometer callback. The callback must fill *x and *y
+ * with raw tilt counts (0 = flat/neutral, ~8192 per g at the IMU's +/-4g
+ * scale; +x = right tilt, +y = forward/away tilt depending on mapping).
+ * Pass NULL to report a flat reading for both axes. Safe to call after
+ * gb_init(); the pointer is preserved across gb_reset().
+ */
+void gb_init_mbc7_accel(struct gb_s *gb,
+		void (*get_accel)(struct gb_s*, int16_t *x, int16_t *y))
+{
+	gb->mbc7.get_accel = get_accel;
 }
 
 uint8_t gb_colour_hash(struct gb_s *gb)
@@ -7522,6 +7835,24 @@ void gb_reset(struct gb_s *gb)
 	gb->cart_ram_bank = 0;
 	gb->enable_cart_ram = 0;
 	gb->cart_mode_select = 0;
+
+	/* MBC7 accelerometer + EEPROM state. Note: gb->mbc7.get_accel is set by
+	 * gb_init_mbc7_accel() and is intentionally left untouched here so it
+	 * survives an in-game reset. */
+	gb->mbc7.regs_enabled   = 0;
+	gb->mbc7.latch_ready    = 0;
+	gb->mbc7.accel_x        = 0x8000;
+	gb->mbc7.accel_y        = 0x8000;
+	gb->mbc7.eeprom_cs      = 0;
+	gb->mbc7.eeprom_clk     = 0;
+	gb->mbc7.eeprom_di      = 0;
+	gb->mbc7.eeprom_do      = 1;
+	gb->mbc7.eeprom_we      = 0;
+	gb->mbc7.eeprom_state   = MBC7_EEP_IDLE;
+	gb->mbc7.eeprom_bit_cnt = 0;
+	gb->mbc7.eeprom_cmd     = 0;
+	gb->mbc7.eeprom_data    = 0;
+	gb->mbc7.eeprom_addr    = 0;
 
 	/* Use values as though the boot ROM was already executed. */
 	if(gb->gb_bootrom_read == NULL)
@@ -7661,13 +7992,15 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 	const int8_t cart_mbc[] =
 	{
 		0, 1, 1, 1, -1, 2, 2, -1, 0, 0, -1, 0, 0, 0, -1, 3,
-		3, 3, 3, 3, -1, -1, -1, -1, -1, 5, 5, 5, 5, 5, 5, -1
+		3, 3, 3, 3, -1, -1, -1, -1, -1, 5, 5, 5, 5, 5, 5, -1,
+		-1, -1, 7   /* 0x20,0x21 invalid; 0x22 = MBC7+SENSOR+RUMBLE+RAM+BATTERY */
 	};
 	/* Whether cart has RAM. */
 	const uint8_t cart_ram[] =
 	{
 		0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0,
-		1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0
+		1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0,
+		0, 0, 1   /* 0x22 = MBC7 has a 93LC56 EEPROM (treated as cart RAM) */
 	};
 	/* How large the ROM is in banks of 16 KiB. */
 	const uint16_t num_rom_banks_mask[] =
@@ -7721,6 +8054,15 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 	gb->num_rom_banks_mask = num_rom_banks_mask[gb_rom_read(gb, bank_count_location)] - 1;
 	gb->cart_ram = cart_ram[gb_rom_read(gb, mbc_location)];
 	gb->num_ram_banks = num_ram_banks[gb_rom_read(gb, ram_size_location)];
+
+	/* MBC7 carts report 0 in the RAM-size header byte because the 256-byte
+	 * 93LC56 EEPROM is not standard cart RAM. Force a single RAM bank so the
+	 * EEPROM interface (and battery save) is not disabled by the guard below. */
+	if(gb->mbc == 7)
+	{
+		gb->cart_ram = 1;
+		gb->num_ram_banks = 1;
+	}
 
 	/* If the ROM says that it support RAM, but has 0 RAM banks, then
 	 * disable RAM reads from the cartridge. */
@@ -7910,6 +8252,13 @@ void gb_init_serial(struct gb_s *gb,
 		    void (*gb_serial_tx)(struct gb_s*, const uint8_t),
 		    enum gb_serial_rx_ret_e (*gb_serial_rx)(struct gb_s*,
 			    uint8_t*));
+
+/**
+ * Register the MBC7 accelerometer callback (cartridge type 0x22). Pass NULL to
+ * report a flat reading. See the definition above for the expected raw units.
+ */
+void gb_init_mbc7_accel(struct gb_s *gb,
+		void (*get_accel)(struct gb_s*, int16_t *x, int16_t *y));
 
 /**
  * Obtains the save size of the game (size of the Cart RAM). Required by the
