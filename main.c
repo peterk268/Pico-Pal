@@ -346,6 +346,28 @@ while(true)
 		goto out;
 	}
 
+	// MARK: - MBC7 accelerometer (Kirby Tilt 'n' Tumble, Command Master, ...)
+	// A blank 93LC56 EEPROM reads 0xFF; pre-fill the 256-byte cart RAM backing
+	// store so a save-less cart matches real hardware. read_cart_ram_file()
+	// (called later) overwrites this if a save file exists.
+	if (gb.mbc == 7 && ram)
+		memset(ram, 0xFF, 0x100);
+
+	// Only MBC7 carts touch the IMU. Configure the accel at 104 Hz, +/-4g and
+	// register the tilt callback; if the IMU is missing, report flat instead.
+	if (gb.mbc == 7 && imu_init())
+	{
+		imu_set_accel(IMU_ODR_104_HZ, IMU_ACCEL_SCALE_4G);
+		gb_init_mbc7_accel(&gb, &mbc7_get_accel);
+		printf("MBC7 accelerometer enabled\n");
+	}
+	else
+	{
+		gb_init_mbc7_accel(&gb, NULL);   // non-MBC7 cart or no IMU -> flat
+		if (gb.mbc == 7)
+			printf("MBC7 cart but IMU not found; tilt reads flat\n");
+	}
+
 	// MARK: - Auto Assign Palette
 	if (!palette) {
 		if (!palette_heap_init()) {
