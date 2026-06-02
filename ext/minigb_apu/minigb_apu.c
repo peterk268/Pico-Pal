@@ -58,7 +58,9 @@
 
 /* Register writes buffered per frame for timed replay. Overflow writes still
  * land in audio_mem for CPU reads; only their sub-frame timing is dropped. */
-#define APU_MAX_EVENTS		768
+/* Sized with headroom for a single GB frame. Turbo fast-forward merges two
+ * frames into one buffer (see apu_cycle_base), so allow ~2 frames' worth. */
+#define APU_MAX_EVENTS		1024
 
 #define NR52_ADDR		0xFF26
 #define WAVE_RAM_ADDR		0xFF30
@@ -115,6 +117,11 @@ struct apu_event { uint32_t cycle; uint16_t addr; uint8_t val; };
 static struct apu_event evq[APU_MAX_EVENTS];
 static uint16_t evq_count;
 static uint32_t last_write_cycle;
+/* Cycle offset for the current output buffer. Normal mode keeps this 0 (one GB
+ * frame per buffer). Turbo calls audio_extend_window() to bump it by one frame
+ * so a second frame's events accumulate after the first and both render into a
+ * single callback -> continuous, pitched-up fast-forward audio. */
+static uint32_t apu_cycle_base;
 
 /* frame sequencer */
 static uint32_t fs_counter;
@@ -450,8 +457,12 @@ void audio_callback(void *userdata, int16_t *stream, size_t len)
 	 * and fractional parts. Accumulating only the small fractional remainder
 	 * keeps cycle_now bounded by APU_FRAME_CYCLES (a single uint32 accumulator
 	 * of the full step would overflow ~4.6e9 part-way through the frame). */
+	/* Render the whole accumulated window (one frame normally, two in turbo)
+	 * into the fixed AUDIO_SAMPLES buffer. A wider span just makes each sample
+	 * cover more cycles -> the audio plays back faster/higher-pitched. */
+	const uint32_t span = apu_cycle_base + APU_FRAME_CYCLES;
 	const uint32_t inc =
-		(uint32_t)(((uint64_t)APU_FRAME_CYCLES << 16) / AUDIO_SAMPLES);
+		(uint32_t)(((uint64_t)span << 16) / AUDIO_SAMPLES);
 	const uint32_t inc_int  = inc >> 16;
 	const uint32_t inc_frac = inc & 0xFFFFu;
 
@@ -462,8 +473,8 @@ void audio_callback(void *userdata, int16_t *stream, size_t len)
 			frac -= 0x10000u;
 			cycle_next++;
 		}
-		if (cycle_next > APU_FRAME_CYCLES)
-			cycle_next = APU_FRAME_CYCLES;
+		if (cycle_next > span)
+			cycle_next = span;
 
 		/* apply timed register writes due by the end of this sample */
 		while (ev < evq_count && evq[ev].cycle <= cycle_next) {
@@ -525,6 +536,7 @@ void audio_callback(void *userdata, int16_t *stream, size_t len)
 
 	evq_count = 0;
 	last_write_cycle = 0;
+	apu_cycle_base = 0;	/* close the merge window for the next buffer */
 }
 
 uint8_t audio_read(const uint16_t addr)
@@ -548,9 +560,17 @@ void audio_write(const uint16_t addr, const uint8_t val, uint32_t cycle)
 {
 	const uint16_t off = addr - AUDIO_ADDR_COMPENSATION;
 
-	/* A timestamp lower than the previous one marks a new frame. This also
+	/* Clamp the frame-relative timestamp, then shift it into the current merge
+	 * window. In turbo, audio_extend_window() advances apu_cycle_base by a frame
+	 * so the second frame's events land after the first instead of overwriting
+	 * them. In normal mode apu_cycle_base is always 0, so this is a no-op. */
+	if (cycle > APU_FRAME_CYCLES)
+		cycle = APU_FRAME_CYCLES;
+	cycle += apu_cycle_base;
+
+	/* A timestamp lower than the previous one marks a new window. This also
 	 * discards events from frames whose audio_callback was skipped
-	 * (frame-skip / power-save), keeping the queue to one frame. */
+	 * (power-save), keeping the queue bounded. */
 	if (cycle < last_write_cycle)
 		evq_count = 0;
 	last_write_cycle = cycle;
@@ -568,14 +588,31 @@ void audio_write(const uint16_t addr, const uint8_t val, uint32_t cycle)
 		audio_mem[off] = val;
 	}
 
-	if (cycle > APU_FRAME_CYCLES)
-		cycle = APU_FRAME_CYCLES;
 	if (evq_count < APU_MAX_EVENTS) {
 		evq[evq_count].cycle = cycle;
 		evq[evq_count].addr  = addr;
 		evq[evq_count].val   = val;
 		evq_count++;
 	}
+}
+
+/* Turbo fast-forward: extend the current output window by one GB frame so the
+ * next frame's events accumulate after the current ones (capped at a two-frame
+ * window). The following audio_callback then folds both frames into a single
+ * buffer. Normal mode never calls this, so it has no effect there. */
+void audio_extend_window(void)
+{
+	if (apu_cycle_base < APU_FRAME_CYCLES)
+		apu_cycle_base += APU_FRAME_CYCLES;
+}
+
+/* Drop any partially-accumulated window (e.g. when leaving turbo) so the next
+ * buffer starts clean as a single frame. */
+void audio_reset_window(void)
+{
+	apu_cycle_base = 0;
+	evq_count = 0;
+	last_write_cycle = 0;
 }
 
 void audio_init(void)
@@ -597,6 +634,7 @@ void audio_init(void)
 	memset(evq, 0, sizeof(evq));
 	evq_count = 0;
 	last_write_cycle = 0;
+	apu_cycle_base = 0;
 	fs_counter = 0;
 	fs_step = 0;
 	master_l = master_r = 0;
