@@ -571,6 +571,13 @@ while(true)
 #else
 				i2s_dma_write(&i2s_config, (const int16_t *)stream);
 #endif
+			} else if (run_mode == MODE_TURBO) {
+				// Turbo skips audio output on alternate frames to keep the
+				// 44.1kHz rate. Instead of dropping the skipped frame's APU
+				// events, extend the merge window so the next rendered buffer
+				// folds both frames in -> continuous (pitched-up) fast-forward
+				// audio rather than every-other-frame dropouts.
+				audio_extend_window();
 			}
 # if SKIP_AUDIO_FRAMES_IN_FRAME_SKIP
 			should_skip_audio_frame = !should_skip_audio_frame;

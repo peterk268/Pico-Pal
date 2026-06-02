@@ -402,6 +402,9 @@ static void ig_set_mode_normal(void) {
     }
     run_mode = MODE_NORMAL;
     gb.direct.frame_skip = false;
+#if ENABLE_SOUND
+    audio_reset_window(); // drop any half-built turbo merge window
+#endif
 }
 
 static void ig_set_mode_turbo(void) {
@@ -424,6 +427,9 @@ static void ig_set_mode_powersave(void) {
     extreme_powersave_enter();
 #endif
     gb.direct.frame_skip = true;
+#if ENABLE_SOUND
+    audio_reset_window(); // drop any half-built turbo merge window
+#endif
 }
 
 // Replace your toggles with these (or call these inside them)

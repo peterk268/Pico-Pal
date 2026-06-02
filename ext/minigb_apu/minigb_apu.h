@@ -43,3 +43,13 @@ void audio_write(const uint16_t addr, const uint8_t val, uint32_t cycle);
  * Initialise audio driver.
  */
 void audio_init(void);
+
+/**
+ * Turbo fast-forward support. audio_extend_window() keeps a skipped frame's
+ * events and extends the current output buffer by one GB frame, so the next
+ * audio_callback() renders two frames into one buffer (continuous, pitched-up
+ * audio) instead of dropping the skipped frame. audio_reset_window() clears any
+ * partial window, e.g. when leaving turbo. Normal playback needs neither.
+ */
+void audio_extend_window(void);
+void audio_reset_window(void);
