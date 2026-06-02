@@ -147,6 +147,11 @@ target_link_libraries(RP2350_GBC
 
 target_compile_options(RP2350_GBC PRIVATE
     $<$<CONFIG:Release>:-O3>
+    # walnut_cgb.h's dual-fetch / 16-/32-bit DMA fast paths do wide loads/stores
+    # by casting uint8_t* buffers to uint16_t*/uint32_t*, which violates strict
+    # aliasing. Disable TBAA so these are safe at -O3 + LTO (the RP2350/Cortex-M33
+    # handles the unaligned accesses natively). See inc/walnut_cgb.h.
+    -fno-strict-aliasing
 )
 
 option(ENABLE_APP_LTO "Enable app-only link-time optimization in Release builds" ON)

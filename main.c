@@ -542,7 +542,13 @@ while(true)
 		int input;
 
         // Stepping cpu instructions for frame
-		gb_run_frame(&gb);
+		// Dual-fetch loop: reads opcode+operand as one 16-bit fetch, halving the
+		// memory-dispatch overhead per instruction. Faster on the RP2350 (M33
+		// does unaligned 16/32-bit loads natively). Keep WALNUT_GB_16_BIT_OPS*
+		// off in walnut_cgb.h — those break some games. Use gb_run_frame() to
+		// fall back to the original byte-by-byte path. Just be sure to re-add
+		// PGB-HOT to the functions as we removed them to save SRAM since unused.
+		gb_run_frame_dualfetch(&gb);
 
 #if ENABLE_SOUND
 #if ENABLE_EXTREME_BATTERY_SAVE
