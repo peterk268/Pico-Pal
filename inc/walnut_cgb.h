@@ -589,6 +589,9 @@ struct count_s
 	uint_fast32_t rtc_count;	/* RTC Counter */
 	uint_fast32_t lcd_off_count;	/* Cycles LCD has been disabled (wraps per frame) */
 	uint_fast32_t lcd_off_elapsed;	/* Cycles in the current LCD-off period (resets on each disable) */
+	uint_fast32_t apu_count;	/* Cycles elapsed in the current frame, normalised to the
+					 * APU's constant 4.19MHz clock (CPU cycles >> doubleSpeed).
+					 * Reset each frame; used to timestamp APU register writes. */
 };
 
 #if ENABLE_LCD
@@ -2186,7 +2189,7 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 		if((addr >= 0xFF10) && (addr <= 0xFF3F))
 		{
 #if ENABLE_SOUND
-			audio_write(addr, val);
+			audio_write(addr, val, (uint32_t)gb->counter.apu_count);
 #else
 			gb->hram_io[addr - IO_ADDR] = val;
 #endif
@@ -5460,6 +5463,10 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 	{
 		/* DIV register timing */
 		gb->counter.div_count += inst_cycles;
+		/* Frame-relative APU clock: normalise CPU cycles to the APU's
+		 * constant rate so register-write timestamps and the synthesis
+		 * frame length stay in one 70224-cycle domain across speed modes. */
+		gb->counter.apu_count += ((uint_fast32_t)inst_cycles >> gb->cgb.doubleSpeed);
 		while(gb->counter.div_count >= DIV_CYCLES)
 		{
 			gb->hram_io[IO_DIV]++;
@@ -7390,6 +7397,10 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 	{
 		/* DIV register timing */
 		gb->counter.div_count += inst_cycles;
+		/* Frame-relative APU clock: normalise CPU cycles to the APU's
+		 * constant rate so register-write timestamps and the synthesis
+		 * frame length stay in one 70224-cycle domain across speed modes. */
+		gb->counter.apu_count += ((uint_fast32_t)inst_cycles >> gb->cgb.doubleSpeed);
 		while(gb->counter.div_count >= DIV_CYCLES)
 		{
 			gb->hram_io[IO_DIV]++;
@@ -7702,6 +7713,7 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 PGB_HOT void gb_run_frame(struct gb_s *gb)
 {
 	gb->gb_frame = false;
+	gb->counter.apu_count = 0; /* timestamps for this frame's APU writes start at 0 */
 #if (WALNUT_GB_SAFE_DUALFETCH_DMA || WALNUT_GB_SAFE_DUALFETCH_MBC)
 	gb->prefetch_invalid=false; // this is toggled internally, only needs to be set once - 60 times a second is no harm though
 #endif
@@ -7714,6 +7726,7 @@ PGB_HOT void gb_run_frame(struct gb_s *gb)
 PGB_HOT void gb_run_frame_dualfetch(struct gb_s *gb)
 {
 	gb->gb_frame = false;
+	gb->counter.apu_count = 0; /* timestamps for this frame's APU writes start at 0 */
 #if (WALNUT_GB_SAFE_DUALFETCH_DMA || WALNUT_GB_SAFE_DUALFETCH_MBC)
 	gb->prefetch_invalid=false; // this is toggled internally, only needs to be set once - 60 times a second is no harm though
 #endif
@@ -9964,6 +9977,10 @@ PGB_HOT void __gb_step_cpu_x(struct gb_s *gb)
 	{
 		/* DIV register timing */
 		gb->counter.div_count += inst_cycles;
+		/* Frame-relative APU clock: normalise CPU cycles to the APU's
+		 * constant rate so register-write timestamps and the synthesis
+		 * frame length stay in one 70224-cycle domain across speed modes. */
+		gb->counter.apu_count += ((uint_fast32_t)inst_cycles >> gb->cgb.doubleSpeed);
 		while(gb->counter.div_count >= DIV_CYCLES)
 		{
 			gb->hram_io[IO_DIV]++;

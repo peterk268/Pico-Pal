@@ -31,8 +31,13 @@ uint8_t audio_read(const uint16_t addr);
 
 /**
  * Write "val" to audio register at given address "addr".
+ *
+ * "cycle" is the frame-relative time of the write, normalised to the APU's
+ * constant 4.19MHz clock (0 .. SCREEN_REFRESH_CYCLES). It lets the synthesis
+ * apply each write at the correct moment within the frame instead of coalescing
+ * everything at the frame boundary. Callers that do not track timing may pass 0.
  */
-void audio_write(const uint16_t addr, const uint8_t val);
+void audio_write(const uint16_t addr, const uint8_t val, uint32_t cycle);
 
 /**
  * Initialise audio driver.
