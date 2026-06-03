@@ -16,6 +16,12 @@
 
 #if LV_FONT_MONTSERRAT_10
 
+/* PROJECT EDIT (re-apply after regenerating this file):
+ * Fallback font supplies Eastern-European (Latin Extended-A) + Arabic glyphs
+ * that are intentionally kept out of this font so its line_height stays 11
+ * (the whole UI is laid out for an 11px line). See ext/lvgl/src/font/lv_font_intl_10.c. */
+LV_FONT_DECLARE(lv_font_intl_10);
+
 /*-----------------
  *    BITMAPS
  *----------------*/
@@ -2442,7 +2448,7 @@ lv_font_t lv_font_montserrat_10 = {
 #endif
     .dsc = &font_dsc,          /*The custom font data. Will be accessed by `get_glyph_bitmap/dsc` */
 #if LV_VERSION_CHECK(8, 2, 0) || LVGL_VERSION_MAJOR >= 9
-    .fallback = NULL,
+    .fallback = &lv_font_intl_10,   /* PROJECT EDIT: EE + Arabic glyphs (see note above) */
 #endif
     .user_data = NULL,
 };
