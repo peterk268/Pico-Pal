@@ -10,6 +10,8 @@ void draw_track_list(lv_obj_t *list,
                      uint16_t num_file,
                      uint16_t selected,
                      uint16_t page_start);
+// Defined in mp3.h, but used earlier in that file (e.g. draw_track_list).
+static const char* basename_from_path(const char *path);
 // MP3_MAX_PATH_LEN = 256
 static inline void mp3_select_relative(int delta,
                                        lv_obj_t *mp3_list_obj,
