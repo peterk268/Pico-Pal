@@ -507,6 +507,27 @@ static void trim_trailing_spaces(char *s) {
     }
 }
 
+// Convert an ISO-8859-1 (Latin-1) byte string to UTF-8 so accented characters
+// (é, à, ñ, ü, ç, …) render correctly under LVGL, which expects UTF-8.
+// Bytes 0x00-0x7F copy through unchanged; 0x80-0xFF expand to a 2-byte sequence.
+// Stops at the first NUL or after src_len bytes; always NUL-terminates dst.
+static void latin1_to_utf8(char *dst, size_t dstsz, const uint8_t *src, size_t src_len) {
+    if (!dst || dstsz == 0) return;
+    size_t n = 0;
+    for (size_t i = 0; i < src_len && src[i] != '\0'; i++) {
+        uint8_t c = src[i];
+        if (c < 0x80) {
+            if (n + 1 >= dstsz) break;          // room for byte + NUL
+            dst[n++] = (char)c;
+        } else {
+            if (n + 2 >= dstsz) break;          // room for 2 bytes + NUL
+            dst[n++] = (char)(0xC0 | (c >> 6));
+            dst[n++] = (char)(0x80 | (c & 0x3F));
+        }
+    }
+    dst[n] = '\0';
+}
+
 static void copy_text_frame(char *dst, size_t dstsz, const uint8_t *payload, size_t payload_sz) {
     if (!dst || dstsz == 0) return;
     dst[0] = '\0';
@@ -517,8 +538,8 @@ static void copy_text_frame(char *dst, size_t dstsz, const uint8_t *payload, siz
     size_t txt_sz = payload_sz - 1;
 
     // enc: 0=ISO-8859-1, 1=UTF-16 w/BOM, 2=UTF-16BE, 3=UTF-8
-    if (enc == 0 || enc == 3) {
-        // ISO-8859-1 or UTF-8: copy bytes, stop at first '\0'
+    if (enc == 3) {
+        // UTF-8: already what LVGL wants; copy bytes, stop at first '\0'
         size_t n = 0;
         while (n + 1 < dstsz && n < txt_sz && txt[n] != '\0') {
             dst[n] = (char)txt[n];
@@ -529,24 +550,42 @@ static void copy_text_frame(char *dst, size_t dstsz, const uint8_t *payload, siz
         return;
     }
 
-    // Best-effort UTF-16: if mostly ASCII, pull every other byte.
-    // Handle BOM if present.
-    bool le = true; // default
+    if (enc == 0) {
+        // ISO-8859-1: transcode to UTF-8 so accented letters render under LVGL
+        latin1_to_utf8(dst, dstsz, txt, txt_sz);
+        trim_trailing_spaces(dst);
+        return;
+    }
+
+    // UTF-16 (enc 1 = w/BOM, enc 2 = big-endian, no BOM).
+    bool le = (enc != 2);   // default LE unless explicitly UTF-16BE
     if (txt_sz >= 2) {
         if (txt[0] == 0xFF && txt[1] == 0xFE) { le = true;  txt += 2; txt_sz -= 2; }
         else if (txt[0] == 0xFE && txt[1] == 0xFF) { le = false; txt += 2; txt_sz -= 2; }
     }
 
+    // Encode each BMP code unit as UTF-8 (surrogate pairs are rare in tags; left as-is).
     size_t n = 0;
-    for (size_t i = 0; i + 1 < txt_sz && n + 1 < dstsz; i += 2) {
+    for (size_t i = 0; i + 1 < txt_sz; i += 2) {
         uint8_t lo = le ? txt[i] : txt[i+1];
         uint8_t hi = le ? txt[i+1] : txt[i];
+        uint32_t cp = (uint32_t)lo | ((uint32_t)hi << 8);
 
-        if (lo == 0 && hi == 0) break;
+        if (cp == 0) break;
 
-        // ASCII if hi==0
-        if (hi == 0) dst[n++] = (char)lo;
-        else dst[n++] = '?';
+        if (cp < 0x80) {
+            if (n + 1 >= dstsz) break;
+            dst[n++] = (char)cp;
+        } else if (cp < 0x800) {
+            if (n + 2 >= dstsz) break;
+            dst[n++] = (char)(0xC0 | (cp >> 6));
+            dst[n++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            if (n + 3 >= dstsz) break;
+            dst[n++] = (char)(0xE0 | (cp >> 12));
+            dst[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            dst[n++] = (char)(0x80 | (cp & 0x3F));
+        }
     }
     dst[n] = '\0';
     trim_trailing_spaces(dst);
@@ -556,23 +595,11 @@ static void parse_id3v1(const uint8_t *tag128, size_t sz, mp3_tags_t *out) {
     if (!tag128 || sz < 128 || !out) return;
     if (memcmp(tag128, "TAG", 3) != 0) return;
 
-    // ID3v1: title[30], artist[30], album[30]
-    char tmp[64];
-
-    memset(tmp, 0, sizeof(tmp));
-    memcpy(tmp, tag128 + 3, 30);
-    tmp[30] = '\0';
-    strncpy(out->title, tmp, sizeof(out->title)-1);
-
-    memset(tmp, 0, sizeof(tmp));
-    memcpy(tmp, tag128 + 33, 30);
-    tmp[30] = '\0';
-    strncpy(out->artist, tmp, sizeof(out->artist)-1);
-
-    memset(tmp, 0, sizeof(tmp));
-    memcpy(tmp, tag128 + 63, 30);
-    tmp[30] = '\0';
-    strncpy(out->album, tmp, sizeof(out->album)-1);
+    // ID3v1 fields are ISO-8859-1, 30 bytes each, space/NUL padded.
+    // Transcode to UTF-8 so accented characters render under LVGL.
+    latin1_to_utf8(out->title,  sizeof(out->title),  tag128 + 3,  30);
+    latin1_to_utf8(out->artist, sizeof(out->artist), tag128 + 33, 30);
+    latin1_to_utf8(out->album,  sizeof(out->album),  tag128 + 63, 30);
 
     trim_trailing_spaces(out->title);
     trim_trailing_spaces(out->artist);
