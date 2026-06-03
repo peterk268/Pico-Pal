@@ -53,18 +53,36 @@ void palette_heap_deinit(void) {
     }
 }
 static int8_t manual_palette_selected=-1;
+// last_filename_raw = the ROM the "Start = Resume" path jumps back into. It is
+// the *resume pointer*, persisted in system settings, and is only advanced when
+// a resumable auto-state is actually written (see in_game_save_auto_state) -- NOT
+// when a ROM is loaded. This keeps "open a new ROM, exit without saving" from
+// clobbering the resume target with a ROM that has no state to resume.
 static char *last_filename_raw = NULL;
+// active_rom_filename = the ROM currently loaded into memory. Set at load time;
+// promoted into last_filename_raw when its auto-state is saved.
+static char *active_rom_filename = NULL;
 bool last_filename_init(void) {
     last_filename_raw = (char *)malloc(FILENAME_MAX_LEN);
     if (!last_filename_raw) {
         return false;
     }
     last_filename_raw[0] = '\0'; // start as empty string
+
+    active_rom_filename = (char *)malloc(FILENAME_MAX_LEN);
+    if (!active_rom_filename) {
+        free(last_filename_raw);
+        last_filename_raw = NULL;
+        return false;
+    }
+    active_rom_filename[0] = '\0';
     return true;
 }
 void last_filename_deinit(void) {
     free(last_filename_raw);
     last_filename_raw = NULL;
+    free(active_rom_filename);
+    active_rom_filename = NULL;
 }
 
 bool auto_load_state = false;
