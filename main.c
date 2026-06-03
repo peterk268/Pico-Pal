@@ -62,6 +62,7 @@
 #include "sd.h"
 #include "audio.h"
 #include "rtc.h"
+#include "night_profile.h"
 #include "battery.h"
 #include "mp3.h"
 #include "imu.h"
@@ -185,6 +186,10 @@ int main(void)
 	printf("Setting RTC\n");
 	mcp7940n_set_time_if_unset(RTC_I2C_PORT, &default_rtc);
 	sync_aon_from_mcp7940n();  // FatFs reads aon_timer for SD file timestamps
+
+	// Pick the day/night brightness profile from the wall clock so the startup
+	// LED fade ramps straight to the correct profile (no double fade).
+	night_profile_init_from_clock();
 
 	watchdog_update();
 	// SD WILL HANDLE SPI INIT
@@ -493,12 +498,14 @@ while(true)
 #if ENABLE_BAT_MONITORING
 			if (do_rtc_update) {
 				sync_gb_rtc(&gb);
+				night_profile_tick(true); // auto day/night brightness (shares RTC tick)
 			} else {
 				process_bat_percent();
 			}
 			do_rtc_update = !do_rtc_update; // toggle for next round
 #else
 			sync_gb_rtc(&gb);
+			night_profile_tick(true); // auto day/night brightness (shares RTC tick)
 #endif
         }
 #if ENABLE_BAT_MONITORING

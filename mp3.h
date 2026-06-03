@@ -2805,6 +2805,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
         // thus meaning the battery was checked in the previous iteration but not this one.
         if (!timer_task_flagged && prev_timer_task_flagged) {
             update_status_label(mp3_status_label_obj);
+            // Auto day/night brightness — share the RTC tick. Skip while the
+            // screen is off (inactive); the next tick after wake catches up.
+            if (!g_mp3_inactive) night_profile_tick(true);
         }
         prev_timer_task_flagged = timer_task_flagged;
 

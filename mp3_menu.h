@@ -5,9 +5,9 @@
 
 #define MP3_MENU_ACCENT  0x0094E1   // Blue Cola accent (matches ACCENT_COLOR in mp3.h)
 #if ENABLE_EQ
-#define MP3_MENU_COUNT   12
+#define MP3_MENU_COUNT   15
 #else
-#define MP3_MENU_COUNT   11
+#define MP3_MENU_COUNT   14
 #endif
 #define MP3_GAIN_MIN     80
 #define MP3_GAIN_MAX     127
@@ -192,6 +192,18 @@ static bool mp3_menu_items_init(void) {
     mp3_menu_items[i++] = (ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE
+    };
+    mp3_menu_items[i++] = (ig_menu_item_t){
+        "Night Mode   ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE
+    };
+    mp3_menu_items[i++] = (ig_menu_item_t){
+        "Night Start  ", IG_ITEM_VALUE, ig_get_night_start_text,
+        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE
+    };
+    mp3_menu_items[i++] = (ig_menu_item_t){
+        "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
+        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE
     };
     mp3_menu_items[i++] = (ig_menu_item_t){
         "Settings ->  ", IG_ITEM_ACTION, NULL,

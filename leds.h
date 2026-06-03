@@ -7,9 +7,40 @@
 #define DEFAULT_LED_DC 26
 
 // Duty Cycle Values
-uint8_t lcd_led_duty_cycle = DEFAULT_LED_DC;   
-uint8_t pwr_led_duty_cycle = DEFAULT_LED_DC;  
-uint8_t button_led_duty_cycle = DEFAULT_LED_DC; 
+uint8_t lcd_led_duty_cycle = DEFAULT_LED_DC;
+uint8_t pwr_led_duty_cycle = DEFAULT_LED_DC;
+uint8_t button_led_duty_cycle = DEFAULT_LED_DC;
+
+// ============================================================
+// Night profile (auto day/night brightness) — runtime state.
+// Declared here (before sd.h) so persistence in sd.h can read it.
+// The *active* profile's live values live in the duty-cycle vars above;
+// these arrays hold the *inactive* profile's last-known values so we can
+// swap back without a save. Index 0=lcd, 1=button, 2=power.
+// Loaded from /settings/system.bin at boot (see read_system_settings).
+// ============================================================
+typedef enum {
+    NIGHT_MODE_AUTO = 0,   // follow the clock
+    NIGHT_MODE_ON   = 1,   // force night profile (lets you tune it any time)
+    NIGHT_MODE_OFF  = 2,   // disabled, always day profile
+    NIGHT_MODE_COUNT = 3
+} night_mode_t;
+
+#define NIGHT_PROFILE_DAY   0
+#define NIGHT_PROFILE_NIGHT 1
+
+// Night-profile factory defaults: L4 display, L2 buttons.
+// (L4 = brightness_levels[3] = 10 on the 16-step display curve;
+//  L2 = button_brightness_levels[1] = 13 on the 6-step button curve.)
+#define NIGHT_DEFAULT_LCD_DC  10  // L4 display
+#define NIGHT_DEFAULT_BTN_DC  13  // L2 buttons
+
+uint8_t g_day_brightness[3]   = { DEFAULT_LED_DC, DEFAULT_LED_DC, DEFAULT_LED_DC };
+uint8_t g_night_brightness[3] = { NIGHT_DEFAULT_LCD_DC, NIGHT_DEFAULT_BTN_DC, NIGHT_DEFAULT_LCD_DC };
+uint8_t g_active_profile      = NIGHT_PROFILE_DAY;  // which profile the live LEDs reflect
+uint8_t g_night_mode          = NIGHT_MODE_AUTO;
+uint8_t g_night_start_hour    = 19;  // 7 PM
+uint8_t g_night_end_hour      = 7;   // 7 AM
 
 // perceptual brightness curve 
 static const uint8_t brightness_levels[16] = {

@@ -1054,4 +1054,8 @@ void wakeup_and_start_peripherals() {
     // read_volume checks for a change in pot value to set the volume.
     current_volume_level = 0;
     read_volume();
+
+    // The clock may have crossed the day/night boundary while asleep — apply the
+    // correct profile now (instant, no fade, since the screen just came back).
+    night_profile_tick(false);
 }
