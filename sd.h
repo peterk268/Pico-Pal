@@ -1,5 +1,6 @@
 #if ENABLE_SDCARD
 #include <ctype.h>
+#include <stddef.h>   // offsetof (tolerant system-settings read)
 /**
  * Load a save file from the SD card
  */
@@ -3091,9 +3092,9 @@ typedef enum {
 
 typedef struct {
     uint32_t magic;
-    uint8_t lcd_brightness;
-    uint8_t button_brightness;
-    uint8_t power_brightness;
+    uint8_t lcd_brightness;       // DAY profile
+    uint8_t button_brightness;    // DAY profile
+    uint8_t power_brightness;     // DAY profile
     int8_t selected_palette;
     uint8_t wash_out_level;
     char last_filename_raw[FILENAME_MAX_LEN];
@@ -3101,6 +3102,13 @@ typedef struct {
     uint8_t crt_mode;
     bool battery_resume_pending;
     uint8_t last_used_app;   // launcher_app_t; appended (old files fail size check -> defaults)
+    // --- Night profile (appended; legacy files default these on read) ---
+    uint8_t night_lcd_brightness;
+    uint8_t night_button_brightness;
+    uint8_t night_power_brightness;
+    uint8_t night_mode;        // night_mode_t: 0=Auto, 1=On, 2=Off
+    uint8_t night_start_hour;  // 0-23, default 19
+    uint8_t night_end_hour;    // 0-23, default 7
 } system_settings_t;
 
 system_settings_t g_saved_settings = {0};
@@ -3135,6 +3143,52 @@ static bool ensure_settings_dir(void) {
     return true;
 }
 
+// Build a full system_settings_t from the live (active-profile) brightness
+// params plus the stored inactive profile + night-schedule globals.
+// The active profile's fresh values are the params (= live duty cycles); the
+// other profile is preserved from g_day_brightness / g_night_brightness.
+static system_settings_t make_system_settings(uint8_t lcd_brightness,
+                                              uint8_t button_brightness,
+                                              uint8_t power_brightness,
+                                              int8_t selected_palette,
+                                              uint8_t wash_out_level,
+                                              const char *last_filename_raw,
+                                              bool auto_load_state,
+                                              uint8_t in_crt_mode,
+                                              bool battery_resume_pending,
+                                              uint8_t last_used_app) {
+    uint8_t day[3], night[3];
+    if (g_active_profile == NIGHT_PROFILE_NIGHT) {
+        night[0] = lcd_brightness; night[1] = button_brightness; night[2] = power_brightness;
+        day[0] = g_day_brightness[0]; day[1] = g_day_brightness[1]; day[2] = g_day_brightness[2];
+    } else {
+        day[0] = lcd_brightness; day[1] = button_brightness; day[2] = power_brightness;
+        night[0] = g_night_brightness[0]; night[1] = g_night_brightness[1]; night[2] = g_night_brightness[2];
+    }
+
+    system_settings_t s = {
+        .magic = SYSTEM_MAGIC,
+        .lcd_brightness = day[0],
+        .button_brightness = day[1],
+        .power_brightness = day[2],
+        .selected_palette = selected_palette,
+        .wash_out_level = wash_out_level,
+        .auto_load_state = auto_load_state,
+        .crt_mode = in_crt_mode,
+        .battery_resume_pending = battery_resume_pending,
+        .last_used_app = last_used_app,
+        .night_lcd_brightness = night[0],
+        .night_button_brightness = night[1],
+        .night_power_brightness = night[2],
+        .night_mode = g_night_mode,
+        .night_start_hour = g_night_start_hour,
+        .night_end_hour = g_night_end_hour,
+    };
+    strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
+    s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
+    return s;
+}
+
 // --- System settings ---
 bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
                           uint8_t *power_brightness, int8_t *selected_palette,
@@ -3160,9 +3214,30 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     f_close(&fil);
     f_unmount(pSD->pcName);
 
-    if (fr != FR_OK || br != sizeof(s) || s.magic != SYSTEM_MAGIC) return false;
+    // Tolerant read: accept legacy files written before the night-profile block
+    // was appended (they are shorter). Require everything through last_used_app
+    // to be present; default the night fields when they are absent.
+    const UINT legacy_size = (UINT)offsetof(system_settings_t, night_lcd_brightness);
+    if (fr != FR_OK || s.magic != SYSTEM_MAGIC || br < legacy_size) return false;
 
-    // Copy to output params
+    bool has_night = (br >= sizeof(s));
+    if (!has_night) {
+        // Legacy file: default the night profile to L4 display / L2 buttons,
+        // with the default Auto schedule.
+        s.night_lcd_brightness    = NIGHT_DEFAULT_LCD_DC;
+        s.night_button_brightness = NIGHT_DEFAULT_BTN_DC;
+        s.night_power_brightness  = NIGHT_DEFAULT_LCD_DC;
+        s.night_mode       = NIGHT_MODE_AUTO;
+        s.night_start_hour = 19;
+        s.night_end_hour   = 7;
+    } else {
+        // Validate ranges; fall back to defaults on garbage.
+        if (s.night_mode >= NIGHT_MODE_COUNT) s.night_mode = NIGHT_MODE_AUTO;
+        if (s.night_start_hour > 23) s.night_start_hour = 19;
+        if (s.night_end_hour   > 23) s.night_end_hour   = 7;
+    }
+
+    // Copy to output params (DAY profile = live values applied at boot)
     *lcd_brightness    = s.lcd_brightness;
     *button_brightness = s.button_brightness;
     *power_brightness  = s.power_brightness;
@@ -3175,7 +3250,18 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     *battery_resume_pending = s.battery_resume_pending;
     if (out_last_used_app) *out_last_used_app = s.last_used_app;
 
-    // Save to global
+    // Populate night-profile runtime globals from the (normalized) struct.
+    g_day_brightness[0]   = s.lcd_brightness;
+    g_day_brightness[1]   = s.button_brightness;
+    g_day_brightness[2]   = s.power_brightness;
+    g_night_brightness[0] = s.night_lcd_brightness;
+    g_night_brightness[1] = s.night_button_brightness;
+    g_night_brightness[2] = s.night_power_brightness;
+    g_night_mode          = s.night_mode;
+    g_night_start_hour    = s.night_start_hour;
+    g_night_end_hour      = s.night_end_hour;
+
+    // Save to global (night fields normalized so a later save won't spuriously differ)
     g_saved_settings = s;
 
     return true;
@@ -3191,21 +3277,11 @@ void save_system_settings(uint8_t lcd_brightness, uint8_t button_brightness,
 
     shutdown_lcd(false, false);
 
-    system_settings_t s = {
-        .magic = SYSTEM_MAGIC,
-        .lcd_brightness = lcd_brightness,
-        .button_brightness = button_brightness,
-        .power_brightness = power_brightness,
-        .selected_palette = selected_palette,
-        .wash_out_level = wash_out_level,
-        .auto_load_state = auto_load_state,
-        .crt_mode = in_crt_mode,
-        .battery_resume_pending = battery_resume_pending,
-        .last_used_app = last_used_app
-    };
-    // Properly copy the filename into the struct
-    strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
-    s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';  // ensure null termination
+    system_settings_t s = make_system_settings(lcd_brightness, button_brightness,
+                                               power_brightness, selected_palette,
+                                               wash_out_level, last_filename_raw,
+                                               auto_load_state, in_crt_mode,
+                                               battery_resume_pending, last_used_app);
 
     sd_card_t *pSD = sd_get_by_num(0);
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
@@ -3246,6 +3322,12 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->crt_mode           == b->crt_mode &&
            a->battery_resume_pending == b->battery_resume_pending &&
            a->last_used_app      == b->last_used_app &&
+           a->night_lcd_brightness    == b->night_lcd_brightness &&
+           a->night_button_brightness == b->night_button_brightness &&
+           a->night_power_brightness  == b->night_power_brightness &&
+           a->night_mode         == b->night_mode &&
+           a->night_start_hour   == b->night_start_hour &&
+           a->night_end_hour     == b->night_end_hour &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
@@ -3257,22 +3339,11 @@ void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brig
                                      uint8_t last_used_app,
                                      bool hold_sd_busy) {
 
-	system_settings_t current = {
-        .magic = SYSTEM_MAGIC,
-        .lcd_brightness = lcd_brightness,
-        .button_brightness = button_brightness,
-        .power_brightness = power_brightness,
-        .selected_palette = selected_palette,
-        .wash_out_level = wash_out_level,
-        .auto_load_state = auto_load_state,
-        .crt_mode = in_crt_mode,
-        .battery_resume_pending = battery_resume_pending,
-        .last_used_app = last_used_app
-    };
-    // Properly copy the filename into the struct
-    strncpy(current.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
-    current.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';  // ensure null termination
-
+	system_settings_t current = make_system_settings(lcd_brightness, button_brightness,
+                                                     power_brightness, selected_palette,
+                                                     wash_out_level, last_filename_raw,
+                                                     auto_load_state, in_crt_mode,
+                                                     battery_resume_pending, last_used_app);
 
     if (!system_settings_equal(&g_saved_settings, &current)) {
         printf("Settings changed, saving...\n");

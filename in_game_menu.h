@@ -514,7 +514,7 @@ static uint8_t ig_page_start = 0;
 static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
-#define MENU_COUNT 16  // keep this in sync with the items below
+#define MENU_COUNT 19  // keep this in sync with the items below
 
 static bool ig_menu_items_init_heap(void) {
     menu_items = NULL;
@@ -575,6 +575,19 @@ static bool ig_menu_items_init_heap(void) {
         "Wash Out    ", IG_ITEM_SLIDER, ig_get_washout_text,
         in_game_increase_washout, in_game_decrease_washout,
         in_game_cycle_washout, IG_ACT_NONE
+    };
+
+    menu_items[i++] = (ig_menu_item_t){
+        "Night Mode  ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE
+    };
+    menu_items[i++] = (ig_menu_item_t){
+        "Night Start ", IG_ITEM_VALUE, ig_get_night_start_text,
+        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE
+    };
+    menu_items[i++] = (ig_menu_item_t){
+        "Night End   ", IG_ITEM_VALUE, ig_get_night_end_text,
+        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE
     };
 
     menu_items[i++] = (ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE };
