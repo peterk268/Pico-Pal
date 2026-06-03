@@ -198,11 +198,11 @@ static bool mp3_menu_items_init(void) {
         night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE
     };
     mp3_menu_items[i++] = (ig_menu_item_t){
-        "Night Start  ", IG_ITEM_VALUE, ig_get_night_start_text,
+        "Night Start     ", IG_ITEM_VALUE, ig_get_night_start_text,
         night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE
     };
     mp3_menu_items[i++] = (ig_menu_item_t){
-        "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
+        "Night End      ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE
     };
     mp3_menu_items[i++] = (ig_menu_item_t){
