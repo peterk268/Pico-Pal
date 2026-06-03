@@ -1343,7 +1343,12 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     // we start save state with 1 so that we can use 0 as the auto save
     // we use 0 for the battery save slot because it will just save as save.sav to be known as the primary save file
 	save_rom_settings(filename, 0, 1);
-    strncpy(last_filename_raw, filename, FILENAME_MAX_LEN - 1);
+    // Record the loaded ROM as the active one, but do NOT advance the resume
+    // pointer (last_filename_raw) here -- that only moves when a resumable
+    // auto-state is written, so exiting a freshly-opened ROM without saving
+    // leaves "Start = Resume" pointing at the previously-saved game.
+    strncpy(active_rom_filename, filename, FILENAME_MAX_LEN - 1);
+    active_rom_filename[FILENAME_MAX_LEN - 1] = '\0';
 
     if (!hold_sd_busy) start_lcd(false, false);
 	watchdog_enable(WATCHDOG_TIMEOUT_MS, true);

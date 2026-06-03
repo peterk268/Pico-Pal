@@ -71,6 +71,13 @@ void in_game_load_state() {
 // since this happens on power down we need to hold sd busy
 void in_game_save_auto_state(bool hold_sd_busy) {
     write_cart_save_state(&gb, true, 0);
+    // Advance the resume pointer to the ROM we just wrote an auto-state for.
+    // This is the only place last_filename_raw moves, so "Start = Resume"
+    // always lands on a game that actually has a state0.sta to resume.
+    if (active_rom_filename && active_rom_filename[0] != '\0') {
+        strncpy(last_filename_raw, active_rom_filename, FILENAME_MAX_LEN - 1);
+        last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
+    }
     // Also dump the last game frame as the rom-selector backdrop so the
     // launcher shows the scene the Start = resume button will jump back to.
     // Single fixed file (overwritten each time), raw RGB565 for speed.
