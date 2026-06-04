@@ -144,6 +144,10 @@ repeating_timer_t watchdog_timer;
 volatile bool battery_task_flag = false;
 bool low_power = false;
 bool low_power_shutdown = false;
+// When set, process_bat_percent() skips the cosmetic low-battery PWR-LED pulse
+// (the critical-shutdown path still runs). The alarm flow sets this so its deep
+// WFI sleep isn't woken 25x/sec by the 40ms flash timer and no LED glows at night.
+volatile bool g_suppress_pwr_led_flash = false;
 
 static bool do_rtc_update = false;
 

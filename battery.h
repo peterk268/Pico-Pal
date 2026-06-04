@@ -135,8 +135,10 @@ void process_bat_percent() {
         }
         if (!low_power) {
             low_power = true;
-            remove_pwr_led_flash();
-            setup_pwr_led_flash(40); // Slow pulse for warning
+            if (!g_suppress_pwr_led_flash) {
+                remove_pwr_led_flash();
+                setup_pwr_led_flash(40); // Slow pulse for warning
+            }
         }
 
         // --- Critical shutdown ---
@@ -154,7 +156,7 @@ void process_bat_percent() {
         // Battery above low-power warning
         if (low_power) {
             low_power = false;
-            remove_pwr_led_flash();
+            if (!g_suppress_pwr_led_flash) remove_pwr_led_flash();
         }
     }
     // Battery recovering after critical shutdown
