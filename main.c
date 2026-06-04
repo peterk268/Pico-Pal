@@ -254,6 +254,11 @@ int main(void)
     // MARK: - PWM Set up
 	fade_in_leds_startup();
 
+	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
+	// (a clean switch-off disarms it), pick up where we left off — gated by the
+	// wall clock and an on-screen cancel prompt. Never returns if it resumes.
+	alarm_resume_if_pending();
+
 	// Held-button fast-boot shortcuts BYPASS the home screen entirely:
 	//   UP = Alarm, DOWN = G-Meter, B = Music, A = Games, START = resume state.
 	// Each path updates last_used_app so the app's save-on-shutdown persists it
