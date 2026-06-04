@@ -418,25 +418,57 @@ static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t a
 }
 
 // ── Alarm Sleep Loop ──────────────────────────────────────────────
-// Wakes only on 60s tick; checks RTC each time.
+// Wakes only on a 60s tick. Two independent triggers fire the dawn:
+//
+//   1. PRIMARY — a monotonic deadline derived from the on-chip timer. We seed
+//      it from `mins_until_at_arm` (alarm_minutes_until() evaluated once, from a
+//      fresh RTC read, the instant the alarm was armed) and `armed_at`. Because
+//      it rides the same hardware timer that wakes us — not the external I2C
+//      clock — a frozen or unreadable RTC overnight can no longer strand the
+//      alarm (the real-world failure that prompted this).
+//
+//   2. SECONDARY — a bounded per-tick RTC read. When the clock is healthy this
+//      corrects for any tick drift and fires precisely on the minute, and it can
+//      only ever trigger the dawn *earlier* than the monotonic deadline, never
+//      block it.
+//
+// If `mins_until_at_arm` is negative (RTC was unreadable at arm time) there is
+// no monotonic deadline, so we degrade to best-effort RTC-only polling.
+//
 // watchdog_disable() and release_power() must be called by the caller
 // BEFORE entering this function.
 
-static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m) {
+static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
+                             int mins_until_at_arm, absolute_time_t armed_at) {
+    bool have_deadline = (mins_until_at_arm >= 0);
+    int  secs_to_window = (mins_until_at_arm - ALARM_DAWN_WINDOW_MIN) * 60;
+    if (secs_to_window < 0) secs_to_window = 0;
+
     alarm_tick_start_60s();
 
     while (true) {
         __wfi();
         tight_loop_contents();
 
-        if (g_alarm_tick) {
-            g_alarm_tick = false;
-            rtc_time_t now;
-            if (mcp7940n_get_time(RTC_I2C_PORT, &now)) {
-                int mins = alarm_minutes_until(&now, alarm_h, alarm_m);
-                printf("Alarm: %d min until wake\n", mins);
-                if (mins <= ALARM_DAWN_WINDOW_MIN) break;
-            }
+        if (!g_alarm_tick) continue;
+        g_alarm_tick = false;
+
+        // PRIMARY: enough wall time has elapsed since arming. RTC-independent —
+        // this is what fires even if the I2C clock dies during the night.
+        int64_t elapsed_s = absolute_time_diff_us(armed_at, get_absolute_time()) / 1000000LL;
+        if (have_deadline && elapsed_s >= secs_to_window) {
+            printf("Alarm: monotonic deadline reached (%llds)\n", (long long)elapsed_s);
+            break;
+        }
+
+        // SECONDARY: bounded read so a locked bus can't wedge the loop. A failed
+        // read simply leaves the monotonic deadline in charge.
+        rtc_time_t now;
+        if (mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
+            int mins = alarm_minutes_until(&now, alarm_h, alarm_m);
+            printf("Alarm: %d min until wake (mono %llds/%ds)\n",
+                   mins, (long long)elapsed_s, secs_to_window);
+            if (mins <= ALARM_DAWN_WINDOW_MIN) break;
         }
     }
 
@@ -1307,8 +1339,32 @@ void run_alarm_clock(void) {
             adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 0, true, false);
             alarm_fill_screen_rgb(0, 0, 0);
 
-            if (alarm.sleep_sound_minutes > 0) {
-                alarm_play_sleep_sound(alarm.sleep_sound_minutes);
+            // Seed the alarm schedule from a fresh RTC read taken while the clock
+            // is known-good (we were just displaying it). `armed_at` anchors a
+            // monotonic deadline (see alarm_sleep_loop) so the wake no longer
+            // depends on the RTC reading correctly every tick all night long.
+            // mins_until_arm < 0 means the RTC was unreadable here; the sleep
+            // loop then falls back to best-effort per-tick RTC polling.
+            int mins_until_arm = -1;
+            {
+                rtc_time_t arm_now;
+                if (mcp7940n_get_time_to(RTC_I2C_PORT, &arm_now, 50000u))
+                    mins_until_arm = alarm_minutes_until(&arm_now, alarm.hour, alarm.minute);
+            }
+            absolute_time_t armed_at = get_absolute_time();
+
+            // Cap the sleep sound so it can NEVER play into the dawn window. The
+            // window is only checked once the sleep sound returns, so any overlap
+            // would swallow the sunrise ramp and — once the alarm minute itself
+            // slips past — wrap alarm_minutes_until() to ~24h and miss entirely.
+            uint8_t ss_min = alarm.sleep_sound_minutes;
+            if (mins_until_arm >= 0) {
+                int room = mins_until_arm - ALARM_DAWN_WINDOW_MIN;
+                if (room < 0) room = 0;
+                if (ss_min > room) ss_min = (uint8_t)room;
+            }
+            if (ss_min > 0) {
+                alarm_play_sleep_sound(ss_min);
             }
 
             // ── Peripheral shutdown (mirrors sleep_and_shutdown_peripherals) ──
@@ -1321,7 +1377,7 @@ void run_alarm_clock(void) {
             watchdog_disable();
 
             // ── Sleep until dawn ─────────────────────────────────
-            alarm_sleep_loop(alarm.hour, alarm.minute);
+            alarm_sleep_loop(alarm.hour, alarm.minute, mins_until_arm, armed_at);
 
             // ── Wake ─────────────────────────────────────────────
             wakeup_and_start_peripherals();

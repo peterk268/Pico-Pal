@@ -237,6 +237,27 @@ bool mcp7940n_get_time(i2c_inst_t *i2c, rtc_time_t *t) {
     return true;
 }
 
+// Bounded-time variant of mcp7940n_get_time(): never blocks longer than
+// ~timeout_us per I2C transfer, so a stuck / locked bus (slave holding SDA,
+// glitch mid-transfer) can't wedge a caller that must keep making progress
+// (e.g. the overnight alarm sleep loop). Returns false on timeout/NACK.
+bool mcp7940n_get_time_to(i2c_inst_t *i2c, rtc_time_t *t, uint timeout_us) {
+    uint8_t reg = MCP7940N_REG_SECONDS;
+    uint8_t buf[7];
+    if (i2c_write_timeout_us(i2c, MCP7940N_I2C_ADDR, &reg, 1, true, timeout_us) != 1) return false;
+    if (i2c_read_timeout_us(i2c, MCP7940N_I2C_ADDR, buf, 7, false, timeout_us) != 7) return false;
+
+    t->seconds = bcd_to_dec(buf[0] & 0x7F);
+    t->minutes = bcd_to_dec(buf[1]);
+    t->hours   = bcd_to_dec(buf[2] & 0x3F);
+    t->weekday = bcd_to_dec(buf[3] & 0x07);
+    t->date    = bcd_to_dec(buf[4]);
+    t->month   = bcd_to_dec(buf[5] & 0x1F);
+    t->year    = bcd_to_dec(buf[6]);
+
+    return true;
+}
+
 // Function to convert rtc_time_t -> struct tm
 void rtc_to_tm(const rtc_time_t *rtc, struct tm *out_tm) {
     out_tm->tm_sec  = rtc->seconds;
