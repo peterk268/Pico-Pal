@@ -436,9 +436,11 @@ static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t a
 // so the boot path can resume it (see alarm_resume_if_pending). The flag is
 // cleared on a clean switch-off (= user intent: don't resume) and once the alarm
 // actually fires, so it never lingers.
-#define ALARM_ARM_MAGIC        0x5Au
-#define ALARM_ARM_SRAM_OFFSET  0u
-#define ALARM_RESUME_GRACE_MIN 30   // still resume up to this many min past target
+#define ALARM_ARM_MAGIC          0x5Au
+#define ALARM_ARM_SRAM_OFFSET    0u
+#define ALARM_RESUME_GRACE_MIN   30  // still resume up to this many min past target
+#define ALARM_RESUME_MAX_RETRIES 2   // cap crash/brownout re-fires so a dying battery
+                                     // (or a recurring fault) can't reset-loop forever
 
 typedef struct __attribute__((packed)) {
     uint8_t  magic;
@@ -446,6 +448,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  hour;          // target hour (24h)
     uint8_t  minute;        // target minute
     uint32_t target_epoch;  // absolute fire time (mktime at arm) — gates resume
+    uint8_t  retries;       // resume attempts so far (0 on a fresh arm)
     uint8_t  checksum;      // XOR of the preceding bytes
 } alarm_arm_state_t;
 
@@ -476,6 +479,15 @@ static void alarm_arm_persist(uint8_t hour, uint8_t minute, uint32_t target_epoc
     s.target_epoch = target_epoch;
     s.checksum = alarm_arm_checksum(&s);
     mcp7940n_sram_write(RTC_I2C_PORT, ALARM_ARM_SRAM_OFFSET, (const uint8_t *)&s, sizeof(s));
+}
+
+// Re-persist the armed state with an updated retry count (preserving the rest).
+// Used by the resume path to record an attempt BEFORE entering the alarm, so a
+// crash during it is counted and ultimately bounded by ALARM_RESUME_MAX_RETRIES.
+static void alarm_arm_set_retries(alarm_arm_state_t *s, uint8_t retries) {
+    s->retries  = retries;
+    s->checksum = alarm_arm_checksum(s);
+    mcp7940n_sram_write(RTC_I2C_PORT, ALARM_ARM_SRAM_OFFSET, (const uint8_t *)s, sizeof(*s));
 }
 
 // Disarm: zero just the `armed` byte. One short I2C write so it fits the
@@ -573,6 +585,7 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
         g_alarm_tick = false;
 
         watchdog_update();             // mainline progress → pet the dog
+        minimal_battery_monitoring_cb();   // safe-shutdown if critically low (prod)
 
         // PRIMARY: enough wall time has elapsed since arming. RTC-independent —
         // this is what fires even if the I2C clock dies during the night.
@@ -756,6 +769,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
 
     while (true) {
         watchdog_update();
+        minimal_battery_monitoring_cb();   // safe-shutdown if critically low (prod)
 
         // User flipped the power switch off. We hold power for the whole sunrise,
         // so Vcc is still up — break out, disarm, and tear down cleanly before
@@ -1154,6 +1168,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 
     while (true) {
         watchdog_update();
+        minimal_battery_monitoring_cb();   // safe-shutdown if critically low (prod)
 
         // User flipped the power switch off during playback. We've been
         // holding power since the SD mount, so Vcc is still up — break out
@@ -1290,6 +1305,13 @@ unmount_and_return:
 // ── Entry Point ───────────────────────────────────────────────────
 
 void run_alarm_clock(void) {
+    // Keep the PWR LED dark for the whole alarm session: suppress the cosmetic
+    // low-battery pulse (its 40ms timer would otherwise wake the deep WFI sleep
+    // 25x/sec and glow on the nightstand), and cancel any flash the boot-time
+    // battery check may have already started. Critical-battery shutdown still runs.
+    g_suppress_pwr_led_flash = true;
+    remove_pwr_led_flash();
+
     // Dim the backlight (and park core1) while we read settings and build the
     // LVGL UI, so LVGL's default white screen never flashes on this dark UI.
     // set_sd_busy(false) after the first UI flush restores brightness (its
@@ -1653,6 +1675,18 @@ void alarm_resume_if_pending(void) {
     int decision = alarm_resume_decide(&s, &now, &mins_until);
     if (decision < 0) { alarm_arm_clear(); return; }   // stale/missed → discard, normal boot
 
+    // Retry budget: bound how many times a crash/brownout can re-fire the alarm, so
+    // a dying battery (or a recurring fault) can't reset-loop the device forever.
+    // (Battery monitoring also catches this in production via ENABLE_BAT_MONITORING;
+    // this is the always-on backstop.)
+    if (s.retries >= ALARM_RESUME_MAX_RETRIES) { alarm_arm_clear(); return; }
+
+    // Committed to resuming — keep the PWR LED dark for the session (see
+    // run_alarm_clock). Done after the early-return gates so a normal boot keeps
+    // its low-battery warning pulse.
+    g_suppress_pwr_led_flash = true;
+    remove_pwr_led_flash();
+
     last_used_app = APP_ALARM;
 
     // Bring LVGL up (also needed by the sunrise) and offer a cancel.
@@ -1662,6 +1696,10 @@ void alarm_resume_if_pending(void) {
         watchdog_reboot(0, 0, 0);   // clean restart straight into a normal boot
         while (1) tight_loop_contents();
     }
+
+    // Count this attempt BEFORE (re)entering the alarm, so a crash during it is
+    // recorded and ultimately bounded by the cap above.
+    alarm_arm_set_retries(&s, (uint8_t)(s.retries + 1));
 
 #if ENABLE_SOUND
     // Alarm audio decodes PCM_FRAME_COUNT frames/chunk; the boot DMA was sized for
