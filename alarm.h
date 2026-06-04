@@ -381,20 +381,31 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
     }
 }
 
-// ── 60-second Alarm Tick Timer ────────────────────────────────────
+// ── Alarm Sleep Tick Timer ────────────────────────────────────────
 // Uses timer_hw->alarm[0] + TIMER0_IRQ_0 (same slot as tick_timer_start_50s
 // in battery.h — mutually exclusive by boot path).
+//
+// The wake cadence is short (ALARM_SLEEP_TICK_S) so we can keep the hardware
+// watchdog ALIVE across the overnight sleep: it's petted on every wake, well
+// within ALARM_WDT_TIMEOUT_MS, so a wedge (stalled timer, hung bus, fault) turns
+// into a reset that the boot-resume path recovers — instead of stranding the
+// alarm. The RP2350 watchdog tops out near 16.7s, far under a 60s tick, which is
+// why the cadence had to drop. Each wake is sub-millisecond at 20MHz, so the
+// extra wakeups cost negligible power.
+#define ALARM_SLEEP_TICK_S    4u       // wake/pet cadence during sleep
+#define ALARM_WDT_TIMEOUT_MS  12000u   // < RP2350 ~16.7s hw max; >> tick for margin
+#define ALARM_RTC_CHECK_TICKS (60u / ALARM_SLEEP_TICK_S)  // RTC secondary ~once/min
 
 static void __isr alarm_tick_irq(void) {
     hw_clear_bits(&timer_hw->intr, 1u << 0);
     g_alarm_tick = true;
-    // Re-arm for +60s
-    timer_hw->alarm[0] = timer_hw->timerawl + 60u * 1000u * 1000u;
+    // Re-arm for the next tick.
+    timer_hw->alarm[0] = timer_hw->timerawl + ALARM_SLEEP_TICK_S * 1000u * 1000u;
 }
 
-static void alarm_tick_start_60s(void) {
+static void alarm_tick_start(void) {
     g_alarm_tick = false;
-    timer_hw->alarm[0] = timer_hw->timerawl + 60u * 1000u * 1000u;
+    timer_hw->alarm[0] = timer_hw->timerawl + ALARM_SLEEP_TICK_S * 1000u * 1000u;
     hw_set_bits(&timer_hw->inte, 1u << 0);
     irq_set_exclusive_handler(TIMER0_IRQ_0, alarm_tick_irq);
     irq_set_enabled(TIMER0_IRQ_0, true);
@@ -507,8 +518,10 @@ static bool alarm_arm_load(alarm_arm_state_t *out) {
 // (clearing the armed flag) instead of cutting Vcc instantly. A brownout/crash
 // never runs that path, so its flag survives and the next boot resumes.
 //
-// watchdog_disable() must be called by the caller BEFORE entering this function.
-// Power is managed here (held for the duration; released on a clean switch-off).
+// This function manages the power latch AND the watchdog itself: it holds power
+// and arms the watchdog (petting on every tick) for the duration, and leaves both
+// active on the dawn-exit so the sunrise picks them up with no gap. A clean
+// switch-off / the disarm path tears them down. The caller need not touch either.
 
 static void alarm_sw_off_cb(uint gpio, uint32_t events) {
     (void)events;
@@ -519,7 +532,8 @@ static void alarm_sw_off_cb(uint gpio, uint32_t events) {
 // (so we don't auto-resume), then drop the latch. No SD settle needed — the
 // alarm sleep never touches the card. Never returns.
 static void alarm_disarm_and_poweroff(void) {
-    alarm_arm_clear();
+    watchdog_disable();          // we're shutting down — must not reset before the
+    alarm_arm_clear();           // disarm write lands (else we'd resume on reboot)
     gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
     alarm_tick_stop();
     release_power();
@@ -538,7 +552,14 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
     g_alarm_sw_off = false;
     gpio_set_irq_enabled_with_callback(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, true, &alarm_sw_off_cb);
 
-    alarm_tick_start_60s();
+    // Keep the watchdog alive across the sleep: petted on every (short) tick, so a
+    // wedge becomes a reset the boot-resume recovers. Scoped to the sleep only —
+    // disabled again at dawn so the sunrise's long blocking audio/SD work (which
+    // never ran under the dog) isn't reset out from under it.
+    watchdog_enable(ALARM_WDT_TIMEOUT_MS, true);
+
+    alarm_tick_start();
+    uint32_t rtc_div = 0;
 
     while (true) {
         // Checked at the top (incl. first pass) so an already-low switch is caught
@@ -551,6 +572,8 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
         if (!g_alarm_tick) continue;   // woke on the switch edge → re-check at top
         g_alarm_tick = false;
 
+        watchdog_update();             // mainline progress → pet the dog
+
         // PRIMARY: enough wall time has elapsed since arming. RTC-independent —
         // this is what fires even if the I2C clock dies during the night.
         int64_t elapsed_s = absolute_time_diff_us(armed_at, get_absolute_time()) / 1000000LL;
@@ -559,22 +582,25 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
             break;
         }
 
-        // SECONDARY: bounded read so a locked bus can't wedge the loop. A failed
-        // read simply leaves the monotonic deadline in charge.
-        rtc_time_t now;
-        if (mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
-            int mins = alarm_minutes_until(&now, alarm_h, alarm_m);
-            printf("Alarm: %d min until wake (mono %llds/%ds)\n",
-                   mins, (long long)elapsed_s, secs_to_window);
-            if (mins <= ALARM_DAWN_WINDOW_MIN) break;
+        // SECONDARY (~once a minute): bounded read so a locked bus can't wedge the
+        // loop. A failed read simply leaves the monotonic deadline in charge.
+        if (++rtc_div >= ALARM_RTC_CHECK_TICKS) {
+            rtc_div = 0;
+            rtc_time_t now;
+            if (mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
+                int mins = alarm_minutes_until(&now, alarm_h, alarm_m);
+                printf("Alarm: %d min until wake (mono %llds/%ds)\n",
+                       mins, (long long)elapsed_s, secs_to_window);
+                if (mins <= ALARM_DAWN_WINDOW_MIN) break;
+            }
         }
     }
 
     gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
     alarm_tick_stop();
-    // Dawn reached: drop the latch so the sunrise's phase 1–2 behaves as before
-    // (a switch-off cuts Vcc directly); the sunrise re-holds once audio starts.
-    release_power();
+    // Dawn reached: power stays HELD and the watchdog stays armed straight through
+    // wakeup into the sunrise (which re-affirms both) — no unlatched/unguarded gap,
+    // and a switch-off during the sunrise is now handled in firmware there.
 }
 
 // ── Color Interpolation ───────────────────────────────────────────
@@ -712,9 +738,14 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     enum { ALARM_AUDIO_PATH_MAX = 64 };
     char *audio_path = (char *)calloc(ALARM_AUDIO_PATH_MAX, sizeof(char));
     bool audio_available = false;
-    // Latched once Phase 3 audio is streaming from SD. While true, GPIO_SW_OUT
-    // going low no longer cuts Vcc directly — we tear the stream down first.
-    bool power_held = false;
+    // Hold power and arm the watchdog across the ENTIRE sunrise. Holding power
+    // means a switch-off now runs through firmware in every phase (not just during
+    // audio) so it can disarm + tear down gracefully; the watchdog means a crash/
+    // fault anywhere in the sunrise becomes a reset the boot path resumes. So
+    // power_held is true from the first iteration.
+    bool power_held = true;
+    hold_power();
+    watchdog_enable(ALARM_WDT_TIMEOUT_MS, true);
 
     // Mount SD once for potential audio use later
     FATFS *fs_audio = (FATFS *)calloc(1, sizeof(FATFS));
@@ -726,10 +757,10 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     while (true) {
         watchdog_update();
 
-        // User flipped the power switch off during the dawn audio. We've been
-        // holding power since the SD mount, so Vcc is still up — break out and
-        // unmount cleanly before releasing the latch (see main.c power-off).
-        if (power_held && !gpio_read(GPIO_SW_OUT)) {
+        // User flipped the power switch off. We hold power for the whole sunrise,
+        // so Vcc is still up — break out, disarm, and tear down cleanly before
+        // releasing the latch (power-switch shutdown path below).
+        if (!gpio_read(GPIO_SW_OUT)) {
             break;
         }
 
@@ -966,11 +997,12 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     }
 
     // ── Power-switch shutdown path ────────────────────────────────
-    // Reached only when the user flips GPIO_SW_OUT off during Phase 3
-    // audio (power_held == true). Vcc is about to drop, so don't bother
-    // freeing structs / uninit-ing decoders — just fade the DAC so we
-    // don't pop, unmount the SD, let the card finish its FTL commit,
-    // then drop the latch.
+    // Reached when the user flips GPIO_SW_OUT off during any sunrise phase. Vcc
+    // is about to drop, so don't bother freeing structs / uninit-ing decoders —
+    // disarm (intentional off → don't resume), stop the watchdog, fade the DAC so
+    // we don't pop, unmount the SD, let the card finish its FTL commit, drop latch.
+    watchdog_disable();
+    alarm_arm_clear();
     set_volume(0, 0);
     current_volume_level = 0;
 
@@ -1010,6 +1042,11 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         free(fs);
         return;
     }
+
+    // Guard the whole sleep-sound phase: it can run up to ~30 min, and a crash/
+    // fault here should become a reset the boot path resumes — not a silent hang.
+    // The playback loop pets every ~139ms (i2s_dma_write cadence).
+    watchdog_enable(ALARM_WDT_TIMEOUT_MS, true);
 
     // Probe candidate paths in priority order
     static const char *candidates[] = {
@@ -1234,6 +1271,11 @@ unmount_and_return:
     // and return to the alarm-set flow, which handles its own power-down.
     if (power_held) {
         if (!gpio_read(GPIO_SW_OUT)) {
+            // Intentional switch-off during the sleep sound → disarm so we don't
+            // auto-resume the alarm on the next power-up. Stop the watchdog first
+            // so it can't reset us before the disarm write lands.
+            watchdog_disable();
+            alarm_arm_clear();
             sd_settle_for_power_off();
             release_power();
             // Fallback if Vcc somehow didn't drop (e.g. switch bounced back on).
@@ -1487,9 +1529,9 @@ void run_alarm_clock(void) {
             // ── Sleep until dawn ─────────────────────────────────
             alarm_sleep_loop(alarm.hour, alarm.minute, mins_until_arm, armed_at);
 
-            // The alarm is firing now — clear the resume flag so a brownout during
-            // the sunrise doesn't make it re-fire on the next boot (fire-once).
-            alarm_arm_clear();
+            // NOTE: the resume flag stays SET through the sunrise on purpose — a
+            // crash mid-sunrise should reset → resume → re-fire. It's cleared only
+            // by a switch-off (sunrise teardown) or the boot stale-gate.
 
             // ── Wake ─────────────────────────────────────────────
             wakeup_and_start_peripherals();
@@ -1643,22 +1685,20 @@ void alarm_resume_if_pending(void) {
         gpio_write(IOX_AUDIO_EN, 0);
         hyper_underclock_cpu(true);
         sleep_ms(100);
-        watchdog_disable();
 
+        // alarm_sleep_loop arms the watchdog + holds power itself.
         alarm_sleep_loop(s.hour, s.minute, mins_until, armed_at);
 
         wakeup_and_start_peripherals();
         set_volume(0, 0);
         __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
-    } else {
-        // Inside the window already: peripherals are up from boot; just make sure
-        // the watchdog won't trip during the long, blocking sunrise/audio.
-        watchdog_disable();
     }
+    // decision == 1 (inside the window): peripherals are up from boot; fall straight
+    // through. alarm_sunrise_run arms its own watchdog + holds power.
 
-    // The alarm is firing now — clear the flag so a brownout mid-sunrise doesn't
-    // re-fire on the next boot (fire-once).
-    alarm_arm_clear();
+    // NOTE: the flag stays SET through the sunrise on purpose — a crash mid-sunrise
+    // should reset → resume → re-fire. It's cleared only by a switch-off (sunrise
+    // teardown) or the boot stale-gate.
     __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
     alarm_sunrise_run(s.hour, s.minute);
 
