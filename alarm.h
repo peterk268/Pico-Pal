@@ -85,6 +85,7 @@ typedef enum {
 // ── Globals ───────────────────────────────────────────────────────
 
 static volatile bool g_alarm_tick = false;
+static volatile bool g_alarm_sw_off = false;   // set by the switch-off IRQ during sleep
 static alarm_brightness_preset_t g_alarm_brightness_preset = ALARM_BRIGHTNESS_PRESET_MEDIUM;
 
 // ── Settings persistence ─────────────────────────────────────────
@@ -417,6 +418,72 @@ static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t a
     return delta;
 }
 
+// ── Crash/brownout resume state (battery-backed RTC SRAM) ─────────
+// An armed alarm lives only in stack RAM while alarm_sleep_loop runs, so any
+// reset (brownout on the deep overnight underclock, a glitch) would silently
+// drop it. We mirror "an alarm is pending" into the MCP7940N's VBAT-backed SRAM
+// so the boot path can resume it (see alarm_resume_if_pending). The flag is
+// cleared on a clean switch-off (= user intent: don't resume) and once the alarm
+// actually fires, so it never lingers.
+#define ALARM_ARM_MAGIC        0x5Au
+#define ALARM_ARM_SRAM_OFFSET  0u
+#define ALARM_RESUME_GRACE_MIN 30   // still resume up to this many min past target
+
+typedef struct __attribute__((packed)) {
+    uint8_t  magic;
+    uint8_t  armed;         // 1 = pending (not yet fired / not disarmed)
+    uint8_t  hour;          // target hour (24h)
+    uint8_t  minute;        // target minute
+    uint32_t target_epoch;  // absolute fire time (mktime at arm) — gates resume
+    uint8_t  checksum;      // XOR of the preceding bytes
+} alarm_arm_state_t;
+
+static uint8_t alarm_arm_checksum(const alarm_arm_state_t *s) {
+    const uint8_t *p = (const uint8_t *)s;
+    uint8_t c = 0;
+    for (size_t i = 0; i < offsetof(alarm_arm_state_t, checksum); i++) c ^= p[i];
+    return c;
+}
+
+// Absolute epoch of the next occurrence of alarm_h:alarm_m at/after `now`.
+static uint32_t alarm_compute_target_epoch(const rtc_time_t *now,
+                                           uint8_t alarm_h, uint8_t alarm_m) {
+    struct tm tm_now;
+    rtc_to_tm(now, &tm_now);              // normalizes + fills, via mktime
+    time_t now_epoch = mktime(&tm_now);
+    int mins = alarm_minutes_until(now, alarm_h, alarm_m);   // whole minutes, 0..1439
+    // Round `now` down to the minute so the target lands on HH:MM:00.
+    return (uint32_t)(now_epoch - (time_t)now->seconds + (time_t)mins * 60);
+}
+
+static void alarm_arm_persist(uint8_t hour, uint8_t minute, uint32_t target_epoch) {
+    alarm_arm_state_t s = {0};
+    s.magic = ALARM_ARM_MAGIC;
+    s.armed = 1;
+    s.hour = hour;
+    s.minute = minute;
+    s.target_epoch = target_epoch;
+    s.checksum = alarm_arm_checksum(&s);
+    mcp7940n_sram_write(RTC_I2C_PORT, ALARM_ARM_SRAM_OFFSET, (const uint8_t *)&s, sizeof(s));
+}
+
+// Disarm: zero just the `armed` byte. One short I2C write so it fits the
+// switch-off handler's window before Vcc drops. A cleared flag never loads.
+static void alarm_arm_clear(void) {
+    uint8_t zero = 0;
+    mcp7940n_sram_write(RTC_I2C_PORT,
+                        ALARM_ARM_SRAM_OFFSET + (uint8_t)offsetof(alarm_arm_state_t, armed),
+                        &zero, 1);
+}
+
+static bool alarm_arm_load(alarm_arm_state_t *out) {
+    if (!mcp7940n_sram_read(RTC_I2C_PORT, ALARM_ARM_SRAM_OFFSET, (uint8_t *)out, sizeof(*out)))
+        return false;
+    if (out->magic != ALARM_ARM_MAGIC) return false;
+    if (out->armed != 1) return false;
+    return out->checksum == alarm_arm_checksum(out);
+}
+
 // ── Alarm Sleep Loop ──────────────────────────────────────────────
 // Wakes only on a 60s tick. Two independent triggers fire the dawn:
 //
@@ -435,8 +502,31 @@ static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t a
 // If `mins_until_at_arm` is negative (RTC was unreadable at arm time) there is
 // no monotonic deadline, so we degrade to best-effort RTC-only polling.
 //
-// watchdog_disable() and release_power() must be called by the caller
-// BEFORE entering this function.
+// Layer 1 (intent capture): this loop HOLDS the power latch and wakes on a
+// GPIO_SW_OUT falling edge, so an intentional switch-off runs through firmware
+// (clearing the armed flag) instead of cutting Vcc instantly. A brownout/crash
+// never runs that path, so its flag survives and the next boot resumes.
+//
+// watchdog_disable() must be called by the caller BEFORE entering this function.
+// Power is managed here (held for the duration; released on a clean switch-off).
+
+static void alarm_sw_off_cb(uint gpio, uint32_t events) {
+    (void)events;
+    if (gpio == GPIO_SW_OUT) g_alarm_sw_off = true;
+}
+
+// Clean shutdown for an intentional switch-off during the alarm sleep: disarm
+// (so we don't auto-resume), then drop the latch. No SD settle needed — the
+// alarm sleep never touches the card. Never returns.
+static void alarm_disarm_and_poweroff(void) {
+    alarm_arm_clear();
+    gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
+    alarm_tick_stop();
+    release_power();
+    sleep_ms(100);
+    watchdog_reboot(0, 0, 0);    // fallback if Vcc somehow didn't drop
+    while (1) tight_loop_contents();
+}
 
 static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
                              int mins_until_at_arm, absolute_time_t armed_at) {
@@ -444,13 +534,21 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
     int  secs_to_window = (mins_until_at_arm - ALARM_DAWN_WINDOW_MIN) * 60;
     if (secs_to_window < 0) secs_to_window = 0;
 
+    hold_power();
+    g_alarm_sw_off = false;
+    gpio_set_irq_enabled_with_callback(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, true, &alarm_sw_off_cb);
+
     alarm_tick_start_60s();
 
     while (true) {
+        // Checked at the top (incl. first pass) so an already-low switch is caught
+        // without waiting a full tick. Never returns.
+        if (g_alarm_sw_off || !gpio_read(GPIO_SW_OUT)) alarm_disarm_and_poweroff();
+
         __wfi();
         tight_loop_contents();
 
-        if (!g_alarm_tick) continue;
+        if (!g_alarm_tick) continue;   // woke on the switch edge → re-check at top
         g_alarm_tick = false;
 
         // PRIMARY: enough wall time has elapsed since arming. RTC-independent —
@@ -472,7 +570,11 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
         }
     }
 
+    gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
     alarm_tick_stop();
+    // Dawn reached: drop the latch so the sunrise's phase 1–2 behaves as before
+    // (a switch-off cuts Vcc directly); the sunrise re-holds once audio starts.
+    release_power();
 }
 
 // ── Color Interpolation ───────────────────────────────────────────
@@ -1348,8 +1450,13 @@ void run_alarm_clock(void) {
             int mins_until_arm = -1;
             {
                 rtc_time_t arm_now;
-                if (mcp7940n_get_time_to(RTC_I2C_PORT, &arm_now, 50000u))
+                if (mcp7940n_get_time_to(RTC_I2C_PORT, &arm_now, 50000u)) {
                     mins_until_arm = alarm_minutes_until(&arm_now, alarm.hour, alarm.minute);
+                    // Mirror the armed alarm into battery-backed RTC SRAM so a
+                    // brownout/reset overnight can be resumed on the next boot.
+                    alarm_arm_persist(alarm.hour, alarm.minute,
+                                      alarm_compute_target_epoch(&arm_now, alarm.hour, alarm.minute));
+                }
             }
             absolute_time_t armed_at = get_absolute_time();
 
@@ -1373,11 +1480,16 @@ void run_alarm_clock(void) {
             gpio_write(IOX_AUDIO_EN, 0);
             hyper_underclock_cpu(true);
             sleep_ms(100);
-            release_power();
             watchdog_disable();
+            // NOTE: power stays HELD — alarm_sleep_loop owns it so a switch-off
+            // can disarm cleanly before Vcc drops (Layer 1).
 
             // ── Sleep until dawn ─────────────────────────────────
             alarm_sleep_loop(alarm.hour, alarm.minute, mins_until_arm, armed_at);
+
+            // The alarm is firing now — clear the resume flag so a brownout during
+            // the sunrise doesn't make it re-fire on the next boot (fire-once).
+            alarm_arm_clear();
 
             // ── Wake ─────────────────────────────────────────────
             wakeup_and_start_peripherals();
@@ -1410,4 +1522,146 @@ void run_alarm_clock(void) {
 
         sleep_ms(10);  // ~100 Hz UI refresh; fast enough for snappy response
     }
+}
+
+// ── Crash/Brownout Resume ─────────────────────────────────────────
+// Called once at boot, before the normal app launches. If an alarm was armed and
+// we lost power UNEXPECTEDLY (a clean switch-off disarms — see Layer 1), pick up
+// where we left off, gated by the wall clock (Layer 2) and an on-screen cancel
+// prompt (Layer 3). Never returns if it resumes; returns (normal boot continues)
+// otherwise.
+
+// Decide what to do with an armed flag at boot, using an ABSOLUTE target epoch so
+// there's no daily-wrap ambiguity. Returns -1 stale/missed (discard), 0 before
+// the dawn window (sleep until it), 1 inside the window or just past (sunrise now).
+static int alarm_resume_decide(const alarm_arm_state_t *s, const rtc_time_t *now,
+                               int *mins_until) {
+    struct tm tm_now;
+    rtc_to_tm(now, &tm_now);
+    time_t now_epoch = mktime(&tm_now);
+    int64_t delta = (int64_t)(uint32_t)s->target_epoch - (int64_t)now_epoch;  // secs to target
+
+    if (mins_until) *mins_until = alarm_minutes_until(now, s->hour, s->minute);
+
+    int dawn_s  = ALARM_DAWN_WINDOW_MIN  * 60;
+    int grace_s = ALARM_RESUME_GRACE_MIN * 60;
+
+    if (delta < -grace_s) return -1;   // target passed > grace ago → missed, discard
+    if (delta <= dawn_s)  return  1;   // within [−grace, dawn] → fire the sunrise now
+    return 0;                          // still before the dawn window → sleep until it
+}
+
+// Brief "press any key to cancel" screen. Returns true if the user cancelled.
+// Assumes alarm_lvgl_init() has already run.
+static bool alarm_resume_prompt_cancelled(const alarm_arm_state_t *s) {
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_clean(scr);
+
+    lv_obj_t *lbl = lv_label_create(scr);
+    lv_label_set_text_fmt(lbl, "Resuming alarm\n%02u:%02u %s\n\nPress any key to cancel",
+        to_12h(s->hour), s->minute, is_pm(s->hour) ? "PM" : "AM");
+    lv_obj_set_style_text_color(lbl, lv_color_hex(ALARM_COLOR_AMBER), 0);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+
+    lv_tick_inc(1);
+    lv_timer_handler();
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+
+    // Backlight on so the prompt is actually visible.
+    lcd_led_duty_cycle = lcd_target_brightness ? lcd_target_brightness : ALARM_MAX_BRIGHTNESS;
+    adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+
+    // Drain any stale IOX interrupt so we don't read a phantom press on entry.
+    if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+
+    uint64_t start = time_us_64();
+    uint64_t last  = start;
+    while ((time_us_64() - start) < 5000000ULL) {   // 5s cancel window
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            if (!gpio_read(IOX_B_START) || !gpio_read(IOX_B_A) || !gpio_read(IOX_B_B) ||
+                !gpio_read(IOX_B_UP)    || !gpio_read(IOX_B_DOWN) ||
+                !gpio_read(IOX_B_LEFT)  || !gpio_read(IOX_B_RIGHT))
+                return true;
+        }
+        uint64_t now_us = time_us_64();
+        lv_tick_inc((uint32_t)((now_us - last) / 1000u));
+        last = now_us;
+        lv_timer_handler();
+        sleep_ms(20);
+    }
+    return false;
+}
+
+void alarm_resume_if_pending(void) {
+    alarm_arm_state_t s;
+    if (!alarm_arm_load(&s)) return;   // nothing armed → normal boot
+
+    rtc_time_t now;
+    if (!mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
+        // RTC unreadable right now — can't gate safely. Leave the flag set and try
+        // again on the next boot rather than risk a wrong-time resume.
+        return;
+    }
+
+    int mins_until = 0;
+    int decision = alarm_resume_decide(&s, &now, &mins_until);
+    if (decision < 0) { alarm_arm_clear(); return; }   // stale/missed → discard, normal boot
+
+    last_used_app = APP_ALARM;
+
+    // Bring LVGL up (also needed by the sunrise) and offer a cancel.
+    alarm_lvgl_init();
+    if (alarm_resume_prompt_cancelled(&s)) {
+        alarm_arm_clear();
+        watchdog_reboot(0, 0, 0);   // clean restart straight into a normal boot
+        while (1) tight_loop_contents();
+    }
+
+#if ENABLE_SOUND
+    // Alarm audio decodes PCM_FRAME_COUNT frames/chunk; the boot DMA was sized for
+    // GBC — give it the larger MP3-sized buffer (mirrors main.c's alarm launch).
+    i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
+#endif
+
+    if (decision == 0) {
+        // Still before the dawn window — go back to low-power sleep until it opens.
+        lcd_led_duty_cycle = 0;
+        adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+        button_led_duty_cycle = 0;
+        adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+        pwr_led_duty_cycle = 0;
+        adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 0, true, false);
+        alarm_fill_screen_rgb(0, 0, 0);
+
+        absolute_time_t armed_at = get_absolute_time();
+        shutdown_lcd(true, true);
+        decrease_pwr_brightness(MAX_BRIGHTNESS);
+        gpio_write(IOX_AUDIO_EN, 0);
+        hyper_underclock_cpu(true);
+        sleep_ms(100);
+        watchdog_disable();
+
+        alarm_sleep_loop(s.hour, s.minute, mins_until, armed_at);
+
+        wakeup_and_start_peripherals();
+        set_volume(0, 0);
+        __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    } else {
+        // Inside the window already: peripherals are up from boot; just make sure
+        // the watchdog won't trip during the long, blocking sunrise/audio.
+        watchdog_disable();
+    }
+
+    // The alarm is firing now — clear the flag so a brownout mid-sunrise doesn't
+    // re-fire on the next boot (fire-once).
+    alarm_arm_clear();
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    alarm_sunrise_run(s.hour, s.minute);
+
+    // Never returns — user powers off with the switch.
+    while (1) tight_loop_contents();
 }

@@ -258,6 +258,30 @@ bool mcp7940n_get_time_to(i2c_inst_t *i2c, rtc_time_t *t, uint timeout_us) {
     return true;
 }
 
+// ── Battery-backed SRAM (0x20–0x5F, 64 bytes) ─────────────────────
+// The MCP7940N keeps this SRAM alive on VBAT across a Vcc loss, so it's the
+// ideal place to stash "an alarm is armed" state that must survive a brownout
+// or a yanked-switch power cut. Bounded I2C so a stuck bus can't wedge callers.
+#define MCP7940N_SRAM_BASE 0x20u
+#define MCP7940N_SRAM_SIZE 0x40u   // 64 bytes
+
+bool mcp7940n_sram_write(i2c_inst_t *i2c, uint8_t offset, const uint8_t *data, size_t len) {
+    if (len == 0 || (size_t)offset + len > MCP7940N_SRAM_SIZE) return false;
+    uint8_t buf[1 + MCP7940N_SRAM_SIZE];
+    buf[0] = (uint8_t)(MCP7940N_SRAM_BASE + offset);
+    for (size_t i = 0; i < len; i++) buf[1 + i] = data[i];
+    int n = i2c_write_timeout_us(i2c, MCP7940N_I2C_ADDR, buf, (int)(len + 1), false, 50000u);
+    return n == (int)(len + 1);
+}
+
+bool mcp7940n_sram_read(i2c_inst_t *i2c, uint8_t offset, uint8_t *data, size_t len) {
+    if (len == 0 || (size_t)offset + len > MCP7940N_SRAM_SIZE) return false;
+    uint8_t reg = (uint8_t)(MCP7940N_SRAM_BASE + offset);
+    if (i2c_write_timeout_us(i2c, MCP7940N_I2C_ADDR, &reg, 1, true, 50000u) != 1) return false;
+    int n = i2c_read_timeout_us(i2c, MCP7940N_I2C_ADDR, data, (int)len, false, 50000u);
+    return n == (int)len;
+}
+
 // Function to convert rtc_time_t -> struct tm
 void rtc_to_tm(const rtc_time_t *rtc, struct tm *out_tm) {
     out_tm->tm_sec  = rtc->seconds;
