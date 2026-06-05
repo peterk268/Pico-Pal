@@ -3479,7 +3479,7 @@ void print_sd_free_space(void) {
 
 // How long the homescreen picture takes to fade in over the white theme (ms).
 #ifndef LAUNCHER_BG_FADE_MS
-#define LAUNCHER_BG_FADE_MS   150
+#define LAUNCHER_BG_FADE_MS   200
 #endif
 
 // Carousel icon crossfade when switching apps: the icon dips to transparent
