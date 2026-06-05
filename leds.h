@@ -42,7 +42,9 @@ uint8_t g_night_mode          = NIGHT_MODE_AUTO;
 uint8_t g_night_start_hour    = 19;  // 7 PM
 uint8_t g_night_end_hour      = 7;   // 7 AM
 
-// perceptual brightness curve 
+// Perceptual brightness curve. The low end relies on the high (625kHz) PWM carrier compressing the
+// sub-driver-response pulses — see reconfigure_led_pwm_for_underclock — which is what makes 6,8,10,13
+// read as distinct, gradual steps near black.
 static const uint8_t brightness_levels[16] = {
      LOWEST_BRIGHTNESS_LEVEL,  6,  8, 10, 13, 19, DEFAULT_LED_DC, 36,
     44, 57, 74, 91,116,146,190,HIGHEST_BRIGHTNESS_LEVEL

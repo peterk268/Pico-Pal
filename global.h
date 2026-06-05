@@ -195,10 +195,30 @@ static uint8_t powersave_saved_button_brightness = 0;
 #define POWERSAVE_CLOCK_KHZ 180000u
 #endif
 
-// Compensate LED PWM clkdiv when switching between 340MHz (normal) and POWERSAVE_CLOCK_KHZ.
-// At POWERSAVE_CLOCK_KHZ: div=1.0 (hardware min). At 340MHz: div=ratio to match same PWM freq.
+// Keep the LED/backlight PWM at a FIXED carrier frequency regardless of the current system clock
+// (300/340/180MHz). The divider is derived from the live clk_sys, so this is correct after any
+// set_sys_clock_khz() — callers MUST invoke it *after* the clock has changed.
+//
+// The MP3 app's per-track 340<->300MHz switch shifted the backlight because the carrier *changed*
+// across the switch: the old hardcoded ratio wanted div 1.0 vs 1.133, but the 4-bit fractional
+// divider can only do 1.0 vs 1.125, so the carrier moved ~0.7% — and at those sub-pulse operating
+// points that moves brightness a lot. The fix is an EXACT match, NOT a lower carrier.
+//
+// 625kHz is the highest carrier whose divider is exactly representable (a multiple of 1/16) at every
+// operating clock, because they're all multiples of 20MHz: div = clk/(256*625k) = clk/160MHz gives
+// 300->1.875, 340->2.125, 180->1.125 — all exact. So the carrier is bit-identical 625kHz in every
+// state and the brightness cannot shift across a switch. (378MHz HDMI lands ~0.6% off, but it's
+// docked and not rapidly switching, so it doesn't matter.)
+//
+// Keeping the carrier high (short pulses) is deliberate: at 625kHz the dimmest levels are sub-
+// driver-response pulses, so the LED naturally compresses the low end. That soft, finely-graded
+// 0->dim behavior is what makes low brightness and the startup fade look gradual — linearising it
+// at ~25kHz fixed the switch but made the low levels snap on abruptly.
+#define LED_PWM_TARGET_HZ 625000u
 void reconfigure_led_pwm_for_underclock(bool underclocked) {
-    float led_div = underclocked ? 1.0f : is_mp3_app ? ((float)SYS_CLOCK_NORMAL_KHZ / (float)SYS_CLOCK_48KHZ_KHZ) : ((float)SYS_CLOCK_NORMAL_KHZ / (float)POWERSAVE_CLOCK_KHZ);
+    (void)underclocked; // divider now derives from the live clock, not a fixed ratio
+    // wrap is 255 (256 counts per period): div = clk_sys / (256 * target_freq).
+    float led_div = (float)clock_get_hz(clk_sys) / (256.0f * (float)LED_PWM_TARGET_HZ);
     pwm_set_clkdiv(pwm_gpio_to_slice_num(GPIO_LCD_LED),    led_div);
     pwm_set_clkdiv(pwm_gpio_to_slice_num(GPIO_PWR_LED),    led_div);
     pwm_set_clkdiv(pwm_gpio_to_slice_num(GPIO_BUTTON_LED), led_div);
@@ -231,8 +251,8 @@ void switch_to_hdmi_clock(bool hdmi) {
 bool enabled_48khz = false;
 // Switch to 300MHz when playing 48kHz audio (perfect integer I2S divider), back to 340MHz otherwise.
 // Voltage stays at 1.25V — no change needed. Both clocks are integer multiples of DPI_PCLK (20MHz).
-// PWM clkdiv is adjusted proportionally so backlight brightness stays constant — at 300MHz the minimum
-// divider (1.0) gives ~1.172MHz; at 340MHz we set 340/300≈1.133 to match that same frequency.
+// The LED PWM is re-divided to a fixed carrier (see reconfigure_led_pwm_for_underclock) so the
+// backlight holds the same brightness across the 340<->300MHz per-track switch.
 void switch_to_48khz_clock(bool enable_48khz, uint32_t sample_freq, bool muted) {
     if (enable_48khz == enabled_48khz) return; // no change — skip the whole stop/restart dance
     enabled_48khz = enable_48khz;
