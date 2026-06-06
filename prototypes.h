@@ -25,6 +25,14 @@ void update_mp3_bottom_bar_shuffle_repeat(lv_obj_t *right,
 void mp3_apply_now_playing_theme();
 void open_mp3_menu(void);
 
+// Home-screen playlist prefetch (defined in mp3.h, driven from the launcher in
+// sd.h, which is included earlier). The launcher steps the scan while idle,
+// then keeps it (Music -> instant) or frees it (any other app / shutdown).
+void mp3_prefetch_step(int budget);
+bool mp3_prefetch_done(void);
+void mp3_prefetch_discard(void);
+void mp3_prefetch_finalize_for_music(void);
+
 size_t sfe_mem_size(void);
 size_t sfe_mem_max_free_size(void);
 size_t sfe_mem_used(void);

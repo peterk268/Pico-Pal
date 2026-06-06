@@ -1225,6 +1225,164 @@ static void mp3_build_playlist(void) {
            g_track_count);
 }
 
+// ===================================================================
+// Background playlist prefetch (home-screen preload)
+//
+// The launcher builds the playlist while the user idles on the home screen
+// so picking Music gives instant playback with no "loading" screen. The scan
+// is incremental — mp3_prefetch_step() processes a bounded number of directory
+// entries per call so the launcher carousel stays smooth. It owns its own SD
+// mount, held only for the (short) duration of the active scan and dropped the
+// moment the sort finishes, matching the mount-per-operation style used
+// everywhere else in the SD code.
+//
+// On exit the launcher either keeps the result (Music -> instant) via
+// mp3_prefetch_finalize_for_music(), or frees the ~1 MB block via
+// mp3_prefetch_discard() (any other app, or low-power shutdown).
+// ===================================================================
+typedef enum {
+    MP3_PF_IDLE = 0,    // nothing started / nothing allocated
+    MP3_PF_SCAN_MUSIC,  // reading entries from MUSIC_DIR
+    MP3_PF_SCAN_ROOT,   // reading entries from the card root
+    MP3_PF_SORT,        // alphabetical sort (single step)
+    MP3_PF_DONE,        // ready; g_playlist_prefetched set if any tracks found
+    MP3_PF_FAILED,      // mount/alloc/opendir failed — fall back to full build
+} mp3_prefetch_phase_t;
+
+static mp3_prefetch_phase_t g_pf_phase  = MP3_PF_IDLE;
+static DIR  g_pf_dir;
+static bool g_pf_dir_open = false;
+static bool g_pf_mounted  = false;
+// True once a complete, sorted playlist is sitting in g_playlist and is safe to
+// play without re-scanning. play_mp3_stream() checks this to skip its own scan.
+static bool g_playlist_prefetched = false;
+
+// Release the SD resources the prefetch is holding (open dir + our mount).
+// Safe to call when nothing is held.
+static void mp3_prefetch_release_sd(void) {
+    if (g_pf_dir_open) { f_closedir(&g_pf_dir); g_pf_dir_open = false; }
+    if (g_pf_mounted) {
+        sd_card_t *pSD = sd_get_by_num(0);
+        f_unmount(pSD->pcName);
+        g_pf_mounted = false;
+    }
+}
+
+// Consider one directory entry and append it to the playlist if it's playable.
+static inline void mp3_prefetch_consider(const char *dir, const FILINFO *fno) {
+    if (fno->fattrib & AM_DIR)        return;   // skip directories
+    if (fno->fname[0] == '.')         return;   // skip hidden / ._ metadata
+    if (!has_audio_extension(fno->fname)) return;
+    if (g_track_count >= g_playlist_cap)  return;
+    if (dir && dir[0] != '\0')
+        snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s/%s", dir, fno->fname);
+    else
+        snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s", fno->fname);
+    g_track_count++;
+}
+
+// Advance the background scan by up to `budget` directory entries (or perform
+// one of the one-shot phases: mount/init, opendir, sort). Cheap no-op once the
+// scan has finished or failed. Call once per UI loop iteration.
+void mp3_prefetch_step(int budget) {
+    switch (g_pf_phase) {
+    case MP3_PF_DONE:
+    case MP3_PF_FAILED:
+        return;
+
+    case MP3_PF_IDLE: {
+        // First call: mount, allocate the playlist, open the first directory.
+        sd_card_t *pSD = sd_get_by_num(0);
+        if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) {
+            g_pf_phase = MP3_PF_FAILED;
+            return;
+        }
+        g_pf_mounted = true;
+        if (!mp3_playlist_init()) {
+            mp3_prefetch_release_sd();
+            g_pf_phase = MP3_PF_FAILED;
+            return;
+        }
+        g_track_count = 0;
+        if (f_opendir(&g_pf_dir, MUSIC_DIR) == FR_OK) {
+            g_pf_dir_open = true; g_pf_phase = MP3_PF_SCAN_MUSIC;
+        } else if (f_opendir(&g_pf_dir, "") == FR_OK) {
+            g_pf_dir_open = true; g_pf_phase = MP3_PF_SCAN_ROOT;
+        } else {
+            g_pf_phase = MP3_PF_SORT;   // no readable dirs -> sort 0 entries
+        }
+        return;
+    }
+
+    case MP3_PF_SCAN_MUSIC:
+    case MP3_PF_SCAN_ROOT: {
+        const char *dir = (g_pf_phase == MP3_PF_SCAN_MUSIC) ? MUSIC_DIR : "";
+        FILINFO fno;
+        for (int i = 0; i < budget; i++) {
+            // End of this directory (read error or empty name) or list full.
+            if (f_readdir(&g_pf_dir, &fno) != FR_OK || fno.fname[0] == '\0' ||
+                g_track_count >= g_playlist_cap) {
+                f_closedir(&g_pf_dir); g_pf_dir_open = false;
+                if (g_pf_phase == MP3_PF_SCAN_MUSIC &&
+                    g_track_count < g_playlist_cap &&
+                    f_opendir(&g_pf_dir, "") == FR_OK) {
+                    g_pf_dir_open = true; g_pf_phase = MP3_PF_SCAN_ROOT;
+                } else {
+                    g_pf_phase = MP3_PF_SORT;
+                }
+                return;
+            }
+            mp3_prefetch_consider(dir, &fno);
+        }
+        return;     // budget spent; resume next call
+    }
+
+    case MP3_PF_SORT:
+        qsort(g_playlist, g_track_count, MP3_MAX_PATH_LEN, mp3_playlist_cmp);
+        mp3_prefetch_release_sd();
+        g_playlist_prefetched = (g_track_count > 0);
+        g_pf_phase = MP3_PF_DONE;
+        printf("Playlist prefetch done: %d tracks\n", g_track_count);
+        return;
+    }
+}
+
+// True once the background scan has finished (or failed) and no longer owns the
+// SD card. The launcher uses this to scope its power-hold + watchdog protection
+// to exactly the window where a scan has the card mounted.
+bool mp3_prefetch_done(void) {
+    return g_pf_phase == MP3_PF_DONE || g_pf_phase == MP3_PF_FAILED;
+}
+
+// Free any prefetched/partial playlist and reset state (user picked a non-music
+// app, low-power shutdown, or we need a clean rebuild). play_mp3_stream() will
+// rebuild from scratch if Music is somehow reached afterwards.
+void mp3_prefetch_discard(void) {
+    mp3_prefetch_release_sd();
+    if (g_playlist) { free(g_playlist); g_playlist = NULL; }
+    g_playlist_cap = 0;
+    g_track_count  = 0;
+    g_playlist_prefetched = false;
+    g_pf_phase = MP3_PF_IDLE;
+}
+
+// Called when leaving the launcher for Music. Finishes any in-progress scan
+// synchronously (SD already mounted, most work already done) so playback is
+// instant, and leaves the SD unmounted for play_mp3_stream() to re-mount.
+void mp3_prefetch_finalize_for_music(void) {
+    int guard = 0;
+    while (g_pf_phase != MP3_PF_DONE && g_pf_phase != MP3_PF_FAILED && guard++ < 100000) {
+        mp3_prefetch_step(256);
+        watchdog_update();   // pet in case the launcher armed the dog for a long sync finish
+    }
+    if (g_pf_phase == MP3_PF_FAILED) {
+        // Couldn't prefetch (mount/alloc error) — clear so play_mp3_stream()
+        // does its own build (and shows its own error if the card is truly bad).
+        mp3_prefetch_discard();
+    }
+    mp3_prefetch_release_sd();   // defensive: ensure the card is unmounted
+}
+
 
 // ===================================================================
 // MEMORY STRATEGY — READ BEFORE CHANGING
@@ -3219,14 +3377,21 @@ void play_mp3_stream(const char *start_filename) {
         mp3_show_message(list, hint_left, hint_right, "Playlist init failed");
         mp3_message_idle_loop();
     }
-    for (uint8_t i = 0; i < VISIBLE_ITEMS; i++) {
-        snprintf(g_playlist[i], MP3_MAX_PATH_LEN, "%s", loading_msgs[i]);
+    // When the home screen has already prefetched the real playlist, skip the
+    // fake "loading" skeleton entirely (and crucially don't overwrite the first
+    // VISIBLE_ITEMS real tracks with loading_msgs). The real list is drawn below
+    // once resume/settings are read, so playback starts instantly.
+    if (!g_playlist_prefetched) {
+        // Not prefetched: show the "loading" skeleton while we mount + scan.
+        for (uint8_t i = 0; i < VISIBLE_ITEMS; i++) {
+            snprintf(g_playlist[i], MP3_MAX_PATH_LEN, "%s", loading_msgs[i]);
+        }
+        draw_track_list(list, g_playlist, VISIBLE_ITEMS, 0, 0);
+        lv_tick_inc(1);
+        lv_timer_handler();
     }
-
-    draw_track_list(list, g_playlist, VISIBLE_ITEMS, 0, 0);
-
-    lv_tick_inc(1);
-    lv_timer_handler();
+    // Prefetched: draw nothing here — the very first thing flushed below is the
+    // Now Playing screen, so the user never sees an empty track list flash by.
 
     sd_card_t *pSD = sd_get_by_num(0);
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
@@ -3264,13 +3429,18 @@ void play_mp3_stream(const char *start_filename) {
         mp3_init_saved_settings();
     }
 
-    // Build playlist from /music, then root fallback
-    uint64_t t_scan_start = time_us_64();
-    mp3_build_playlist();
-    uint64_t t_scan_end = time_us_64();
-    printf("Playlist scan: %llu ms for %d tracks\n",
-           (unsigned long long)((t_scan_end - t_scan_start) / 1000ULL),
-           g_track_count);
+    // Build playlist from /music, then root fallback — unless the launcher
+    // already prefetched it in the background (instant playback path).
+    if (g_playlist_prefetched && g_track_count > 0) {
+        printf("Playlist prefetched: %d tracks (skipping scan)\n", g_track_count);
+    } else {
+        uint64_t t_scan_start = time_us_64();
+        mp3_build_playlist();
+        uint64_t t_scan_end = time_us_64();
+        printf("Playlist scan: %llu ms for %d tracks\n",
+               (unsigned long long)((t_scan_end - t_scan_start) / 1000ULL),
+               g_track_count);
+    }
 
     if (g_track_count == 0) {
         printf("No MP3 files found on SD.\n");
@@ -3332,16 +3502,26 @@ void play_mp3_stream(const char *start_filename) {
         }
     }
 
-    draw_track_list(list, g_playlist, g_track_count, current_index, current_index);
     update_mp3_bottom_bar_shuffle_repeat(hint_right, g_repeat_mode, g_shuffle_enabled, false);
-    update_mp3_bottom_bar_left(hint_left, g_playlist[current_index]);
 
     mp3_list_obj = list;
     mp3_status_label_obj = status_label;
     mp3_hint_left_obj  = hint_left;
     mp3_hint_right_obj = hint_right;
     g_selected_file = current_index;
-    
+
+    // Land directly on the Now Playing view (the default), drawn *before* the
+    // track is opened, so the track list never flashes by first. Title shows the
+    // filename and time shows 0:00 until the decoder reports ID3 tags/duration,
+    // at which point draw_now_playing() runs again with the real metadata.
+    if (show_now_playing) {
+        mp3_apply_now_playing_theme();   // white bars + "Now Playing" hint
+        draw_now_playing(list);
+    } else {
+        update_mp3_bottom_bar_left(hint_left, g_playlist[current_index]);
+        draw_track_list(list, g_playlist, g_track_count, current_index, current_index);
+    }
+
     lv_tick_inc(1);
     lv_timer_handler();
 
