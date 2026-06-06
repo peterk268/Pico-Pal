@@ -1368,9 +1368,22 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
     FILINFO fno;
     FRESULT fr;
 
+    // Protect the SD read like the launcher paths: latch power so a switch-off
+    // can't cut Vcc on the mounted card, and arm the watchdog so a hang reboots
+    // instead of bricking (with power latched, nothing else would cut Vcc). The
+    // rom picker browses power-unlatched with the watchdog off (fresh boot:
+    // main.c disables both; return-from-game: main.c releases both before
+    // looping back here), so this is a self-contained transient hold released
+    // before every return below. The dir scan pets the dog so a huge directory
+    // can't trip it. Read-only (findfirst/findnext), so no sd_settle needed.
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+
     fr=f_mount(&pSD->fatfs,pSD->pcName,1);
     if (FR_OK!=fr) {
         printf("E f_mount error: %s (%d)\n",FRESULT_str(fr),fr);
+        release_power();
+        watchdog_disable();
         return 0;
     }
 
@@ -1391,6 +1404,7 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
 				num_file++;
 			}
 			fr=f_findnext(&dj, &fno);
+			watchdog_update();   // keep a huge directory from tripping the dog
 		}
 	}
 
@@ -1403,9 +1417,15 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
 			num_file++;
 		}
 		fr=f_findnext(&dj, &fno);
+		watchdog_update();
     }
 	f_closedir(&dj);
 	f_unmount(pSD->pcName);
+	// SD read done + unmounted: drop the protection. release_power() also powers
+	// off cleanly if the switch was flipped off during the load.
+	watchdog_update();
+	release_power();
+	watchdog_disable();
 
 	/* display *.gb rom files on screen */
 	#if USE_IPS_LCD
@@ -2575,6 +2595,7 @@ static FRESULT find_random_screenshot_recursive(const char *fatfs_dir,
         fr = f_readdir(&dir, &fno);
         if (fr != FR_OK) break;
         if (fno.fname[0] == 0) break; // end
+        watchdog_update();   // caller arms the dog; keep a big/deep tree from tripping it
 
         const char *name = (const char *)fno.fname; // LFN-capable in your build
 
@@ -2611,6 +2632,14 @@ bool lvgl_set_random_gbc_screenshot_background_from_sd(lv_obj_t *parent,
                                                        bool hold_sd_busy)
 {
     shutdown_lcd(false, false);
+
+    // Protect the SD read like the other launcher/picker paths: latch power so a
+    // switch-off can't cut Vcc on the mounted card, and arm the watchdog so a
+    // hang reboots instead of bricking. Released before every return below (the
+    // recursive scan pets the dog per entry). Called only from the rom picker,
+    // which runs power-unlatched, so this is a self-contained transient hold.
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     sd_card_t *pSD = sd_get_by_num(sd_num);
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
@@ -2671,6 +2700,8 @@ bool lvgl_set_random_gbc_screenshot_background_from_sd(lv_obj_t *parent,
     lv_img_dsc_t *dsc = (lv_img_dsc_t*)malloc(sizeof(lv_img_dsc_t));
     if (!dsc) {
         free(pix);
+        release_power();      // SD already unmounted above
+        watchdog_disable();
         return false;
     }
     memset(dsc, 0, sizeof(*dsc));
@@ -2693,11 +2724,15 @@ bool lvgl_set_random_gbc_screenshot_background_from_sd(lv_obj_t *parent,
     lv_obj_move_to_index(g_bg_fade, 1);
 
     printf("I random screenshot bg loaded to RAM: %dx%d from %s\n", w, h, chosen);
+    release_power();
+    watchdog_disable();
     return true;
 
-    cleanup: 
+    cleanup:
         f_unmount(pSD->pcName);
         if (!hold_sd_busy) start_lcd(false, false);
+        release_power();
+        watchdog_disable();
         return false;
 }
 
@@ -2707,9 +2742,18 @@ bool lvgl_set_random_gbc_screenshot_background_from_sd(lv_obj_t *parent,
 // Returns true on success; on failure the caller should fall back to the
 // plain white theme.
 static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
+    // Protect the SD read like the other picker paths: latch power so a
+    // switch-off can't cut Vcc on the mounted card, and arm the watchdog so a
+    // hang reboots instead of bricking. Released before every return (the read
+    // loop pets the dog). Called only from the power-unlatched rom picker, so
+    // this is a self-contained transient hold. Read-only, so no sd_settle.
     sd_card_t *pSD = sd_get_by_num(0);
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
     if (fr != FR_OK) {
+        release_power();
+        watchdog_disable();
         return false;
     }
 
@@ -2717,6 +2761,8 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
     if (!path) {
         f_unmount(pSD->pcName);
         start_lcd(false, false);
+        release_power();
+        watchdog_disable();
         return false;
     }
     snprintf(path, PATH_MAX_LEN, "%s/%s", pSD->pcName, ROM_SELECTOR_BG_PATH);
@@ -2736,6 +2782,7 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
                     fr = f_read(&fil, ((uint8_t *)pix) + got, chunk, &br);
                     if (fr != FR_OK || br == 0) break;
                     got += br;
+                    watchdog_update();
                 }
                 if (fr == FR_OK && got == total) {
                     // g_bg_img / g_bg_fade are file-static globals that may
@@ -2781,6 +2828,8 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
 
     free(path);
     f_unmount(pSD->pcName);
+    release_power();
+    watchdog_disable();
     return ok;
 }
 
