@@ -26,9 +26,11 @@ function(embed sym path)
     endif()
 endfunction()
 
-# Only the app icons are embedded. The launcher background stays on the SD
-# card (/homescreen/bg.png) so it remains user-editable.
+# The app icons are embedded. A user-supplied /homescreen/bg.png on the SD card
+# still takes priority and stays editable; wallpaper.png is only the built-in
+# default used when no SD background is present.
 embed(launcher_icon_games_png  "${IMG_DIR}/games.png")
 embed(launcher_icon_music_png  "${IMG_DIR}/music.png")
 embed(launcher_icon_alarm_png  "${IMG_DIR}/alarm.png")
 embed(launcher_icon_gmeter_png "${IMG_DIR}/gmeter.png")
+embed(launcher_bg_default_png  "${IMG_DIR}/wallpaper.png")

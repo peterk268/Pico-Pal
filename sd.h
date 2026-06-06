@@ -3523,6 +3523,30 @@ static lv_img_dsc_t *launcher_wrap_img(uint16_t *pix, int w, int h) {
     return dsc;
 }
 
+// Install a decoded RGB565 buffer as the launcher background: dimmed so the
+// white UI text stays readable, then faded up over the white theme. On success
+// ownership of `pix` passes to the g_bg_* globals (freed via
+// lvgl_bg_free_current); on failure `pix` is freed here. Returns true if the
+// background was installed. Shared by the SD bg.png and embedded-default paths.
+static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
+    lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
+    if (!bdsc) { free(pix); return false; }
+    lvgl_bg_free_current();
+    if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
+    g_bg_dsc = bdsc; g_bg_pix = pix;
+    lv_img_set_src(g_bg_img, bdsc);
+    lv_obj_center(g_bg_img);
+    // Darken the image so the white UI text stays readable.
+    lv_obj_set_style_img_recolor(g_bg_img, lv_color_black(), 0);
+    lv_obj_set_style_img_recolor_opa(g_bg_img, LV_OPA_10/2, 0);
+    lv_obj_move_background(g_bg_img);
+    // Start hidden and fade up over the white cont. Bars/labels (full opacity,
+    // white text) become readable as it rises.
+    lv_obj_set_style_opa(g_bg_img, LV_OPA_TRANSP, 0);
+    lv_obj_fade_in(g_bg_img, LAUNCHER_BG_FADE_MS, 0);
+    return true;
+}
+
 // Update the carousel to show app `sel`: icon (or fallback square), name,
 // context hint, and the two edge arrows (hidden at the ends).
 // Step the carousel icon's opacity in/out, ticking LVGL each step so the
@@ -3715,37 +3739,38 @@ launcher_app_t run_launcher(void) {
     lv_tick_inc(1);
     lv_timer_handler();
 
-    // Now load /homescreen/bg.png (blocking ~20ms) and fade it up over the
-    // white theme. The backlight keeps ramping on its timer meanwhile.
+    // Now bring up the background and fade it up over the white theme. The
+    // backlight keeps ramping on its timer meanwhile. Priority:
+    //   1. /homescreen/bg.png on the SD card  (user-supplied, blocking ~20ms)
+    //   2. the embedded wallpaper.png default  (no SD card needed)
+    //   3. the plain white theme               (fallback below)
+    // want_white_theme forces (3) regardless; it's a placeholder for a future
+    // settings toggle ("homescreen theme"), so the white path stays reachable.
     bool have_bg = false;
 #if LAUNCHER_ENABLE_BG
-    {
+    bool want_white_theme = false;
+    if (!want_white_theme) {
+        // 1. User background on the SD card.
         sd_card_t *pSD = sd_get_by_num(0);
         if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
             uint16_t *pix = NULL; int w = 0, h = 0;
             char path[PATH_MAX_LEN];
             snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
             if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
-                lvgl_bg_free_current();
-                if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
-                lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
-                if (bdsc) {
-                    g_bg_dsc = bdsc; g_bg_pix = pix;
-                    lv_img_set_src(g_bg_img, bdsc);
-                    lv_obj_center(g_bg_img);
-                    // Darken the image so the white UI text stays readable.
-                    lv_obj_set_style_img_recolor(g_bg_img, lv_color_black(), 0);
-                    lv_obj_set_style_img_recolor_opa(g_bg_img, LV_OPA_10/2, 0);
-                    lv_obj_move_background(g_bg_img);
-                    // Start hidden and fade up over the white cont. Bars/labels
-                    // (full opacity, white text) become readable as it rises.
-                    lv_obj_set_style_opa(g_bg_img, LV_OPA_TRANSP, 0);
-                    lv_obj_fade_in(g_bg_img, LAUNCHER_BG_FADE_MS, 0);
-                    have_bg = true;
-                } else { free(pix); }
+                have_bg = launcher_apply_bg(cont, pix, w, h);
             }
             f_unmount(pSD->pcName);
         }
+        // 2. Built-in default wallpaper (decoded from flash, no SD needed).
+#ifdef HAVE_launcher_bg_default_png
+        if (!have_bg) {
+            uint16_t *pix = NULL; int w = 0, h = 0;
+            if (png_load_rgb565_inflate_mem(launcher_bg_default_png,
+                                            launcher_bg_default_png_len, &pix, &w, &h)) {
+                have_bg = launcher_apply_bg(cont, pix, w, h);
+            }
+        }
+#endif
     }
 #endif // LAUNCHER_ENABLE_BG
 
