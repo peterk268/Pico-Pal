@@ -3750,8 +3750,16 @@ launcher_app_t run_launcher(void) {
 #if LAUNCHER_ENABLE_BG
     bool want_white_theme = false;
     if (!want_white_theme) {
-        // 1. User background on the SD card.
+        // 1. User background on the SD card. Protect this read the same as the
+        //    music scan: latch power so flipping the switch can't cut Vcc on the
+        //    mounted card, and arm the watchdog so a hang in the PNG decode (with
+        //    power latched) reboots instead of bricking. Released right after the
+        //    unmount — release_power() also powers off cleanly if the switch was
+        //    flipped off during the load. (Read-only, like the scan, so no
+        //    sd_settle needed.) The flash-default decode below touches no SD.
         sd_card_t *pSD = sd_get_by_num(0);
+        hold_power();
+        watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
         if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
             uint16_t *pix = NULL; int w = 0, h = 0;
             char path[PATH_MAX_LEN];
@@ -3761,6 +3769,9 @@ launcher_app_t run_launcher(void) {
             }
             f_unmount(pSD->pcName);
         }
+        watchdog_update();
+        release_power();
+        watchdog_disable();
         // 2. Built-in default wallpaper (decoded from flash, no SD needed).
 #ifdef HAVE_launcher_bg_default_png
         if (!have_bg) {
@@ -3805,6 +3816,22 @@ launcher_app_t run_launcher(void) {
     uint64_t launcher_entry_us = time_us_64();
     bool user_interacted = false;
 
+    // Background music preload: a few directory entries are scanned per idle
+    // frame so that picking Music is instant (no "loading" screen). Start after
+    // the short bg fade so its initial SD mount doesn't hitch the fade-in. The
+    // result is kept for Music or freed for any other app in the cleanup below.
+    //
+    // While the scan owns the SD card we PROTECT it like every other SD-mounted
+    // path: latch power on with hold_power() so flipping the switch can't yank
+    // Vcc out from under a mounted card, and arm the watchdog so a crash while
+    // power is latched resets-and-reboots instead of bricking the device (with
+    // power latched, nothing else would ever cut Vcc). An intentional switch-off
+    // during the window is handled in software below. The protection is dropped
+    // the instant the scan finishes (card unmounted), restoring the launcher's
+    // normal transient state where switch-off is just an immediate power cut.
+    const uint64_t prefetch_start_us = launcher_entry_us + (LAUNCHER_BG_FADE_MS + 60) * 1000ULL;
+    bool scan_protected = false;
+
     launcher_app_t result = APP_GAMES;
     while (true) {
 #if ENABLE_BAT_MONITORING
@@ -3814,6 +3841,8 @@ launcher_app_t run_launcher(void) {
             update_status_label(status_label);
         }
         if (low_power_shutdown) {
+            mp3_prefetch_discard();   // unmount the card if a scan was in flight
+            scan_protected = false;
             release_power();
             sleep_ms(1);
             watchdog_disable();
@@ -3826,6 +3855,20 @@ launcher_app_t run_launcher(void) {
             sleep_ms(BATTERY_TIMER_INTERVAL_MS);
         }
 #endif
+        // Switch flipped off while a protected scan holds the card: power is
+        // latched, so tear the scan down and cut power cleanly rather than
+        // letting Vcc drop on a mounted card. (Outside the scan window power
+        // isn't latched, so switch-off is the usual instant cut handled by HW.)
+        // Mirrors the gameplay switch-off (main.c): release, then watchdog_reboot
+        // as a fallback so a spurious read can't wedge us with power latched.
+        if (scan_protected && !gpio_read(GPIO_SW_OUT)) {
+            mp3_prefetch_discard();   // close dir + unmount (read-only; no settle)
+            scan_protected = false;
+            release_power();          // switch already off + hold dropped -> Vcc falls
+            sleep_ms(100);
+            watchdog_reboot(0, 0, 0); // fallback if Vcc didn't actually drop
+        }
+
         if (!gpio_read(GPIO_IOX_nINT)) {
             read_io_expander_states(0);
             up    = gpio_read(IOX_B_UP);
@@ -3875,9 +3918,52 @@ launcher_app_t run_launcher(void) {
         prev_a = a; prev_start = start;
         prev_up = up; prev_down = down; prev_b = b;
 
+        // Chew through a small slice of the music scan on idle frames, holding
+        // power + petting the watchdog for as long as the scan owns the card.
+        if (time_us_64() >= prefetch_start_us && !mp3_prefetch_done()) {
+            if (!scan_protected) {
+                hold_power();
+                watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+                scan_protected = true;
+            }
+            watchdog_update();
+            mp3_prefetch_step(32);
+            if (mp3_prefetch_done()) {
+                // Scan finished + card unmounted: drop the protection.
+                release_power();
+                watchdog_disable();
+                scan_protected = false;
+            }
+        }
+
         lv_tick_inc(5);
         lv_timer_handler();
         sleep_ms(3);
+    }
+
+    // Keep the prefetched playlist for instant Music playback; free the ~1 MB
+    // block (and unmount, if a scan was still in flight) for any other app.
+    // Protect the SD the same way if the scan is still running here (e.g. the
+    // user picked an app before it finished, or before it even started).
+    if (result == APP_MUSIC) {
+        if (!scan_protected && !mp3_prefetch_done()) {
+            hold_power();
+            watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+            scan_protected = true;
+        }
+        mp3_prefetch_finalize_for_music();   // finishes the scan synchronously if needed
+        if (scan_protected) watchdog_update();
+    } else {
+        mp3_prefetch_discard();
+    }
+    // Drop our scan protection before handing off; the chosen app re-establishes
+    // power-hold + watchdog as it needs (gameplay @ main.c, music in
+    // play_mp3_stream, alarm in run_alarm_clock; gmeter runs unlatched). This
+    // restores the launcher's original no-hold / no-watchdog handoff state.
+    if (scan_protected) {
+        release_power();
+        watchdog_disable();
+        scan_protected = false;
     }
 
     // So essential you don't even know...
