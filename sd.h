@@ -1256,19 +1256,41 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
 
 #if ENABLE_PSRAM && !ROM_FLASH
     // --- Load ROM into PSRAM ---
-    uint32_t psram_offset = 0;
-    uint32_t total_bytes = 0;
+    // Latch power + arm the watchdog for the (up to ~5 s) read. We read in
+    // BLOCK_SIZE chunks specifically so we can, per chunk: (1) pet the watchdog
+    // so the long read can't trip it, and (2) poll the power switch — because
+    // with power latched the switch can't cut Vcc on its own, so we give it a
+    // software outlet here (tear down + power off) instead of the user seeing a
+    // frozen, seemingly-bricked device while a big ROM loads. Batched 64 KB
+    // reads are ~as fast as one big read (the SD block transfers dominate;
+    // per-f_read overhead is negligible). Power is intentionally LEFT latched on
+    // success and handed straight to gameplay (main.c re-holds + re-arms).
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
-    for (;;) {
-        fr = f_read(&fil, rom, rom_size, &br);
+    uint32_t total_bytes = 0;
+    while (total_bytes < rom_size) {
+        uint32_t remaining = rom_size - total_bytes;
+        UINT want = (remaining > BLOCK_SIZE) ? (UINT)BLOCK_SIZE : (UINT)remaining;
+        fr = f_read(&fil, rom + total_bytes, want, &br);
         if (fr != FR_OK) {
             printf("E f_read error: %s (%d)\n", FRESULT_str(fr), fr);
             break;
         }
         if (br == 0) break; // EOF
         total_bytes += br;
-        sleep_us(10);
-        tight_loop_contents();
+
+        watchdog_update();
+        // Power-off outlet mid-load: switch is off, so drop the latch (Vcc falls)
+        // and reboot as a fallback if it somehow doesn't. Read-only so far (no
+        // ROM write happened), so nothing to commit/settle.
+        if (!gpio_read(GPIO_SW_OUT)) {
+            f_close(&fil);
+            f_unmount(pSD->pcName);
+            release_power();
+            sleep_ms(100);
+            watchdog_reboot(0, 0, 0);
+        }
     }
 
     printf("ROM loaded successfully. Size = %lu bytes (%.2f KB)\n",
@@ -1293,6 +1315,7 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
             break;
         }
         if (br == 0) break; // EOF
+        watchdog_update();   // watchdog is armed across the load; feed it here too
 
         for (size_t i = 0; i < br; i++) {
             if (rom[verify_offset + i] != verify_buf[i]) {
@@ -1343,6 +1366,11 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
 
     // we start save state with 1 so that we can use 0 as the auto save
     // we use 0 for the battery save slot because it will just save as save.sav to be known as the primary save file
+    // save_rom_settings() WRITES a small settings file. It runs with power still
+    // latched from the read above, so a switch-off during its write can't
+    // instant-cut Vcc mid-write (the only real corruption window in this path);
+    // the gameplay loop catches the switch-off next and powers off cleanly with
+    // a settle. Power is intentionally LEFT latched here -> handed to gameplay.
 	save_rom_settings(filename, 0, 1);
     // Record the loaded ROM as the active one, but do NOT advance the resume
     // pointer (last_filename_raw) here -- that only moves when a resumable
@@ -1351,6 +1379,7 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     strncpy(active_rom_filename, filename, FILENAME_MAX_LEN - 1);
     active_rom_filename[FILENAME_MAX_LEN - 1] = '\0';
 
+    watchdog_update();   // feed the (armed) dog across the LCD restart
     if (!hold_sd_busy) start_lcd(false, false);
 	watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
