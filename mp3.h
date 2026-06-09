@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>        // sinf()/cosf() for the rotating-CD label dot
 #include "pico/time.h"   // time_us_64()
 
 #ifndef PCM_FRAME_COUNT
@@ -101,6 +102,66 @@ static lv_obj_t *mp3_bottom_bar       = NULL;
 // === Now-Playing progress widgets (updated each playback loop) ===
 static lv_obj_t *g_now_playing_time_label  = NULL;
 static lv_obj_t *g_now_playing_bar         = NULL;
+
+// === Now-Playing animated background (pure LVGL, no image assets) ===========
+// Pick the look at compile time. All variants are cheap to redraw (only the
+// small moving parts invalidate per tick), so none threaten the decode/DMA
+// timing margin. Motion freezes when paused.
+#define MP3_NP_BG_NONE      0               // plain Now Playing (no background art)
+#define MP3_NP_BG_CD        1               // spinning CD (disc + sheen arcs + label dot)
+#define MP3_NP_BG_CASSETTE  2               // cassette tape (shell + two spinning reels)
+
+#ifndef MP3_NOW_PLAYING_BG
+#define MP3_NOW_PLAYING_BG  MP3_NP_BG_NONE    // <-- choose: MP3_NP_BG_NONE / _CD / _CASSETTE
+#endif
+
+// Shared motion config
+#define NP_BG_FRAME_MS      66              // redraw cadence (~15 fps) — keep modest
+#define NP_BG_DEG_PER_SEC   120             // visual spin speed (deg/s)
+
+// --- CD geometry / colors ---
+#define CD_DIAMETER        112              // disc size (px) — centered in the content area
+#define CD_LABEL_DIAMETER  48               // printed-label circle
+#define CD_HUB_DIAMETER    16               // center hole/hub
+#define CD_ARC_WIDTH       7                // sheen arc thickness
+#define CD_ARC_SPAN        38               // sheen arc sweep (degrees)
+#define CD_BODY_HEX        0xCED2D6          // disc body (light silver, keeps text readable)
+#define CD_BODY_GRAD_HEX   0xB6BBC0          // disc body gradient end
+#define CD_SHEEN_HEX       0xFFFFFF          // sweeping highlight color
+#define CD_LABEL_HEX       0xE8EAEC          // printed-label circle
+#define CD_DOT_HEX         0x8A9097          // orbiting mark on the label (shows spin)
+
+// --- Cassette geometry / colors ---
+#define CASS_BODY_W        132              // shell width
+#define CASS_BODY_H        84               // shell height
+#define CASS_REEL_DX       32               // reel centre offset from middle (+/-)
+#define CASS_REEL_DY       12               // reel centre offset below middle
+#define CASS_PACK_DIA      36               // wound-tape pack diameter
+#define CASS_HUB_DIA       13               // reel hub diameter
+#define CASS_TEETH         6                // sprocket teeth per reel (orbit to show spin)
+#define CASS_TOOTH_SZ      4                // tooth dot size
+#define CASS_TOOTH_R       9                // tooth orbit radius from hub centre
+#define CASS_SHELL_HEX     0xCED2D6          // cassette shell
+#define CASS_SHELL_GRAD_HEX 0xB6BBC0         // shell gradient end
+#define CASS_LABEL_HEX     0xEEF0F2          // top write-on label
+#define CASS_PACK_HEX      0x9AA0A6          // wound-tape pack
+#define CASS_HUB_HEX       0xE8EAEC          // reel hub
+#define CASS_TOOTH_HEX     0x6E747A          // sprocket teeth
+#define CASS_TAPE_HEX      0x8A9097          // exposed tape band
+
+// CD handles
+static lv_obj_t *g_cd_arc1 = NULL;          // sheen arc A
+static lv_obj_t *g_cd_arc2 = NULL;          // sheen arc B (180 deg from A)
+static lv_obj_t *g_cd_dot  = NULL;          // orbiting label mark
+// Cassette handles (teeth that orbit each reel hub)
+static lv_obj_t *g_cass_reelL[CASS_TEETH];  // left reel teeth
+static lv_obj_t *g_cass_reelR[CASS_TEETH];  // right reel teeth
+static bool      g_cass_built = false;
+
+#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
+#endif
+static void mp3_np_bg_spin_tick(void);      // defined below; called from the playback loop
 static uint32_t  g_total_duration_ms       = 0;
 static uint32_t  g_mp3_audio_start         = 0;  // byte offset of first audio frame (past ID3)
 // Seek-correction for played_frames-based current time tracking.
@@ -2926,6 +2987,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             uint32_t inc_ms = (uint32_t)(time_since_last_update / 1000);
             if (inc_ms > 300) inc_ms = 0;   // clamp to avoid anim jump on initial load of file.. otherwise increments range from 10ms-88ms
             lv_tick_inc(inc_ms);
+            mp3_np_bg_spin_tick();          // advance Now Playing background (frozen when paused)
             lv_timer_handler();
             last_lvgl_update = now;
 
@@ -3178,13 +3240,22 @@ void update_mp3_bottom_bar_left(lv_obj_t *left, const char *text)
 void mp3_apply_now_playing_theme() {
     lv_color_t col = show_now_playing ? lv_color_hex(0xFFFFFF)
                                 : lv_color_hex(0xE0E0E0);
+    // Clear (translucent) bars over the animated background on Now Playing; solid on
+    // the list. With no background selected, keep the original solid bars throughout.
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_NONE
+    lv_opa_t bar_opa = LV_OPA_COVER;
+#else
+    lv_opa_t bar_opa = show_now_playing ? LV_OPA_70 : LV_OPA_COVER;
+#endif
     // bottom bar bg
     if (mp3_bottom_bar) {
         lv_obj_set_style_bg_color(mp3_bottom_bar, col, 0);
+        lv_obj_set_style_bg_opa(mp3_bottom_bar, bar_opa, 0);
     }
     // top bar bg
     if (mp3_top_bar) {
         lv_obj_set_style_bg_color(mp3_top_bar, col, 0);
+        lv_obj_set_style_bg_opa(mp3_top_bar, bar_opa, 0);
     }
     if (show_now_playing) {
         update_mp3_bottom_bar_left(mp3_hint_left_obj, "Now Playing");
@@ -3193,11 +3264,293 @@ void mp3_apply_now_playing_theme() {
     }
 }
 
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+// Advance the orbiting dot + both sheen arcs to the current rotation angle.
+// Only the dot's small box and the two thin arc bands invalidate -> cheap redraw.
+static void mp3_cd_apply_angle(void)
+{
+    float a = g_np_bg_angle;
+    while (a >= 360.0f) a -= 360.0f;
+    while (a < 0.0f)    a += 360.0f;
+
+    if (g_cd_arc1) {
+        uint16_t s = (uint16_t)a;
+        lv_arc_set_angles(g_cd_arc1, s, (s + CD_ARC_SPAN) % 360);
+    }
+    if (g_cd_arc2) {
+        uint16_t s = (uint16_t)(a + 180.0f) % 360;
+        lv_arc_set_angles(g_cd_arc2, s, (s + CD_ARC_SPAN) % 360);
+    }
+    if (g_cd_dot) {
+        // Orbit radius: just inside the printed label so the spin reads at the centre.
+        const float r = (CD_LABEL_DIAMETER / 2.0f) - 5.0f;
+        float rad = a * (float)M_PI / 180.0f;
+        int dx = (int)lroundf(r * cosf(rad));
+        int dy = (int)lroundf(r * sinf(rad));
+        lv_obj_align(g_cd_dot, LV_ALIGN_CENTER, dx, dy);
+    }
+}
+
+// Build the static disc + sheen arcs + label/hub as a background layer of `parent`.
+// Created behind the text (move_background) and excluded from the list's flex
+// layout so absolute centering holds.
+static void mp3_build_cd(lv_obj_t *parent)
+{
+    g_cd_arc1 = g_cd_arc2 = g_cd_dot = NULL;
+
+    lv_obj_t *root = lv_obj_create(parent);
+    lv_obj_set_size(root, CD_DIAMETER, CD_DIAMETER);
+    lv_obj_add_flag(root, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(root, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(root, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(root, 0, 0);
+    lv_obj_set_style_pad_all(root, 0, 0);
+
+    // --- Disc body (static): light silver with a soft vertical gradient ---
+    lv_obj_t *disc = lv_obj_create(root);
+    lv_obj_set_size(disc, CD_DIAMETER, CD_DIAMETER);
+    lv_obj_center(disc);
+    lv_obj_clear_flag(disc, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(disc, lv_color_hex(CD_BODY_HEX), 0);
+    lv_obj_set_style_bg_grad_color(disc, lv_color_hex(CD_BODY_GRAD_HEX), 0);
+    lv_obj_set_style_bg_grad_dir(disc, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(disc, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(disc, 0, 0);
+    lv_obj_set_style_pad_all(disc, 0, 0);
+
+    // --- Two sweeping sheen arcs (rotating) ---
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *arc = lv_arc_create(root);
+        lv_obj_set_size(arc, CD_DIAMETER, CD_DIAMETER);
+        lv_obj_center(arc);
+        lv_obj_clear_flag(arc, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_style(arc, NULL, LV_PART_KNOB);          // no drag knob
+        lv_obj_set_style_arc_width(arc, CD_ARC_WIDTH, LV_PART_MAIN);
+        lv_obj_set_style_arc_opa(arc, LV_OPA_TRANSP, LV_PART_MAIN);   // hide the track
+        lv_obj_set_style_arc_width(arc, CD_ARC_WIDTH, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(arc, lv_color_hex(CD_SHEEN_HEX), LV_PART_INDICATOR);
+        lv_obj_set_style_arc_opa(arc, LV_OPA_70, LV_PART_INDICATOR);
+        lv_arc_set_bg_angles(arc, 0, 360);
+        lv_arc_set_rotation(arc, 0);
+        if (i == 0) g_cd_arc1 = arc; else g_cd_arc2 = arc;
+    }
+
+    // --- Printed label circle (static) ---
+    lv_obj_t *label = lv_obj_create(root);
+    lv_obj_set_size(label, CD_LABEL_DIAMETER, CD_LABEL_DIAMETER);
+    lv_obj_center(label);
+    lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(label, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(label, lv_color_hex(CD_LABEL_HEX), 0);
+    lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(label, 1, 0);
+    lv_obj_set_style_border_color(label, lv_color_hex(CD_BODY_GRAD_HEX), 0);
+    lv_obj_set_style_pad_all(label, 0, 0);
+
+    // --- Orbiting mark on the label (rotates -> makes the centre look like it spins) ---
+    g_cd_dot = lv_obj_create(root);
+    lv_obj_set_size(g_cd_dot, 6, 6);
+    lv_obj_clear_flag(g_cd_dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(g_cd_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(g_cd_dot, lv_color_hex(CD_DOT_HEX), 0);
+    lv_obj_set_style_bg_opa(g_cd_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_cd_dot, 0, 0);
+
+    // --- Center hub / hole (static, on top) ---
+    lv_obj_t *hub = lv_obj_create(root);
+    lv_obj_set_size(hub, CD_HUB_DIAMETER, CD_HUB_DIAMETER);
+    lv_obj_center(hub);
+    lv_obj_clear_flag(hub, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(hub, lv_color_hex(0xFFFFFF), 0);   // matches screen bg = "hole"
+    lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(hub, 1, 0);
+    lv_obj_set_style_border_color(hub, lv_color_hex(CD_BODY_GRAD_HEX), 0);
+    lv_obj_set_style_pad_all(hub, 0, 0);
+
+    mp3_cd_apply_angle();                 // place dot/arcs at current angle
+    lv_obj_move_background(root);          // sit behind the now-playing text
+}
+
+#endif // MP3_NP_BG_CD
+
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+// Orbit the sprocket teeth around each reel hub to the current rotation angle.
+// Only the two small reel regions invalidate -> cheap redraw.
+static void mp3_cassette_apply_angle(void)
+{
+    if (!g_cass_built) return;
+    float base = g_np_bg_angle * (float)M_PI / 180.0f;
+    for (int i = 0; i < CASS_TEETH; i++) {
+        float th = base + (float)i * (2.0f * (float)M_PI / CASS_TEETH);
+        int ox = (int)lroundf((float)CASS_TOOTH_R * cosf(th));
+        int oy = (int)lroundf((float)CASS_TOOTH_R * sinf(th));
+        if (g_cass_reelL[i])
+            lv_obj_align(g_cass_reelL[i], LV_ALIGN_CENTER, -CASS_REEL_DX + ox, CASS_REEL_DY + oy);
+        if (g_cass_reelR[i])
+            lv_obj_align(g_cass_reelR[i], LV_ALIGN_CENTER,  CASS_REEL_DX + ox, CASS_REEL_DY + oy);
+    }
+}
+
+// Build a cassette shell + write-on label + exposed tape + two reels (wound-tape
+// pack, hub, and orbiting sprocket teeth) as a background layer of `parent`.
+static void mp3_build_cassette(lv_obj_t *parent)
+{
+    for (int i = 0; i < CASS_TEETH; i++) { g_cass_reelL[i] = NULL; g_cass_reelR[i] = NULL; }
+    g_cass_built = false;
+
+    lv_obj_t *root = lv_obj_create(parent);
+    lv_obj_set_size(root, CASS_BODY_W, CASS_BODY_H);
+    lv_obj_add_flag(root, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(root, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(root, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(root, 0, 0);
+    lv_obj_set_style_pad_all(root, 0, 0);
+
+    // --- Shell (static): light shell with a soft vertical gradient ---
+    lv_obj_t *shell = lv_obj_create(root);
+    lv_obj_set_size(shell, CASS_BODY_W, CASS_BODY_H);
+    lv_obj_center(shell);
+    lv_obj_clear_flag(shell, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(shell, 8, 0);
+    lv_obj_set_style_bg_color(shell, lv_color_hex(CASS_SHELL_HEX), 0);
+    lv_obj_set_style_bg_grad_color(shell, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
+    lv_obj_set_style_bg_grad_dir(shell, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(shell, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(shell, 1, 0);
+    lv_obj_set_style_border_color(shell, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
+    lv_obj_set_style_pad_all(shell, 0, 0);
+
+    // --- Top write-on label strip (static) ---
+    lv_obj_t *label = lv_obj_create(root);
+    lv_obj_set_size(label, CASS_BODY_W - 16, 26);
+    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 7);
+    lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(label, 3, 0);
+    lv_obj_set_style_bg_color(label, lv_color_hex(CASS_LABEL_HEX), 0);
+    lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(label, 1, 0);
+    lv_obj_set_style_border_color(label, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
+    lv_obj_set_style_pad_all(label, 0, 0);
+
+    // --- Exposed tape band between the reels (static) ---
+    lv_obj_t *tape = lv_obj_create(root);
+    lv_obj_set_size(tape, CASS_REEL_DX * 2, 4);
+    lv_obj_align(tape, LV_ALIGN_CENTER, 0, CASS_REEL_DY + CASS_PACK_DIA / 2 - 2);
+    lv_obj_clear_flag(tape, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(tape, 0, 0);
+    lv_obj_set_style_bg_color(tape, lv_color_hex(CASS_TAPE_HEX), 0);
+    lv_obj_set_style_bg_opa(tape, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(tape, 0, 0);
+
+    // --- Two reels: wound-tape pack + orbiting teeth + hub on top ---
+    const int rcx[2] = { -CASS_REEL_DX, CASS_REEL_DX };
+    for (int r = 0; r < 2; r++) {
+        lv_obj_t *pack = lv_obj_create(root);
+        lv_obj_set_size(pack, CASS_PACK_DIA, CASS_PACK_DIA);
+        lv_obj_align(pack, LV_ALIGN_CENTER, rcx[r], CASS_REEL_DY);
+        lv_obj_clear_flag(pack, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_radius(pack, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(pack, lv_color_hex(CASS_PACK_HEX), 0);
+        lv_obj_set_style_bg_opa(pack, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(pack, 1, 0);
+        lv_obj_set_style_border_color(pack, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
+        lv_obj_set_style_pad_all(pack, 0, 0);
+
+        // teeth (created before hub so the hub sits on top)
+        for (int i = 0; i < CASS_TEETH; i++) {
+            lv_obj_t *t = lv_obj_create(root);
+            lv_obj_set_size(t, CASS_TOOTH_SZ, CASS_TOOTH_SZ);
+            lv_obj_clear_flag(t, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_radius(t, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(t, lv_color_hex(CASS_TOOTH_HEX), 0);
+            lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(t, 0, 0);
+            if (r == 0) g_cass_reelL[i] = t; else g_cass_reelR[i] = t;
+        }
+
+        lv_obj_t *hub = lv_obj_create(root);
+        lv_obj_set_size(hub, CASS_HUB_DIA, CASS_HUB_DIA);
+        lv_obj_align(hub, LV_ALIGN_CENTER, rcx[r], CASS_REEL_DY);
+        lv_obj_clear_flag(hub, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(hub, lv_color_hex(CASS_HUB_HEX), 0);
+        lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(hub, 1, 0);
+        lv_obj_set_style_border_color(hub, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
+        lv_obj_set_style_pad_all(hub, 0, 0);
+    }
+
+    g_cass_built = true;
+    mp3_cassette_apply_angle();            // place teeth at current angle
+    lv_obj_move_background(root);           // sit behind the now-playing text
+}
+#endif // MP3_NP_BG_CASSETTE
+
+// ---- Background dispatch (compile-time selected) ----
+static void mp3_np_bg_reset_handles(void)
+{
+    g_cd_arc1 = g_cd_arc2 = g_cd_dot = NULL;
+    for (int i = 0; i < CASS_TEETH; i++) { g_cass_reelL[i] = NULL; g_cass_reelR[i] = NULL; }
+    g_cass_built = false;
+}
+
+#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+static void mp3_np_bg_apply_angle(void)
+{
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+    mp3_cd_apply_angle();
+#else
+    mp3_cassette_apply_angle();
+#endif
+}
+#endif
+
+static void mp3_np_bg_build(lv_obj_t *parent)
+{
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+    mp3_build_cd(parent);
+#elif MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+    mp3_build_cassette(parent);
+#else
+    (void)parent;
+#endif
+}
+
+// Advance the spin by real elapsed time, throttled to ~NP_BG_FRAME_MS. No-op while
+// paused (freezes), off the Now Playing screen, or when no background is selected.
+// Call before lv_timer_handler().
+static void mp3_np_bg_spin_tick(void)
+{
+#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+    if (!show_now_playing || paused) return;
+
+    static uint64_t last_us = 0;
+    uint64_t now = time_us_64();
+    if (last_us == 0) { last_us = now; return; }
+    uint64_t dt_us = now - last_us;
+    if (dt_us < (uint64_t)NP_BG_FRAME_MS * 1000) return;
+    last_us = now;
+
+    g_np_bg_angle += (float)NP_BG_DEG_PER_SEC * (dt_us / 1000000.0f);
+    if (g_np_bg_angle >= 360.0f) g_np_bg_angle -= 360.0f;
+    mp3_np_bg_apply_angle();
+#endif
+}
+
 void draw_now_playing(lv_obj_t *parent)
 {
     if (!parent) return;
 
     lv_obj_clean(parent);
+    mp3_np_bg_reset_handles();   // freed by clean above; drop dangling refs
+
+    // Animated background (CD / cassette / none — compile-time selected).
+    // Built first so it sits behind the text.
+    mp3_np_bg_build(parent);
 
     lv_color_t txt_color           = lv_color_hex(0x202020);
     lv_color_t highlight_color     = lv_color_hex(ACCENT_COLOR);
