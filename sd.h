@@ -96,8 +96,18 @@ int build_save_path(const char *rom_filename, save_type_t type, int slot, char *
     static char folder[256];
     static char folder_name[256];
 
-    // Copy ROM filename and strip extension
-    strncpy(folder_name, rom_filename, sizeof(folder_name));
+    // Key the save folder off the ROM's BASENAME, not its full relative path, so
+    // a game's saves don't depend on where the ROM lives. "GBC/Pokemon.gb" and a
+    // root "Pokemon.gb" both map to "Pokemon" — moving a ROM root<->GBC/ keeps its
+    // save, and same-named copies share one. (Root ROMs are unchanged: a root
+    // file's basename IS its filename, so existing saves keep their folders.)
+    // Without this, sanitizing the '/' produced "GBC_Pokemon" — a separate, ugly
+    // folder whose only payoff (distinct saves for same-named ROMs) the picker
+    // can't even surface, since it shows the basename for both.
+    const char *base = basename_from_path(rom_filename);
+
+    // Copy ROM basename and strip extension
+    strncpy(folder_name, base, sizeof(folder_name));
     folder_name[sizeof(folder_name)-1] = 0;
     char *dot = strrchr(folder_name, '.');
     if(dot) *dot = 0;
@@ -1386,6 +1396,28 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     printf("I load_cart_rom_file(%s) COMPLETE (%lu bytes written)\n", filename, rom_size);
 }
 
+// True only for ".gb" / ".gbc" (case-insensitive). The f_findfirst "*.gb*" glob
+// is a coarse pre-filter that also matches ".gba" (Game Boy Advance, which this
+// emulator can't run) and things like "name.gbc.bak", so we verify the real
+// trailing extension here — the same "check the extension in code, don't trust
+// the glob" approach the music scanner uses for audio files.
+static bool has_gb_extension(const char *name) {
+    size_t len = strlen(name);
+    if (len >= 4) {   // ".gbc"
+        const char *e = name + len - 4;
+        if (e[0] == '.' && tolower((unsigned char)e[1]) == 'g' &&
+            tolower((unsigned char)e[2]) == 'b' && tolower((unsigned char)e[3]) == 'c')
+            return true;
+    }
+    if (len >= 3) {   // ".gb" (exactly — ".gba" fails because e[0] wouldn't be '.')
+        const char *e = name + len - 3;
+        if (e[0] == '.' && tolower((unsigned char)e[1]) == 'g' &&
+            tolower((unsigned char)e[2]) == 'b')
+            return true;
+    }
+    return false;
+}
+
 /**
  * Function used by the rom file selector to display one page of .gb rom files
  */
@@ -1421,34 +1453,38 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
 		strcpy(names[ifile],"");
 	}
 
-    /* search *.gb files */
-	#warning "This is a problem for .gba .. we should only allow .gb and .gbc"
-	uint16_t num_file=0;
-	fr=f_findfirst(&dj, &fno, "", "*.gb*");
+	// Scan TWO locations for *.gb* ROMs: the card ROOT (stored as a bare name)
+	// and the GBC/ folder (stored as "GBC/<name>"). draw_rom_list shows only the
+	// basename and load_cart_rom_file / build_save_path take the full relative
+	// path, so the GBC/ prefix flows through cleanly — same root+subfolder idea as
+	// the music scanner (which scans "music" + root). Pagination re-walks the
+	// combined stream each call: skip the first num_page*MAX_FILES matches, then
+	// collect up to MAX_FILES.
+	const uint32_t skip = (uint32_t)num_page * MAX_FILES;
+	uint32_t seen = 0;        // matching ROMs walked so far (across both sources)
+	uint16_t num_file = 0;    // ROMs placed on this page
 
-	/* skip the first N pages */
-	if(num_page>0) {
-		while(num_file<num_page*MAX_FILES && fr == FR_OK && fno.fname[0]) {
-			if (fno.fname[0] != '.') {
-				num_file++;
+	// src 0 = root (no prefix), src 1 = the GBC/ folder.
+	for (int src = 0; src < 2 && num_file < MAX_FILES; src++) {
+		const char *dir    = (src == 0) ? "" : "GBC";
+		const char *prefix = (src == 0) ? "" : "GBC/";
+		fr = f_findfirst(&dj, &fno, dir, "*.gb*");
+		if (fr != FR_OK) continue;   // source missing (e.g. no GBC/ folder yet)
+		while (fr == FR_OK && fno.fname[0] && num_file < MAX_FILES) {
+			if (fno.fname[0] != '.' && !(fno.fattrib & AM_DIR) &&
+			    has_gb_extension(fno.fname)) {   // reject .gba and other non-.gb/.gbc
+				if (seen >= skip) {
+					snprintf(names[num_file], 256, "%s%s", prefix, fno.fname);
+					num_file++;
+				}
+				seen++;
 			}
-			fr=f_findnext(&dj, &fno);
+			fr = f_findnext(&dj, &fno);
 			watchdog_update();   // keep a huge directory from tripping the dog
 		}
+		f_closedir(&dj);
 	}
 
-	/* store the filenames of this page */
-	num_file=0;
-    while(num_file<MAX_FILES && fr == FR_OK && fno.fname[0]) {
-		if (fno.fname[0] != '.') {
-			printf(fno.fname);
-			strcpy(names[num_file],fno.fname);
-			num_file++;
-		}
-		fr=f_findnext(&dj, &fno);
-		watchdog_update();
-    }
-	f_closedir(&dj);
 	f_unmount(pSD->pcName);
 	// SD read done + unmounted: drop the protection. release_power() also powers
 	// off cleanly if the switch was flipped off during the load.
@@ -1456,17 +1492,9 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
 	release_power();
 	watchdog_disable();
 
-	/* display *.gb rom files on screen */
-	#if USE_IPS_LCD
 	for(uint8_t ifile=0;ifile<num_file;ifile++) {
-		printf("%s\n", filename[ifile]);
+		printf("ROM[%u]: %s\n", ifile, filename[ifile]);
 	}
-	#else
-	// mk_ili9225_fill(0x0000);
-	for(uint8_t ifile=0;ifile<num_file;ifile++) {
-		// mk_ili9225_text(filename[ifile],0,ifile*8,0xFFFF,0x0000);
-    }
-	#endif
 	return num_file;
 }
 
@@ -2890,7 +2918,7 @@ static void rom_selector_no_games_idle(void) {
     lv_obj_set_width(body, DISP_HOR_RES - 20);
     lv_obj_set_style_text_align(body, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(body, LV_ALIGN_CENTER, 0, 4);
-    lv_label_set_text(body, "Copy .gb or .gbc ROM files to your SD card, then power back on.");
+    lv_label_set_text(body, "Copy .gb or .gbc ROMs to the SD card root or the GBC folder, then power back on.");
 
     __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
     // Synchronous redraw — the idle loop below never pumps lv_timer_handler()
