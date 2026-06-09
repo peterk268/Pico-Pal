@@ -3821,7 +3821,7 @@ void play_mp3_stream(const char *start_filename) {
         printf("No MP3 files found on SD.\n");
         f_unmount(pSD->pcName);
         mp3_show_fullscreen_message("No Music Found",
-            "Copy MP3, WAV or FLAC files to your SD card (root or /music), then power back on.");
+            "Copy MP3, WAV or FLAC files to the SD card root or the music folder, then power back on.");
         mp3_message_idle_loop();
     }
 
