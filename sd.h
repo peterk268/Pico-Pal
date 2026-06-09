@@ -3255,14 +3255,15 @@ void rom_file_selector() {
 // MARK: SETTINGS
 // --- System settings ---
 
-// Apps shown on the 320x288 home/launcher screen (2x2 grid order:
-// row 1 = Games, Music ; row 2 = Alarm, G-Meter).
+// Apps shown on the home/launcher carousel, in left-to-right order:
+// Games, Music, Alarm, G-Meter, Settings.
 typedef enum {
-    APP_GAMES  = 0,
-    APP_MUSIC  = 1,
-    APP_ALARM  = 2,
-    APP_GMETER = 3,
-    APP_COUNT  = 4
+    APP_GAMES    = 0,
+    APP_MUSIC    = 1,
+    APP_ALARM    = 2,
+    APP_GMETER   = 3,
+    APP_SETTINGS = 4,
+    APP_COUNT    = 5
 } launcher_app_t;
 
 typedef struct {
@@ -3820,11 +3821,16 @@ launcher_app_t run_launcher(void) {
     st->icon_data[3]     = launcher_icon_gmeter_png;
     st->icon_data_len[3] = launcher_icon_gmeter_png_len;
 #endif
+#ifdef HAVE_launcher_icon_settings_png
+    st->icon_data[4]     = launcher_icon_settings_png;
+    st->icon_data_len[4] = launcher_icon_settings_png_len;
+#endif
 
     st->label[0] = "Games";   st->label[1] = "Music";          st->label[2] = "Alarm";     st->label[3] = "G-Meter";
     st->hint[0]  = "Play a game"; st->hint[1] = "Listen to music"; st->hint[2] = "Go to bed"; st->hint[3] = "Drive your car";
     st->fallback_col[0] = 0x3070D0; st->fallback_col[1] = 0x30A050;
     st->fallback_col[2] = 0xD06030; st->fallback_col[3] = 0x9040C0;
+    st->label[4] = "Settings"; st->hint[4] = "Tune your Pal"; st->fallback_col[4] = 0x607D8B;
 
     // App icons are embedded at build time from the project's images/ folder.
     for (int i = 0; i < APP_COUNT; i++) {

@@ -398,12 +398,16 @@ bool load_mp3_audio_settings(bool sd_mounted) {
     g_3d_enabled  = s.three_d_enabled;
     audio_mode    = (audio_output_mode_t)s.audio_output_mode;
 
-    // Apply non-EQ settings immediately
-    set_gain(g_analog_gain);
-    set_spk_driver_gain(g_spk_gain);
-    if (g_3d_enabled) set_3d(0x15, 0x00);
-    else              set_3d(0x00, 0x00);
-    apply_audio_mode();
+    // Apply non-EQ settings immediately — but only when music is the running app
+    // (codec is initialised). The Settings app loads these values offline just to
+    // seed/persist them, with is_mp3_app == false, so it must not poke the codec.
+    if (is_mp3_app) {
+        set_gain(g_analog_gain);
+        set_spk_driver_gain(g_spk_gain);
+        if (g_3d_enabled) set_3d(0x15, 0x00);
+        else              set_3d(0x00, 0x00);
+        apply_audio_mode();
+    }
 
     // Remember this as the loaded state (for change detection on next save)
     g_mp3_saved_settings = s;
