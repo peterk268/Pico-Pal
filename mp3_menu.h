@@ -393,7 +393,7 @@ void open_mp3_menu(void) {
         if (a_edge) {
             // Time & Battery → sub-screen: hand off the same list widget
             if (it->action == IG_ACT_TIME_BATTERY) {
-                run_settings_screen(list, hint_left, hint_right);
+                run_settings_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
                 // Restore the menu into the same list and reset hints
                 draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);

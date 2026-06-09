@@ -1602,7 +1602,10 @@ static bool g_rom_selector_has_bg = false;
 #  define ROM_SELECTOR_FG_HEX 0x202020
 #endif
 
-void draw_settings(lv_obj_t *list) {
+// accent: highlight color (0xRRGGBB) for the field being edited. Passed in so
+// it can match the menu that opened the screen (in-game green / now-playing
+// blue / Settings-hub grey) with no persistent state.
+void draw_settings(lv_obj_t *list, uint32_t accent) {
     lv_obj_clean(list);
 
     uint16_t bat_percent = get_bat_charge_percent();
@@ -1617,7 +1620,10 @@ void draw_settings(lv_obj_t *list) {
     // screenshot; otherwise the usual dark text on the opaque white list.
     lv_color_t normal_color = g_rom_selector_has_bg
         ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x202020);
-    lv_color_t highlight_color = lv_color_hex(0x33CC66);
+    // Build the "#RRGGBB" recolor prefix for the selected field from the
+    // context accent (uppercase hex, matching the LVGL recolor syntax).
+    char hl[8];
+    snprintf(hl, sizeof(hl), "%06lX", (unsigned long)(accent & 0xFFFFFFu));
 
     int y_offset = 6;
     int spacing = 6;
@@ -1678,16 +1684,16 @@ void draw_settings(lv_obj_t *list) {
 
     if (selected_date_value == 1) {
         snprintf(date_str, sizeof(date_str),
-                 "#33CC66 %04d#/%02d/%02d",
-                 now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+                 "#%s %04d#/%02d/%02d",
+                 hl, now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
     } else if (selected_date_value == 2) {
         snprintf(date_str, sizeof(date_str),
-                 "%04d/#33CC66 %02d#/%02d",
-                 now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+                 "%04d/#%s %02d#/%02d",
+                 now.tm_year + 1900, hl, now.tm_mon + 1, now.tm_mday);
     } else if (selected_date_value == 3) {
         snprintf(date_str, sizeof(date_str),
-                 "%04d/%02d/#33CC66 %02d#",
-                 now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+                 "%04d/%02d/#%s %02d#",
+                 now.tm_year + 1900, now.tm_mon + 1, hl, now.tm_mday);
     } else {
         snprintf(date_str, sizeof(date_str),
                  "%04d/%02d/%02d",
@@ -1726,16 +1732,16 @@ void draw_settings(lv_obj_t *list) {
 
     if (selected_date_value == 4) {
         snprintf(time_str, sizeof(time_str),
-                 "#33CC66 %02d#:%02d:%02d",
-                 now.tm_hour, now.tm_min, now.tm_sec);
+                 "#%s %02d#:%02d:%02d",
+                 hl, now.tm_hour, now.tm_min, now.tm_sec);
     } else if (selected_date_value == 5) {
         snprintf(time_str, sizeof(time_str),
-                 "%02d:#33CC66 %02d#:%02d",
-                 now.tm_hour, now.tm_min, now.tm_sec);
+                 "%02d:#%s %02d#:%02d",
+                 now.tm_hour, hl, now.tm_min, now.tm_sec);
     } else if (selected_date_value == 6) {
         snprintf(time_str, sizeof(time_str),
-                 "%02d:%02d:#33CC66 %02d#",
-                 now.tm_hour, now.tm_min, now.tm_sec);
+                 "%02d:%02d:#%s %02d#",
+                 now.tm_hour, now.tm_min, hl, now.tm_sec);
     } else {
         snprintf(time_str, sizeof(time_str),
                  "%02d:%02d:%02d",
@@ -1749,17 +1755,21 @@ void draw_settings(lv_obj_t *list) {
 // Standalone blocking settings screen — call from any menu context.
 // list: an existing LVGL list/container to draw into.
 // hint_left/hint_right: bottom bar label objects; hints are restored on exit.
-void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right) {
+// accent: highlight color for the selected field (matches the opening menu).
+void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right, uint32_t accent) {
     mcp7940n_get_tm(RTC_I2C_PORT, &draft_tm);
     selected_date_value = 1;
-    draw_settings(list);
-    update_bottom_bar(hint_left, hint_right, true);  // "Select: Exit | Start: Save"
+    draw_settings(list, accent);
+    // Hints set directly (not via update_bottom_bar, which the rom-selector's
+    // legacy settings toggle also uses and still exits on Select). Action on the
+    // left, exit on the right — matching the in-game / now-playing / hub menus.
+    lv_label_set_text(hint_left,  "Start: Save");
+    lv_label_set_text(hint_right, "B: Exit");
 
-    bool up=1, down=1, left=1, right=1, start=1, select=1;
-    bool prev_up=1, prev_down=1, prev_left=1, prev_right=1, prev_start=1, prev_select=1;
+    bool up=1, down=1, left=1, right=1, start=1, b=1;
+    bool prev_up=1, prev_down=1, prev_left=1, prev_right=1, prev_start=1, prev_b=1;
 
     while (true) {
-        select = gpio_read(GPIO_B_SELECT);
         if (!gpio_read(GPIO_IOX_nINT)) {
             read_io_expander_states(0);
             up    = gpio_read(IOX_B_UP);
@@ -1767,27 +1777,34 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
             left  = gpio_read(IOX_B_LEFT);
             right = gpio_read(IOX_B_RIGHT);
             start = gpio_read(IOX_B_START);
+            b     = gpio_read(IOX_B_B);
         }
         // START → save and exit
         if (prev_start && !start) {
             mcp7940n_set_tm(RTC_I2C_PORT, &draft_tm);
             break;
         }
-        // SELECT → exit without saving
-        if (prev_select && !select) { break; }
+        // B → exit without saving. Drain the release first so the caller's menu
+        // (in-game / now-playing / Settings hub) doesn't treat the same hold as
+        // its own B press.
+        if (prev_b && !b) {
+            do { read_io_expander_states(0); watchdog_update(); sleep_ms(5); }
+            while (!gpio_read(IOX_B_B) && gpio_read(GPIO_SW_OUT) && !low_power_shutdown);
+            break;
+        }
 
-        if (prev_up   && !up)   { modify_draft_tm(&draft_tm, selected_date_value, +1); draw_settings(list); }
-        if (prev_down && !down) { modify_draft_tm(&draft_tm, selected_date_value, -1); draw_settings(list); }
+        if (prev_up   && !up)   { modify_draft_tm(&draft_tm, selected_date_value, +1); draw_settings(list, accent); }
+        if (prev_down && !down) { modify_draft_tm(&draft_tm, selected_date_value, -1); draw_settings(list, accent); }
         if (prev_right && !right) {
             if (++selected_date_value > 6) selected_date_value = 1;
-            draw_settings(list);
+            draw_settings(list, accent);
         }
         if (prev_left && !left) {
             if (--selected_date_value < 1) selected_date_value = 6;
-            draw_settings(list);
+            draw_settings(list, accent);
         }
         prev_up=up; prev_down=down; prev_left=left; prev_right=right;
-        prev_start=start; prev_select=select;
+        prev_start=start; prev_b=b;
         lv_tick_inc(5); lv_timer_handler(); watchdog_update(); sleep_ms(3);
     }
 }
@@ -1797,7 +1814,7 @@ static const char* basename_from_path(const char *path);
 void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uint16_t selected, uint16_t page_start) {
     lv_obj_clean(list);
     if (show_settings) {
-        draw_settings(list);
+        draw_settings(list, 0x33CC66);   // rom-picker settings view: green
         return;
     }
     for (uint16_t i = 0; i < VISIBLE_ITEMS && (i + page_start) < num_file; i++) {

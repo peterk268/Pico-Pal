@@ -22,7 +22,11 @@
 // mp3.h (load/save_mp3_audio_settings).
 #pragma once
 
-#define SETTINGS_APP_ACCENT 0x33CC66   // selection highlight (matches in-game green)
+#define SETTINGS_APP_ACCENT 0xB0B0B0   // row selection highlight (light neutral grey)
+// Selected-field highlight for the Time & Battery screen when opened from the
+// hub. Darker than the row highlight so colored *text on white* stays legible
+// (the light 0xB0B0B0 would look faded/disabled there).
+#define SETTINGS_TB_ACCENT  0x707070
 #define SETTINGS_HUB_MAX    8
 
 // Bottom-bar left hint for the current row (right hint is set by the caller).
@@ -202,6 +206,13 @@ void run_settings_app(void) {
     release_power();
     watchdog_disable();
 
+    // The color-palette row samples the shared palette buffer for its swatches.
+    // Gameplay normally owns that buffer; no game runs here, so allocate it so
+    // "Game Settings -> Color Palette" can preview + cycle real colors. The
+    // selected index persists to system.bin and applies on the next ROM launch.
+    // (We reboot on exit, which reclaims it.)
+    if (!palette) palette_heap_init();
+
     // --- LVGL bring-up. The launcher tears LVGL down before dispatching us
     // (same hand-off as G-Meter/Alarm), so we just clear the framebuffer to
     // white and re-init. lv_init() self-guards if it's somehow still up. ---
@@ -315,7 +326,7 @@ void run_settings_app(void) {
         if (ae) {
             switch (it->action) {
                 case IG_ACT_TIME_BATTERY:
-                    run_settings_screen(list, hint_left, hint_right);
+                    run_settings_screen(list, hint_left, hint_right, SETTINGS_TB_ACCENT);
                     opened_sub = true;
                     break;
                 case IG_ACT_GAME_SETTINGS: {

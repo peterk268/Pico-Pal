@@ -447,11 +447,6 @@ void draw_track_list(lv_obj_t *list,
 {
     lv_obj_clean(list);
 
-    if (show_settings) {
-        draw_settings(list);
-        return;
-    }
-
     if (num_file == 0) {
         return;
     }
