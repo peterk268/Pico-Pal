@@ -36,7 +36,10 @@ void in_game_cycle_color_palette() {
 
     if (manual_palette_selected != -1) {
     	manual_assign_palette(*palette, manual_palette_selected);
-    } else {
+    } else if (gb_active) {
+        // Auto needs the running cart (hash + title). When no game is loaded
+        // (e.g. editing this from the Settings app) just keep the -1 selection;
+        // it persists and resolves to Auto the next time a ROM is launched.
         char rom_title[16];
         auto_assign_palette(*palette, gb_colour_hash(&gb),gb_get_rom_name(&gb,rom_title));
     }
@@ -118,8 +121,23 @@ typedef enum {
     IG_ACT_NONE = 0,
     IG_ACT_EXIT_SAVE,
     IG_ACT_EXIT_NOSAVE,
-    IG_ACT_SLEEP
+    IG_ACT_SLEEP,
+    // Sub-screen openers handled inline by the owning menu loop (they need the
+    // list/hint widgets, which a void press_a() callback can't reach).
+    IG_ACT_TIME_BATTERY,    // opens run_settings_screen() (RTC + battery)
+    IG_ACT_GAME_SETTINGS,   // opens the game persistent-prefs sub-screen
+    IG_ACT_MUSIC_SETTINGS   // opens the music persistent-prefs sub-screen
 } ig_menu_action_t;
+
+// Which slice of a menu to build. FULL is the normal live menu (in-game /
+// now-playing). PREFS is the persistent-preferences subset shown by the
+// home-screen Settings app, where no game/track is running — so it omits the
+// shared system rows (handled by the Settings page itself) and every live-only
+// action, leaving only settings that are safe to edit and persist offline.
+typedef enum {
+    MENU_SCOPE_FULL = 0,
+    MENU_SCOPE_PREFS
+} menu_scope_t;
 
 typedef struct {
     const char        *label;
@@ -363,7 +381,7 @@ static void in_game_prev_color_palette(void) {
 
     if (manual_palette_selected != -1) {
         manual_assign_palette(*palette, manual_palette_selected);
-    } else {
+    } else if (gb_active) {
         char rom_title[16];
         auto_assign_palette(*palette, gb_colour_hash(&gb),gb_get_rom_name(&gb,rom_title));
     }
@@ -451,18 +469,23 @@ static void ig_toggle_battery_save(void) {
 }
 
 // ================================================================
-// In-game list draw (9 visible items, paging)
+// Shared options-list draw (9 visible items, paging).
+// One renderer for every ig_menu_item_t menu — in-game (green), now-playing
+// (blue) and the Settings app — differing only by the selection accent color.
 // ================================================================
-static void draw_in_game_options_list(lv_obj_t *list,
-                                      const ig_menu_item_t *items,
-                                      int item_count,
-                                      int ig_selected,
-                                      int ig_page_start)
+#define IG_MENU_ACCENT 0x33CC66   // in-game selection highlight (green)
+
+static void draw_options_list(lv_obj_t *list,
+                              const ig_menu_item_t *items,
+                              int item_count,
+                              int selected,
+                              int page_start,
+                              uint32_t accent_hex)
 {
     lv_obj_clean(list);
 
-    for (int i = 0; i < IG_VISIBLE_ITEMS && (i + ig_page_start) < item_count; i++) {
-        int idx = i + ig_page_start;
+    for (int i = 0; i < IG_VISIBLE_ITEMS && (i + page_start) < item_count; i++) {
+        int idx = i + page_start;
 
         const char *label = items[idx].label ? items[idx].label : "";
 
@@ -478,12 +501,13 @@ static void draw_in_game_options_list(lv_obj_t *list,
         if (value[0]) lv_label_set_text_fmt(row_obj, "%s  %s", label, value);
         else          lv_label_set_text_fmt(row_obj, "%s", label);
 
-        // Colors
+        // Colors (Sleep stays red as a destructive-action cue; harmless on
+        // menus that have no Sleep item).
         bool is_sleep = (items[idx].action == IG_ACT_SLEEP);
         lv_obj_set_style_text_color(row_obj, is_sleep ? lv_color_hex(0xFF0000) : lv_color_black(), 0);
 
-        if (idx == ig_selected) {
-            lv_obj_set_style_bg_color(row_obj, lv_color_hex(0x33CC66), LV_PART_MAIN);
+        if (idx == selected) {
+            lv_obj_set_style_bg_color(row_obj, lv_color_hex(accent_hex), LV_PART_MAIN);
             lv_label_set_long_mode(row_obj, LV_LABEL_LONG_SCROLL_CIRCULAR);
             lv_obj_set_style_anim_speed(row_obj, 20, 0);
         } else {
@@ -493,6 +517,15 @@ static void draw_in_game_options_list(lv_obj_t *list,
 
         lv_label_set_recolor(row_obj, true);
     }
+}
+
+static inline void draw_in_game_options_list(lv_obj_t *list,
+                                             const ig_menu_item_t *items,
+                                             int item_count,
+                                             int ig_selected,
+                                             int ig_page_start)
+{
+    draw_options_list(list, items, item_count, ig_selected, ig_page_start, IG_MENU_ACCENT);
 }
 
 static void ig_update_hints(const ig_menu_item_t *it, lv_obj_t *hint_left, lv_obj_t *hint_right) {
@@ -514,95 +547,87 @@ static uint8_t ig_page_start = 0;
 static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
-#define MENU_COUNT 19  // keep this in sync with the items below
+// Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
+#define IG_MENU_MAX 20
 
-static bool ig_menu_items_init_heap(void) {
-    menu_items = NULL;
-    menu_count = 0;
+// Build the in-game menu rows into a caller-provided array. Returns the count.
+//
+// scope == MENU_SCOPE_FULL  -> the live in-game menu (everything, in the order
+//                              the game expects), used during gameplay.
+// scope == MENU_SCOPE_PREFS -> the persistent emulation prefs only (Auto-Load,
+//                              CRT, Palette, Wash Out), shown under the Settings
+//                              app's "Game Settings ->" when no game is running.
+//
+// Both scopes draw their rows from this single list, so editing/adding a row
+// here updates the live menu and the Settings sub-screen together.
+static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t scope) {
+    int i = 0;
+    const bool full = (scope == MENU_SCOPE_FULL);
+    #define IG_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
 
-    menu_items = (ig_menu_item_t *)malloc(MENU_COUNT * sizeof(*menu_items));
-    if (!menu_items) {
-        return false;
-    }
-
-    size_t i = 0;
-
-    menu_items[i++] = (ig_menu_item_t){
+    if (full) IG_PUT(((ig_menu_item_t){
         "Display      ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
-        in_game_increase_lcd_brightness, IG_ACT_NONE
-    };
-
-    menu_items[i++] = (ig_menu_item_t){
+        in_game_increase_lcd_brightness, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){
         "Buttons     ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
-        in_game_increase_button_brightness, IG_ACT_NONE
-    };
+        in_game_increase_button_brightness, IG_ACT_NONE }));
 
-    menu_items[i++] = (ig_menu_item_t){ "Save Game",       IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_game_no_hold, IG_ACT_NONE };
-    menu_items[i++] = (ig_menu_item_t){ "Save State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_state, IG_ACT_NONE };
-    menu_items[i++] = (ig_menu_item_t){ "Load State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_state, IG_ACT_NONE };
-    menu_items[i++] = (ig_menu_item_t){ "Load Auto State", IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_auto_state, IG_ACT_NONE };
-    menu_items[i++] = (ig_menu_item_t){ "Screenshot",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_screenshot, IG_ACT_NONE };
+    if (full) IG_PUT(((ig_menu_item_t){ "Save Game",       IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_game_no_hold, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Save State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_state, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Load State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_state, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Load Auto State", IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_auto_state, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Screenshot",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_screenshot, IG_ACT_NONE }));
 
-    menu_items[i++] = (ig_menu_item_t){
+    if (full) IG_PUT(((ig_menu_item_t){
         "Turbo                 ", IG_ITEM_TOGGLE, ig_get_fast_forward_text,
-        ig_toggle_fast_forward, ig_toggle_fast_forward, ig_toggle_fast_forward, IG_ACT_NONE
-    };
-
-    menu_items[i++] = (ig_menu_item_t){
+        ig_toggle_fast_forward, ig_toggle_fast_forward, ig_toggle_fast_forward, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){
         "Battery Saving  ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
-        ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE
-    };
+        ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
 
-    menu_items[i++] = (ig_menu_item_t){
+    // --- Persistent emulation prefs (FULL + PREFS) ---
+    IG_PUT(((ig_menu_item_t){
         "Auto Load State ", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
-        ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE
-    };
-
-    menu_items[i++] = (ig_menu_item_t){
+        ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE }));
+    IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
-        ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE
-    };
-
-    menu_items[i++] = (ig_menu_item_t){
+        ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
+    IG_PUT(((ig_menu_item_t){
         "Color Palette", IG_ITEM_VALUE, ig_get_palette_text,
         in_game_next_color_palette, in_game_prev_color_palette,
-        in_game_next_color_palette, IG_ACT_NONE
-    };
-
-    menu_items[i++] = (ig_menu_item_t){
+        in_game_next_color_palette, IG_ACT_NONE }));
+    IG_PUT(((ig_menu_item_t){
         "Wash Out    ", IG_ITEM_SLIDER, ig_get_washout_text,
         in_game_increase_washout, in_game_decrease_washout,
-        in_game_cycle_washout, IG_ACT_NONE
-    };
+        in_game_cycle_washout, IG_ACT_NONE }));
 
-    menu_items[i++] = (ig_menu_item_t){
+    // --- Shared system rows: live menu only (the Settings app owns these) ---
+    if (full) IG_PUT(((ig_menu_item_t){
         "Night Mode ", IG_ITEM_VALUE, ig_get_night_mode_text,
-        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE
-    };
-    menu_items[i++] = (ig_menu_item_t){
+        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){
         "Night Start   ", IG_ITEM_VALUE, ig_get_night_start_text,
-        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE
-    };
-    menu_items[i++] = (ig_menu_item_t){
+        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){
         "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
-        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE
-    };
+        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    if (full) IG_PUT(((ig_menu_item_t){
+        "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 
-    menu_items[i++] = (ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE };
-    menu_items[i++] = (ig_menu_item_t){ "Exit Game w/o Save", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_NOSAVE };
-    menu_items[i++] = (ig_menu_item_t){ "Sleep",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_SLEEP };
+    if (full) IG_PUT(((ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Exit Game w/o Save", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_NOSAVE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Sleep",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_SLEEP }));
 
-    // Finalize counts + sanity
-    if (i != MENU_COUNT) {
-        free(menu_items);
-        menu_items = NULL;
-        menu_count = 0;
-        return false;
-    }
+    #undef IG_PUT
+    return i;
+}
 
-    menu_count = (uint8_t)i;
+static bool ig_menu_items_init_heap(void) {
+    menu_items = (ig_menu_item_t *)malloc(IG_MENU_MAX * sizeof(*menu_items));
+    if (!menu_items) { menu_count = 0; return false; }
+    menu_count = (uint8_t)ig_build_menu_items(menu_items, IG_MENU_MAX, MENU_SCOPE_FULL);
     return true;
 }
 
@@ -775,7 +800,12 @@ void in_game_menu() {
         // A action
         if (a_edge) {
             if (it->type == IG_ITEM_ACTION) {
-                if (it->action != IG_ACT_NONE) {
+                if (it->action == IG_ACT_TIME_BATTERY) {
+                    // Inline sub-screen: reuses the same list + bars, returns here.
+                    run_settings_screen(list, hint_left, hint_right);
+                    draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
+                    ig_update_hints(it, hint_left, hint_right);
+                } else if (it->action != IG_ACT_NONE) {
                     requested_action = it->action;
                     break;
                 } else if (it->press_a) {

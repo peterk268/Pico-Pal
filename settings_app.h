@@ -1,0 +1,371 @@
+// settings_app.h — Home-screen Settings app (launcher icon after G-Meter).
+//
+// A small hub built from the SAME shared menu engine as the in-game and
+// now-playing menus (ig_menu_item_t + draw_options_list + the top/bottom bars):
+//
+//   Display / Buttons            brightness bars (edit the live day/night profile)
+//   Night Mode / Start / End     the night-profile rows shared with both menus
+//   Time & Battery ->            opens the existing RTC + battery screen
+//   Game Settings ->             the in-game menu's persistent prefs (MENU_SCOPE_PREFS)
+//   Music Settings ->            the now-playing menu's audio prefs (MENU_SCOPE_PREFS)
+//
+// B saves everything (system.bin + mp3.bin) and reboots via the watchdog.
+//
+// The two "-> Settings" sub-screens pull their rows from ig_build_menu_items() /
+// mp3_build_menu_items(), so editing a row in those menus updates it here too.
+// No game/track is running here, so the builders' PREFS scope hides every
+// live-only action and the setters fall back to value-only edits (guarded by
+// gb_active / is_mp3_app); the values persist and apply on the next launch.
+//
+// Include order: AFTER sd.h (bars, run_settings_screen, launcher enum, system
+// settings save), in_game_menu.h + mp3_menu.h (shared model + builders) and
+// mp3.h (load/save_mp3_audio_settings).
+#pragma once
+
+#define SETTINGS_APP_ACCENT 0x33CC66   // selection highlight (matches in-game green)
+#define SETTINGS_HUB_MAX    8
+
+// Bottom-bar left hint for the current row (right hint is set by the caller).
+static void settings_set_left_hint(const ig_menu_item_t *it, lv_obj_t *hint_left) {
+    switch (it->type) {
+        case IG_ITEM_ACTION: lv_label_set_text(hint_left, "A: Select"); break;
+        case IG_ITEM_TOGGLE: lv_label_set_text(hint_left, "A: Toggle"); break;
+        case IG_ITEM_SLIDER: /* fall-through */
+        case IG_ITEM_VALUE:  lv_label_set_text(hint_left, "L/R: -/+"); break;
+        default:             lv_label_set_text(hint_left, ""); break;
+    }
+}
+
+// Wait for B to be released so the parent menu doesn't see the same hold as its
+// own B press. Bails immediately on power-off so we never wedge here.
+static void settings_drain_b_release(void) {
+    do {
+        read_io_expander_states(0);
+        watchdog_update();
+        sleep_ms(5);
+    } while (!gpio_read(IOX_B_B) && gpio_read(GPIO_SW_OUT) && !low_power_shutdown);
+}
+
+// ================================================================
+// Generic persistent-prefs sub-screen.
+// Draws `items` into the caller's existing `list`, runs an input loop
+// (Up/Down navigate, Left/Right adjust, A activates, B returns), then leaves —
+// the caller restores its own list/hints. No LVGL init/teardown; it shares the
+// live screen exactly like run_settings_screen().
+// ================================================================
+static void run_prefs_submenu(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right,
+                              ig_menu_item_t *items, int count, uint32_t accent) {
+    if (count <= 0) return;
+
+    int sel = 0, page = 0;
+    draw_options_list(list, items, count, sel, page, accent);
+    settings_set_left_hint(&items[sel], hint_left);
+    lv_label_set_text(hint_right, "B: Back");
+
+    bool up=1, down=1, left=1, right=1, a=1, b=1;
+    bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    static uint64_t last_tick = 0;
+    last_tick = time_us_64();
+
+    // Seed prev-state with the live buttons so the A that opened this sub-screen
+    // (still held) isn't read as a fresh press on the first row.
+    read_io_expander_states(0);
+    pa = gpio_read(IOX_B_A); pb = gpio_read(IOX_B_B);
+    pu = gpio_read(IOX_B_UP); pd = gpio_read(IOX_B_DOWN);
+    pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
+
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a     = gpio_read(IOX_B_A);
+            b     = gpio_read(IOX_B_B);
+            up    = gpio_read(IOX_B_UP);
+            down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);
+            right = gpio_read(IOX_B_RIGHT);
+        }
+
+        // B / power switch / low battery → back to the hub.
+        if (pressed_edge(pb, b) || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
+            settings_drain_b_release();
+            break;
+        }
+
+        bool ue = pressed_edge(pu, up),  de = pressed_edge(pd, down);
+        bool le = pressed_edge(pl, left), re = pressed_edge(pr, right);
+        bool ae = pressed_edge(pa, a);
+
+        if (ue) {
+            sel = (sel == 0) ? count - 1 : sel - 1;
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+        }
+        if (de) {
+            sel = (sel >= count - 1) ? 0 : sel + 1;
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+        }
+        int max_page = (count > IG_VISIBLE_ITEMS) ? (count - IG_VISIBLE_ITEMS) : 0;
+        if (page > max_page) page = max_page;
+        if (page < 0) page = 0;
+
+        ig_menu_item_t *it = &items[sel];
+        if (le && it->dec)      it->dec();
+        if (re && it->inc)      it->inc();
+        if (ae && it->press_a)  it->press_a();
+
+        if (ue || de || le || re || ae) {
+            draw_options_list(list, items, count, sel, page, accent);
+            settings_set_left_hint(it, hint_left);
+        }
+
+        pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;
+
+        uint64_t now = time_us_64();
+        lv_tick_inc((uint32_t)((now - last_tick) / 1000));
+        last_tick = now;
+        lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+        tight_loop_contents();
+    }
+}
+
+// ================================================================
+// Settings hub item list
+// ================================================================
+static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
+    int i = 0;
+    #define SET_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
+
+    SET_PUT(((ig_menu_item_t){
+        "Display      ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
+        in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
+        in_game_increase_lcd_brightness, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){
+        "Buttons     ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
+        in_game_increase_button_brightness, in_game_decrease_button_brightness,
+        in_game_increase_button_brightness, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){
+        "Night Mode ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){
+        "Night Start   ", IG_ITEM_VALUE, ig_get_night_start_text,
+        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){
+        "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
+        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){ "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
+    SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
+    SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
+
+    #undef SET_PUT
+    return i;
+}
+
+// Persist everything the Settings app can change, then reboot. The brightness/
+// night/palette/CRT/wash-out edits live in system.bin; the audio prefs in
+// mp3.bin. Power is latched and the watchdog armed across both writes so a
+// mid-save switch-off can't corrupt the card; the watchdog reboots us out.
+static void settings_save_and_reboot(void) {
+    __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+    sleep_ms(20);
+
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+
+    save_mp3_audio_settings(true);   // hold_sd_busy=true: no LCD restart, we reboot
+    save_system_settings_if_changed(lcd_led_duty_cycle, button_led_duty_cycle,
+                                    pwr_led_duty_cycle, manual_palette_selected,
+                                    wash_out_level, last_filename_raw, auto_load_state,
+                                    crt_mode, battery_resume_pending, last_used_app, true);
+    watchdog_update();
+
+    sleep_ms(20);
+    watchdog_reboot(0, 0, 0);
+    while (1) tight_loop_contents();
+}
+
+// ================================================================
+// Settings app entry point — launched from the home screen (APP_SETTINGS).
+// Self-contained LVGL bring-up like in_game_menu(); never returns (B reboots,
+// or the power switch cuts Vcc).
+// ================================================================
+void run_settings_app(void) {
+    // Seed the audio prefs from mp3.bin so "Music Settings ->" shows the user's
+    // real saved values (not boot defaults). is_mp3_app is false here, so the
+    // codec is NOT touched — values only. SD-protected like the launcher reads.
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    if (!load_mp3_audio_settings(false)) mp3_init_saved_settings();
+    watchdog_update();
+    release_power();
+    watchdog_disable();
+
+    // --- LVGL bring-up. The launcher tears LVGL down before dispatching us
+    // (same hand-off as G-Meter/Alarm), so we just clear the framebuffer to
+    // white and re-init. lv_init() self-guards if it's somehow still up. ---
+    if (lvgl_fb) {
+        for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t*)lvgl_fb)[i] = 0xFFFF;
+    }
+    lv_init();
+
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res  = DISP_HOR_RES;
+    disp_drv.ver_res  = DISP_VER_RES;
+    disp_drv.flush_cb = lvgl_flush_cb;
+    disp_drv.draw_buf = &draw_buf;
+    lv_disp_drv_register(&disp_drv);
+
+    // Plain white theme (opaque grey bars) — no launcher background here.
+    g_rom_selector_has_bg = false;
+
+    lv_obj_t *cont = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_center(cont);
+    lv_obj_set_style_bg_color(cont, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
+
+    lv_obj_t *list = lv_list_create(cont);
+    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(list, lv_color_black(), 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t *status_label;
+    create_top_bar(cont, &status_label);
+    update_status_label(status_label);
+
+    lv_obj_t *hint_left, *hint_right;
+    create_bottom_bar(cont, &hint_left, &hint_right);
+
+    ig_menu_item_t hub[SETTINGS_HUB_MAX];
+    int hub_count = settings_build_hub_items(hub, SETTINGS_HUB_MAX);
+
+    int sel = 0, page = 0;
+    draw_options_list(list, hub, hub_count, sel, page, SETTINGS_APP_ACCENT);
+    settings_set_left_hint(&hub[sel], hint_left);
+    lv_label_set_text(hint_right, "B: Save & Exit");
+
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+
+    bool up=1, down=1, left=1, right=1, a=1, b=1;
+    bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    static uint64_t last_tick = 0;
+    last_tick = time_us_64();
+
+    // Seed prev-state with the live buttons so the A/START still held from the
+    // launcher selection isn't read as a fresh press on the first row.
+    read_io_expander_states(0);
+    pa = gpio_read(IOX_B_A); pb = gpio_read(IOX_B_B);
+    pu = gpio_read(IOX_B_UP); pd = gpio_read(IOX_B_DOWN);
+    pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
+
+    while (true) {
+#if ENABLE_BAT_MONITORING
+        if (battery_task_flag) {
+            battery_task_flag = false;
+            process_bat_percent();
+            update_status_label(status_label);
+        }
+#endif
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a     = gpio_read(IOX_B_A);
+            b     = gpio_read(IOX_B_B);
+            up    = gpio_read(IOX_B_UP);
+            down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);
+            right = gpio_read(IOX_B_RIGHT);
+        }
+
+        // B → save everything and reboot (never returns).
+        if (pressed_edge(pb, b)) {
+            settings_save_and_reboot();
+        }
+
+        bool ue = pressed_edge(pu, up),  de = pressed_edge(pd, down);
+        bool le = pressed_edge(pl, left), re = pressed_edge(pr, right);
+        bool ae = pressed_edge(pa, a);
+
+        if (ue) {
+            sel = (sel == 0) ? hub_count - 1 : sel - 1;
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+        }
+        if (de) {
+            sel = (sel >= hub_count - 1) ? 0 : sel + 1;
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+        }
+        int max_page = (hub_count > IG_VISIBLE_ITEMS) ? (hub_count - IG_VISIBLE_ITEMS) : 0;
+        if (page > max_page) page = max_page;
+        if (page < 0) page = 0;
+
+        ig_menu_item_t *it = &hub[sel];
+        if (le && it->dec) it->dec();
+        if (re && it->inc) it->inc();
+
+        bool opened_sub = false;
+        if (ae) {
+            switch (it->action) {
+                case IG_ACT_TIME_BATTERY:
+                    run_settings_screen(list, hint_left, hint_right);
+                    opened_sub = true;
+                    break;
+                case IG_ACT_GAME_SETTINGS: {
+                    ig_menu_item_t *gi = (ig_menu_item_t *)malloc(IG_MENU_MAX * sizeof(*gi));
+                    if (gi) {
+                        int n = ig_build_menu_items(gi, IG_MENU_MAX, MENU_SCOPE_PREFS);
+                        run_prefs_submenu(list, hint_left, hint_right, gi, n, IG_MENU_ACCENT);
+                        free(gi);
+                    }
+                    opened_sub = true;
+                    break;
+                }
+                case IG_ACT_MUSIC_SETTINGS: {
+                    ig_menu_item_t *mi = (ig_menu_item_t *)malloc(MP3_MENU_MAX * sizeof(*mi));
+                    if (mi) {
+                        int n = mp3_build_menu_items(mi, MP3_MENU_MAX, MENU_SCOPE_PREFS);
+                        run_prefs_submenu(list, hint_left, hint_right, mi, n, MP3_MENU_ACCENT);
+                        free(mi);
+                    }
+                    opened_sub = true;
+                    break;
+                }
+                default:
+                    if (it->press_a) it->press_a();
+                    break;
+            }
+        }
+
+        if (opened_sub) {
+            // The sub-screen reused our list + bars; rebuild the hub view and
+            // restore its hints. B is already drained (release waited on).
+            draw_options_list(list, hub, hub_count, sel, page, SETTINGS_APP_ACCENT);
+            settings_set_left_hint(it, hint_left);
+            lv_label_set_text(hint_right, "B: Save & Exit");
+            update_status_label(status_label);
+            b = pb = 1;            // ensure no stale B edge into save & reboot
+            last_tick = time_us_64();  // avoid a huge lv_tick_inc after the blocking sub-screen
+        } else if (ue || de || le || re || ae) {
+            draw_options_list(list, hub, hub_count, sel, page, SETTINGS_APP_ACCENT);
+            settings_set_left_hint(&hub[sel], hint_left);
+        }
+
+        pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;
+
+        uint64_t now = time_us_64();
+        lv_tick_inc((uint32_t)((now - last_tick) / 1000));
+        last_tick = now;
+        lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+        tight_loop_contents();
+    }
+}

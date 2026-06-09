@@ -70,6 +70,9 @@
 #include "in_game_menu.h"
 #include "alarm.h"
 #include "mp3_menu.h"
+// After sd.h (bars + settings screen), in_game_menu.h + mp3_menu.h (shared menu
+// builders) and mp3.h (audio-settings persistence): the home-screen Settings app.
+#include "settings_app.h"
 // After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
 #include "sd_gate.h"
 
@@ -326,6 +329,8 @@ int main(void)
 			while (1) { tight_loop_contents(); }
 		}
 		if (chosen == APP_GMETER) { underclock_cpu(true); run_gmeter_dashboard(); while (1) { tight_loop_contents(); } }
+		// Settings: edit prefs, then B saves (system.bin + mp3.bin) and reboots.
+		if (chosen == APP_SETTINGS) { run_settings_app(); while (1) { tight_loop_contents(); } }
 		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
 	}
 

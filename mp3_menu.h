@@ -4,11 +4,8 @@
 #pragma once
 
 #define MP3_MENU_ACCENT  0x0094E1   // Blue Cola accent (matches ACCENT_COLOR in mp3.h)
-#if ENABLE_EQ
-#define MP3_MENU_COUNT   15
-#else
-#define MP3_MENU_COUNT   14
-#endif
+// Row count is computed at build time (mp3_menu_count) since it varies with
+// ENABLE_EQ and the menu scope. See mp3_build_menu_items().
 #define MP3_GAIN_MIN     80
 #define MP3_GAIN_MAX     127
 
@@ -79,42 +76,57 @@ static void mp3_toggle_lock(void) {
     g_mp3_inactive   = g_buttons_locked;
 }
 
+// These same setters back both the live now-playing menu and the Settings
+// app's "Music Settings ->" sub-screen. When music isn't the running app
+// (is_mp3_app == false, e.g. editing from the home-screen Settings app) the
+// audio codec isn't in a state to be poked, so we only update the g_* values;
+// they persist to mp3.bin and are applied the next time Music launches. When
+// music IS running the codec writes happen live, exactly as before.
 static void mp3_gain_inc(void) {
-    if (g_analog_gain < MP3_GAIN_MAX) { g_analog_gain++; set_gain(g_analog_gain); }
+    if (g_analog_gain < MP3_GAIN_MAX) { g_analog_gain++; if (is_mp3_app) set_gain(g_analog_gain); }
 }
 static void mp3_gain_dec(void) {
-    if (g_analog_gain > MP3_GAIN_MIN) { g_analog_gain--; set_gain(g_analog_gain); }
+    if (g_analog_gain > MP3_GAIN_MIN) { g_analog_gain--; if (is_mp3_app) set_gain(g_analog_gain); }
 }
 
 static void mp3_toggle_3d(void) {
     g_3d_enabled = !g_3d_enabled;
-    if (g_3d_enabled) set_3d(0x15, 0x00);
-    else              set_3d(0x00, 0x00);
+    if (is_mp3_app) set_3d(g_3d_enabled ? 0x15 : 0x00, 0x00);
 }
 
 static void mp3_audio_mode_inc(void) {
     audio_mode = (audio_output_mode_t)((audio_mode + 1) % 2);
-    apply_audio_mode();
+    if (is_mp3_app) apply_audio_mode();
 }
 static void mp3_audio_mode_dec(void) {
     audio_mode = (audio_output_mode_t)((audio_mode == 0) ? 1 : audio_mode - 1);
-    apply_audio_mode();
+    if (is_mp3_app) apply_audio_mode();
 }
 
 #if ENABLE_EQ
+// apply_eq_preset() also sets g_eq_preset; offline we set the value directly.
+static void mp3_eq_set(eq_preset_t next) {
+    if (is_mp3_app) apply_eq_preset(next);
+    else            g_eq_preset = next;
+}
 static void mp3_eq_inc(void) {
-    apply_eq_preset((eq_preset_t)((g_eq_preset + 1) % EQ_PRESET_COUNT));
+    mp3_eq_set((eq_preset_t)((g_eq_preset + 1) % EQ_PRESET_COUNT));
 }
 static void mp3_eq_dec(void) {
-    apply_eq_preset(g_eq_preset == EQ_FLAT ? (eq_preset_t)(EQ_PRESET_COUNT - 1) : (eq_preset_t)(g_eq_preset - 1));
+    mp3_eq_set(g_eq_preset == EQ_FLAT ? (eq_preset_t)(EQ_PRESET_COUNT - 1) : (eq_preset_t)(g_eq_preset - 1));
 }
 #endif
 
+// set_spk_driver_gain() also sets g_spk_gain; offline we set the value directly.
+static void mp3_spk_gain_set(spk_gain_t next) {
+    if (is_mp3_app) set_spk_driver_gain(next);
+    else            g_spk_gain = next;
+}
 static void mp3_spk_gain_inc(void) {
-    if (g_spk_gain < SPK_GAIN_24DB) set_spk_driver_gain((spk_gain_t)(g_spk_gain + 1));
+    if (g_spk_gain < SPK_GAIN_24DB) mp3_spk_gain_set((spk_gain_t)(g_spk_gain + 1));
 }
 static void mp3_spk_gain_dec(void) {
-    if (g_spk_gain > SPK_GAIN_6DB) set_spk_driver_gain((spk_gain_t)(g_spk_gain - 1));
+    if (g_spk_gain > SPK_GAIN_6DB) mp3_spk_gain_set((spk_gain_t)(g_spk_gain - 1));
 }
 
 static void mp3_reset_audio_defaults(void) {
@@ -124,13 +136,15 @@ static void mp3_reset_audio_defaults(void) {
     g_eq_preset   = EQ_FLAT;
     g_spk_gain    = SPK_GAIN_12DB;
 
-    set_gain(g_analog_gain);
-    set_spk_driver_gain(g_spk_gain);
+    if (is_mp3_app) {
+        set_gain(g_analog_gain);
+        set_spk_driver_gain(g_spk_gain);
 #if ENABLE_EQ
-    apply_eq_preset(g_eq_preset);
+        apply_eq_preset(g_eq_preset);
 #endif
-    set_3d(0x15, 0x00);
-    apply_audio_mode();
+        set_3d(0x15, 0x00);
+        apply_audio_mode();
+    }
 }
 
 // ================================================================
@@ -138,127 +152,106 @@ static void mp3_reset_audio_defaults(void) {
 // ================================================================
 
 static ig_menu_item_t *mp3_menu_items = NULL;
+static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
-static bool mp3_menu_items_init(void) {
-    mp3_menu_items = (ig_menu_item_t *)malloc(MP3_MENU_COUNT * sizeof(*mp3_menu_items));
-    if (!mp3_menu_items) return false;
+// Upper bound on rows (allocation size), independent of ENABLE_EQ.
+#define MP3_MENU_MAX 15
 
-    size_t i = 0;
+// Build the now-playing menu rows into a caller-provided array. Returns count.
+//
+// scope == MENU_SCOPE_FULL  -> the live now-playing menu (everything), used by
+//                              open_mp3_menu() while music is playing.
+// scope == MENU_SCOPE_PREFS -> the persistent audio prefs only (EQ, 3D, gains,
+//                              output, reset), shown under the Settings app's
+//                              "Music Settings ->" when music isn't running.
+//
+// Both scopes draw from this one list so a change here updates both places.
+static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t scope) {
+    int i = 0;
+    const bool full = (scope == MENU_SCOPE_FULL);
+    #define MP3_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
 
-    mp3_menu_items[i++] = (ig_menu_item_t){
+    if (full) MP3_PUT(((ig_menu_item_t){
         "Display       ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
-        in_game_increase_lcd_brightness, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
+        in_game_increase_lcd_brightness, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
         "Buttons      ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
-        in_game_increase_button_brightness, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
+        in_game_increase_button_brightness, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
         "Shuffle            ", IG_ITEM_TOGGLE, mp3_get_shuffle_text,
-        mp3_toggle_shuffle, mp3_toggle_shuffle, mp3_toggle_shuffle, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
+        mp3_toggle_shuffle, mp3_toggle_shuffle, mp3_toggle_shuffle, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
         "Repeat            ", IG_ITEM_VALUE, mp3_get_repeat_text,
-        mp3_repeat_inc, mp3_repeat_dec, mp3_repeat_inc, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
+        mp3_repeat_inc, mp3_repeat_dec, mp3_repeat_inc, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
         "Button Lock   ", IG_ITEM_TOGGLE, mp3_get_lock_text,
-        mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE
-    };
-#if ENABLE_EQ
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,
-        mp3_eq_inc, mp3_eq_dec, mp3_eq_inc, IG_ACT_NONE
-    };
-#endif
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "3D Effect        ", IG_ITEM_TOGGLE, mp3_get_3d_text,
-        mp3_toggle_3d, mp3_toggle_3d, mp3_toggle_3d, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Analog Gain   ", IG_ITEM_SLIDER, mp3_get_gain_text,
-        mp3_gain_inc, mp3_gain_dec, mp3_gain_inc, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Speaker Gain ", IG_ITEM_VALUE, mp3_get_spk_gain_text,
-        mp3_spk_gain_inc, mp3_spk_gain_dec, mp3_spk_gain_inc, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Audio Output", IG_ITEM_VALUE, mp3_get_audio_mode_text,
-        mp3_audio_mode_inc, mp3_audio_mode_dec, mp3_audio_mode_inc, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Reset Audio  ", IG_ITEM_ACTION, NULL,
-        mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Night Mode   ", IG_ITEM_VALUE, ig_get_night_mode_text,
-        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Night Start     ", IG_ITEM_VALUE, ig_get_night_start_text,
-        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Night End      ", IG_ITEM_VALUE, ig_get_night_end_text,
-        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE
-    };
-    mp3_menu_items[i++] = (ig_menu_item_t){
-        "Settings ->  ", IG_ITEM_ACTION, NULL,
-        NULL, NULL, NULL, IG_ACT_NONE   // handled by index check in loop
-    };
+        mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE }));
 
-    if (i != MP3_MENU_COUNT) { free(mp3_menu_items); mp3_menu_items = NULL; return false; }
+    // --- Persistent audio prefs (FULL + PREFS) ---
+#if ENABLE_EQ
+    MP3_PUT(((ig_menu_item_t){
+        "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,
+        mp3_eq_inc, mp3_eq_dec, mp3_eq_inc, IG_ACT_NONE }));
+#endif
+    MP3_PUT(((ig_menu_item_t){
+        "3D Effect        ", IG_ITEM_TOGGLE, mp3_get_3d_text,
+        mp3_toggle_3d, mp3_toggle_3d, mp3_toggle_3d, IG_ACT_NONE }));
+    MP3_PUT(((ig_menu_item_t){
+        "Analog Gain   ", IG_ITEM_SLIDER, mp3_get_gain_text,
+        mp3_gain_inc, mp3_gain_dec, mp3_gain_inc, IG_ACT_NONE }));
+    MP3_PUT(((ig_menu_item_t){
+        "Speaker Gain ", IG_ITEM_VALUE, mp3_get_spk_gain_text,
+        mp3_spk_gain_inc, mp3_spk_gain_dec, mp3_spk_gain_inc, IG_ACT_NONE }));
+    MP3_PUT(((ig_menu_item_t){
+        "Audio Output", IG_ITEM_VALUE, mp3_get_audio_mode_text,
+        mp3_audio_mode_inc, mp3_audio_mode_dec, mp3_audio_mode_inc, IG_ACT_NONE }));
+    MP3_PUT(((ig_menu_item_t){
+        "Reset Audio  ", IG_ITEM_ACTION, NULL,
+        mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));
+
+    // --- Shared system rows: live menu only (the Settings app owns these) ---
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Night Mode   ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Night Start     ", IG_ITEM_VALUE, ig_get_night_start_text,
+        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Night End      ", IG_ITEM_VALUE, ig_get_night_end_text,
+        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Time & Battery ->", IG_ITEM_ACTION, NULL,
+        NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
+
+    #undef MP3_PUT
+    return i;
+}
+
+static bool mp3_menu_items_init(void) {
+    mp3_menu_items = (ig_menu_item_t *)malloc(MP3_MENU_MAX * sizeof(*mp3_menu_items));
+    if (!mp3_menu_items) { mp3_menu_count = 0; return false; }
+    mp3_menu_count = mp3_build_menu_items(mp3_menu_items, MP3_MENU_MAX, MENU_SCOPE_FULL);
     return true;
 }
 
 static void mp3_menu_items_free(void) {
     if (mp3_menu_items) { free(mp3_menu_items); mp3_menu_items = NULL; }
+    mp3_menu_count = 0;
 }
 
 // ================================================================
-// Draw — same as draw_in_game_options_list but Blue Cola accent
+// Draw — shared renderer with the Blue Cola accent.
 // ================================================================
 
-static void draw_mp3_options_list(lv_obj_t *list,
-                                   const ig_menu_item_t *items,
-                                   int item_count,
-                                   int selected,
-                                   int page_start)
+static inline void draw_mp3_options_list(lv_obj_t *list,
+                                         const ig_menu_item_t *items,
+                                         int item_count,
+                                         int selected,
+                                         int page_start)
 {
-    lv_obj_clean(list);
-
-    for (int i = 0; i < IG_VISIBLE_ITEMS && (i + page_start) < item_count; i++) {
-        int idx = i + page_start;
-
-        const char *label = items[idx].label ? items[idx].label : "";
-
-        static char value[64];
-        value[0] = '\0';
-        if (items[idx].get_value_text) items[idx].get_value_text(value, sizeof(value));
-
-        lv_obj_t *row = lv_list_add_text(list, "");
-        lv_obj_set_style_text_font(row, LV_FONT_DEFAULT, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0xFFFFFF), 0);
-
-        if (value[0]) lv_label_set_text_fmt(row, "%s  %s", label, value);
-        else          lv_label_set_text_fmt(row, "%s", label);
-
-        lv_obj_set_style_text_color(row, lv_color_black(), 0);
-
-        if (idx == selected) {
-            lv_obj_set_style_bg_color(row, lv_color_hex(MP3_MENU_ACCENT), LV_PART_MAIN);
-            lv_label_set_long_mode(row, LV_LABEL_LONG_SCROLL_CIRCULAR);
-            lv_obj_set_style_anim_speed(row, 20, 0);
-        } else {
-            lv_obj_set_width(row, DISP_HOR_RES - 30);
-            lv_label_set_long_mode(row, LV_LABEL_LONG_CLIP);
-        }
-
-        lv_label_set_recolor(row, true);
-    }
+    draw_options_list(list, items, item_count, selected, page_start, MP3_MENU_ACCENT);
 }
 
 // ================================================================
@@ -323,7 +316,8 @@ void open_mp3_menu(void) {
     static uint8_t mp3_sel  = 0;
     static uint8_t mp3_page = 0;
 
-    draw_mp3_options_list(list, mp3_menu_items, MP3_MENU_COUNT, mp3_sel, mp3_page);
+    if (mp3_sel >= mp3_menu_count) mp3_sel = 0;   // guard stale cursor across builds
+    draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
     mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
 
     // Button state (active-low: 0=pressed, 1=released)
@@ -371,7 +365,7 @@ void open_mp3_menu(void) {
 
         // Navigation (wrap-around with paging)
         if (up_edge) {
-            if (mp3_sel == 0) mp3_sel = MP3_MENU_COUNT - 1;
+            if (mp3_sel == 0) mp3_sel = mp3_menu_count - 1;
             else              mp3_sel--;
             if (mp3_sel < mp3_page)
                 mp3_page = mp3_sel;
@@ -379,14 +373,14 @@ void open_mp3_menu(void) {
                 mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
         }
         if (down_edge) {
-            if (mp3_sel >= MP3_MENU_COUNT - 1) mp3_sel = 0;
+            if (mp3_sel >= mp3_menu_count - 1) mp3_sel = 0;
             else                               mp3_sel++;
             if (mp3_sel < mp3_page)
                 mp3_page = mp3_sel;
             else if (mp3_sel >= mp3_page + IG_VISIBLE_ITEMS)
                 mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
         }
-        int max_page = (MP3_MENU_COUNT > IG_VISIBLE_ITEMS) ? (MP3_MENU_COUNT - IG_VISIBLE_ITEMS) : 0;
+        int max_page = (mp3_menu_count > IG_VISIBLE_ITEMS) ? (mp3_menu_count - IG_VISIBLE_ITEMS) : 0;
         if (mp3_page > (uint8_t)max_page) mp3_page = (uint8_t)max_page;
 
         ig_menu_item_t *it = &mp3_menu_items[mp3_sel];
@@ -397,11 +391,11 @@ void open_mp3_menu(void) {
 
         // A press
         if (a_edge) {
-            // Settings → sub-screen: hand off the same list widget
-            if (mp3_sel == MP3_MENU_COUNT - 1) {
+            // Time & Battery → sub-screen: hand off the same list widget
+            if (it->action == IG_ACT_TIME_BATTERY) {
                 run_settings_screen(list, hint_left, hint_right);
                 // Restore the menu into the same list and reset hints
-                draw_mp3_options_list(list, mp3_menu_items, MP3_MENU_COUNT, mp3_sel, mp3_page);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);
             } else if (it->press_a) {
                 it->press_a();
@@ -410,7 +404,7 @@ void open_mp3_menu(void) {
 
         // Redraw on any input change
         if (up_edge || down_edge || left_edge || right_edge || a_edge) {
-            draw_mp3_options_list(list, mp3_menu_items, MP3_MENU_COUNT, mp3_sel, mp3_page);
+            draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
             mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
         }
 
