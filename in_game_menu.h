@@ -35,8 +35,8 @@ void in_game_cycle_color_palette() {
     }
 
     if (manual_palette_selected != -1) {
-    	manual_assign_palette(*palette, manual_palette_selected);
-    } else if (gb_active) {
+    	if (palette) manual_assign_palette(*palette, manual_palette_selected);
+    } else if (gb_active && palette) {
         // Auto needs the running cart (hash + title). When no game is loaded
         // (e.g. editing this from the Settings app) just keep the -1 selection;
         // it persists and resolves to Auto the next time a ROM is launched.
@@ -341,6 +341,9 @@ static void ig_get_palette_text(char *out, size_t out_sz) {
         return;
     }
     uint8_t palette_num = manual_palette_selected + 1;
+    // Without the shared palette buffer (NULL outside gameplay) we can't sample
+    // swatch colors — just show the number.
+    if (!palette) { snprintf(out, out_sz, "%d", palette_num); return; }
     // Build colored swatches using LVGL recolor tags: #RRGGBB text#
     static uint16_t cols[MAX_PALETTE_SWATCH];
     uint8_t n = collect_unique_rgb565(*palette, cols, MAX_PALETTE_SWATCH);
@@ -380,8 +383,8 @@ static void in_game_prev_color_palette(void) {
     else manual_palette_selected = 12;
 
     if (manual_palette_selected != -1) {
-        manual_assign_palette(*palette, manual_palette_selected);
-    } else if (gb_active) {
+        if (palette) manual_assign_palette(*palette, manual_palette_selected);
+    } else if (gb_active && palette) {
         char rom_title[16];
         auto_assign_palette(*palette, gb_colour_hash(&gb),gb_get_rom_name(&gb,rom_title));
     }
@@ -802,7 +805,7 @@ void in_game_menu() {
             if (it->type == IG_ITEM_ACTION) {
                 if (it->action == IG_ACT_TIME_BATTERY) {
                     // Inline sub-screen: reuses the same list + bars, returns here.
-                    run_settings_screen(list, hint_left, hint_right);
+                    run_settings_screen(list, hint_left, hint_right, IG_MENU_ACCENT);
                     draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
                     ig_update_hints(it, hint_left, hint_right);
                 } else if (it->action != IG_ACT_NONE) {
