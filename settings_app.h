@@ -24,9 +24,10 @@
 
 #define SETTINGS_APP_ACCENT 0xB0B0B0   // row selection highlight (light neutral grey)
 // Selected-field highlight for the Time & Battery screen when opened from the
-// hub. Darker than the row highlight so colored *text on white* stays legible
-// (the light 0xB0B0B0 would look faded/disabled there).
-#define SETTINGS_TB_ACCENT  0x707070
+// hub. A muted slate blue-grey: it pops against the near-black field text via a
+// cool tint (a plain grey blended in too much) while staying calm next to the
+// hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
+#define SETTINGS_TB_ACCENT  0x4F7CAC
 #define SETTINGS_HUB_MAX    8
 
 // Bottom-bar left hint for the current row (right hint is set by the caller).
