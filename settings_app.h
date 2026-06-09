@@ -277,6 +277,10 @@ void run_settings_app(void) {
     pu = gpio_read(IOX_B_UP); pd = gpio_read(IOX_B_DOWN);
     pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
 
+    // Track the live brightness so the bars can follow the async night-mode fade.
+    uint8_t last_lcd_dc = lcd_led_duty_cycle;
+    uint8_t last_btn_dc = button_led_duty_cycle;
+
     while (true) {
 #if ENABLE_BAT_MONITORING
         if (battery_task_flag) {
@@ -355,6 +359,12 @@ void run_settings_app(void) {
             }
         }
 
+        // Night Mode kicks off a background brightness ramp (timer-driven) that
+        // changes the Display/Buttons duty cycles over ~0.4s. Poll them so the
+        // bars follow the fade instead of freezing until the next keypress.
+        bool bright_changed = (lcd_led_duty_cycle != last_lcd_dc ||
+                               button_led_duty_cycle != last_btn_dc);
+
         if (opened_sub) {
             // The sub-screen reused our list + bars; rebuild the hub view and
             // restore its hints. B is already drained (release waited on).
@@ -364,10 +374,12 @@ void run_settings_app(void) {
             update_status_label(status_label);
             b = pb = 1;            // ensure no stale B edge into save & reboot
             last_tick = time_us_64();  // avoid a huge lv_tick_inc after the blocking sub-screen
-        } else if (ue || de || le || re || ae) {
+        } else if (ue || de || le || re || ae || bright_changed) {
             draw_options_list(list, hub, hub_count, sel, page, SETTINGS_APP_ACCENT);
             settings_set_left_hint(&hub[sel], hint_left);
         }
+        last_lcd_dc = lcd_led_duty_cycle;
+        last_btn_dc = button_led_duty_cycle;
 
         pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;
 
