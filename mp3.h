@@ -3638,24 +3638,6 @@ void draw_now_playing(lv_obj_t *parent)
     lv_bar_set_value(bar, 0, LV_ANIM_OFF);
 }
 
-static void mp3_show_message(lv_obj_t *list,
-                             lv_obj_t *hint_left,
-                             lv_obj_t *hint_right,
-                             const char *msg)
-{
-    if (!list || !msg) return;
-
-    char one_row[1][MP3_MAX_PATH_LEN];
-    snprintf(one_row[0], MP3_MAX_PATH_LEN, "%s", msg);
-    draw_track_list(list, one_row, 1, 0, 0);
-
-    if (hint_left)  update_mp3_bottom_bar_left(hint_left, msg);
-    if (hint_right) update_mp3_bottom_bar_shuffle_repeat(hint_right, REPEAT_OFF, false, false);
-
-    lv_tick_inc(1);
-    lv_timer_handler();
-}
-
 static void mp3_message_idle_loop(void)
 {
     release_power();
@@ -3665,6 +3647,44 @@ static void mp3_message_idle_loop(void)
         __wfi();
         tight_loop_contents();
     }
+}
+
+// Full-screen centered title + wrapped body, replacing the track-list UI. Used
+// for the "no music" / "SD error" dead-ends so they read as a proper screen
+// rather than a one-line list row. Pair with mp3_message_idle_loop().
+static void mp3_show_fullscreen_message(const char *title, const char *body)
+{
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_clean(scr);   // drop the list + bars (we never return from here)
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
+
+    lv_obj_t *cont = lv_obj_create(scr);
+    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_center(cont);
+    lv_obj_set_style_bg_color(cont, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_border_width(cont, 0, 0);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t *t = lv_label_create(cont);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(0xFFD24A), 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 16);
+    lv_label_set_text(t, title);
+
+    lv_obj_t *bd = lv_label_create(cont);
+    lv_obj_set_style_text_font(bd, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(bd, lv_color_white(), 0);
+    lv_label_set_long_mode(bd, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(bd, DISP_HOR_RES - 20);
+    lv_obj_set_style_text_align(bd, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(bd, LV_ALIGN_CENTER, 0, 4);
+    lv_label_set_text(bd, body);
+
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    // Force a synchronous redraw: mp3_message_idle_loop() runs right after this
+    // and never pumps lv_timer_handler() again, so a deferred refresh would never
+    // fire and the previous frame (the "loading" skeleton) would stick.
+    lv_refr_now(NULL);
 }
 
 void play_mp3_stream(const char *start_filename) {
@@ -3727,7 +3747,8 @@ void play_mp3_stream(const char *start_filename) {
     if (!mp3_playlist_init()) {
         printf("Playlist init failed\n");
         g_track_count = 0;
-        mp3_show_message(list, hint_left, hint_right, "Playlist init failed");
+        mp3_show_fullscreen_message("Out of Memory",
+            "Couldn't start the music player. Power off and try again.");
         mp3_message_idle_loop();
     }
     // When the home screen has already prefetched the real playlist, skip the
@@ -3750,7 +3771,8 @@ void play_mp3_stream(const char *start_filename) {
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
     if (fr != FR_OK) {
         printf("Mount fail %d\n", fr);
-        mp3_show_message(list, hint_left, hint_right, "SD mount failed");
+        mp3_show_fullscreen_message("SD Error",
+            "Couldn't read the SD card. Reinsert it and power back on.");
         mp3_message_idle_loop();
     }
 
@@ -3797,8 +3819,9 @@ void play_mp3_stream(const char *start_filename) {
 
     if (g_track_count == 0) {
         printf("No MP3 files found on SD.\n");
-        mp3_show_message(list, hint_left, hint_right, "No MP3 files found on SD :P");
         f_unmount(pSD->pcName);
+        mp3_show_fullscreen_message("No Music Found",
+            "Copy MP3, WAV or FLAC files to your SD card (root or /music), then power back on.");
         mp3_message_idle_loop();
     }
 
