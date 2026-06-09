@@ -3847,7 +3847,7 @@ launcher_app_t run_launcher(void) {
     st->hint[0]  = "Play a game"; st->hint[1] = "Listen to music"; st->hint[2] = "Go to bed"; st->hint[3] = "Drive your car";
     st->fallback_col[0] = 0x3070D0; st->fallback_col[1] = 0x30A050;
     st->fallback_col[2] = 0xD06030; st->fallback_col[3] = 0x9040C0;
-    st->label[4] = "Settings"; st->hint[4] = "Tune your Pal"; st->fallback_col[4] = 0x607D8B;
+    st->label[4] = "Settings"; st->hint[4] = "Perfect your Pal"; st->fallback_col[4] = 0x607D8B;
 
     // App icons are embedded at build time from the project's images/ folder.
     for (int i = 0; i < APP_COUNT; i++) {
