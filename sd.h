@@ -2862,7 +2862,71 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
     return ok;
 }
 
-void rom_file_selector() {	
+// No .gb/.gbc ROMs on the card: show a friendly dead-end instead of an empty,
+// un-selectable picker (selecting an empty slot used to underflow/crash). The
+// boot gate already guaranteed a usable FAT32 card, so this only fires when the
+// card is fine but has no games yet. Reuses the LVGL display rom_file_selector
+// has already brought up. Never returns — the user adds ROMs on a PC and reboots;
+// the power switch still cuts power normally (the picker latches no power here).
+static void rom_selector_no_games_idle(void) {
+    lv_obj_t *cont = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_center(cont);
+    lv_obj_set_style_bg_color(cont, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_border_width(cont, 0, 0);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
+
+    lv_obj_t *title = lv_label_create(cont);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFD24A), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 16);
+    lv_label_set_text(title, "No Games Found");
+
+    lv_obj_t *body = lv_label_create(cont);
+    lv_obj_set_style_text_font(body, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(body, lv_color_white(), 0);
+    lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(body, DISP_HOR_RES - 20);
+    lv_obj_set_style_text_align(body, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(body, LV_ALIGN_CENTER, 0, 4);
+    lv_label_set_text(body, "Copy .gb or .gbc ROM files to your SD card, then power back on.");
+
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    // Synchronous redraw — the idle loop below never pumps lv_timer_handler()
+    // again, so a deferred refresh would leave the prior frame on screen.
+    lv_refr_now(NULL);
+
+    while (1) {
+#if ENABLE_BAT_MONITORING
+        if (battery_task_flag) {
+            battery_task_flag = false;
+            process_bat_percent();
+        }
+        if (low_power_shutdown) {
+            release_power();
+            sleep_ms(1);
+            watchdog_disable();
+            shutdown_screen(1500);
+            shutdown_peripherals(true);
+            sleep_ms(10);
+        }
+        while (low_power_shutdown) {
+            process_bat_percent();
+            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
+        }
+#endif
+        if (!gpio_read(GPIO_SW_OUT)) {
+            release_power();
+            sleep_ms(50);
+            watchdog_reboot(0, 0, 0);
+        }
+        __wfi();
+        tight_loop_contents();
+    }
+}
+
+void rom_file_selector() {
     if (!sd_filename_init()) return;
     char (*names)[256] = filename;
     // Create list
@@ -2883,6 +2947,11 @@ void rom_file_selector() {
 	///
 
 	num_file = rom_file_selector_display_page(names, num_page);
+
+	// FAT32 card present but holds no ROMs -> friendly dead-end (never returns).
+	if (num_file == 0) {
+		rom_selector_no_games_idle();
+	}
 
     // Create a container to hold UI
 	lv_obj_t *cont = lv_obj_create(lv_scr_act());

@@ -70,6 +70,8 @@
 #include "in_game_menu.h"
 #include "alarm.h"
 #include "mp3_menu.h"
+// After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
+#include "sd_gate.h"
 
 int main(void)
 {	
@@ -253,6 +255,17 @@ int main(void)
 
     // MARK: - PWM Set up
 	fade_in_leds_startup();
+
+#if ENABLE_SDCARD
+	// SD card is required hardware. Before dispatching ANY app, make sure a
+	// usable FAT32 card is present: a missing card used to crash through into an
+	// app and boot-loop, and a non-FAT32 card had no recovery path. With a good
+	// card this returns instantly and draws nothing; otherwise it blocks on an
+	// on-screen prompt (insert/re-check, or erase+format to FAT32) until the card
+	// is usable. Runs before alarm-resume and the held-button shortcuts so every
+	// path is gated. (LCD, core1 and the LVGL buffers are all up by now.)
+	sd_boot_gate();
+#endif
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
 	// (a clean switch-off disarms it), pick up where we left off — gated by the

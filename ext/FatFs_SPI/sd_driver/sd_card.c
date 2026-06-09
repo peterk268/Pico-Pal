@@ -164,6 +164,7 @@ specific language governing permissions and limitations under the License.
 #include <string.h>
 //
 #include "pico/mutex.h"
+#include "hardware/watchdog.h"  // pet the dog during the bounded init busy-waits
 //
 #include "hw_config.h"  // Hardware Configuration of the SPI and SD Card "objects"
 #include "my_debug.h"
@@ -649,9 +650,16 @@ static uint32_t sd_go_idle_state(sd_card_t *pSD) {
             break;
         }
         sd_release(pSD);
+        // With no card, none of the 10 retries hit R1_IDLE_STATE, so this loop
+        // busy-waits ~1s — longer than the 750ms startup watchdog that's armed
+        // during the first boot mount. Pet it each iteration (the loop count is
+        // bounded, so this can't mask a real hang) so a missing card reaches the
+        // SD gate instead of rebooting -> boot loop.
+        watchdog_update();
         busy_wait_us(100 * 1000);
         sd_acquire(pSD);
     }
+    watchdog_update();
     return response;
 }
 
@@ -1087,6 +1095,7 @@ static int sd_init_medium(sd_card_t *pSD) {
     absolute_time_t timeout_time = make_timeout_time_ms(SD_COMMAND_TIMEOUT);
     do {
         status = sd_cmd(pSD, ACMD41_SD_SEND_OP_COND, arg, true, &response);
+        watchdog_update();  // bounded by SD_COMMAND_TIMEOUT; keep the boot dog fed
     } while (response & R1_IDLE_STATE &&
              0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
 
