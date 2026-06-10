@@ -1602,6 +1602,23 @@ static bool g_rom_selector_has_bg = false;
 #  define ROM_SELECTOR_FG_HEX 0x202020
 #endif
 
+// ============================================================
+// Idle fade: after the launcher sits untouched for a moment, the
+// top/bottom bars + ROM list ease toward translucent so the game
+// backdrop reads through better. Any button (press or hold) snaps the
+// activity timer and they fade back to full opacity. Only active when a
+// backdrop image is actually loaded (g_rom_selector_has_bg).
+// ============================================================
+#ifndef ROM_SELECTOR_IDLE_FADE_MS
+#define ROM_SELECTOR_IDLE_FADE_MS 6000       // idle time before fading out
+#endif
+#ifndef ROM_SELECTOR_IDLE_FADE_OPA
+#define ROM_SELECTOR_IDLE_FADE_OPA LV_OPA_30 // translucent target (~40%)
+#endif
+#ifndef ROM_SELECTOR_FADE_MS
+#define ROM_SELECTOR_FADE_MS 350             // fade in/out duration (ms)
+#endif
+
 // accent: highlight color (0xRRGGBB) for the field being edited. Passed in so
 // it can match the menu that opened the screen (in-game green / now-playing
 // blue / Settings-hub grey) with no persistent state.
@@ -3103,6 +3120,13 @@ void rom_file_selector() {
 
     __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
 
+    // Idle-fade state for the launcher chrome (see ROM_SELECTOR_IDLE_FADE_*).
+    // last_input_ms = wall-clock of the last button activity; chrome_opa =
+    // the opacity currently applied to the bars + list (eased each loop).
+    uint32_t last_input_ms = to_ms_since_boot(get_absolute_time());
+    uint32_t last_fade_ms  = last_input_ms;
+    lv_opa_t chrome_opa    = LV_OPA_COVER;
+
 	while (true) {
 #if ENABLE_BAT_MONITORING
 		if (battery_task_flag) {
@@ -3254,6 +3278,40 @@ void rom_file_selector() {
 		prev_b = b;
 		prev_start = start;
         prev_select = select;
+
+        // --- Idle fade of the launcher chrome over the game backdrop ---
+        // Any button held or pressed counts as activity and keeps the bars +
+        // list fully opaque; after ROM_SELECTOR_IDLE_FADE_MS of stillness they
+        // ease down to ROM_SELECTOR_IDLE_FADE_OPA so the game shows through.
+        // Settings view stays fully opaque (you're actively editing there).
+        if (g_rom_selector_has_bg) {
+            uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+            bool any_pressed = !(up && down && left && right && a && b && start && select);
+            if (any_pressed) last_input_ms = now_ms;
+
+            lv_opa_t target = (!show_settings &&
+                               (now_ms - last_input_ms) >= ROM_SELECTOR_IDLE_FADE_MS)
+                                  ? ROM_SELECTOR_IDLE_FADE_OPA : LV_OPA_COVER;
+
+            if (chrome_opa != target) {
+                // Frame-rate independent ease: cover the full 0..255 opacity
+                // range in ROM_SELECTOR_FADE_MS, scaled by real time elapsed.
+                uint32_t dt = now_ms - last_fade_ms;
+                int step = (int)((dt * 255U) / ROM_SELECTOR_FADE_MS);
+                if (step < 1) step = 1;
+                if (chrome_opa < target) {
+                    chrome_opa = (chrome_opa + step >= target)
+                                   ? target : (lv_opa_t)(chrome_opa + step);
+                } else {
+                    chrome_opa = (chrome_opa - step <= target)
+                                   ? target : (lv_opa_t)(chrome_opa - step);
+                }
+                lv_obj_set_style_opa(top_bar,  chrome_opa, 0);
+                lv_obj_set_style_opa(hint_bar, chrome_opa, 0);
+                lv_obj_set_style_opa(list,     chrome_opa, 0);
+            }
+            last_fade_ms = now_ms;
+        }
 
 		// in a 1ms timer interrupt or loop
 		lv_tick_inc(5);
