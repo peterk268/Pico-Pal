@@ -951,7 +951,28 @@ static inline uint16_t rgb565_to_bgr565(uint16_t rgb) {
 // static lv_color_t lv_buf2[DISP_HOR_RES * LV_BUF_LINES];
 
 
+// TEMP: measure the LVGL pool high-water mark to right-size LV_MEM_SIZE.
+// Prints only when a NEW peak is reached (max_used is monotonic), so the LAST
+// line printed during a session is the global peak across every screen visited.
+// Walk through all screens (launcher w/ background, now-playing, settings,
+// alarm, g-meter), note the final peak, set LV_MEM_SIZE to peak + ~30%, then
+// set this to 0 / delete this block.
+#define LV_MEM_PEAK_DEBUG 0
+
 static void lvgl_flush_cb(struct _lv_disp_drv_t * disp_drv, const lv_area_t * area, lv_color_t * color_p) {
+#if LV_MEM_PEAK_DEBUG
+    {
+        static uint32_t s_lv_peak = 0;
+        lv_mem_monitor_t mon;
+        lv_mem_monitor(&mon);
+        if (mon.max_used > s_lv_peak) {
+            s_lv_peak = mon.max_used;
+            printf("[lvmem] peak=%lu / %lu bytes  (used %u%%, frag %u%%)\n",
+                   (unsigned long)mon.max_used, (unsigned long)LV_MEM_SIZE,
+                   mon.used_pct, mon.frag_pct);
+        }
+    }
+#endif
     int32_t x1 = area->x1;
     int32_t y1 = area->y1;
     int32_t x2 = area->x2;
