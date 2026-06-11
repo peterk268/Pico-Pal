@@ -101,13 +101,43 @@ void apply_eq_preset(eq_preset_t preset) {
     g_eq_preset = preset;
     const uint8_t *c = eq_coeffs[preset][eq_fs_idx()];
 
-    // PRB 11 has 1 biquad (BQA) — write only first 10 bytes per channel
-    for (int b = 0; b < 10; b++) dac_i2c_write(8, DAC_L_EQ_BASE + b, c[b]);
-    for (int b = 0; b < 10; b++) dac_i2c_write(8, DAC_R_EQ_BASE + b, c[b]);
+    // Active build runs PRB 25 (5 biquads). Write BOTH stages (BQA+BQB, 20 bytes):
+    //  - two-stage presets (V-Curve, Vocal) need their second biquad to fully apply
+    //  - one-stage presets define BQB as all-pass, so this also resets a previous
+    //    preset's BQB instead of leaving its stage-2 coefficients loaded.
+    for (int b = 0; b < EQ_CHAN_BYTES; b++) dac_i2c_write(8, DAC_L_EQ_BASE + b, c[b]);
+    for (int b = 0; b < EQ_CHAN_BYTES; b++) dac_i2c_write(8, DAC_R_EQ_BASE + b, c[b]);
+
+    // Re-apply digital volume so this preset's makeup gain takes effect immediately
+    // (otherwise it only updates on the next ~100ms volume poll).
+    set_volume(current_volume_level, current_volume_level);
 }
 #else
 static inline void apply_eq_preset(eq_preset_t preset) { g_eq_preset = preset; }
 #endif
+
+// Per-preset digital-volume makeup (dB). The presets are cut-based (boosts would
+// overflow the 1.15 coefficient format, b0>1.0), so without compensation each
+// preset just sounds quieter than Flat. This gain is folded into the DAC digital
+// volume in set_volume() so a preset changes *tone*, not *level*, and is clamped
+// to the +24dB ceiling there.
+//
+// Values = the filter's broadband loudness drop vs Flat, computed from the RBJ
+// shelf/peak designs weighted by pink + ITU-R BS.1770 (K-weighted/LUFS) spectra
+// — i.e. the gain that restores equal loudness. The drop is only ~2-3dB because
+// these are partial-band cuts, NOT the full cut depth (a -10dB treble cut barely
+// dents loudness since most energy is low-mid). Leaning slightly low: a touch
+// quieter than Flat is less jarring than louder. Fine-tune by ear on hardware.
+static const float g_eq_makeup_db[EQ_PRESET_COUNT] = {
+    0.0f,  // FLAT
+    2.5f,  // BASS_PLUS   — high-shelf treble cut -10dB
+    2.5f,  // TREBLE_PLUS — low-shelf bass cut -10dB
+    2.0f,  // V_CURVE     — -8dB mid scoops (barely touches loudness)
+    2.5f,  // VOCAL       — -8/-6dB shelf cuts
+};
+static inline float eq_makeup_db(void) {
+    return g_eq_makeup_db[g_eq_preset % EQ_PRESET_COUNT];
+}
 
 void set_spk_driver_gain(spk_gain_t gain) {
     if (gain > SPK_GAIN_24DB) gain = SPK_GAIN_24DB;
@@ -321,8 +351,12 @@ void set_gain(uint8_t gain) {
 }
 
 void set_volume(uint8_t l_volume, uint8_t r_volume) {
-    float lRange = -63.5f + ((l_volume / 127.0f) * 87.5f); // scale 0-127 to -63.5..24 dB
-    float rRange = -63.5f + ((r_volume / 127.0f) * 87.5f);
+    float makeup = eq_makeup_db(); // 0 for Flat / when ENABLE_EQ is off
+    float lRange = -63.5f + ((l_volume / 127.0f) * 87.5f) + makeup; // scale 0-127 to -63.5..24 dB
+    float rRange = -63.5f + ((r_volume / 127.0f) * 87.5f) + makeup;
+
+    if (lRange > 24.0f) lRange = 24.0f; // clamp to digital-volume ceiling (avoids register wrap/clip)
+    if (rRange > 24.0f) rRange = 24.0f;
 
     int lInt = (int)floorf(lRange);
     int rInt = (int)floorf(rRange);
