@@ -59,6 +59,11 @@
 #define ENABLE_DRC 1
 #endif
 
+// Set to 1 to enable the music SELECT+A hotkey that swaps the DAC processing
+// block (PRB 25/11 <-> PRB 1) for a live EQ-on/off A/B comparison. When 0 the
+// combo does nothing and the row is hidden from the Settings app hotkeys list.
+#define ENABLE_EQ_BLOCK_AB_HOTKEY 0
+
 // 1 = 32-bit I2S word length (full-precision FLAC/24-bit WAV, ~+74KB SRAM)
 // 0 = 16-bit I2S (legacy path)
 // NOTE: This is mirrored as a compile definition in CMakeLists.txt so that

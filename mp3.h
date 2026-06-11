@@ -2644,9 +2644,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         select_was_combo = true;
                     }
 
-                    // SELECT + A → something
+                    // SELECT + A → swap DAC processing block (EQ A/B). Still
+                    // consumed as a combo when disabled so a held SELECT can't
+                    // leak the A press into the now-playing toggle below.
                     if (btn_a && (!prev_btn_a || !prev_btn_select)) {
+#if ENABLE_EQ_BLOCK_AB_HOTKEY
                         alternate_eq();
+#endif
                         select_was_combo = true;
                     }
 
