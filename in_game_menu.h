@@ -719,13 +719,16 @@ void in_game_menu() {
 
     while (1) {
 
-#if ENABLE_BAT_MONITORING
+        // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
+        // always consume it to tick the top-bar clock (RTC read), and only run
+        // the battery sampling when monitoring is enabled.
         if (battery_task_flag) {
             battery_task_flag = false;
+#if ENABLE_BAT_MONITORING
             process_bat_percent();
+#endif
             update_status_label(status_label);
         }
-#endif
 
         bool iox_nint = gpio_read(GPIO_IOX_nINT);
         select_btn = gpio_read(GPIO_B_SELECT);

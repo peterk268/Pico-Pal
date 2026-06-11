@@ -283,13 +283,16 @@ void run_settings_app(void) {
     uint8_t last_btn_dc = button_led_duty_cycle;
 
     while (true) {
-#if ENABLE_BAT_MONITORING
+        // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
+        // always consume it to tick the top-bar clock (RTC read), and only run
+        // the battery sampling when monitoring is enabled.
         if (battery_task_flag) {
             battery_task_flag = false;
+#if ENABLE_BAT_MONITORING
             process_bat_percent();
+#endif
             update_status_label(status_label);
         }
-#endif
         if (!gpio_read(GPIO_IOX_nINT)) {
             read_io_expander_states(0);
             a     = gpio_read(IOX_B_A);
