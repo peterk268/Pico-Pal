@@ -3128,12 +3128,17 @@ void rom_file_selector() {
     lv_opa_t chrome_opa    = LV_OPA_COVER;
 
 	while (true) {
-#if ENABLE_BAT_MONITORING
+		// The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
+		// always consume it to tick the top-bar clock (RTC read), and only run
+		// the battery sampling when monitoring is enabled.
 		if (battery_task_flag) {
             battery_task_flag = false;
+#if ENABLE_BAT_MONITORING
             process_bat_percent();
+#endif
             update_status_label(status_label);
         }
+#if ENABLE_BAT_MONITORING
 		if (low_power_shutdown) {
 			release_power(); // Cut power hold
 			sleep_ms(1);
@@ -4090,12 +4095,17 @@ launcher_app_t run_launcher(void) {
 
     launcher_app_t result = APP_GAMES;
     while (true) {
-#if ENABLE_BAT_MONITORING
+        // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
+        // always consume it to tick the top-bar clock (RTC read), and only run
+        // the battery sampling when monitoring is enabled.
         if (battery_task_flag) {
             battery_task_flag = false;
+#if ENABLE_BAT_MONITORING
             process_bat_percent();
+#endif
             update_status_label(status_label);
         }
+#if ENABLE_BAT_MONITORING
         if (low_power_shutdown) {
             mp3_prefetch_discard();   // unmount the card if a scan was in flight
             scan_protected = false;
