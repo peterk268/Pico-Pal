@@ -126,7 +126,8 @@ typedef enum {
     // list/hint widgets, which a void press_a() callback can't reach).
     IG_ACT_TIME_BATTERY,    // opens run_settings_screen() (RTC + battery)
     IG_ACT_GAME_SETTINGS,   // opens the game persistent-prefs sub-screen
-    IG_ACT_MUSIC_SETTINGS   // opens the music persistent-prefs sub-screen
+    IG_ACT_MUSIC_SETTINGS,  // opens the music persistent-prefs sub-screen
+    IG_ACT_HOTKEYS          // opens the read-only hotkeys reference (Settings app)
 } ig_menu_action_t;
 
 // Which slice of a menu to build. FULL is the normal live menu (in-game /
