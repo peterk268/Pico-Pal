@@ -164,7 +164,9 @@ static const ig_menu_item_t hk_items[] = {
     HK_ROW("Sel+Up/Down: Display +/-"),
     HK_ROW("Sel+Left/Right: Buttons -/+"),
     HK_ROW("Sel+Start: Music Menu / Unlock"),
+#if ENABLE_EQ_BLOCK_AB_HOTKEY
     HK_ROW("Sel+A: EQ Block A/B"),
+#endif
     HK_ROW("Sel+B: EQ Preset"),
     HK_ROW("Left/Right tap: Prev/Next Track"),
     HK_ROW("Left/Right hold: Seek -/+"),
