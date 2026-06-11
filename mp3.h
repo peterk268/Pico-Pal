@@ -2650,8 +2650,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         select_was_combo = true;
                     }
 
-                    // SELECT + B → something
+                    // SELECT + B → cycle EQ preset live (no menu/pause → instant A/B)
                     if (btn_b && (!prev_btn_b || !prev_btn_select)) {
+#if ENABLE_EQ
+                        eq_preset_t eq_next = (eq_preset_t)((g_eq_preset + 1) % EQ_PRESET_COUNT);
+                        apply_eq_preset(eq_next);  // live buffer-swap, audio keeps playing
+                        static const char *eq_names[] = { "Flat", "Bass+", "Treble+", "V-Curve", "Vocal" };
+                        printf("EQ -> %s\n", eq_names[eq_next % EQ_PRESET_COUNT]);
+#endif
                         select_was_combo = true;
                     }
 
