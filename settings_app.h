@@ -8,6 +8,7 @@
 //   Time & Battery ->            opens the existing RTC + battery screen
 //   Game Settings ->             the in-game menu's persistent prefs (MENU_SCOPE_PREFS)
 //   Music Settings ->            the now-playing menu's audio prefs (MENU_SCOPE_PREFS)
+//   Hotkeys ->                   read-only button-combo reference (Games/Music/G-Meter)
 //
 // B saves everything (system.bin + mp3.bin) and reboots via the watchdog.
 //
@@ -28,7 +29,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    8
+#define SETTINGS_HUB_MAX    9
 
 // Bottom-bar left hint for the current row (right hint is set by the caller).
 static void settings_set_left_hint(const ig_menu_item_t *it, lv_obj_t *hint_left) {
@@ -137,6 +138,108 @@ static void run_prefs_submenu(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hin
 }
 
 // ================================================================
+// Hotkeys reference screen — read-only, scrollable list of the button
+// combos handled in main.c (in-game), mp3.h (now playing) and imu_dash.h
+// (G-Meter). Rendered through the same draw_options_list/bars as every
+// other Settings screen; section headers are grey (LVGL recolor) and the
+// cursor skips over them. Up/Down scroll, B returns to the hub.
+// ================================================================
+#define HK_HEADER(t)  { "#808080 - " t " -#", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_NONE }
+#define HK_ROW(t)     { t, IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_NONE }
+
+static const ig_menu_item_t hk_items[] = {
+    HK_HEADER("Games"),
+    HK_ROW("Sel+Up/Down: Display +/-"),
+    HK_ROW("Sel+Left/Right: Buttons -/+"),
+    HK_ROW("Sel+Start: Game Menu"),
+    HK_ROW("Sel+A: Turbo"),
+    HK_ROW("Sel+B: Save Game"),
+    HK_ROW("Start+Up/Down: Wash Out +/-"),
+    HK_ROW("Start+Left: Save State"),
+    HK_ROW("Start+Right: Load State"),
+    HK_ROW("Start+A: Battery Saving"),
+    HK_ROW("Start+B: Screenshot"),
+    HK_HEADER("Music"),
+    HK_ROW("Sel (tap): Repeat Mode"),
+    HK_ROW("Sel+Up/Down: Display +/-"),
+    HK_ROW("Sel+Left/Right: Buttons -/+"),
+    HK_ROW("Sel+Start: Music Menu / Unlock"),
+    HK_ROW("Sel+A: EQ Block A/B"),
+    HK_ROW("Sel+B: EQ Preset"),
+    HK_ROW("Left/Right tap: Prev/Next Track"),
+    HK_ROW("Left/Right hold: Seek -/+"),
+    HK_ROW("A: Now Playing"),
+    HK_ROW("B: Play / Pause"),
+    HK_HEADER("G-Meter"),
+    HK_ROW("Up/Down: Display +/-"),
+    HK_ROW("Left/Right: Buttons -/+"),
+    HK_ROW("Sel/A/B/Start: Calibrate"),
+};
+
+#undef HK_HEADER
+#undef HK_ROW
+
+static bool hk_is_header(const ig_menu_item_t *it) {
+    return it->label && it->label[0] == '#';
+}
+
+static void run_hotkeys_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right) {
+    const int count = (int)(sizeof(hk_items) / sizeof(hk_items[0]));
+    int sel = 1, page = 0;   // row 0 is the "Games" header; cursor starts below it
+    draw_options_list(list, hk_items, count, sel, page, SETTINGS_APP_ACCENT);
+    lv_label_set_text(hint_left, "U/D: Scroll");
+    lv_label_set_text(hint_right, "B: Back");
+
+    bool up=1, down=1, b=1;
+    bool pu=1, pd=1, pb=1;
+    static uint64_t last_tick = 0;
+    last_tick = time_us_64();
+
+    // Seed prev-state with the live buttons so the A that opened this screen
+    // (still held) can't leak in, and a held B doesn't bounce us straight out.
+    read_io_expander_states(0);
+    pb = gpio_read(IOX_B_B);
+    pu = gpio_read(IOX_B_UP); pd = gpio_read(IOX_B_DOWN);
+
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            b    = gpio_read(IOX_B_B);
+            up   = gpio_read(IOX_B_UP);
+            down = gpio_read(IOX_B_DOWN);
+        }
+
+        // B / power switch / low battery → back to the hub.
+        if (pressed_edge(pb, b) || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
+            settings_drain_b_release();
+            break;
+        }
+
+        bool ue = pressed_edge(pu, up), de = pressed_edge(pd, down);
+        if (ue) do { sel = (sel == 0) ? count - 1 : sel - 1; } while (hk_is_header(&hk_items[sel]));
+        if (de) do { sel = (sel >= count - 1) ? 0 : sel + 1; } while (hk_is_header(&hk_items[sel]));
+
+        if (ue || de) {
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+            // Keep a section header visible when the cursor sits right under it.
+            if (sel > 0 && hk_is_header(&hk_items[sel - 1]) && page > sel - 1) page = sel - 1;
+            draw_options_list(list, hk_items, count, sel, page, SETTINGS_APP_ACCENT);
+        }
+
+        pu=up; pd=down; pb=b;
+
+        uint64_t now = time_us_64();
+        lv_tick_inc((uint32_t)((now - last_tick) / 1000));
+        last_tick = now;
+        lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+        tight_loop_contents();
+    }
+}
+
+// ================================================================
 // Settings hub item list
 // ================================================================
 static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
@@ -163,6 +266,7 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){ "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
     SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
+    SET_PUT(((ig_menu_item_t){ "Hotkeys ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HOTKEYS }));
 
     #undef SET_PUT
     return i;
@@ -357,6 +461,10 @@ void run_settings_app(void) {
                     opened_sub = true;
                     break;
                 }
+                case IG_ACT_HOTKEYS:
+                    run_hotkeys_screen(list, hint_left, hint_right);
+                    opened_sub = true;
+                    break;
                 default:
                     if (it->press_a) it->press_a();
                     break;
