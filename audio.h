@@ -101,43 +101,22 @@ void apply_eq_preset(eq_preset_t preset) {
     g_eq_preset = preset;
     const uint8_t *c = eq_coeffs[preset][eq_fs_idx()];
 
-    // Active build runs PRB 25 (5 biquads). Write BOTH stages (BQA+BQB, 20 bytes):
-    //  - two-stage presets (V-Curve, Vocal) need their second biquad to fully apply
-    //  - one-stage presets define BQB as all-pass, so this also resets a previous
-    //    preset's BQB instead of leaving its stage-2 coefficients loaded.
+    // The DAC's coefficient RAM is LOCKED while the DAC is running, so plain
+    // writes during playback are silently dropped (this used to leave the EQ
+    // stuck at the all-pass coeffs loaded before power-up — i.e. silently flat).
+    // Adaptive/double-buffer mode (enabled in setup_dac) fixes it:
+    // per datasheet Table 6-12, writes to the page-8 (buffer-A) addresses are
+    // auto-routed to whichever buffer is NOT currently in use, regardless of D1.
+    // So: write both biquad stages (BQA+BQB, 20 bytes) to the inactive buffer...
     for (int b = 0; b < EQ_CHAN_BYTES; b++) dac_i2c_write(8, DAC_L_EQ_BASE + b, c[b]);
     for (int b = 0; b < EQ_CHAN_BYTES; b++) dac_i2c_write(8, DAC_R_EQ_BASE + b, c[b]);
-
-    // Re-apply digital volume so this preset's makeup gain takes effect immediately
-    // (otherwise it only updates on the next ~100ms volume poll).
-    set_volume(current_volume_level, current_volume_level);
+    // ...then switch buffers at the next sample boundary (glitch-free; D0 self-clears).
+    dac_i2c_write(8, 0x01, 0x05);  // page 8 reg 1: D2=1 adaptive | D0=1 buffer switch
 }
 #else
 static inline void apply_eq_preset(eq_preset_t preset) { g_eq_preset = preset; }
 #endif
 
-// Per-preset digital-volume makeup (dB). The presets are cut-based (boosts would
-// overflow the 1.15 coefficient format, b0>1.0), so without compensation each
-// preset just sounds quieter than Flat. This gain is folded into the DAC digital
-// volume in set_volume() so a preset changes *tone*, not *level*, and is clamped
-// to the +24dB ceiling there.
-//
-// Values = the filter's broadband loudness drop vs Flat, computed from the RBJ
-// shelf/peak designs weighted by pink + ITU-R BS.1770 (K-weighted/LUFS) spectra
-// — i.e. the gain that restores equal loudness. The drop is only ~2-3dB because
-// these are partial-band cuts, NOT the full cut depth (a -10dB treble cut barely
-// dents loudness since most energy is low-mid). Leaning slightly low: a touch
-// quieter than Flat is less jarring than louder. Fine-tune by ear on hardware.
-static const float g_eq_makeup_db[EQ_PRESET_COUNT] = {
-    0.0f,  // FLAT
-    2.5f,  // BASS_PLUS   — high-shelf treble cut -10dB
-    2.5f,  // TREBLE_PLUS — low-shelf bass cut -10dB
-    2.0f,  // V_CURVE     — -8dB mid scoops (barely touches loudness)
-    2.5f,  // VOCAL       — -8/-6dB shelf cuts
-};
-static inline float eq_makeup_db(void) {
-    return g_eq_makeup_db[g_eq_preset % EQ_PRESET_COUNT];
-}
 
 void set_spk_driver_gain(spk_gain_t gain) {
     if (gain > SPK_GAIN_24DB) gain = SPK_GAIN_24DB;
@@ -351,12 +330,8 @@ void set_gain(uint8_t gain) {
 }
 
 void set_volume(uint8_t l_volume, uint8_t r_volume) {
-    float makeup = eq_makeup_db(); // 0 for Flat / when ENABLE_EQ is off
-    float lRange = -63.5f + ((l_volume / 127.0f) * 87.5f) + makeup; // scale 0-127 to -63.5..24 dB
-    float rRange = -63.5f + ((r_volume / 127.0f) * 87.5f) + makeup;
-
-    if (lRange > 24.0f) lRange = 24.0f; // clamp to digital-volume ceiling (avoids register wrap/clip)
-    if (rRange > 24.0f) rRange = 24.0f;
+    float lRange = -63.5f + ((l_volume / 127.0f) * 87.5f); // scale 0-127 to -63.5..24 dB
+    float rRange = -63.5f + ((r_volume / 127.0f) * 87.5f);
 
     int lInt = (int)floorf(lRange);
     int rInt = (int)floorf(rRange);
@@ -486,6 +461,16 @@ void setup_dac() {
     };
     for (int b = 0; b < 10; b++) dac_i2c_write(8, DAC_L_EQ_BASE + b, flat_bqa[b]);
     for (int b = 0; b < 10; b++) dac_i2c_write(8, DAC_R_EQ_BASE + b, flat_bqa[b]);
+#endif
+
+#if ENABLE_EQ
+    // Enable adaptive (double-buffered) coefficient RAM BEFORE the DAC powers up,
+    // so apply_eq_preset() can update biquads while the DAC is running. Without
+    // this, the coefficient RAM is locked during playback and every EQ change is
+    // silently ignored — the filter stays at the all-pass values written above
+    // and the EQ does nothing. Buffer A now holds these flat coeffs; buffer B is
+    // at its all-pass reset default — both start flat.
+    dac_i2c_write(8, 0x01, 0x04);  // page 8 reg 1: D2=1 adaptive filtering enable
 #endif
 
     // --- Power up phase ---
