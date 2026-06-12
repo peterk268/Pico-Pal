@@ -56,6 +56,14 @@
 #define ALARM_BRIGHTNESS_HIGH   230u
 #define ALARM_MAX_BRIGHTNESS ALARM_BRIGHTNESS_MEDIUM  // default
 
+// Audio restart resilience: consecutive failed loop-restarts tolerated before
+// alarm audio gives up for good. mp3_refill() latches ANY f_read error as eof,
+// so a single transient SD hiccup looks exactly like EOF — without a retry
+// budget one bad read used to tear all audio down permanently (silent alarm).
+// Each retry backs off, and the card is remounted halfway through the budget.
+#define ALARM_AUDIO_MAX_RETRIES      10
+#define ALARM_AUDIO_RETRY_BACKOFF_MS 500u
+
 // ── Data Structures ──────────────────────────────────────────────
 
 typedef struct {
@@ -751,6 +759,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     enum { ALARM_AUDIO_PATH_MAX = 64 };
     char *audio_path = (char *)calloc(ALARM_AUDIO_PATH_MAX, sizeof(char));
     bool audio_available = false;
+    uint8_t audio_retry = 0;   // consecutive zero-frame reads (reset on healthy decode)
     // Hold power and arm the watchdog across the ENTIRE sunrise. Holding power
     // means a switch-off now runs through firmware in every phase (not just during
     // audio) so it can disarm + tear down gracefully; the watchdog means a crash/
@@ -928,35 +937,99 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
 
                 // Decode and play one buffer (~139ms at 44.1kHz)
                 uint64_t frames;
+                if (!is_wav && !is_flac && !mp3_dec_inited) {
+                    // A previous restart attempt tore the decoder down — don't
+                    // decode with a dead decoder; route back through the
+                    // restart path below.
+                    frames = 0;
+                } else {
 #if USE_I2S_32BIT
-                if (is_wav) {
-                    frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
-                } else if (is_flac) {
-                    frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
-                } else {
-                    frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
-                }
-#else
-                if (is_wav) {
-                    frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
-                } else if (is_flac) {
-                    frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
-                } else {
-                    frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
-                }
-#endif
-                if (frames == 0) {
                     if (is_wav) {
-                        // EOF — seek back to start and loop
+                        frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
+                    } else if (is_flac) {
+                        frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
+                    } else {
+                        frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
+                    }
+#else
+                    if (is_wav) {
+                        frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
+                    } else if (is_flac) {
+                        frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
+                    } else {
+                        frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
+                    }
+#endif
+                }
+                if (frames == 0) {
+                    // drmp3 can return 0 frames transiently without the stream
+                    // being done (the music player handles this the same way at
+                    // its eof check) — just try again, don't tear down.
+                    if (!is_wav && !is_flac && mp3_dec_inited && !stream->eof) {
+                        sleep_ms(20);
+                        continue;
+                    }
+
+                    // EOF or SD read error (both land here — see the retry
+                    // constants above). Restart the file from the top.
+                    audio_retry++;
+                    if (audio_retry > ALARM_AUDIO_MAX_RETRIES) {
+                        printf("Alarm audio: giving up after %d failed restarts\n",
+                               ALARM_AUDIO_MAX_RETRIES);
+                        if (mp3_dec_inited) { drmp3_uninit(mp3_dec); mp3_dec_inited = false; }
+                        if (mp3_dec) { free(mp3_dec); mp3_dec = NULL; }
+                        if (wav_dec) { drwav_uninit(wav_dec); free(wav_dec); wav_dec = NULL; }
+                        if (flac_dec) { drflac_close(flac_dec); flac_dec = NULL; }
+                        f_close(&stream->file);
+                        if (stream->buf) free(stream->buf);
+                        free(stream);
+                        stream = NULL;
+                        free(pcm_buf);
+                        pcm_buf = NULL;
+                        f_mount(NULL, pSD->pcName, 0);
+                        if (fs_audio) { free(fs_audio); fs_audio = NULL; }
+                        if (audio_path) { free(audio_path); audio_path = NULL; }
+                        audio_available = false;
+                        audio_open = true;
+                        continue;
+                    }
+                    if (audio_retry > 1) {
+                        // The previous restart didn't produce audio, so this is
+                        // an SD hiccup, not a normal loop-around. Back off to
+                        // give the card time to recover (the 12s watchdog is
+                        // petted at the top of every iteration).
+                        printf("Alarm audio: restart retry %d/%d\n",
+                               audio_retry, ALARM_AUDIO_MAX_RETRIES);
+                        sleep_ms(ALARM_AUDIO_RETRY_BACKOFF_MS);
+                        if (!is_wav && !is_flac &&
+                            audio_retry == ALARM_AUDIO_MAX_RETRIES / 2) {
+                            // Halfway through the budget: stronger reset —
+                            // remount the card and reopen the file.
+                            f_close(&stream->file);
+                            f_mount(NULL, pSD->pcName, 0);
+                            if (f_mount(fs_audio, pSD->pcName, 1) != FR_OK ||
+                                f_open(&stream->file, audio_path, FA_READ) != FR_OK) {
+                                printf("Alarm audio: SD remount failed\n");
+                                continue;   // keep burning retries until the cap
+                            }
+                            printf("Alarm audio: SD remounted\n");
+                        }
+                    }
+
+                    if (is_wav) {
                         drwav_seek_to_pcm_frame(wav_dec, 0);
                         continue;
-                    } else if (is_flac) {
-                        // EOF — seek back to start and loop
+                    }
+                    if (is_flac) {
                         drflac_seek_to_pcm_frame(flac_dec, 0);
                         continue;
                     }
-                    // EOF — reset and loop MP3
-                    f_lseek(&stream->file, 0);
+                    // MP3: rewind, reset the ring, re-init the decoder
+                    FRESULT fr_seek = f_lseek(&stream->file, 0);
+                    if (fr_seek != FR_OK) {
+                        printf("Alarm audio: f_lseek failed (%d)\n", (int)fr_seek);
+                        continue;   // retried (or eventually abandoned) above
+                    }
                     stream->rd = stream->wr = stream->count = 0;
                     stream->eof = false;
                     if (mp3_dec_inited) {
@@ -967,23 +1040,13 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                     for (int i = 0; i < 4; i++) mp3_refill(stream);
                     if (!drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
                                     stream, &s_drmp3_alloc)) {
-                        f_close(&stream->file);
-                        if (stream->buf) free(stream->buf);
-                        free(stream);
-                        stream = NULL;
-                        free(pcm_buf);
-                        pcm_buf = NULL;
-                        if (mp3_dec) { free(mp3_dec); mp3_dec = NULL; }
-                        f_mount(NULL, pSD->pcName, 0);
-                        if (fs_audio) { free(fs_audio); fs_audio = NULL; }
-                        if (audio_path) { free(audio_path); audio_path = NULL; }
-                        audio_available = false;
-                        audio_open = true;
-                        continue;
+                        printf("Alarm audio: drmp3 re-init failed\n");
+                        continue;   // decoder is down; guard above routes back here
                     }
                     mp3_dec_inited = true;
                     continue;  // skip i2s write this iteration
                 }
+                audio_retry = 0;   // healthy decode → reset the retry budget
                 uint8_t ch = is_wav ? (uint8_t)wav_dec->channels : (is_flac ? (uint8_t)flac_dec->channels : (uint8_t)mp3_dec->channels);
                 mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, ch);
                 i2s_dma_write(&i2s_config, pcm_buf);
@@ -1165,6 +1228,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
     bool btn_start  = gpio_read(IOX_B_START);
     bool prev_start = btn_start;
+    uint8_t audio_retry = 0;   // consecutive zero-frame reads (reset on healthy decode)
 
     while (true) {
         watchdog_update();
@@ -1209,25 +1273,48 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 
         // Decode one PCM_FRAME_COUNT chunk
         uint64_t frames;
+        if (!is_wav && !is_flac && !mp3_dec_inited) {
+            // A previous restart attempt tore the decoder down — don't decode
+            // with a dead decoder; route back through the restart path below.
+            frames = 0;
+        } else {
 #if USE_I2S_32BIT
-        if (is_wav) {
-            frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
-        } else if (is_flac) {
-            frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
-        } else {
-            frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
-        }
+            if (is_wav) {
+                frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
+            } else if (is_flac) {
+                frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
+            } else {
+                frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
+            }
 #else
-        if (is_wav) {
-            frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
-        } else if (is_flac) {
-            frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
-        } else {
-            frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
-        }
+            if (is_wav) {
+                frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
+            } else if (is_flac) {
+                frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
+            } else {
+                frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
+            }
 #endif
+        }
         if (frames == 0) {
-            // EOF — seek back and loop the file
+            // Transient drmp3 stall (stream not done) — retry, don't restart.
+            if (!is_wav && !is_flac && mp3_dec_inited && !stream->eof) {
+                sleep_ms(20);
+                continue;
+            }
+            // EOF or SD read error — restart the file, tolerating transient
+            // card hiccups (same scheme as the sunrise audio, minus remount).
+            audio_retry++;
+            if (audio_retry > ALARM_AUDIO_MAX_RETRIES) {
+                printf("Sleep sound: giving up after %d failed restarts\n",
+                       ALARM_AUDIO_MAX_RETRIES);
+                break;
+            }
+            if (audio_retry > 1) {
+                printf("Sleep sound: restart retry %d/%d\n",
+                       audio_retry, ALARM_AUDIO_MAX_RETRIES);
+                sleep_ms(ALARM_AUDIO_RETRY_BACKOFF_MS);
+            }
             if (is_wav) {
                 drwav_seek_to_pcm_frame(wav_dec, 0);
                 continue;
@@ -1235,7 +1322,11 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
                 drflac_seek_to_pcm_frame(flac_dec, 0);
                 continue;
             }
-            f_lseek(&stream->file, 0);
+            FRESULT fr_seek = f_lseek(&stream->file, 0);
+            if (fr_seek != FR_OK) {
+                printf("Sleep sound: f_lseek failed (%d)\n", (int)fr_seek);
+                continue;   // retried (or eventually abandoned) above
+            }
             stream->rd = stream->wr = stream->count = 0;
             stream->eof = false;
             if (mp3_dec_inited) {
@@ -1246,12 +1337,13 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
             for (int i = 0; i < 4; i++) mp3_refill(stream);
             if (!drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
                             stream, &s_drmp3_alloc)) {
-                printf("Sleep sound: MP3 re-init failed; stopping\n");
-                break;
+                printf("Sleep sound: MP3 re-init failed\n");
+                continue;   // decoder down; guard above routes back here
             }
             mp3_dec_inited = true;
             continue;
         }
+        audio_retry = 0;   // healthy decode → reset the retry budget
 
         uint8_t ch = is_wav  ? (uint8_t)wav_dec->channels
                    : (is_flac ? (uint8_t)flac_dec->channels
