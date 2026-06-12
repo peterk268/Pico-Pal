@@ -123,6 +123,10 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 
 // --- CD geometry ---
 #define CD_DIAMETER        112              // disc size (px) — matches the generated frames
+#define CD_Y_OFFSET        0                // vertical nudge from TRUE screen center
+                                            // (disc now sits on the full-screen cont,
+                                            // not the 7px-low list — old offsets don't
+                                            // apply; 0 tucks 4px under each bar evenly)
 
 // --- Cassette geometry / colors ---
 #define CASS_BODY_W        132              // shell width
@@ -3268,10 +3272,12 @@ void mp3_apply_now_playing_theme() {
                                 : lv_color_hex(0xE0E0E0);
     // Clear (translucent) bars over the animated background on Now Playing; solid on
     // the list. With no background selected, keep the original solid bars throughout.
+    // 40%: at 70 the art barely showed through and the disc looked cut off at
+    // the bar edge.
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_NONE
     lv_opa_t bar_opa = LV_OPA_COVER;
 #else
-    lv_opa_t bar_opa = show_now_playing ? LV_OPA_70 : LV_OPA_COVER;
+    lv_opa_t bar_opa = show_now_playing ? LV_OPA_40 : LV_OPA_COVER;
 #endif
     // bottom bar bg
     if (mp3_bottom_bar) {
@@ -3288,6 +3294,21 @@ void mp3_apply_now_playing_theme() {
     } else {
         update_mp3_bottom_bar_left(mp3_hint_left_obj, g_playlist[current_index]);
     }
+    // The CD lives UNDER the list (child of the full-screen cont, so the
+    // list's top edge can't clip it). See through to it on Now Playing by
+    // making the list's white background transparent; restore the solid white
+    // on the track list (which also covers the parked disc). Hide the disc
+    // outright on the track list so scroll redraws don't blit it underneath.
+#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+    if (mp3_list_obj)
+        lv_obj_set_style_bg_opa(mp3_list_obj, show_now_playing ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+#endif
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+    if (g_cd_img) {
+        if (show_now_playing) lv_obj_clear_flag(g_cd_img, LV_OBJ_FLAG_HIDDEN);
+        else                  lv_obj_add_flag(g_cd_img, LV_OBJ_FLAG_HIDDEN);
+    }
+#endif
 }
 
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
@@ -3310,19 +3331,24 @@ static void mp3_cd_apply_angle(void)
     lv_img_set_src(g_cd_img, &cd_disc_frames[idx]);
 }
 
-// Place the photoreal disc (pre-rotated RGB565 frames in flash) as a
-// background layer of `parent`. Created behind the text (move_background) and
-// excluded from the list's flex layout so absolute centering holds.
+// Place the photoreal disc (pre-rotated RGB565 frames in flash) behind the
+// now-playing text. The disc lives on the LIST'S PARENT (the full-screen
+// cont), not the list: as a list child it gets clipped flat at the list's top
+// edge (y=7) regardless of LV_OBJ_FLAG_OVERFLOW_VISIBLE. The list's own white
+// background is made transparent on Now Playing (see
+// mp3_apply_now_playing_theme) so the disc shows through from underneath.
 static void mp3_build_cd(lv_obj_t *parent)
 {
-    g_cd_img   = lv_img_create(parent);
+    lv_obj_t *scr = lv_obj_get_parent(parent);
+    if (!scr) scr = parent;
+    g_cd_img   = lv_img_create(scr);
     g_cd_frame = -1;                       // force the first frame set below
     lv_obj_add_flag(g_cd_img, LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_clear_flag(g_cd_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(g_cd_img, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_align(g_cd_img, LV_ALIGN_CENTER, 0, CD_Y_OFFSET);
 
     mp3_cd_apply_angle();                  // sets the frame for the current angle
-    lv_obj_move_background(g_cd_img);      // sit behind the now-playing text
+    lv_obj_move_background(g_cd_img);      // behind the list (and its text)
 }
 
 #endif // MP3_NP_BG_CD
@@ -3444,6 +3470,11 @@ static void mp3_build_cassette(lv_obj_t *parent)
 // ---- Background dispatch (compile-time selected) ----
 static void mp3_np_bg_reset_handles(void)
 {
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+    // The disc is a child of the list's parent, so lv_obj_clean(list) does NOT
+    // free it — delete it here before dropping the handle.
+    if (g_cd_img) lv_obj_del(g_cd_img);
+#endif
     g_cd_img = NULL; g_cd_frame = -1;
     for (int i = 0; i < CASS_TEETH; i++) { g_cass_reelL[i] = NULL; g_cass_reelR[i] = NULL; }
     g_cass_built = false;
@@ -3498,6 +3529,9 @@ void draw_now_playing(lv_obj_t *parent)
 
     lv_obj_clean(parent);
     mp3_np_bg_reset_handles();   // freed by clean above; drop dangling refs
+    // A scroll offset left over from the track list survives lv_obj_clean and
+    // would shift everything (art included) up by that amount.
+    lv_obj_scroll_to(parent, 0, 0, LV_ANIM_OFF);
 
     // Animated background (CD / cassette / none — compile-time selected).
     // Built first so it sits behind the text.
@@ -3675,6 +3709,10 @@ void play_mp3_stream(const char *start_filename) {
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);  // match your container
+
+    // Fresh UI tree: drop background-art handles from any previous music
+    // session without lv_obj_del (those objects died with the old screen).
+    g_cd_img = NULL; g_cd_frame = -1;
 
     // === Music List ===
     lv_obj_t *list = lv_list_create(cont);
