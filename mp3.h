@@ -105,12 +105,12 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 
 // === Now-Playing animated background ========================================
 // Pick the look at compile time. The cassette is pure LVGL (only the small
-// moving parts invalidate per tick). The CD is a photoreal embedded image
-// (cd_disc_img.h, regenerate with tools/gen_cd_image.py) rotated in place —
-// heavier per redraw than the cassette, but throttled to ~15 fps below.
-// Motion freezes when paused.
+// moving parts invalidate per tick). The CD is photoreal: pre-rotated frames
+// embedded in flash (cd_disc_img.h, regenerate with tools/gen_cd_image.py),
+// swapped via lv_img_set_src — a plain blit per tick, no rotation math, so
+// the decode/DMA timing margin stays safe. Motion freezes when paused.
 #define MP3_NP_BG_NONE      0               // plain Now Playing (no background art)
-#define MP3_NP_BG_CD        1               // spinning CD (photoreal embedded image)
+#define MP3_NP_BG_CD        1               // spinning CD (photoreal pre-rotated frames)
 #define MP3_NP_BG_CASSETTE  2               // cassette tape (shell + two spinning reels)
 
 #ifndef MP3_NOW_PLAYING_BG
@@ -122,7 +122,7 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 #define NP_BG_DEG_PER_SEC   120             // visual spin speed (deg/s)
 
 // --- CD geometry ---
-#define CD_DIAMETER        112              // disc size (px) — must match cd_disc_img
+#define CD_DIAMETER        112              // disc size (px) — matches the generated frames
 
 // --- Cassette geometry / colors ---
 #define CASS_BODY_W        132              // shell width
@@ -142,8 +142,9 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 #define CASS_TOOTH_HEX     0x6E747A          // sprocket teeth
 #define CASS_TAPE_HEX      0x8A9097          // exposed tape band
 
-// CD handle
-static lv_obj_t *g_cd_img = NULL;           // rotating disc image
+// CD handles
+static lv_obj_t *g_cd_img   = NULL;         // disc image (source swapped to spin)
+static int       g_cd_frame = -1;           // current frame index (-1 = force set)
 // Cassette handles (teeth that orbit each reel hub)
 static lv_obj_t *g_cass_reelL[CASS_TEETH];  // left reel teeth
 static lv_obj_t *g_cass_reelR[CASS_TEETH];  // right reel teeth
@@ -3292,31 +3293,35 @@ void mp3_apply_now_playing_theme() {
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
 #include "cd_disc_img.h"
 
-// Rotate the disc image to the current angle. lv_img_set_angle invalidates the
-// transformed area; the artwork is baked onto white, so the square's corners
-// vanish against the white screen background while it turns.
+// Show the pre-rotated frame nearest the current angle. The frames span 180
+// degrees (the rotating art is 2-fold symmetric, like a real disc's two
+// iridescence fans), so wrapping reads as continuous rotation. Swapping the
+// source is a plain blit — no transform math — and an unchanged frame index
+// invalidates nothing.
 static void mp3_cd_apply_angle(void)
 {
     if (!g_cd_img) return;
     float a = g_np_bg_angle;
-    while (a >= 360.0f) a -= 360.0f;
-    while (a < 0.0f)    a += 360.0f;
-    lv_img_set_angle(g_cd_img, (int16_t)lroundf(a * 10.0f));   // LVGL wants 0.1 deg units
+    while (a >= 180.0f) a -= 180.0f;
+    while (a < 0.0f)    a += 180.0f;
+    int idx = (int)lroundf(a * (float)CD_DISC_FRAMES / 180.0f) % CD_DISC_FRAMES;
+    if (idx == g_cd_frame) return;
+    g_cd_frame = idx;
+    lv_img_set_src(g_cd_img, &cd_disc_frames[idx]);
 }
 
-// Place the photoreal disc (embedded RGB565 image in flash) as a background
-// layer of `parent`. Created behind the text (move_background) and excluded
-// from the list's flex layout so absolute centering holds.
+// Place the photoreal disc (pre-rotated RGB565 frames in flash) as a
+// background layer of `parent`. Created behind the text (move_background) and
+// excluded from the list's flex layout so absolute centering holds.
 static void mp3_build_cd(lv_obj_t *parent)
 {
-    g_cd_img = lv_img_create(parent);
-    lv_img_set_src(g_cd_img, &cd_disc_img);
+    g_cd_img   = lv_img_create(parent);
+    g_cd_frame = -1;                       // force the first frame set below
     lv_obj_add_flag(g_cd_img, LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_clear_flag(g_cd_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_align(g_cd_img, LV_ALIGN_CENTER, 0, 0);
-    lv_img_set_pivot(g_cd_img, CD_DIAMETER / 2, CD_DIAMETER / 2);
 
-    mp3_cd_apply_angle();                  // start at the current angle
+    mp3_cd_apply_angle();                  // sets the frame for the current angle
     lv_obj_move_background(g_cd_img);      // sit behind the now-playing text
 }
 
@@ -3439,7 +3444,7 @@ static void mp3_build_cassette(lv_obj_t *parent)
 // ---- Background dispatch (compile-time selected) ----
 static void mp3_np_bg_reset_handles(void)
 {
-    g_cd_img = NULL;
+    g_cd_img = NULL; g_cd_frame = -1;
     for (int i = 0; i < CASS_TEETH; i++) { g_cass_reelL[i] = NULL; g_cass_reelR[i] = NULL; }
     g_cass_built = false;
 }
