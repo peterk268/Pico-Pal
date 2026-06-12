@@ -122,11 +122,10 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 #define NP_BG_DEG_PER_SEC   120             // visual spin speed (deg/s)
 
 // --- CD geometry ---
-#define CD_DIAMETER        112              // disc size (px) — matches the generated frames
+#define CD_DIAMETER        100              // disc size (px) — matches the generated
+                                            // frames; fits the 104px gap between the
+                                            // 20px bars without going under them
 #define CD_Y_OFFSET        0                // vertical nudge from TRUE screen center
-                                            // (disc now sits on the full-screen cont,
-                                            // not the 7px-low list — old offsets don't
-                                            // apply; 0 tucks 4px under each bar evenly)
 
 // --- Cassette geometry / colors ---
 #define CASS_BODY_W        132              // shell width

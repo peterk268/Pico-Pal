@@ -176,7 +176,7 @@ def write_header(path, frames, size):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--size", type=int, default=112, help="disc diameter in px (CD_DIAMETER)")
+    ap.add_argument("--size", type=int, default=100, help="disc diameter in px (CD_DIAMETER)")
     ap.add_argument("--frames", type=int, default=15, help="frames across 180 degrees")
     args = ap.parse_args()
 
