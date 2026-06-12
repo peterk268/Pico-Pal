@@ -30,10 +30,10 @@ typedef enum {
 #define NIGHT_PROFILE_NIGHT 1
 
 // Night-profile factory defaults: L4 display, L2 buttons.
-// (L4 = brightness_levels[3] = 10 on the 16-step display curve;
-//  L2 = button_brightness_levels[1] = 13 on the 6-step button curve.)
-#define NIGHT_DEFAULT_LCD_DC  10  // L4 display
-#define NIGHT_DEFAULT_BTN_DC  13  // L2 buttons
+// (L4 = brightness_levels[3] = 8 on the 16-step display curve;
+//  L2 = button_brightness_levels[1] = 10 on the 6-step button curve.)
+#define NIGHT_DEFAULT_LCD_DC  8   // L4 display
+#define NIGHT_DEFAULT_BTN_DC  10  // L2 buttons
 
 uint8_t g_day_brightness[3]   = { DEFAULT_LED_DC, DEFAULT_LED_DC, DEFAULT_LED_DC };
 uint8_t g_night_brightness[3] = { NIGHT_DEFAULT_LCD_DC, NIGHT_DEFAULT_BTN_DC, NIGHT_DEFAULT_LCD_DC };
@@ -43,10 +43,11 @@ uint8_t g_night_start_hour    = 19;  // 7 PM
 uint8_t g_night_end_hour      = 7;   // 7 AM
 
 // Perceptual brightness curve. The low end relies on the high (625kHz) PWM carrier compressing the
-// sub-driver-response pulses — see reconfigure_led_pwm_for_underclock — which is what makes 6,8,10,13
-// read as distinct, gradual steps near black.
+// sub-driver-response pulses — see reconfigure_led_pwm_for_underclock — which is what makes 4,6,8,11
+// read as distinct, gradual steps near black. (Dim entries were retuned down when the carrier moved
+// from ~1.17MHz to the fixed 625kHz: pulses got ~1.9x longer per count, brightening the low end.)
 static const uint8_t brightness_levels[16] = {
-     LOWEST_BRIGHTNESS_LEVEL,  6,  8, 10, 13, 19, DEFAULT_LED_DC, 36,
+     LOWEST_BRIGHTNESS_LEVEL,  4,  6,  8, 11, 16, DEFAULT_LED_DC, 36,
     44, 57, 74, 91,116,146,190,HIGHEST_BRIGHTNESS_LEVEL
 };
 
@@ -196,7 +197,7 @@ void step_pwr_brightness(bool increase) {
 }
 
 
-static const uint8_t button_brightness_levels[6] = {LOWEST_BRIGHTNESS_LEVEL, 13, DEFAULT_LED_DC, 57, 132, HIGHEST_BRIGHTNESS_LEVEL};
+static const uint8_t button_brightness_levels[6] = {LOWEST_BRIGHTNESS_LEVEL, 10, DEFAULT_LED_DC, 57, 132, HIGHEST_BRIGHTNESS_LEVEL};
 
 uint8_t get_next_button_brightness(uint8_t current, bool increase) {
     int idx = 0;
