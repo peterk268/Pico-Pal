@@ -2292,6 +2292,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool prev_btn_right   = false;
     bool prev_btn_start   = false;
 
+    // START+SELECT unlock latch: swallow the combo until both buttons have
+    // been released for a debounce window. IOX reads run undebounced while
+    // nINT is asserted, so switch bounce can re-fire the combo edge right
+    // after unlocking and pop the menu open.
+    bool     unlock_hold       = false;
+    uint64_t unlock_release_us = 0;
+
     // For LEFT/RIGHT hold detection
     uint64_t left_press_us      = 0;
     uint64_t right_press_us     = 0;
@@ -2544,8 +2551,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
             // Wake LCD before any combo/button handler runs so UI-touching
             // combos (e.g. SELECT+START opens the menu) are safe on the same
-            // tick the device wakes from inactive.
-            if (g_mp3_inactive && ANY_BUTTON_PRESSED) {
+            // tick the device wakes from inactive. While locked, button
+            // presses must NOT wake the screen — only the unlock combo does
+            // (it clears g_mp3_inactive itself below).
+            if (g_mp3_inactive && ANY_BUTTON_PRESSED && !g_buttons_locked) {
                 g_mp3_inactive = false;
                 last_interaction_us = now_us;
                 woke_from_inactive_this_tick = true;
@@ -2558,6 +2567,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // ==================================================================
             // NEW: SELECT combos (brightness + lock) + SELECT tap handling
             // ==================================================================
+
+            // Release the unlock latch only after both combo buttons have been
+            // up continuously for 150ms (rides out switch bounce).
+            if (unlock_hold) {
+                if (btn_start || select_btn) {
+                    unlock_release_us = now_us;
+                } else if (now_us - unlock_release_us >= 150 * 1000) {
+                    unlock_hold = false;
+                }
+            }
 
             // If SELECT participates in any combo this time it's pressed,
             // we mark it so we DON'T treat it as a repeat-mode tap later.
@@ -2589,10 +2608,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 if (btn_start && !(prev_btn_start && prev_btn_select)) {
                     select_was_combo = true;
                     if (g_buttons_locked) {
-                        // Unlock buttons
-                        g_buttons_locked = false;
-                        g_mp3_inactive   = false;
-                    } else {
+                        // Unlock buttons. Latch the combo so a bounce-driven
+                        // re-fire of this edge can't open the menu, and refresh
+                        // the interaction timer so the screen doesn't re-sleep
+                        // immediately after waking.
+                        g_buttons_locked    = false;
+                        g_mp3_inactive      = false;
+                        unlock_hold         = true;
+                        unlock_release_us   = now_us;
+                        last_interaction_us = now_us;
+                    } else if (!unlock_hold) {
                         // Open menu
                         paused = true;
                         toggle_speakers_if_paused();
