@@ -2613,12 +2613,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         unlock_release_us   = now_us;
                         last_interaction_us = now_us;
                     } else if (!unlock_hold) {
-                        // Open menu
+                        // Open menu. Playback is held while the menu is up,
+                        // then the pre-menu pause state is restored so closing
+                        // the menu doesn't unpause a paused track.
+                        bool was_paused = paused;
                         paused = true;
                         toggle_speakers_if_paused();
                         open_mp3_menu();
-                        paused = false;
-                        toggle_speakers_if_paused();  // re-evaluates paused after menu exits
+                        paused = was_paused;
+                        toggle_speakers_if_paused();
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
