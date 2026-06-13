@@ -104,21 +104,34 @@ static lv_obj_t *g_now_playing_time_label  = NULL;
 static lv_obj_t *g_now_playing_bar         = NULL;
 
 // === Now-Playing animated background ========================================
-// Pick the look at compile time. Both are photoreal images in flash (no
-// runtime rotation math, so the decode/DMA timing margin stays safe) and
-// freeze when paused:
+// Both looks are photoreal images in flash (no runtime rotation math, so the
+// decode/DMA timing margin stays safe) and freeze when paused:
 //   CD       — pre-rotated disc frames swapped per tick (cd_disc_img.h,
 //              tools/gen_cd_image.py).
 //   CASSETTE — a static transparent shell (accent-tinted at runtime) with two
 //              live reels: a dark wound-tape pack per reel whose radius tracks
 //              playback progress (tape winds across the song) + a spinning hub
 //              cog (pre-rotated frames). (cassette_img.h, tools/gen_cassette_image.py)
+// AUTO picks per current file at runtime: MP3 -> cassette, WAV/FLAC -> CD.
 #define MP3_NP_BG_NONE      0               // plain Now Playing (no background art)
-#define MP3_NP_BG_CD        1               // spinning CD (photoreal pre-rotated frames)
-#define MP3_NP_BG_CASSETTE  2               // cassette tape (tinted shell + winding reels)
+#define MP3_NP_BG_CD        1               // always the spinning CD
+#define MP3_NP_BG_CASSETTE  2               // always the cassette
+#define MP3_NP_BG_AUTO      3               // per-file: MP3 -> cassette, WAV/FLAC -> CD
 
 #ifndef MP3_NOW_PLAYING_BG
-#define MP3_NOW_PLAYING_BG  MP3_NP_BG_CASSETTE  // <-- MP3_NP_BG_NONE / _CD / _CASSETTE
+#define MP3_NOW_PLAYING_BG  MP3_NP_BG_AUTO  // NONE / CD / CASSETTE / AUTO
+#endif
+
+// Which art systems get compiled in (AUTO needs both). Forcing a single look
+// keeps the other's image arrays out of flash.
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD || MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
+#define MP3_HAVE_CD 1
+#endif
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE || MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
+#define MP3_HAVE_CASSETTE 1
+#endif
+#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+#define MP3_HAVE_NP_BG 1                    // any animated background compiled in
 #endif
 
 // Shared motion config
@@ -150,8 +163,10 @@ static int       g_cass_cog_frame = -1;     // current cog frame index
 static float     g_cass_progress  = 0.0f;   // 0..1 playback progress (drives winding)
 static bool      g_cass_built = false;
 
-#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+#ifdef MP3_HAVE_NP_BG
 static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
+// Which look the CURRENT track uses (set in draw_now_playing from the filename).
+static uint8_t      g_np_bg_mode  = MP3_NP_BG_NONE;
 #endif
 static void mp3_np_bg_spin_tick(void);          // defined below; called from the playback loop
 static void mp3_np_bg_set_progress(float p);    // 0..1; drives the cassette tape winding
@@ -3277,10 +3292,10 @@ void mp3_apply_now_playing_theme() {
     // the list. With no background selected, keep the original solid bars throughout.
     // 40%: at 70 the art barely showed through and the disc looked cut off at
     // the bar edge.
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_NONE
-    lv_opa_t bar_opa = LV_OPA_COVER;
-#else
+#ifdef MP3_HAVE_NP_BG
     lv_opa_t bar_opa = show_now_playing ? LV_OPA_40 : LV_OPA_COVER;
+#else
+    lv_opa_t bar_opa = LV_OPA_COVER;
 #endif
     // bottom bar bg
     if (mp3_bottom_bar) {
@@ -3302,13 +3317,16 @@ void mp3_apply_now_playing_theme() {
     // on Now Playing by making the list's white background transparent; restore
     // solid white on the track list (which also covers the parked art). Hide the
     // art outright on the track list so scroll redraws don't blit it underneath.
-#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+#ifdef MP3_HAVE_NP_BG
     if (mp3_list_obj)
         lv_obj_set_style_bg_opa(mp3_list_obj, show_now_playing ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
-    lv_obj_t *art = g_cd_img;
-#else
-    lv_obj_t *art = g_cass_root;
+    // Whichever look was built for this track (only one exists at a time).
+    lv_obj_t *art = NULL;
+#ifdef MP3_HAVE_CD
+    if (g_cd_img)     art = g_cd_img;
+#endif
+#ifdef MP3_HAVE_CASSETTE
+    if (g_cass_root)  art = g_cass_root;
 #endif
     if (art) {
         if (show_now_playing) lv_obj_clear_flag(art, LV_OBJ_FLAG_HIDDEN);
@@ -3317,7 +3335,22 @@ void mp3_apply_now_playing_theme() {
 #endif
 }
 
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+#ifdef MP3_HAVE_NP_BG
+// Pick the look for a given file: WAV/FLAC -> CD, everything else (MP3) ->
+// cassette. With a forced compile-time look, always return that.
+static int mp3_np_bg_mode_for_file(const char *path)
+{
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
+    if (has_wav_extension(path) || has_flac_extension(path)) return MP3_NP_BG_CD;
+    return MP3_NP_BG_CASSETTE;
+#else
+    (void)path;
+    return MP3_NOW_PLAYING_BG;
+#endif
+}
+#endif
+
+#ifdef MP3_HAVE_CD
 #include "cd_disc_img.h"
 
 // Show the pre-rotated frame nearest the current angle. The frames span 180
@@ -3357,9 +3390,9 @@ static void mp3_build_cd(lv_obj_t *parent)
     lv_obj_move_background(g_cd_img);      // behind the list (and its text)
 }
 
-#endif // MP3_NP_BG_CD
+#endif // MP3_HAVE_CD
 
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+#ifdef MP3_HAVE_CASSETTE
 #include "cassette_img.h"
 
 // Size + place one wound-tape pack (a dark circle) for radius `r`, centred on
@@ -3467,17 +3500,18 @@ static void mp3_build_cassette(lv_obj_t *parent)
     mp3_cassette_apply_angle();            // set cog frame for current angle
     lv_obj_move_background(root);          // behind the list (and its text)
 }
-#endif // MP3_NP_BG_CASSETTE
+#endif // MP3_HAVE_CASSETTE
 
-// ---- Background dispatch (compile-time selected) ----
+// ---- Background dispatch (runtime-selected via g_np_bg_mode) ----
 static void mp3_np_bg_reset_handles(void)
 {
     // The CD image and the cassette container both live on the list's PARENT,
     // so lv_obj_clean(list) does NOT free them — delete here before dropping
-    // the handles.
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
+    // the handles. Delete whichever exists (only one is ever built).
+#ifdef MP3_HAVE_CD
     if (g_cd_img) lv_obj_del(g_cd_img);
-#elif MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+#endif
+#ifdef MP3_HAVE_CASSETTE
     if (g_cass_root) lv_obj_del(g_cass_root);   // deletes packs + cogs too
 #endif
     g_cd_img = NULL; g_cd_frame = -1;
@@ -3486,36 +3520,40 @@ static void mp3_np_bg_reset_handles(void)
     g_cass_built = false;
 }
 
-#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
+#ifdef MP3_HAVE_NP_BG
 static void mp3_np_bg_apply_angle(void)
 {
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
-    mp3_cd_apply_angle();
-#else
-    mp3_cassette_apply_angle();
+#ifdef MP3_HAVE_CD
+    if (g_np_bg_mode == MP3_NP_BG_CD)       { mp3_cd_apply_angle(); return; }
+#endif
+#ifdef MP3_HAVE_CASSETTE
+    if (g_np_bg_mode == MP3_NP_BG_CASSETTE) { mp3_cassette_apply_angle(); return; }
 #endif
 }
 #endif
 
+// Build the look chosen for the current track (g_np_bg_mode, set by the caller).
 static void mp3_np_bg_build(lv_obj_t *parent)
 {
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
-    mp3_build_cd(parent);
-#elif MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
-    mp3_build_cassette(parent);
-#else
-    (void)parent;
+#ifdef MP3_HAVE_CD
+    if (g_np_bg_mode == MP3_NP_BG_CD)       { mp3_build_cd(parent); return; }
 #endif
+#ifdef MP3_HAVE_CASSETTE
+    if (g_np_bg_mode == MP3_NP_BG_CASSETTE) { mp3_build_cassette(parent); return; }
+#endif
+    (void)parent;
 }
 
 static void mp3_np_bg_set_progress(float p)
 {
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
-    g_cass_progress = p;
-    mp3_cassette_apply_progress();
-#else
-    (void)p;
+#ifdef MP3_HAVE_CASSETTE
+    if (g_np_bg_mode == MP3_NP_BG_CASSETTE) {
+        g_cass_progress = p;
+        mp3_cassette_apply_progress();
+        return;
+    }
 #endif
+    (void)p;
 }
 
 // Advance the spin by real elapsed time, throttled to ~NP_BG_FRAME_MS. No-op while
@@ -3523,8 +3561,8 @@ static void mp3_np_bg_set_progress(float p)
 // Call before lv_timer_handler().
 static void mp3_np_bg_spin_tick(void)
 {
-#if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
-    if (!show_now_playing || paused) return;
+#ifdef MP3_HAVE_NP_BG
+    if (!show_now_playing || paused || g_np_bg_mode == MP3_NP_BG_NONE) return;
 
     static uint64_t last_us = 0;
     uint64_t now = time_us_64();
@@ -3533,10 +3571,10 @@ static void mp3_np_bg_spin_tick(void)
     if (dt_us < (uint64_t)NP_BG_FRAME_MS * 1000) return;
     last_us = now;
 
-#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
-    const float deg_per_sec = (float)CASS_COG_DEG_PER_SEC;
-#else
-    const float deg_per_sec = (float)NP_BG_DEG_PER_SEC;
+    // The cassette cog spins subtly; the CD spins faster.
+    float deg_per_sec = (float)NP_BG_DEG_PER_SEC;
+#ifdef MP3_HAVE_CASSETTE
+    if (g_np_bg_mode == MP3_NP_BG_CASSETTE) deg_per_sec = (float)CASS_COG_DEG_PER_SEC;
 #endif
     g_np_bg_angle += deg_per_sec * (dt_us / 1000000.0f);
     if (g_np_bg_angle >= 360.0f) g_np_bg_angle -= 360.0f;
@@ -3554,8 +3592,11 @@ void draw_now_playing(lv_obj_t *parent)
     // would shift everything (art included) up by that amount.
     lv_obj_scroll_to(parent, 0, 0, LV_ANIM_OFF);
 
-    // Animated background (CD / cassette / none — compile-time selected).
-    // Built first so it sits behind the text.
+    // Animated background, chosen for THIS track's format (AUTO: MP3 -> cassette,
+    // WAV/FLAC -> CD). Built first so it sits behind the text.
+#ifdef MP3_HAVE_NP_BG
+    g_np_bg_mode = mp3_np_bg_mode_for_file(g_playlist[current_index]);
+#endif
     mp3_np_bg_build(parent);
 
     lv_color_t txt_color           = lv_color_hex(0x202020);
