@@ -104,22 +104,26 @@ static lv_obj_t *g_now_playing_time_label  = NULL;
 static lv_obj_t *g_now_playing_bar         = NULL;
 
 // === Now-Playing animated background ========================================
-// Pick the look at compile time. The cassette is pure LVGL (only the small
-// moving parts invalidate per tick). The CD is photoreal: pre-rotated frames
-// embedded in flash (cd_disc_img.h, regenerate with tools/gen_cd_image.py),
-// swapped via lv_img_set_src — a plain blit per tick, no rotation math, so
-// the decode/DMA timing margin stays safe. Motion freezes when paused.
+// Pick the look at compile time. Both are photoreal images in flash (no
+// runtime rotation math, so the decode/DMA timing margin stays safe) and
+// freeze when paused:
+//   CD       — pre-rotated disc frames swapped per tick (cd_disc_img.h,
+//              tools/gen_cd_image.py).
+//   CASSETTE — a static transparent shell (accent-tinted at runtime) with two
+//              live reels: a dark wound-tape pack per reel whose radius tracks
+//              playback progress (tape winds across the song) + a spinning hub
+//              cog (pre-rotated frames). (cassette_img.h, tools/gen_cassette_image.py)
 #define MP3_NP_BG_NONE      0               // plain Now Playing (no background art)
 #define MP3_NP_BG_CD        1               // spinning CD (photoreal pre-rotated frames)
-#define MP3_NP_BG_CASSETTE  2               // cassette tape (shell + two spinning reels)
+#define MP3_NP_BG_CASSETTE  2               // cassette tape (tinted shell + winding reels)
 
 #ifndef MP3_NOW_PLAYING_BG
-#define MP3_NOW_PLAYING_BG  MP3_NP_BG_CD    // <-- choose: MP3_NP_BG_NONE / _CD / _CASSETTE
+#define MP3_NOW_PLAYING_BG  MP3_NP_BG_CASSETTE  // <-- MP3_NP_BG_NONE / _CD / _CASSETTE
 #endif
 
 // Shared motion config
 #define NP_BG_FRAME_MS      66              // redraw cadence (~15 fps) — keep modest
-#define NP_BG_DEG_PER_SEC   120             // visual spin speed (deg/s)
+#define NP_BG_DEG_PER_SEC   120             // CD spin speed (deg/s)
 
 // --- CD geometry ---
 #define CD_DIAMETER        100              // disc size (px) — matches the generated
@@ -127,36 +131,30 @@ static lv_obj_t *g_now_playing_bar         = NULL;
                                             // 20px bars without going under them
 #define CD_Y_OFFSET        0                // vertical nudge from TRUE screen center
 
-// --- Cassette geometry / colors ---
-#define CASS_BODY_W        132              // shell width
-#define CASS_BODY_H        84               // shell height
-#define CASS_REEL_DX       32               // reel centre offset from middle (+/-)
-#define CASS_REEL_DY       12               // reel centre offset below middle
-#define CASS_PACK_DIA      36               // wound-tape pack diameter
-#define CASS_HUB_DIA       13               // reel hub diameter
-#define CASS_TEETH         6                // sprocket teeth per reel (orbit to show spin)
-#define CASS_TOOTH_SZ      4                // tooth dot size
-#define CASS_TOOTH_R       9                // tooth orbit radius from hub centre
-#define CASS_SHELL_HEX     0xCED2D6          // cassette shell
-#define CASS_SHELL_GRAD_HEX 0xB6BBC0         // shell gradient end
-#define CASS_LABEL_HEX     0xEEF0F2          // top write-on label
-#define CASS_PACK_HEX      0x9AA0A6          // wound-tape pack
-#define CASS_HUB_HEX       0xE8EAEC          // reel hub
-#define CASS_TOOTH_HEX     0x6E747A          // sprocket teeth
-#define CASS_TAPE_HEX      0x8A9097          // exposed tape band
+// --- Cassette motion (geometry comes from cassette_img.h) ---
+#define CASS_COG_DEG_PER_SEC 46             // hub-cog spin speed (deg/s) — subtle
+#define CASS_TINT_OPA        LV_OPA_30      // accent-tint strength on the shell/cogs
+#define CASS_PACK_HEX        0x36323A       // dark wound-tape pack
+#define CASS_Y_OFFSET        0              // vertical nudge from TRUE screen center
 
 // CD handles
 static lv_obj_t *g_cd_img   = NULL;         // disc image (source swapped to spin)
 static int       g_cd_frame = -1;           // current frame index (-1 = force set)
-// Cassette handles (teeth that orbit each reel hub)
-static lv_obj_t *g_cass_reelL[CASS_TEETH];  // left reel teeth
-static lv_obj_t *g_cass_reelR[CASS_TEETH];  // right reel teeth
+// Cassette handles
+static lv_obj_t *g_cass_root  = NULL;       // full-screen container (holds all parts)
+static lv_obj_t *g_cass_packL = NULL;       // left  reel wound-tape pack (supply)
+static lv_obj_t *g_cass_packR = NULL;       // right reel wound-tape pack (takeup)
+static lv_obj_t *g_cass_cogL  = NULL;       // left  hub cog (spins)
+static lv_obj_t *g_cass_cogR  = NULL;       // right hub cog (spins)
+static int       g_cass_cog_frame = -1;     // current cog frame index
+static float     g_cass_progress  = 0.0f;   // 0..1 playback progress (drives winding)
 static bool      g_cass_built = false;
 
 #if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
 static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
 #endif
-static void mp3_np_bg_spin_tick(void);      // defined below; called from the playback loop
+static void mp3_np_bg_spin_tick(void);          // defined below; called from the playback loop
+static void mp3_np_bg_set_progress(float p);    // 0..1; drives the cassette tape winding
 static uint32_t  g_total_duration_ms       = 0;
 static uint32_t  g_mp3_audio_start         = 0;  // byte offset of first audio frame (past ID3)
 // Seek-correction for played_frames-based current time tracking.
@@ -1819,6 +1817,9 @@ static void mp3_update_progress(uint32_t current_ms, uint32_t total_ms) {
         if (pct > MP3_PROGRESS_BAR_RANGE) pct = MP3_PROGRESS_BAR_RANGE;
         lv_bar_set_value(g_now_playing_bar, pct, LV_ANIM_OFF);
     }
+    // Wind the cassette tape from the same source as the progress bar. Frozen
+    // on pause because playback (and thus this call) stops.
+    if (total_ms > 0) mp3_np_bg_set_progress((float)current_ms / (float)total_ms);
 }
 
 // ===================================================================
@@ -3296,19 +3297,22 @@ void mp3_apply_now_playing_theme() {
     } else {
         update_mp3_bottom_bar_left(mp3_hint_left_obj, g_playlist[current_index]);
     }
-    // The CD lives UNDER the list (child of the full-screen cont, so the
-    // list's top edge can't clip it). See through to it on Now Playing by
-    // making the list's white background transparent; restore the solid white
-    // on the track list (which also covers the parked disc). Hide the disc
-    // outright on the track list so scroll redraws don't blit it underneath.
+    // The art (CD disc / cassette container) lives UNDER the list (child of the
+    // full-screen cont, so the list's top edge can't clip it). See through to it
+    // on Now Playing by making the list's white background transparent; restore
+    // solid white on the track list (which also covers the parked art). Hide the
+    // art outright on the track list so scroll redraws don't blit it underneath.
 #if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
     if (mp3_list_obj)
         lv_obj_set_style_bg_opa(mp3_list_obj, show_now_playing ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
-#endif
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
-    if (g_cd_img) {
-        if (show_now_playing) lv_obj_clear_flag(g_cd_img, LV_OBJ_FLAG_HIDDEN);
-        else                  lv_obj_add_flag(g_cd_img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *art = g_cd_img;
+#else
+    lv_obj_t *art = g_cass_root;
+#endif
+    if (art) {
+        if (show_now_playing) lv_obj_clear_flag(art, LV_OBJ_FLAG_HIDDEN);
+        else                  lv_obj_add_flag(art, LV_OBJ_FLAG_HIDDEN);
     }
 #endif
 }
@@ -3356,129 +3360,129 @@ static void mp3_build_cd(lv_obj_t *parent)
 #endif // MP3_NP_BG_CD
 
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
-// Orbit the sprocket teeth around each reel hub to the current rotation angle.
-// Only the two small reel regions invalidate -> cheap redraw.
+#include "cassette_img.h"
+
+// Size + place one wound-tape pack (a dark circle) for radius `r`, centred on
+// its reel. Skips the work if the diameter is unchanged (so most progress
+// updates invalidate nothing — the radius creeps only over the whole song).
+static void mp3_cassette_set_pack(lv_obj_t *pack, int reel_dx, float r)
+{
+    if (!pack) return;
+    int d = (int)lroundf(r * 2.0f);
+    if (lv_obj_get_width(pack) == d) return;
+    lv_obj_set_size(pack, d, d);
+    lv_obj_align(pack, LV_ALIGN_CENTER, reel_dx, CASS_REEL_CY + CASS_Y_OFFSET);
+}
+
+// Wind the tape: supply reel (left) empties, takeup reel (right) fills, as
+// playback progresses. Tape is conserved, so pack AREA is linear in the amount
+// wound -> radius = sqrt(rmin^2 + frac*(rmax^2 - rmin^2)).
+static void mp3_cassette_apply_progress(void)
+{
+    if (!g_cass_built) return;
+    float p = g_cass_progress;
+    if (p < 0.0f) p = 0.0f; else if (p > 1.0f) p = 1.0f;
+    const float rmin2 = (float)(CASS_PACK_RMIN * CASS_PACK_RMIN);
+    const float span  = (float)(CASS_PACK_RMAX * CASS_PACK_RMAX) - rmin2;
+    mp3_cassette_set_pack(g_cass_packL, -CASS_REEL_DX, sqrtf(rmin2 + (1.0f - p) * span));
+    mp3_cassette_set_pack(g_cass_packR,  CASS_REEL_DX, sqrtf(rmin2 +         p  * span));
+}
+
+// Spin the hub cogs: pick the pre-rotated frame nearest the current angle. The
+// cog has 6-fold symmetry, so the frames span 60deg and wrap seamlessly.
+// Unchanged frame index -> no invalidation.
 static void mp3_cassette_apply_angle(void)
 {
     if (!g_cass_built) return;
-    float base = g_np_bg_angle * (float)M_PI / 180.0f;
-    for (int i = 0; i < CASS_TEETH; i++) {
-        float th = base + (float)i * (2.0f * (float)M_PI / CASS_TEETH);
-        int ox = (int)lroundf((float)CASS_TOOTH_R * cosf(th));
-        int oy = (int)lroundf((float)CASS_TOOTH_R * sinf(th));
-        if (g_cass_reelL[i])
-            lv_obj_align(g_cass_reelL[i], LV_ALIGN_CENTER, -CASS_REEL_DX + ox, CASS_REEL_DY + oy);
-        if (g_cass_reelR[i])
-            lv_obj_align(g_cass_reelR[i], LV_ALIGN_CENTER,  CASS_REEL_DX + ox, CASS_REEL_DY + oy);
-    }
+    float a = fmodf(g_np_bg_angle, 60.0f);
+    if (a < 0.0f) a += 60.0f;
+    int idx = (int)lroundf(a * (float)CASS_COG_FRAMES / 60.0f) % CASS_COG_FRAMES;
+    if (idx == g_cass_cog_frame) return;
+    g_cass_cog_frame = idx;
+    if (g_cass_cogL) lv_img_set_src(g_cass_cogL, cassette_cog_frames[idx]);
+    if (g_cass_cogR) lv_img_set_src(g_cass_cogR, cassette_cog_frames[idx]);
 }
 
-// Build a cassette shell + write-on label + exposed tape + two reels (wound-tape
-// pack, hub, and orbiting sprocket teeth) as a background layer of `parent`.
+// Create a small accent-recolored image object for `src` centred at (dx,dy).
+static lv_obj_t *mp3_cass_img(lv_obj_t *root, const lv_img_dsc_t *src, int dx, int dy)
+{
+    lv_obj_t *o = lv_img_create(root);
+    lv_img_set_src(o, src);
+    lv_obj_add_flag(o, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(o, LV_ALIGN_CENTER, dx, dy);
+    lv_obj_set_style_img_recolor(o, lv_color_hex(ACCENT_COLOR), 0);
+    lv_obj_set_style_img_recolor_opa(o, CASS_TINT_OPA, 0);
+    return o;
+}
+
+// Build the cassette: a static accent-tinted shell image with two live reels
+// (dark wound-tape pack + spinning hub cog) on top. Lives on the full-screen
+// `cont` (the list's parent) so the list's top edge can't clip it (same fix as
+// the CD). All parts go in one container so reset_handles can drop them at once.
 static void mp3_build_cassette(lv_obj_t *parent)
 {
-    for (int i = 0; i < CASS_TEETH; i++) { g_cass_reelL[i] = NULL; g_cass_reelR[i] = NULL; }
+    g_cass_packL = g_cass_packR = g_cass_cogL = g_cass_cogR = NULL;
+    g_cass_cog_frame = -1;
     g_cass_built = false;
 
-    lv_obj_t *root = lv_obj_create(parent);
-    lv_obj_set_size(root, CASS_BODY_W, CASS_BODY_H);
+    lv_obj_t *scr = lv_obj_get_parent(parent);
+    if (!scr) scr = parent;
+
+    lv_obj_t *root = lv_obj_create(scr);
+    g_cass_root = root;
+    lv_obj_set_size(root, DISP_HOR_RES, DISP_VER_RES);
     lv_obj_add_flag(root, LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_clear_flag(root, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(root, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_center(root);
     lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(root, 0, 0);
     lv_obj_set_style_pad_all(root, 0, 0);
 
-    // --- Shell (static): light shell with a soft vertical gradient ---
-    lv_obj_t *shell = lv_obj_create(root);
-    lv_obj_set_size(shell, CASS_BODY_W, CASS_BODY_H);
-    lv_obj_center(shell);
-    lv_obj_clear_flag(shell, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(shell, 8, 0);
-    lv_obj_set_style_bg_color(shell, lv_color_hex(CASS_SHELL_HEX), 0);
-    lv_obj_set_style_bg_grad_color(shell, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
-    lv_obj_set_style_bg_grad_dir(shell, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_opa(shell, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(shell, 1, 0);
-    lv_obj_set_style_border_color(shell, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
-    lv_obj_set_style_pad_all(shell, 0, 0);
+    const int rcy = CASS_REEL_CY + CASS_Y_OFFSET;
 
-    // --- Top write-on label strip (static) ---
-    lv_obj_t *label = lv_obj_create(root);
-    lv_obj_set_size(label, CASS_BODY_W - 16, 26);
-    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 7);
-    lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(label, 3, 0);
-    lv_obj_set_style_bg_color(label, lv_color_hex(CASS_LABEL_HEX), 0);
-    lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(label, 1, 0);
-    lv_obj_set_style_border_color(label, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
-    lv_obj_set_style_pad_all(label, 0, 0);
+    // Shell (static, accent-tinted) at the back.
+    mp3_cass_img(root, &cassette_shell_img, 0, CASS_Y_OFFSET);
 
-    // --- Exposed tape band between the reels (static) ---
-    lv_obj_t *tape = lv_obj_create(root);
-    lv_obj_set_size(tape, CASS_REEL_DX * 2, 4);
-    lv_obj_align(tape, LV_ALIGN_CENTER, 0, CASS_REEL_DY + CASS_PACK_DIA / 2 - 2);
-    lv_obj_clear_flag(tape, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(tape, 0, 0);
-    lv_obj_set_style_bg_color(tape, lv_color_hex(CASS_TAPE_HEX), 0);
-    lv_obj_set_style_bg_opa(tape, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(tape, 0, 0);
-
-    // --- Two reels: wound-tape pack + orbiting teeth + hub on top ---
-    const int rcx[2] = { -CASS_REEL_DX, CASS_REEL_DX };
+    // Wound-tape packs (dark circles) — sized later by apply_progress.
     for (int r = 0; r < 2; r++) {
         lv_obj_t *pack = lv_obj_create(root);
-        lv_obj_set_size(pack, CASS_PACK_DIA, CASS_PACK_DIA);
-        lv_obj_align(pack, LV_ALIGN_CENTER, rcx[r], CASS_REEL_DY);
         lv_obj_clear_flag(pack, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_style_radius(pack, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(pack, lv_color_hex(CASS_PACK_HEX), 0);
         lv_obj_set_style_bg_opa(pack, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(pack, 1, 0);
-        lv_obj_set_style_border_color(pack, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
+        lv_obj_set_style_border_width(pack, 0, 0);
         lv_obj_set_style_pad_all(pack, 0, 0);
-
-        // teeth (created before hub so the hub sits on top)
-        for (int i = 0; i < CASS_TEETH; i++) {
-            lv_obj_t *t = lv_obj_create(root);
-            lv_obj_set_size(t, CASS_TOOTH_SZ, CASS_TOOTH_SZ);
-            lv_obj_clear_flag(t, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_set_style_radius(t, LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_bg_color(t, lv_color_hex(CASS_TOOTH_HEX), 0);
-            lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(t, 0, 0);
-            if (r == 0) g_cass_reelL[i] = t; else g_cass_reelR[i] = t;
-        }
-
-        lv_obj_t *hub = lv_obj_create(root);
-        lv_obj_set_size(hub, CASS_HUB_DIA, CASS_HUB_DIA);
-        lv_obj_align(hub, LV_ALIGN_CENTER, rcx[r], CASS_REEL_DY);
-        lv_obj_clear_flag(hub, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(hub, lv_color_hex(CASS_HUB_HEX), 0);
-        lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(hub, 1, 0);
-        lv_obj_set_style_border_color(hub, lv_color_hex(CASS_SHELL_GRAD_HEX), 0);
-        lv_obj_set_style_pad_all(hub, 0, 0);
+        lv_obj_set_size(pack, CASS_PACK_RMIN * 2, CASS_PACK_RMIN * 2);
+        lv_obj_align(pack, LV_ALIGN_CENTER, r ? CASS_REEL_DX : -CASS_REEL_DX, rcy);
+        if (r == 0) g_cass_packL = pack; else g_cass_packR = pack;
     }
 
+    // Hub cogs (spin) on top of the packs.
+    g_cass_cogL = mp3_cass_img(root, cassette_cog_frames[0], -CASS_REEL_DX, rcy);
+    g_cass_cogR = mp3_cass_img(root, cassette_cog_frames[0],  CASS_REEL_DX, rcy);
+
     g_cass_built = true;
-    mp3_cassette_apply_angle();            // place teeth at current angle
-    lv_obj_move_background(root);           // sit behind the now-playing text
+    mp3_cassette_apply_progress();         // size packs for current progress
+    mp3_cassette_apply_angle();            // set cog frame for current angle
+    lv_obj_move_background(root);          // behind the list (and its text)
 }
 #endif // MP3_NP_BG_CASSETTE
 
 // ---- Background dispatch (compile-time selected) ----
 static void mp3_np_bg_reset_handles(void)
 {
+    // The CD image and the cassette container both live on the list's PARENT,
+    // so lv_obj_clean(list) does NOT free them — delete here before dropping
+    // the handles.
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_CD
-    // The disc is a child of the list's parent, so lv_obj_clean(list) does NOT
-    // free it — delete it here before dropping the handle.
     if (g_cd_img) lv_obj_del(g_cd_img);
+#elif MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+    if (g_cass_root) lv_obj_del(g_cass_root);   // deletes packs + cogs too
 #endif
     g_cd_img = NULL; g_cd_frame = -1;
-    for (int i = 0; i < CASS_TEETH; i++) { g_cass_reelL[i] = NULL; g_cass_reelR[i] = NULL; }
+    g_cass_root = NULL; g_cass_packL = g_cass_packR = NULL;
+    g_cass_cogL = g_cass_cogR = NULL; g_cass_cog_frame = -1;
     g_cass_built = false;
 }
 
@@ -3504,6 +3508,16 @@ static void mp3_np_bg_build(lv_obj_t *parent)
 #endif
 }
 
+static void mp3_np_bg_set_progress(float p)
+{
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+    g_cass_progress = p;
+    mp3_cassette_apply_progress();
+#else
+    (void)p;
+#endif
+}
+
 // Advance the spin by real elapsed time, throttled to ~NP_BG_FRAME_MS. No-op while
 // paused (freezes), off the Now Playing screen, or when no background is selected.
 // Call before lv_timer_handler().
@@ -3519,7 +3533,12 @@ static void mp3_np_bg_spin_tick(void)
     if (dt_us < (uint64_t)NP_BG_FRAME_MS * 1000) return;
     last_us = now;
 
-    g_np_bg_angle += (float)NP_BG_DEG_PER_SEC * (dt_us / 1000000.0f);
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE
+    const float deg_per_sec = (float)CASS_COG_DEG_PER_SEC;
+#else
+    const float deg_per_sec = (float)NP_BG_DEG_PER_SEC;
+#endif
+    g_np_bg_angle += deg_per_sec * (dt_us / 1000000.0f);
     if (g_np_bg_angle >= 360.0f) g_np_bg_angle -= 360.0f;
     mp3_np_bg_apply_angle();
 #endif
@@ -3715,6 +3734,8 @@ void play_mp3_stream(const char *start_filename) {
     // Fresh UI tree: drop background-art handles from any previous music
     // session without lv_obj_del (those objects died with the old screen).
     g_cd_img = NULL; g_cd_frame = -1;
+    g_cass_root = NULL; g_cass_packL = g_cass_packR = NULL;
+    g_cass_cogL = g_cass_cogR = NULL; g_cass_cog_frame = -1; g_cass_built = false;
 
     // === Music List ===
     lv_obj_t *list = lv_list_create(cont);
