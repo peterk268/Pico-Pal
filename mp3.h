@@ -147,9 +147,11 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 // --- Cassette motion (geometry comes from cassette_img.h) ---
 #define CASS_COG_DEG_PER_SEC 46             // hub-cog spin speed (deg/s) — subtle
 #define CASS_TINT_OPA        LV_OPA_TRANSP  // no accent tint — plain CD silver
-#define CASS_PACK_HEX        0xA8ADB3       // wound-tape pack (medium silver; lighter
+#define CASS_PACK_HEX        0xb3b6ba       // wound-tape pack (medium silver; lighter
                                             // than the metadata text so it stays readable)
-#define CASS_Y_OFFSET        0              // vertical nudge from TRUE screen center
+#define CASS_Y_OFFSET        0              // centered: the (now taller) shell spans
+                                            // the full inter-bar height — top edge at
+                                            // the title row, bottom symmetric to it
 
 // CD handles
 static lv_obj_t *g_cd_img   = NULL;         // disc image (source swapped to spin)
@@ -3396,13 +3398,14 @@ static void mp3_build_cd(lv_obj_t *parent)
 #ifdef MP3_HAVE_CASSETTE
 #include "cassette_img.h"
 
-// Size + place one wound-tape pack (a dark circle) for radius `r`, centred on
-// its reel. Skips the work if the diameter is unchanged (so most progress
+// Size + place one wound-tape pack (a silver circle) for radius `r`, centred on
+// its reel. Diameter is forced EVEN — an odd-diameter LVGL circle renders 1px
+// lopsided (the "blobby" look). Skips the work if unchanged (so most progress
 // updates invalidate nothing — the radius creeps only over the whole song).
 static void mp3_cassette_set_pack(lv_obj_t *pack, int reel_dx, float r)
 {
     if (!pack) return;
-    int d = (int)lroundf(r * 2.0f);
+    int d = 2 * (int)lroundf(r);           // even diameter -> symmetric circle
     if (lv_obj_get_width(pack) == d) return;
     lv_obj_set_size(pack, d, d);
     lv_obj_align(pack, LV_ALIGN_CENTER, reel_dx, CASS_REEL_CY + CASS_Y_OFFSET);
@@ -3478,14 +3481,16 @@ static void mp3_build_cassette(lv_obj_t *parent)
     // Shell (static, accent-tinted) at the back.
     mp3_cass_img(root, &cassette_shell_img, 0, CASS_Y_OFFSET);
 
-    // Wound-tape packs (dark circles) — sized later by apply_progress.
+    // Wound-tape packs (silver circles) — sized later by apply_progress. A thin
+    // slightly-darker border crisps the circle edge against the window.
     for (int r = 0; r < 2; r++) {
         lv_obj_t *pack = lv_obj_create(root);
         lv_obj_clear_flag(pack, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_style_radius(pack, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(pack, lv_color_hex(CASS_PACK_HEX), 0);
         lv_obj_set_style_bg_opa(pack, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(pack, 0, 0);
+        lv_obj_set_style_border_width(pack, 1, 0);
+        lv_obj_set_style_border_color(pack, lv_color_hex(0x9398A0), 0);
         lv_obj_set_style_pad_all(pack, 0, 0);
         lv_obj_set_size(pack, CASS_PACK_RMIN * 2, CASS_PACK_RMIN * 2);
         lv_obj_align(pack, LV_ALIGN_CENTER, r ? CASS_REEL_DX : -CASS_REEL_DX, rcy);
@@ -3673,13 +3678,13 @@ void draw_now_playing(lv_obj_t *parent)
     lv_obj_set_size(bar, DISP_HOR_RES - 26, 8);
     lv_obj_align_to(bar, time_label, LV_ALIGN_OUT_BOTTOM_LEFT, 0, spacing);
 
-    // bar background
+    // bar background (translucent so the cassette/art shows through the track)
     lv_obj_set_style_bg_color(bar, lv_color_hex(0xD0D0D0), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_60, LV_PART_MAIN);
 
-    // highlight fill
+    // highlight fill (translucent too, but kept stronger so progress stays clear)
     lv_obj_set_style_bg_color(bar, highlight_color, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_60, LV_PART_INDICATOR);
 
     lv_bar_set_range(bar, 0, MP3_PROGRESS_BAR_RANGE);
     g_now_playing_bar = bar;
