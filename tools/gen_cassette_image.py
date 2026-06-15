@@ -31,22 +31,26 @@ SS = 4                       # supersampling (box-filter downsample = AA)
 # Classic full cassette shell: label strip on top, central window with the two
 # reels in the middle, bottom head-access detail. (The Snowsky side-reel deck
 # was tried and reverted; user preferred this shape with the light palette.)
-W, H        = 144, 92        # shell image size
+W, H        = 148, 106       # shell image size (wider +2/side; height leaves a small
+                             # symmetric ~2px gap to both bars)
 REEL_DX     = 30             # reel center offset from middle (+/- x)
-REEL_CY     = 6              # reel center offset below middle (y)
-PACK_RMIN   = 7.0            # wound-tape pack radius when the reel is empty (= hub)
+REEL_CY     = 11             # reel center offset below middle — keeps the reels
+                             # centered in the area below the (top) label strip
+PACK_RMIN   = 10.0           # wound-tape pack radius when the reel is empty — kept
+                             # >= the cog radius so the pack always reads as a clean
+                             # ring around the cog (never a blob smaller than it)
 PACK_RMAX   = 17.0           # ...when the reel is full
 COG_SZ      = 18             # hub-cog frame size (square)
 COG_TEETH   = 6              # clutch-gear teeth
 
 # ---- CD-silver palette (light everywhere so dark metadata text stays
 #      readable on it; NO dark window/packs, NO blue tint at runtime) ----
-SHELL_RGB   = (206, 210, 214)   # = CD body 0xCED2D6
-SHELL_TOP   = (224, 228, 232)   # lighter toward the top (molded gradient)
-EDGE_RGB    = (158, 164, 170)   # outline / molded edge
-LABEL_RGB   = (236, 239, 242)   # top write-on label strip
-WINDOW_RGB  = (186, 191, 197)   # central window — a touch darker than the shell
-SEAT_RGB    = (230, 233, 236)   # reel-seat ring
+SHELL_RGB   = (230, 233, 236)   # light silver — kept well above the 0xD0D0D0 (208)
+SHELL_TOP   = (243, 245, 247)   # progress-bar track so the translucent bar reads on it
+EDGE_RGB    = (158, 164, 170)   # outline / molded edge (stays dark for definition)
+LABEL_RGB   = (251, 252, 253)   # near-white write-on label, stands out from the shell
+WINDOW_RGB  = (200, 205, 210)   # bottom-detail recess — a touch darker than the shell
+SEAT_RGB    = (246, 247, 248)   # reel-seat ring (light highlight on the lighter shell)
 SCREW_RGB   = (156, 162, 168)
 COG_RGB     = (214, 218, 222)   # silver clutch gear
 TICK_RGB    = (140, 146, 152)   # exposed tape / detail (medium — still < text)
@@ -111,16 +115,15 @@ def render_shell():
     over(rgb, a, rrect(x, y, cx, cy, (W - 6) * s, (H - 6) * s, 9 * s) -
          rrect(x, y, cx, cy, (W - 9) * s, (H - 9) * s, 8 * s), EDGE_RGB, 0.55)
 
-    # top write-on label strip (blank) with faint ruled lines
-    over(rgb, a, rrect(x, y, cx, cy - 28 * s, (W - 26) * s, 18 * s, 3 * s), LABEL_RGB, 0.95)
-    for dy in (-32, -24):
-        over(rgb, a, rrect(x, y, cx, cy + dy * s, (W - 40) * s, 1.0 * s, 0.5 * s), EDGE_RGB, 0.30)
+    # full-width write-on label at the very top — CLIPPED to the shell body so its
+    # top corners follow the shell's rounded corners (no corner-cutting). The track
+    # title is drawn over it by LVGL -> reads as the sticker.
+    body_clip = rrect(x, y, cx, cy, (W - 8) * s, (H - 8) * s, 8 * s)
+    lbl = rrect(x, y, cx, cy - 44 * s, (W - 10) * s, 15 * s, 3 * s)
+    over(rgb, a, np.minimum(lbl, body_clip), LABEL_RGB, 0.95)
 
-    # central window (see inside), light recess — centered on the reels and tall
-    # enough to fully enclose their seat circles (radius PACK_RMAX+3).
-    win_hh = PACK_RMAX + 6                  # half-height: reel seat (20) + 6 margin
-    over(rgb, a, rrect(x, y, cx, cy + REEL_CY * s, (W - 20) * s, win_hh * 2 * s, 6 * s),
-         WINDOW_RGB, WINDOW_A)
+    # (No central window — removed: it read too dark behind the metadata text.
+    # The reels sit directly on the uniform light shell.)
 
     # reel seat rings (the seats the hubs sit in)
     for sx in (-REEL_DX, REEL_DX):
