@@ -162,7 +162,7 @@ bool interlacing_field = 1; // 0 = even, 1 = odd
 uint16_t scanline_count = 0;
 
 #define ADD_TOP_PADDING 1
-#define TOP_PADDING 6
+#define TOP_PADDING 12
 uint16_t top_padding_counter = 0;
 
 #if ENABLE_FRAME_DEBUGGING

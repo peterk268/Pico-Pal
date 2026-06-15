@@ -146,8 +146,9 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 
 // --- Cassette motion (geometry comes from cassette_img.h) ---
 #define CASS_COG_DEG_PER_SEC 46             // hub-cog spin speed (deg/s) — subtle
-#define CASS_TINT_OPA        LV_OPA_30      // accent-tint strength on the shell/cogs
-#define CASS_PACK_HEX        0x36323A       // dark wound-tape pack
+#define CASS_TINT_OPA        LV_OPA_TRANSP  // no accent tint — plain CD silver
+#define CASS_PACK_HEX        0xA8ADB3       // wound-tape pack (medium silver; lighter
+                                            // than the metadata text so it stays readable)
 #define CASS_Y_OFFSET        0              // vertical nudge from TRUE screen center
 
 // CD handles

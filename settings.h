@@ -79,7 +79,7 @@
 #define SKIP_AUDIO_FRAMES_IN_FRAME_SKIP 1
 #define FPS_LIMITER_ENABLED 1
 
-#define ENABLE_BAT_MONITORING 1
+#define ENABLE_BAT_MONITORING 0
 // Extreme battery save: shuts off audio amp, stops audio processing, kills button LEDs,
 // and fixes LED PWM clkdiv for the 180MHz underclock instead of stepping LCD brightness.
 #define ENABLE_EXTREME_BATTERY_SAVE 1

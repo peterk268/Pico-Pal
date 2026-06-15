@@ -27,7 +27,10 @@ from PIL import Image
 
 SS = 4                       # supersampling (box-filter downsample = AA)
 
-# ---- shell geometry (px, must match the CASS_* #defines emitted below) ----
+# ---- geometry (px, must match the CASS_* #defines emitted below) ----
+# Classic full cassette shell: label strip on top, central window with the two
+# reels in the middle, bottom head-access detail. (The Snowsky side-reel deck
+# was tried and reverted; user preferred this shape with the light palette.)
 W, H        = 144, 92        # shell image size
 REEL_DX     = 30             # reel center offset from middle (+/- x)
 REEL_CY     = 6              # reel center offset below middle (y)
@@ -36,17 +39,19 @@ PACK_RMAX   = 17.0           # ...when the reel is full
 COG_SZ      = 18             # hub-cog frame size (square)
 COG_TEETH   = 6              # clutch-gear teeth
 
-# ---- neutral palette (RGB, recolored toward accent at runtime) ----
-SHELL_RGB   = (206, 211, 216)
+# ---- CD-silver palette (light everywhere so dark metadata text stays
+#      readable on it; NO dark window/packs, NO blue tint at runtime) ----
+SHELL_RGB   = (206, 210, 214)   # = CD body 0xCED2D6
 SHELL_TOP   = (224, 228, 232)   # lighter toward the top (molded gradient)
-EDGE_RGB    = (150, 156, 162)   # outline / molded edge
-LABEL_RGB   = (244, 246, 248)
-WINDOW_RGB  = (120, 128, 136)   # darker "see inside" smoke
-SEAT_RGB    = (232, 235, 238)   # white reel-seat ring
-SCREW_RGB   = (140, 146, 152)
-COG_RGB     = (228, 232, 236)   # light clutch gear
-SHELL_A     = 0.62              # base shell translucency
-WINDOW_A    = 0.50
+EDGE_RGB    = (158, 164, 170)   # outline / molded edge
+LABEL_RGB   = (236, 239, 242)   # top write-on label strip
+WINDOW_RGB  = (186, 191, 197)   # central window — a touch darker than the shell
+SEAT_RGB    = (230, 233, 236)   # reel-seat ring
+SCREW_RGB   = (156, 162, 168)
+COG_RGB     = (214, 218, 222)   # silver clutch gear
+TICK_RGB    = (140, 146, 152)   # exposed tape / detail (medium — still < text)
+SHELL_A     = 0.90              # near-opaque silver, like the CD disc
+WINDOW_A    = 0.85
 
 
 def grid(w, h):
@@ -102,42 +107,31 @@ def render_shell():
     # premultiplied-ish accumulate handled by over() afterwards; seed straight:
     rgb[:] = np.where(src_a[..., None] > 1e-6, rgb / np.where(src_a > 1e-6, src_a, 1)[..., None], 0)
 
-    # outline + inner molded highlight
-    over(rgb, a, ring(x, y, cx, cy, (W - 6) / 2.0 * s, 1.5 * s) * 0 +
-         rrect(x, y, cx, cy, (W - 6) * s, (H - 6) * s, 9 * s) -
+    # outline + inner molded edge
+    over(rgb, a, rrect(x, y, cx, cy, (W - 6) * s, (H - 6) * s, 9 * s) -
          rrect(x, y, cx, cy, (W - 9) * s, (H - 9) * s, 8 * s), EDGE_RGB, 0.55)
 
-    # top label strip (blank write-on) with faint ruled lines
-    over(rgb, a, rrect(x, y, cx, cy - 28 * s, (W - 26) * s, 18 * s, 3 * s), LABEL_RGB, 0.92)
+    # top write-on label strip (blank) with faint ruled lines
+    over(rgb, a, rrect(x, y, cx, cy - 28 * s, (W - 26) * s, 18 * s, 3 * s), LABEL_RGB, 0.95)
     for dy in (-32, -24):
         over(rgb, a, rrect(x, y, cx, cy + dy * s, (W - 40) * s, 1.0 * s, 0.5 * s), EDGE_RGB, 0.30)
 
-    # central window (see inside), darker smoke
-    over(rgb, a, rrect(x, y, cx, cy + 8 * s, (W - 20) * s, 40 * s, 5 * s), WINDOW_RGB, WINDOW_A)
+    # central window (see inside), light recess — centered on the reels and tall
+    # enough to fully enclose their seat circles (radius PACK_RMAX+3).
+    win_hh = PACK_RMAX + 6                  # half-height: reel seat (20) + 6 margin
+    over(rgb, a, rrect(x, y, cx, cy + REEL_CY * s, (W - 20) * s, win_hh * 2 * s, 6 * s),
+         WINDOW_RGB, WINDOW_A)
 
-    # reel seat rings (the white toothed seats the hubs sit in)
+    # reel seat rings (the seats the hubs sit in)
     for sx in (-REEL_DX, REEL_DX):
-        rcx, rcy = cx + sx * s, cy + REEL_CY * s
-        over(rgb, a, ring(x, y, rcx, rcy, (PACK_RMAX + 3) * s, 2.0 * s), SEAT_RGB, 0.85)
+        over(rgb, a, ring(x, y, cx + sx * s, cy + REEL_CY * s, (PACK_RMAX + 3) * s, 2.0 * s),
+             SEAT_RGB, 0.85)
 
-    # exposed tape band across the window bottom between the reels
-    over(rgb, a, rrect(x, y, cx, cy + (REEL_CY + PACK_RMAX + 1) * s,
-                       (REEL_DX * 2) * s, 2.0 * s, 0.5 * s), (60, 60, 66), 0.85)
-
-    # 5 screw posts (4 corners + bottom center)
-    screws = [(-(W / 2 - 11), -(H / 2 - 11)), ((W / 2 - 11), -(H / 2 - 11)),
-              (-(W / 2 - 11), (H / 2 - 11)), ((W / 2 - 11), (H / 2 - 11)),
-              (0, (H / 2 - 9))]
-    for sx, sy in screws:
-        scx, scy = cx + sx * s, cy + sy * s
-        over(rgb, a, disc(x, y, scx, scy, 3.2 * s), SCREW_RGB, 0.8)
-        over(rgb, a, disc(x, y, scx, scy, 1.4 * s), EDGE_RGB, 0.9)
-
-    # bottom front-lip detail: head-access cutout + capstan/sprocket holes
-    over(rgb, a, rrect(x, y, cx, cy + (H / 2 - 7) * s, 34 * s, 9 * s, 2 * s), WINDOW_RGB, 0.55)
-    over(rgb, a, rrect(x, y, cx, cy + (H / 2 - 7) * s, 14 * s, 5 * s, 1 * s), (70, 70, 76), 0.85)  # felt pad
+    # bottom front-lip detail: head-access cutout + felt pad + capstan holes
+    over(rgb, a, rrect(x, y, cx, cy + (H / 2 - 7) * s, 34 * s, 9 * s, 2 * s), WINDOW_RGB, 0.7)
+    over(rgb, a, rrect(x, y, cx, cy + (H / 2 - 7) * s, 14 * s, 5 * s, 1 * s), (150, 156, 162), 0.9)
     for sx in (-9, 9):
-        over(rgb, a, disc(x, y, cx + sx * s, cy + (H / 2 - 7) * s, 1.6 * s), (40, 40, 46), 0.9)
+        over(rgb, a, disc(x, y, cx + sx * s, cy + (H / 2 - 7) * s, 1.6 * s), (120, 126, 132), 0.9)
 
     return downsample(rgb, a)
 
@@ -159,7 +153,7 @@ def render_cog(rot_deg):
         ang = rot_deg + k * (360.0 / COG_TEETH)
         d = (th - ang + 180.0) % 360.0 - 180.0
         notch = (np.abs(d) < 14.0) & (rr > 3.5 * s) & (rr < 7.0 * s)
-        over(rgb, a, notch.astype(float), (90, 96, 102), 0.9)
+        over(rgb, a, notch.astype(float), TICK_RGB, 0.9)
     # center hole (spindle) — leave transparent; ring around it
     over(rgb, a, ring(x, y, cx, cy, 3.0 * s, 1.2 * s), EDGE_RGB, 0.8)
     return downsample(rgb, a)
@@ -221,7 +215,7 @@ def composite_preview(shell, cogs, progress, accent, accent_opa, cog_idx=0):
     ct = crgb * (1 - accent_opa) + acc * accent_opa
     for sx, rp in ((-REEL_DX, rsup), (REEL_DX, rtak)):
         m = disc(x, y, cx + sx, cy + REEL_CY, rp)[..., None]
-        img = np.array([54, 50, 58]) * m + img * (1 - m)     # dark wound tape
+        img = np.array([168, 173, 179]) * m + img * (1 - m)  # wound tape (= CASS_PACK_HEX)
         oy = int(cy + REEL_CY - COG_SZ / 2)
         ox = int(cx + sx - COG_SZ / 2)
         caf = (ca / 255.0)[..., None]
@@ -273,7 +267,8 @@ def main():
     with open(header, "w") as f:
         f.write("\n".join(lines))
 
-    accent, accent_opa = (0x00, 0x94, 0xE1), 0.22
+    # CD gray: no accent tint (firmware sets CASS_TINT_OPA = 0).
+    accent, accent_opa = (0x00, 0x94, 0xE1), 0.0
     prev = composite_preview(shell, cogs, 0.35, accent, accent_opa)
     ppath = os.path.join(root, "images", "cassette_preview.png")
     Image.fromarray(prev, "RGB").resize((W * 4, H * 4), Image.NEAREST).save(ppath)
