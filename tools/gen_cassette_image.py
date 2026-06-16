@@ -31,8 +31,8 @@ SS = 4                       # supersampling (box-filter downsample = AA)
 # Classic full cassette shell: label strip on top, central window with the two
 # reels in the middle, bottom head-access detail. (The Snowsky side-reel deck
 # was tried and reverted; user preferred this shape with the light palette.)
-W, H        = 148, 106       # shell image size (wider +2/side; height leaves a small
-                             # symmetric ~2px gap to both bars)
+W, H        = 152, 106       # shell image size (width grown in +2/side steps; height
+                             # leaves a small symmetric ~2px gap to both bars)
 REEL_DX     = 30             # reel center offset from middle (+/- x)
 REEL_CY     = 11             # reel center offset below middle — keeps the reels
                              # centered in the area below the (top) label strip
@@ -119,22 +119,19 @@ def render_shell():
     # top corners follow the shell's rounded corners (no corner-cutting). The track
     # title is drawn over it by LVGL -> reads as the sticker.
     body_clip = rrect(x, y, cx, cy, (W - 8) * s, (H - 8) * s, 8 * s)
-    lbl = rrect(x, y, cx, cy - 44 * s, (W - 10) * s, 15 * s, 3 * s)
+    lbl = rrect(x, y, cx, cy - 40 * s, (W - 10) * s, 23 * s, 3 * s)  # taller: fits 2 lines
     over(rgb, a, np.minimum(lbl, body_clip), LABEL_RGB, 0.95)
+    # two faint grey ruled "write-on" lines across the label (8px apart, under the title)
+    for ly in (-39, -31):
+        over(rgb, a, rrect(x, y, cx, cy + ly * s, (W - 18) * s, 1.0 * s, 0.5 * s), EDGE_RGB, 0.35)
 
     # (No central window — removed: it read too dark behind the metadata text.
-    # The reels sit directly on the uniform light shell.)
+    # The reels sit directly on the uniform light shell. No bottom notch either.)
 
     # reel seat rings (the seats the hubs sit in)
     for sx in (-REEL_DX, REEL_DX):
         over(rgb, a, ring(x, y, cx + sx * s, cy + REEL_CY * s, (PACK_RMAX + 3) * s, 2.0 * s),
              SEAT_RGB, 0.85)
-
-    # bottom front-lip detail: head-access cutout + felt pad + capstan holes
-    over(rgb, a, rrect(x, y, cx, cy + (H / 2 - 7) * s, 34 * s, 9 * s, 2 * s), WINDOW_RGB, 0.7)
-    over(rgb, a, rrect(x, y, cx, cy + (H / 2 - 7) * s, 14 * s, 5 * s, 1 * s), (150, 156, 162), 0.9)
-    for sx in (-9, 9):
-        over(rgb, a, disc(x, y, cx + sx * s, cy + (H / 2 - 7) * s, 1.6 * s), (120, 126, 132), 0.9)
 
     return downsample(rgb, a)
 
