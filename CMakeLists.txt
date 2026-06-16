@@ -53,6 +53,15 @@ set(RP2350_GBC_APP_SOURCES
     ext/i2s/i2s.c
     esp_link.c
     esp_serial_flasher_port.c
+    # Apple Lossless (ALAC) decode path — Apache-2.0 reference decoder (decode
+    # only) + a C shim. Driven by inc/m4a.h (MP4 demuxer). See inc/alac_shim.h.
+    ext/alac/alac_shim.cpp
+    ext/alac/ALACDecoder.cpp
+    ext/alac/ALACBitUtilities.c
+    ext/alac/EndianPortable.c
+    ext/alac/ag_dec.c
+    ext/alac/dp_dec.c
+    ext/alac/matrix_dec.c
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})

@@ -17,6 +17,7 @@
 #include "dr_mp3.h"
 #include "dr_wav.h"
 #include "dr_flac.h"
+#include "m4a.h"          // ALAC (.m4a) demuxer + decoder (see inc/m4a.h)
 #include "ff.h"
 #include <string.h>
 #include <stdlib.h>
@@ -1285,8 +1286,28 @@ static bool has_flac_extension(const char *name) {
             (e[3]=='a'||e[3]=='A') && (e[4]=='c'||e[4]=='C'));
 }
 
+// Check if name ends with ".m4a" or ".alac" (case-insensitive). Both carry
+// ALAC audio inside an MP4 container; ".alac" is rare but some tools emit it.
+static bool has_m4a_extension(const char *name) {
+    size_t len = strlen(name);
+    if (len >= 4) {
+        const char *e = name + len - 4;
+        if (e[0]=='.' && (e[1]=='m'||e[1]=='M') && e[2]=='4' && (e[3]=='a'||e[3]=='A'))
+            return true;
+    }
+    if (len >= 5) {
+        const char *e = name + len - 5;
+        if (e[0]=='.' &&
+            (e[1]=='a'||e[1]=='A') && (e[2]=='l'||e[2]=='L') &&
+            (e[3]=='a'||e[3]=='A') && (e[4]=='c'||e[4]=='C'))
+            return true;
+    }
+    return false;
+}
+
 static bool has_audio_extension(const char *name) {
-    return has_mp3_extension(name) || has_wav_extension(name) || has_flac_extension(name);
+    return has_mp3_extension(name) || has_wav_extension(name) ||
+           has_flac_extension(name) || has_m4a_extension(name);
 }
 
 // Get basename from path ("music/rock.mp3" -> "rock.mp3")
@@ -2077,6 +2098,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     play_result_t result = PLAY_RESULT_STOP;
     bool is_wav  = has_wav_extension(filepath);
     bool is_flac = has_flac_extension(filepath);
+    bool is_m4a  = has_m4a_extension(filepath);
 
     mp3_stream_t *stream = (mp3_stream_t *)calloc(1, sizeof(mp3_stream_t));
     if (!stream) {
@@ -2110,6 +2132,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
     drflac          *flac            = NULL;
     drflac_seekpoint *flac_seekcache = NULL;
     uint32_t         flac_seekcache_count = 0;
+    // ---- ALAC (.m4a) demuxer + decoder ----
+    m4a_t  *m4a  = NULL;
     // ---- MP3 decoder ----
     drmp3  *mp3  = NULL;
 
@@ -2228,6 +2252,64 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
         }
 
+    } else if (is_m4a) {
+        printf("Streaming ALAC/M4A file (%lu bytes)...\n", (unsigned long)file_size);
+
+        m4a = (m4a_t *)calloc(1, sizeof(m4a_t));
+        if (!m4a) { result = PLAY_RESULT_NEXT; goto CLEANUP_FILE; }
+
+        // Parses the MP4 boxes + builds the ALAC decoder. Returns false for
+        // non-ALAC .m4a (e.g. AAC) or malformed files so we skip gracefully.
+        if (!m4a_open(m4a, &stream->file)) {
+            printf("E m4a_open failed (not ALAC or unsupported) for '%s'\n", filepath);
+            free(m4a); m4a = NULL;
+            result = PLAY_RESULT_NEXT;
+            goto CLEANUP_FILE;
+        }
+
+        track_sample_rate = m4a->sample_rate;
+        track_channels    = (uint8_t)m4a->channels;
+
+        printf("ALAC: %u Hz, %u ch, %u-bit, %u frames/packet, %u packets\n",
+               m4a->sample_rate, m4a->channels, m4a->bit_depth,
+               m4a->frames_per_packet, m4a->sample_count);
+
+        // Copy parsed ilst tags; fall back to filename if no title tag.
+        if (mp3_tags_ensure_alloc()) {
+            memset(g_mp3_tags, 0, sizeof(*g_mp3_tags));
+            if (m4a->title[0])  memcpy(g_mp3_tags->title,  m4a->title,  sizeof(g_mp3_tags->title)  - 1);
+            if (m4a->artist[0]) memcpy(g_mp3_tags->artist, m4a->artist, sizeof(g_mp3_tags->artist) - 1);
+            if (m4a->album[0])  memcpy(g_mp3_tags->album,  m4a->album,  sizeof(g_mp3_tags->album)  - 1);
+            if (g_mp3_tags->title[0] == '\0') {
+                const char *base = basename_from_path(filepath);
+                size_t blen = strlen(base);
+                // Strip the extension (".m4a" = 4, ".alac" = 5) for display.
+                size_t ext = has_m4a_extension(base) && blen > 4 &&
+                             base[blen-5]=='.' ? 5 : 4;
+                size_t copy_len = (blen > ext) ? (blen - ext) : blen;
+                if (copy_len >= sizeof(g_mp3_tags->title)) copy_len = sizeof(g_mp3_tags->title) - 1;
+                memcpy(g_mp3_tags->title, base, copy_len);
+                g_mp3_tags->title[copy_len] = '\0';
+            }
+        }
+
+        // Duration from the stts frame total.
+        g_total_duration_ms = 0;
+        if (m4a->sample_rate && m4a->total_frames)
+            g_total_duration_ms = (uint32_t)(m4a->total_frames * 1000 / m4a->sample_rate);
+        printf("ALAC duration: %u ms (%llu frames @ %u Hz)\n",
+               g_total_duration_ms, (unsigned long long)m4a->total_frames, m4a->sample_rate);
+
+        // Resume: seek to approximate frame offset if requested.
+        if (g_byte_offset > 0 && track_sample_rate > 0 && g_total_duration_ms > 0 && m4a->total_frames > 0) {
+            uint64_t target_frame = m4a->total_frames * g_byte_offset / file_size;
+            if (m4a_seek_to_pcm_frame(m4a, target_frame)) {
+                played_frames = target_frame;
+                g_time_display_base_frames = played_frames;
+                g_time_display_offset_ms   = (int64_t)(target_frame * 1000 / track_sample_rate);
+            }
+        }
+
     } else {
         printf("Streaming MP3 file (%lu bytes)...\n", (unsigned long)file_size);
 
@@ -2327,7 +2409,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         draw_now_playing(mp3_list_obj);
     }
 
-    printf("%s: %u Hz, %u ch\n", is_wav ? "WAV" : is_flac ? "FLAC" : "MP3", track_sample_rate, track_channels);
+    printf("%s: %u Hz, %u ch\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "ALAC" : "MP3", track_sample_rate, track_channels);
 #if ALLOW_48KHz_PERFECT_PITCH
     // Switch sys clock for optimal integer I2S divider: 300MHz for 48kHz, 340MHz for everything else.
     // No-ops if already at the right clock. Handles I2S stop/restart + DAC mute internally.
@@ -2365,7 +2447,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     i2s_sample_t *buf_decoding = pcmB;
 
     // Extra prefill for MP3 ring buffer (WAV/FLAC reads directly from FatFS)
-    if (!is_wav && !is_flac) {
+    if (!is_wav && !is_flac && !is_m4a) {
         for (int i = 0; i < 4 && !stream->eof; i++) {
             mp3_refill(stream);
         }
@@ -2375,18 +2457,20 @@ static play_result_t mp3_play_single_track(const char *filepath,
 #define DECODE_FRAMES(dst) \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
+     : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s32(m4a,  PCM_FRAME_COUNT, (int32_t *)(dst)) \
                : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst)))
 #else
 #define DECODE_FRAMES(dst) \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s16(wav,   PCM_FRAME_COUNT, (dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s16(flac, PCM_FRAME_COUNT, (drflac_int16 *)(dst)) \
+     : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s16(m4a,  PCM_FRAME_COUNT, (int16_t *)(dst)) \
                : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst)))
 #endif
 
-    printf("Starting %s stream...\n", is_wav ? "WAV" : is_flac ? "FLAC" : "MP3");
+    printf("Starting %s stream...\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "ALAC" : "MP3");
     if (is_flac && flac)
         printf("\tflac state:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n", (void *)flac);
-    if (!is_wav && !is_flac)
+    if (!is_wav && !is_flac && !is_m4a)
         printf("\tpData:%p ring:%p pcmA:%p pcmB:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n",
                (void *)s_drmp3_pdata, (void *)s_mp3_ring_buf, (void *)s_pcmA, (void *)s_pcmB);
 
@@ -2397,7 +2481,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (paused) i2s_dma_write_silence(&i2s_config);
     else        i2s_dma_write(&i2s_config, buf_play);
 
-    if (!is_wav && !is_flac) {
+    if (!is_wav && !is_flac && !is_m4a) {
         for (int i = 0; i < 4 && !stream->eof; i++) mp3_refill(stream);
     }
 
@@ -2477,7 +2561,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // SD mini-refills (MP3 ring buffer only; WAV/FLAC reads directly)
             // 3 passes keep the ring buffer near-full at high bitrates, reducing
             // inline SD reads inside drmp3_read_pcm_frames_s16 at VBR spikes.
-            if (!is_wav && !is_flac) {
+            if (!is_wav && !is_flac && !is_m4a) {
                 for (int i = 0;
                      i < 3 && stream->count < (MP3_STREAM_BUF_SIZE - MP3_REFILL_CHUNK) && !stream->eof;
                      i++) {
@@ -2520,7 +2604,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 if (replay_previous_chunk) {
                     replayed_chunk_count++;
                     // Prioritize ring-buffer refill and decode catch-up over UI work on underrun.
-                    if (!is_wav && !is_flac) {
+                    if (!is_wav && !is_flac && !is_m4a) {
                         for (int i = 0; i < 4 && stream->count < (MP3_STREAM_BUF_SIZE / 2) && !stream->eof; i++) {
                             mp3_refill(stream);
                         }
@@ -2538,7 +2622,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 static uint64_t max_decode_us = 0;
                 if (decode_us > max_decode_us) {
                     max_decode_us = decode_us;
-                    const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : "MP3";
+                    const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "ALAC" : "MP3";
                     printf("  [%s max decode: %llu us (budget: 70ms)]\n", fmt, decode_us);
                 }
 
@@ -2568,7 +2652,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     }
                 }
 
-                bool at_eof = (is_wav || is_flac) ? (frames == 0) : (frames == 0 && stream->eof);
+                bool at_eof = (is_wav || is_flac || is_m4a) ? (frames == 0) : (frames == 0 && stream->eof);
 
                 if (frames == 0) {
                     if (at_eof) {
@@ -2586,6 +2670,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             drwav_seek_to_pcm_frame(wav, 0);
                         } else if (is_flac) {
                             drflac_seek_to_pcm_frame(flac, 0);
+                        } else if (is_m4a) {
+                            m4a_seek_to_pcm_frame(m4a, 0);
                         } else {
                             f_lseek(&stream->file, 0);
                             stream->rd = stream->wr = stream->count = 0;
@@ -2924,13 +3010,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             printf("Rewind -%ds (held %llums)\n", step, (unsigned long long)held_ms);
 
                             bool seek_ok = false;
-                            if (is_wav || is_flac) {
+                            if (is_wav || is_flac || is_m4a) {
                                 int64_t cur_ms = (int64_t)((played_frames - g_time_display_base_frames) * 1000 / track_sample_rate) + g_time_display_offset_ms;
                                 int64_t target_ms = cur_ms - (int64_t)step * 1000;
                                 if (target_ms < 0) target_ms = 0;
                                 uint64_t target_frame = (uint64_t)target_ms * track_sample_rate / 1000;
-                                bool seeked = is_wav ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
-                                                     : drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame);
+                                bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
+                                            : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
+                                                      : m4a_seek_to_pcm_frame(m4a, target_frame);
                                 if (seeked) {
                                     fill_ready = false;
                                     played_frames              = target_frame;
@@ -2989,14 +3076,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             printf("Fast-forward +%ds (held %llums)\n", step, (unsigned long long)held_ms);
 
                             bool seek_ok = false;
-                            if (is_wav || is_flac) {
+                            if (is_wav || is_flac || is_m4a) {
                                 int64_t cur_ms = (int64_t)((played_frames - g_time_display_base_frames) * 1000 / track_sample_rate) + g_time_display_offset_ms;
                                 int64_t target_ms = cur_ms + (int64_t)step * 1000;
                                 if (target_ms < 0) target_ms = 0;
                                 if (g_total_duration_ms > 0 && target_ms > (int64_t)g_total_duration_ms) target_ms = (int64_t)g_total_duration_ms;
                                 uint64_t target_frame = (uint64_t)target_ms * track_sample_rate / 1000;
-                                bool seeked = is_wav ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
-                                                     : drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame);
+                                bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
+                                            : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
+                                                      : m4a_seek_to_pcm_frame(m4a, target_frame);
                                 if (seeked) {
                                     fill_ready = false;
                                     played_frames              = target_frame;
@@ -3310,6 +3398,11 @@ CLEANUP_MP3:
         drflac_close(flac);
         flac = NULL;
     }
+    if (m4a) {
+        m4a_close(m4a);   // frees ALAC decoder + sample tables + buffers (not the FIL)
+        free(m4a);
+        m4a = NULL;
+    }
     if (mp3) {
         drmp3_uninit(mp3);
         // Don't free — s_mp3_state keeps this allocation alive for the next track.
@@ -3493,7 +3586,8 @@ static int mp3_np_bg_mode_for_file(const char *path)
 {
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
     if (has_wav_extension(path))  return MP3_NP_BG_VINYL;
-    if (has_flac_extension(path)) return MP3_NP_BG_CD;
+    // ALAC is lossless like FLAC, so it shares the spinning-CD look.
+    if (has_flac_extension(path) || has_m4a_extension(path)) return MP3_NP_BG_CD;
     return MP3_NP_BG_CASSETTE;
 #else
     (void)path;
