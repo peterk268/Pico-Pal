@@ -280,7 +280,7 @@ static lv_obj_t   *g_track_mark_rows[MP3_MAX_TRACK_MARKERS]   = { NULL, NULL };
 static const char *g_track_mark_glyph[MP3_MAX_TRACK_MARKERS]  = { NULL, NULL };
 static lv_color_t  g_track_mark_color[MP3_MAX_TRACK_MARKERS];
 static lv_coord_t  g_track_mark_yofs[MP3_MAX_TRACK_MARKERS]   = { 0, 0 };
-static int         g_track_mark_pending = 0;
+static uint8_t     g_track_mark_pending = 0;
 
 // Delete the overlay markers currently on screen (call when leaving / rebuilding
 // the track list).
