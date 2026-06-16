@@ -45,8 +45,15 @@ COG_TEETH   = 6              # clutch-gear teeth
 
 # ---- CD-silver palette (light everywhere so dark metadata text stays
 #      readable on it; NO dark window/packs, NO blue tint at runtime) ----
-SHELL_RGB   = (230, 233, 236)   # light silver — kept well above the 0xD0D0D0 (208)
-SHELL_TOP   = (243, 245, 247)   # progress-bar track so the translucent bar reads on it
+# COOL (blue-grey) silver — blue channel clearly above red/green so it reads as
+# cool brushed metal, not dead grey. Brightest at the top. Still light enough that
+# the dark metadata text overlaid on it remains readable.
+SHELL_RGB   = (212, 222, 238)   # body — blue clearly > red (cool); kept above the
+SHELL_TOP   = (233, 240, 251)   # 0xD0D0D0 (208) progress-bar track so the bar reads on it
+SHEEN_RGB   = (255, 255, 255)   # diagonal specular highlight (premium molded-plastic look)
+SHEEN_OPA   = 0.55              # highlight strength
+SHADE_OPA   = 0.30              # lower-right shadow strength (molded depth)
+SHEEN_ON    = True              # master toggle (comparison script flips this)
 EDGE_RGB    = (158, 164, 170)   # outline / molded edge (stays dark for definition)
 LABEL_RGB   = (251, 252, 253)   # near-white write-on label, stands out from the shell
 WINDOW_RGB  = (200, 205, 210)   # bottom-detail recess — a touch darker than the shell
@@ -110,6 +117,26 @@ def render_shell():
     rgb[:] = body_rgb * src_a[..., None]
     # premultiplied-ish accumulate handled by over() afterwards; seed straight:
     rgb[:] = np.where(src_a[..., None] > 1e-6, rgb / np.where(src_a > 1e-6, src_a, 1)[..., None], 0)
+
+    # diagonal specular sheen — a soft broad highlight sweeping top-left to
+    # bottom-right, clipped to the body. This is the biggest "molded/lit plastic"
+    # vs "flat grey rectangle" cue (the CD gets its richness the same way). A
+    # second faint dark band along the bottom edge adds molded depth. Both are
+    # gentle and confined below the label band so text contrast is untouched.
+    if SHEEN_ON:
+        # Glossy molded-plastic look. The shell is near-white, so a white
+        # highlight alone has no headroom to read — first lay a diagonal TONAL
+        # SWEEP (light top-left -> deeper bottom-right) to create a light/dark
+        # field, then a crisp bright STREAK + thin GLINT on top of it = the
+        # classic "window reflection on glossy plastic" cue.
+        diag = (x - cx) / w + (y - cy) / h          # -1..1 along the TL->BR diagonal
+        sweep = np.clip(0.5 + 0.5 * diag, 0.0, 1.0)               # 0 (TL) .. 1 (BR)
+        over(rgb, a, body * sweep, EDGE_RGB, SHADE_OPA)           # darken toward BR
+        over(rgb, a, body * (1.0 - sweep), SHEEN_RGB, SHEEN_OPA * 0.5)  # lift TL
+        sheen = np.exp(-((diag + 0.30) ** 2) / (2 * 0.085 ** 2))  # main bright streak
+        over(rgb, a, body * sheen, SHEEN_RGB, SHEEN_OPA)
+        glint = np.exp(-((diag + 0.55) ** 2) / (2 * 0.040 ** 2))  # thin parallel glint
+        over(rgb, a, body * glint, SHEEN_RGB, SHEEN_OPA)
 
     # outline + inner molded edge
     over(rgb, a, rrect(x, y, cx, cy, (W - 6) * s, (H - 6) * s, 9 * s) -
