@@ -112,11 +112,15 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 //              live reels: a dark wound-tape pack per reel whose radius tracks
 //              playback progress (tape winds across the song) + a spinning hub
 //              cog (pre-rotated frames). (cassette_img.h, tools/gen_cassette_image.py)
-// AUTO picks per current file at runtime: MP3 -> cassette, WAV/FLAC -> CD.
+//   VINYL    — a blue colored-vinyl record (pre-rotated frames swapped per tick,
+//              like the CD) with a white center label + a static tonearm overlay
+//              entering from the right. (vinyl_disc_img.h, tools/gen_vinyl_image.py)
+// AUTO picks per current file at runtime: MP3 -> cassette, WAV -> vinyl, FLAC -> CD.
 #define MP3_NP_BG_NONE      0               // plain Now Playing (no background art)
 #define MP3_NP_BG_CD        1               // always the spinning CD
 #define MP3_NP_BG_CASSETTE  2               // always the cassette
-#define MP3_NP_BG_AUTO      3               // per-file: MP3 -> cassette, WAV/FLAC -> CD
+#define MP3_NP_BG_AUTO      3               // per-file: MP3->cassette, WAV->vinyl, FLAC->CD
+#define MP3_NP_BG_VINYL     4               // always the vinyl
 
 #ifndef MP3_NOW_PLAYING_BG
 #define MP3_NOW_PLAYING_BG  MP3_NP_BG_AUTO  // NONE / CD / CASSETTE / AUTO
@@ -129,6 +133,9 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 #endif
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_CASSETTE || MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
 #define MP3_HAVE_CASSETTE 1
+#endif
+#if MP3_NOW_PLAYING_BG == MP3_NP_BG_VINYL || MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
+#define MP3_HAVE_VINYL 1
 #endif
 #if MP3_NOW_PLAYING_BG != MP3_NP_BG_NONE
 #define MP3_HAVE_NP_BG 1                    // any animated background compiled in
@@ -143,6 +150,11 @@ static lv_obj_t *g_now_playing_bar         = NULL;
                                             // frames; fits the 104px gap between the
                                             // 20px bars without going under them
 #define CD_Y_OFFSET        0                // vertical nudge from TRUE screen center
+
+// --- Vinyl geometry (must match the generated frames; tonearm placement +
+//     VINYL_ARM_* come from vinyl_disc_img.h) ---
+#define VINYL_DIAMETER     100              // disc size (px) — matches generated frames
+#define VINYL_Y_OFFSET     0                // vertical nudge from TRUE screen center
 
 // --- Cassette motion (geometry comes from cassette_img.h) ---
 #define CASS_COG_DEG_PER_SEC 46             // hub-cog spin speed (deg/s) — subtle
@@ -165,6 +177,10 @@ static lv_obj_t *g_cass_cogR  = NULL;       // right hub cog (spins)
 static int       g_cass_cog_frame = -1;     // current cog frame index
 static float     g_cass_progress  = 0.0f;   // 0..1 playback progress (drives winding)
 static bool      g_cass_built = false;
+// Vinyl handles
+static lv_obj_t *g_vinyl_root  = NULL;      // container (disc + tonearm)
+static lv_obj_t *g_vinyl_img   = NULL;      // disc image (source swapped to spin)
+static int       g_vinyl_frame = -1;        // current frame index (-1 = force set)
 
 #ifdef MP3_HAVE_NP_BG
 static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
@@ -3331,6 +3347,9 @@ void mp3_apply_now_playing_theme() {
 #ifdef MP3_HAVE_CASSETTE
     if (g_cass_root)  art = g_cass_root;
 #endif
+#ifdef MP3_HAVE_VINYL
+    if (g_vinyl_root) art = g_vinyl_root;
+#endif
     if (art) {
         if (show_now_playing) lv_obj_clear_flag(art, LV_OBJ_FLAG_HIDDEN);
         else                  lv_obj_add_flag(art, LV_OBJ_FLAG_HIDDEN);
@@ -3339,12 +3358,13 @@ void mp3_apply_now_playing_theme() {
 }
 
 #ifdef MP3_HAVE_NP_BG
-// Pick the look for a given file: WAV/FLAC -> CD, everything else (MP3) ->
-// cassette. With a forced compile-time look, always return that.
+// Pick the look for a given file: WAV -> vinyl, FLAC -> CD, everything else
+// (MP3) -> cassette. With a forced compile-time look, always return that.
 static int mp3_np_bg_mode_for_file(const char *path)
 {
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
-    if (has_wav_extension(path) || has_flac_extension(path)) return MP3_NP_BG_CD;
+    if (has_wav_extension(path))  return MP3_NP_BG_VINYL;
+    if (has_flac_extension(path)) return MP3_NP_BG_CD;
     return MP3_NP_BG_CASSETTE;
 #else
     (void)path;
@@ -3394,6 +3414,65 @@ static void mp3_build_cd(lv_obj_t *parent)
 }
 
 #endif // MP3_HAVE_CD
+
+#ifdef MP3_HAVE_VINYL
+#include "vinyl_disc_img.h"
+
+// Spin the vinyl: swap to the pre-rotated frame nearest the current angle (same
+// frame-swap trick as the CD; the rotating sheen is 2-fold symmetric so the
+// frames span 180deg). The tonearm is static and not touched here.
+static void mp3_vinyl_apply_angle(void)
+{
+    if (!g_vinyl_img) return;
+    float a = g_np_bg_angle;
+    while (a >= 180.0f) a -= 180.0f;
+    while (a < 0.0f)    a += 180.0f;
+    int idx = (int)lroundf(a * (float)VINYL_DISC_FRAMES / 180.0f) % VINYL_DISC_FRAMES;
+    if (idx == g_vinyl_frame) return;
+    g_vinyl_frame = idx;
+    lv_img_set_src(g_vinyl_img, &vinyl_disc_frames[idx]);
+}
+
+// Build the vinyl: the spinning disc + a static tonearm overlay, both in one
+// container on the list's PARENT (so the list's top edge can't clip it, same fix
+// as the CD/cassette). Disc is created first (back), tonearm second (drawn over
+// it); the whole container is moved behind the list so the text stays on top.
+static void mp3_build_vinyl(lv_obj_t *parent)
+{
+    g_vinyl_img = NULL;
+    g_vinyl_frame = -1;
+
+    lv_obj_t *scr = lv_obj_get_parent(parent);
+    if (!scr) scr = parent;
+
+    lv_obj_t *root = lv_obj_create(scr);
+    g_vinyl_root = root;
+    lv_obj_set_size(root, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_add_flag(root, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(root, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(root);
+    lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(root, 0, 0);
+    lv_obj_set_style_pad_all(root, 0, 0);
+
+    // Disc (spins) at the back of the container.
+    g_vinyl_img = lv_img_create(root);
+    lv_obj_add_flag(g_vinyl_img, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(g_vinyl_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(g_vinyl_img, LV_ALIGN_CENTER, 0, VINYL_Y_OFFSET);
+    mp3_vinyl_apply_angle();               // set the frame for the current angle
+
+    // Static tonearm overlay on top of the disc, entering from the right.
+    lv_obj_t *arm = lv_img_create(root);
+    lv_img_set_src(arm, &vinyl_tonearm_img);
+    lv_obj_add_flag(arm, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(arm, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(arm, LV_ALIGN_CENTER, VINYL_ARM_DX, VINYL_ARM_DY + VINYL_Y_OFFSET);
+
+    lv_obj_move_background(root);          // behind the list (and its text)
+}
+
+#endif // MP3_HAVE_VINYL
 
 #ifdef MP3_HAVE_CASSETTE
 #include "cassette_img.h"
@@ -3520,10 +3599,14 @@ static void mp3_np_bg_reset_handles(void)
 #ifdef MP3_HAVE_CASSETTE
     if (g_cass_root) lv_obj_del(g_cass_root);   // deletes packs + cogs too
 #endif
+#ifdef MP3_HAVE_VINYL
+    if (g_vinyl_root) lv_obj_del(g_vinyl_root); // deletes disc + tonearm too
+#endif
     g_cd_img = NULL; g_cd_frame = -1;
     g_cass_root = NULL; g_cass_packL = g_cass_packR = NULL;
     g_cass_cogL = g_cass_cogR = NULL; g_cass_cog_frame = -1;
     g_cass_built = false;
+    g_vinyl_root = NULL; g_vinyl_img = NULL; g_vinyl_frame = -1;
 }
 
 #ifdef MP3_HAVE_NP_BG
@@ -3534,6 +3617,9 @@ static void mp3_np_bg_apply_angle(void)
 #endif
 #ifdef MP3_HAVE_CASSETTE
     if (g_np_bg_mode == MP3_NP_BG_CASSETTE) { mp3_cassette_apply_angle(); return; }
+#endif
+#ifdef MP3_HAVE_VINYL
+    if (g_np_bg_mode == MP3_NP_BG_VINYL)    { mp3_vinyl_apply_angle(); return; }
 #endif
 }
 #endif
@@ -3546,6 +3632,9 @@ static void mp3_np_bg_build(lv_obj_t *parent)
 #endif
 #ifdef MP3_HAVE_CASSETTE
     if (g_np_bg_mode == MP3_NP_BG_CASSETTE) { mp3_build_cassette(parent); return; }
+#endif
+#ifdef MP3_HAVE_VINYL
+    if (g_np_bg_mode == MP3_NP_BG_VINYL)    { mp3_build_vinyl(parent); return; }
 #endif
     (void)parent;
 }
