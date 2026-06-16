@@ -57,6 +57,8 @@
 // Base repeat interval
 #define SEEK_REPEAT_INTERVAL_MS  200
 #define SEEK_HOLD_TIME_MS        350
+// How long to hold A on a track in the list to queue it as "play next"
+#define A_HOLD_PLAYNEXT_MS       450
 
 // How long you need to hold before paging instead of 1-by-1
 #define NAV_PAGE_HOLD_TIME_MS       200   // tweak to taste
@@ -250,6 +252,82 @@ static uint32_t g_byte_offset = 0;
 // Manually selected track to play as a "next" (-1 = none)
 // Declared here early so mp3_save_resume can use it
 static int g_manual_track_override = -1;
+
+// Playlist index of the track currently playing. Used to draw a "now playing"
+// play indicator on that row in the track list. (-1 = nothing playing yet)
+static int g_now_playing_index = -1;
+
+// Track the user queued with "hold A" in the list to play right after the
+// current one finishes (or on the next skip). Shown with a ">" marker in the
+// track list's left margin. (-1 = nothing queued)
+static int g_play_next_queued = -1;
+
+// --- Track-list status markers (now-playing play glyph / play-next ">") ------
+// Drawn as a small overlay layer rather than as part of each row, so they sit
+// in the list's existing left margin without changing any row styling/indent.
+// (The list has clip_corner=true and would otherwise clip anything a row drew
+// into that margin.) They are children of the list's parent container and
+// re-created on every list redraw.
+#define MP3_MAX_TRACK_MARKERS 2     // at most: one now-playing + one play-next
+#define MP3_TRACK_MARK_NUDGE  (-1)  // x offset of the marker's right edge vs the row's left edge
+// Glyph for the currently-playing row.
+#define MP3_NOW_PLAYING_GLYPH  LV_SYMBOL_PLAY
+// The play triangle sits a touch high vs the row text; nudge it down a pixel.
+#define MP3_NOW_PLAYING_Y_NUDGE 1
+
+static lv_obj_t   *g_track_marker_objs[MP3_MAX_TRACK_MARKERS] = { NULL, NULL };
+static lv_obj_t   *g_track_mark_rows[MP3_MAX_TRACK_MARKERS]   = { NULL, NULL };
+static const char *g_track_mark_glyph[MP3_MAX_TRACK_MARKERS]  = { NULL, NULL };
+static lv_color_t  g_track_mark_color[MP3_MAX_TRACK_MARKERS];
+static lv_coord_t  g_track_mark_yofs[MP3_MAX_TRACK_MARKERS]   = { 0, 0 };
+static int         g_track_mark_pending = 0;
+
+// Delete the overlay markers currently on screen (call when leaving / rebuilding
+// the track list).
+static void mp3_clear_track_markers(void) {
+    for (int i = 0; i < MP3_MAX_TRACK_MARKERS; i++) {
+        if (g_track_marker_objs[i]) {
+            lv_obj_del(g_track_marker_objs[i]);
+            g_track_marker_objs[i] = NULL;
+        }
+    }
+    g_track_mark_pending = 0;
+}
+
+// Remember that a row needs a marker; placed after the list is laid out.
+static void mp3_mark_remember(lv_obj_t *row, const char *glyph, lv_color_t color, lv_coord_t y_ofs) {
+    if (g_track_mark_pending >= MP3_MAX_TRACK_MARKERS) return;
+    g_track_mark_rows[g_track_mark_pending]  = row;
+    g_track_mark_glyph[g_track_mark_pending] = glyph;
+    g_track_mark_color[g_track_mark_pending] = color;
+    g_track_mark_yofs[g_track_mark_pending]  = y_ofs;
+    g_track_mark_pending++;
+}
+
+// Drop the remembered markers into the list's left margin. Runs after all rows
+// exist so their geometry is valid.
+static void mp3_place_track_markers(lv_obj_t *list) {
+    if (g_track_mark_pending <= 0) return;
+    lv_obj_t *cont = lv_obj_get_parent(list);
+    if (!cont) { g_track_mark_pending = 0; return; }
+
+    lv_obj_update_layout(list);   // row coords must be valid before align_to
+
+    for (int i = 0; i < g_track_mark_pending; i++) {
+        lv_obj_t *row = g_track_mark_rows[i];
+        if (!row) continue;
+        lv_obj_t *mk = lv_label_create(cont);
+        lv_label_set_text(mk, g_track_mark_glyph[i]);
+        lv_obj_set_style_text_font(mk, LV_FONT_DEFAULT, 0);
+        lv_obj_set_style_pad_all(mk, 0, 0);
+        lv_obj_set_style_bg_opa(mk, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(mk, g_track_mark_color[i], 0);
+        // Just left of the row's text edge, in the row's left margin.
+        lv_obj_align_to(mk, row, LV_ALIGN_OUT_LEFT_MID, MP3_TRACK_MARK_NUDGE, g_track_mark_yofs[i]);
+        g_track_marker_objs[i] = mk;
+    }
+    g_track_mark_pending = 0;
+}
 
 static bool g_buttons_locked   = false;   // START+SELECT toggle
 static bool select_was_combo   = false;   // tracks if SELECT was used in a combo
@@ -473,6 +551,7 @@ void draw_track_list(lv_obj_t *list,
                      uint16_t page_start)
 {
     lv_obj_clean(list);
+    mp3_clear_track_markers();   // drop the previous overlay markers
 
     if (num_file == 0) {
         return;
@@ -535,6 +614,21 @@ void draw_track_list(lv_obj_t *list,
             lv_obj_set_width(item, DISP_HOR_RES - 30);
             lv_label_set_long_mode(item, LV_LABEL_LONG_CLIP);
         }
+
+        // Remember rows that need a status marker; drawn as a separate overlay
+        // after layout so we don't touch row styling/indent. On the selected
+        // row the marker goes white to read against the accent highlight,
+        // otherwise accent on the white margin.
+        if (idx == g_now_playing_index || idx == g_play_next_queued) {
+            bool now_playing = (idx == g_now_playing_index);
+            lv_color_t mark_color = (idx == selected)
+                ? lv_color_hex(0xFFFFFF)
+                : lv_color_hex(ACCENT_COLOR);
+            mp3_mark_remember(item,
+                now_playing ? MP3_NOW_PLAYING_GLYPH : ">",
+                mark_color,
+                now_playing ? MP3_NOW_PLAYING_Y_NUDGE : 0);
+        }
     }
 
     // Edge case: we *know* the window wraps, but the wrap point
@@ -548,6 +642,10 @@ void draw_track_list(lv_obj_t *list,
         lv_obj_set_width(sep, DISP_HOR_RES - 30);
         lv_label_set_long_mode(sep, LV_LABEL_LONG_CLIP);
     }
+
+    // Overlay the now-playing / play-next markers in the left margin now that
+    // every row exists and is laid out.
+    mp3_place_track_markers(list);
 }
 
 typedef struct {
@@ -2329,6 +2427,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool     unlock_hold       = false;
     uint64_t unlock_release_us = 0;
 
+    // A button: tap vs hold (hold in the list queues a "play next" track)
+    uint64_t a_press_us   = 0;
+    bool     a_hold_fired = false;   // hold action already taken this press
+    bool     a_press_wake = false;   // this press only woke the screen
+
     // For LEFT/RIGHT hold detection
     uint64_t left_press_us      = 0;
     uint64_t right_press_us     = 0;
@@ -2746,22 +2849,48 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
 
 
-            // A → Play Selected Track
+            // A → tap: play the selected track (or toggle Now Playing).
+            //     hold (in the track list): queue the selected track to play
+            //     next, without interrupting what's playing now.
             if (!prev_btn_a && btn_a) {
-                // If A was used to wake from inactive this tick, consume it as wake-only.
-                if (!woke_from_inactive_this_tick) {
-                    // only if mp3 is active can we toggle now playing and play the selected track.
-                    if (!g_mp3_inactive && !show_now_playing) {
-                        show_now_playing = true;
-                        paused = false;
-                        toggle_speakers_if_paused();
-                        update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
-                        result = PLAY_RESULT_SELECTED;
-                        goto END_PLAYBACK;
-                    }
-                    if (!g_mp3_inactive && show_now_playing) {
-                        show_now_playing = false;
-                    }
+                a_press_us   = now_us;
+                a_hold_fired = false;
+                // If A woke the screen this tick, consume the whole press as
+                // wake-only so neither tap nor hold fires.
+                a_press_wake = woke_from_inactive_this_tick;
+            }
+
+            // HOLD while browsing the list → queue / un-queue "play next".
+            if (btn_a && !a_hold_fired && !a_press_wake &&
+                !g_mp3_inactive && !show_now_playing &&
+                (now_us - a_press_us) / 1000 >= A_HOLD_PLAYNEXT_MS) {
+
+                a_hold_fired = true;
+                if (g_play_next_queued == g_selected_file) {
+                    g_play_next_queued = -1;            // hold the same row again to clear
+                    printf("Play-next cleared\n");
+                } else {
+                    g_play_next_queued = g_selected_file;
+                    printf("Play-next queued: track %d\n", g_selected_file);
+                }
+                // Redraw so the ">" marker appears/disappears immediately.
+                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
+                                g_selected_file, g_selected_file);
+            }
+
+            // TAP (released without a hold) → original behaviour.
+            if (prev_btn_a && !btn_a && !a_press_wake && !a_hold_fired) {
+                // only if mp3 is active can we toggle now playing and play the selected track.
+                if (!g_mp3_inactive && !show_now_playing) {
+                    show_now_playing = true;
+                    paused = false;
+                    toggle_speakers_if_paused();
+                    update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
+                    result = PLAY_RESULT_SELECTED;
+                    goto END_PLAYBACK;
+                }
+                if (!g_mp3_inactive && show_now_playing) {
+                    show_now_playing = false;
                 }
             }
 
@@ -3681,6 +3810,7 @@ void draw_now_playing(lv_obj_t *parent)
 {
     if (!parent) return;
 
+    mp3_clear_track_markers();   // markers live on the parent container, not the list
     lv_obj_clean(parent);
     mp3_np_bg_reset_handles();   // freed by clean above; drop dangling refs
     // A scroll offset left over from the track list survives lv_obj_clean and
@@ -3872,6 +4002,8 @@ void play_mp3_stream(const char *start_filename) {
     g_cd_img = NULL; g_cd_frame = -1;
     g_cass_root = NULL; g_cass_packL = g_cass_packR = NULL;
     g_cass_cogL = g_cass_cogR = NULL; g_cass_cog_frame = -1; g_cass_built = false;
+    for (int i = 0; i < MP3_MAX_TRACK_MARKERS; i++) g_track_marker_objs[i] = NULL;
+    g_track_mark_pending = 0;
 
     // === Music List ===
     lv_obj_t *list = lv_list_create(cont);
@@ -4033,6 +4165,8 @@ void play_mp3_stream(const char *start_filename) {
     mp3_hint_left_obj  = hint_left;
     mp3_hint_right_obj = hint_right;
     g_selected_file = current_index;
+    g_now_playing_index = current_index;
+    g_play_next_queued  = -1;
 
     // Land directly on the Now Playing view (the default), drawn *before* the
     // track is opened, so the track list never flashes by first. Title shows the
@@ -4050,6 +4184,7 @@ void play_mp3_stream(const char *start_filename) {
     lv_timer_handler();
 
     while (1) {
+        g_now_playing_index = current_index;
         const char *path = g_playlist[current_index];
         const char *base = basename_from_path(path);
 
@@ -4096,8 +4231,24 @@ void play_mp3_stream(const char *start_filename) {
             if (show_now_playing) g_selected_file = current_index;
 
         } else if (r == PLAY_RESULT_NEXT) {
+            if (g_play_next_queued >= 0 && g_play_next_queued < g_track_count) {
+                // A "play next" track was queued — play it now, then resume the
+                // normal queue afterwards (same one-off override semantics as a
+                // manual selection).
+                current_index = g_play_next_queued;
+                g_play_next_queued = -1;
+                if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
+                    g_manual_track_override = current_index;
+                    for (int i = 0; i < g_track_count; i++) {
+                        if (g_shuffle_order[i] == current_index) {
+                            g_shuffle_pos = i;
+                            break;
+                        }
+                    }
+                }
+            }
             // Next track (playlist shuffle or linear)
-            if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
+            else if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
                 g_manual_track_override = -1;  // Clear override (noop if already -1)
                 g_true_shuffle_pos++;
                 if (g_true_shuffle_pos >= g_track_count)
@@ -4130,7 +4281,14 @@ void play_mp3_stream(const char *start_filename) {
             }
         }
         if (!show_now_playing) {
+            // A track just changed while browsing the list. Point the
+            // now-playing index at the new track and redraw so the markers
+            // (play glyph / play-next ">") follow it immediately instead of
+            // waiting for the next manual nav.
+            g_now_playing_index = current_index;
             update_mp3_bottom_bar_left(mp3_hint_left_obj, g_playlist[current_index]);
+            draw_track_list(mp3_list_obj, g_playlist, g_track_count,
+                            g_selected_file, g_selected_file);
         } else {
             draw_now_playing(mp3_list_obj);
         }
