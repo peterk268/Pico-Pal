@@ -1,0 +1,55 @@
+# Third-party licenses & notices
+
+This firmware is the author's own work, distributed under the **GNU General
+Public License** (your chosen GPL version). It bundles several third-party
+components under their own licenses, listed below.
+
+> This file is informational. It is **not legal advice** — get a lawyer's review
+> before commercial distribution, especially regarding the AAC patent note.
+
+## GPL linking exception (required for the AAC decoder)
+
+The Helix AAC decoder under `ext/aac/` is licensed under the **RealNetworks
+Public Source License (RPSL)**, which the FSF considers GPL-*incompatible*.
+Because the author holds copyright on the GPL-licensed portions of this project,
+the author grants the following additional permission so the combined work can
+be distributed. Add this clause alongside the project's GPL grant:
+
+> **Linking exception.** As a special exception, the copyright holder of this
+> program gives permission to link this program with the RealNetworks Public
+> Source License (RPSL) / RealNetworks Community Source License (RCSL) licensed
+> "Helix" AAC decoder (the files under `ext/aac/`), and to copy and distribute
+> the resulting executable under terms of your choice for the GPL-licensed
+> portions, provided that you also meet the terms and conditions of the licenses
+> of those Helix files. If you modify this program, you may extend this
+> exception to your version of the program, but you are not obligated to do so.
+
+This keeps your code GPL and open for users to tinker with, while letting the
+firmware ship with the RPSL decoder. There are no third-party *pure*-GPL
+libraries in this tree that would block it (see inventory below).
+
+## Bundled components
+
+| Component | Path | License |
+|---|---|---|
+| Helix AAC decoder (AAC-LC, **no SBR**) | `ext/aac/` | RealNetworks RPSL/RCSL |
+| Apple ALAC decoder | `ext/alac/` | Apache-2.0 |
+| dr_libs (dr_mp3/dr_wav/dr_flac) | `inc/dr_*.h` | public domain / MIT-0 |
+| Peanut-GB / walnut CGB core | `inc/walnut_cgb.h`, `gb.h` | MIT |
+| minigb_apu | `ext/minigb_apu/` | MIT |
+| LVGL | `ext/lvgl/` | MIT |
+| FatFs / FatFs_SPI | `ext/FatFs_SPI/` | BSD-style (ChaN) / Apache-2.0 |
+| esp-serial-flasher | `ext/esp-serial-flasher/` | Apache-2.0 |
+| pico_hdmi | `ext/pico_hdmi/` | public domain (Unlicense) |
+| Raspberry Pi Pico SDK | (external) | BSD-3-Clause |
+
+(`ext/FatFs_SPI/sd_driver/demo_logging.c` carries a FreeRTOS-style GPL **with a
+linking exception**, which does not impose GPL on the rest of the firmware.)
+
+## AAC patent note
+
+This build decodes **AAC-LC only**. AAC-LC's patents expired in 2017, so AAC-LC
+decoding is royalty-free. The patented AAC extensions (HE-AAC / SBR / PS,
+xHE-AAC) are **not** compiled in — the `ext/aac/sbr*.c` files are excluded and
+`HELIX_FEATURE_AUDIO_CODEC_AAC_SBR` is left undefined. Verify current patent
+status with counsel before shipping a commercial product.

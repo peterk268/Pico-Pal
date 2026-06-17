@@ -190,6 +190,11 @@ static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
 // Which look the CURRENT track uses (set in draw_now_playing from the filename).
 static uint8_t      g_np_bg_mode  = MP3_NP_BG_NONE;
 #endif
+
+// Codec of the currently-open .m4a track (set in m4a_open's caller). Lets the
+// Now Playing background distinguish lossless ALAC (CD) from lossy AAC (cassette),
+// which a filename alone can't tell apart. Defaults false (ALAC/CD).
+static bool g_m4a_is_aac = false;
 static void mp3_np_bg_spin_tick(void);          // defined below; called from the playback loop
 static void mp3_np_bg_set_progress(float p);    // 0..1; drives the cassette tape winding
 static uint32_t  g_total_duration_ms       = 0;
@@ -2253,25 +2258,31 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
 
     } else if (is_m4a) {
-        printf("Streaming ALAC/M4A file (%lu bytes)...\n", (unsigned long)file_size);
+        printf("Streaming M4A file (%lu bytes)...\n", (unsigned long)file_size);
 
         m4a = (m4a_t *)calloc(1, sizeof(m4a_t));
         if (!m4a) { result = PLAY_RESULT_NEXT; goto CLEANUP_FILE; }
 
-        // Parses the MP4 boxes + builds the ALAC decoder. Returns false for
-        // non-ALAC .m4a (e.g. AAC) or malformed files so we skip gracefully.
+        // Parses the MP4 boxes + brings up the ALAC or AAC-LC decoder. Returns
+        // false for unsupported codecs (e.g. HE-AAC-only) or malformed files so
+        // we skip the track gracefully.
         if (!m4a_open(m4a, &stream->file)) {
-            printf("E m4a_open failed (not ALAC or unsupported) for '%s'\n", filepath);
+            printf("E m4a_open failed (unsupported codec or bad file) for '%s'\n", filepath);
             free(m4a); m4a = NULL;
             result = PLAY_RESULT_NEXT;
             goto CLEANUP_FILE;
         }
 
+        // Remember the codec so the Now Playing background can pick the right
+        // art (lossless ALAC -> CD, lossy AAC -> cassette).
+        g_m4a_is_aac = (m4a->codec == M4A_CODEC_AAC);
+        const char *codec_name = g_m4a_is_aac ? "AAC" : "ALAC";
+
         track_sample_rate = m4a->sample_rate;
         track_channels    = (uint8_t)m4a->channels;
 
-        printf("ALAC: %u Hz, %u ch, %u-bit, %u frames/packet, %u packets\n",
-               m4a->sample_rate, m4a->channels, m4a->bit_depth,
+        printf("%s: %u Hz, %u ch, %u-bit, %u frames/packet, %u packets\n",
+               codec_name, m4a->sample_rate, m4a->channels, m4a->bit_depth,
                m4a->frames_per_packet, m4a->sample_count);
 
         // Copy parsed ilst tags; fall back to filename if no title tag.
@@ -2297,7 +2308,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         g_total_duration_ms = 0;
         if (m4a->sample_rate && m4a->total_frames)
             g_total_duration_ms = (uint32_t)(m4a->total_frames * 1000 / m4a->sample_rate);
-        printf("ALAC duration: %u ms (%llu frames @ %u Hz)\n",
+        printf("%s duration: %u ms (%llu frames @ %u Hz)\n", codec_name,
                g_total_duration_ms, (unsigned long long)m4a->total_frames, m4a->sample_rate);
 
         // Resume: seek to approximate frame offset if requested.
@@ -2409,7 +2420,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         draw_now_playing(mp3_list_obj);
     }
 
-    printf("%s: %u Hz, %u ch\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "ALAC" : "MP3", track_sample_rate, track_channels);
+    printf("%s: %u Hz, %u ch\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "M4A" : "MP3", track_sample_rate, track_channels);
 #if ALLOW_48KHz_PERFECT_PITCH
     // Switch sys clock for optimal integer I2S divider: 300MHz for 48kHz, 340MHz for everything else.
     // No-ops if already at the right clock. Handles I2S stop/restart + DAC mute internally.
@@ -2467,7 +2478,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst)))
 #endif
 
-    printf("Starting %s stream...\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "ALAC" : "MP3");
+    printf("Starting %s stream...\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "M4A" : "MP3");
     if (is_flac && flac)
         printf("\tflac state:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n", (void *)flac);
     if (!is_wav && !is_flac && !is_m4a)
@@ -2622,7 +2633,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 static uint64_t max_decode_us = 0;
                 if (decode_us > max_decode_us) {
                     max_decode_us = decode_us;
-                    const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "ALAC" : "MP3";
+                    const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
                     printf("  [%s max decode: %llu us (budget: 70ms)]\n", fmt, decode_us);
                 }
 
@@ -3399,7 +3410,7 @@ CLEANUP_MP3:
         flac = NULL;
     }
     if (m4a) {
-        m4a_close(m4a);   // frees ALAC decoder + sample tables + buffers (not the FIL)
+        m4a_close(m4a);   // frees ALAC/AAC decoder + sample tables + buffers (not the FIL)
         free(m4a);
         m4a = NULL;
     }
@@ -3580,14 +3591,16 @@ void mp3_apply_now_playing_theme() {
 }
 
 #ifdef MP3_HAVE_NP_BG
-// Pick the look for a given file: WAV -> vinyl, FLAC -> CD, everything else
-// (MP3) -> cassette. With a forced compile-time look, always return that.
+// Pick the look for a given file: WAV -> vinyl, FLAC -> CD, MP3 -> cassette.
+// .m4a is decided by codec (set in g_m4a_is_aac when the track opened): lossless
+// ALAC shares FLAC's CD look, lossy AAC shares MP3's cassette. With a forced
+// compile-time look, always return that.
 static int mp3_np_bg_mode_for_file(const char *path)
 {
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
     if (has_wav_extension(path))  return MP3_NP_BG_VINYL;
-    // ALAC is lossless like FLAC, so it shares the spinning-CD look.
-    if (has_flac_extension(path) || has_m4a_extension(path)) return MP3_NP_BG_CD;
+    if (has_flac_extension(path)) return MP3_NP_BG_CD;
+    if (has_m4a_extension(path))  return g_m4a_is_aac ? MP3_NP_BG_CASSETTE : MP3_NP_BG_CD;
     return MP3_NP_BG_CASSETTE;
 #else
     (void)path;
