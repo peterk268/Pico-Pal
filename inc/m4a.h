@@ -1,23 +1,27 @@
 // ===================================================================
-// m4a.h — minimal read-only MP4/M4A demuxer for ALAC audio
+// m4a.h — minimal read-only MP4/M4A demuxer for ALAC + AAC-LC audio
 // ===================================================================
-// Apple Lossless (ALAC) is a codec, not a self-contained file format like
-// FLAC — it lives inside an MP4 container (.m4a). There is no dr_libs-style
-// single-header decoder, so this header pairs a focused MP4 box parser with
-// Apple's ALAC decoder (via inc/alac_shim.h) and exposes a dr_flac-shaped
-// pull API so mp3.h can treat it just like the other formats:
+// ALAC (lossless) and AAC-LC (lossy) are both *codecs* carried inside an MP4
+// container (.m4a) — neither is a self-contained format like FLAC. This header
+// is a focused MP4 box parser that drives whichever codec the file uses:
+//   - ALAC -> Apple's decoder via inc/alac_shim.h
+//   - AAC  -> the Helix AAC-LC decoder via inc/aac_shim.h (no SBR/HE-AAC)
+// and exposes a dr_flac-shaped pull API so mp3.h treats it like any format:
 //
 //   m4a_open() / m4a_read_pcm_frames_s16() / m4a_read_pcm_frames_s32()
 //   m4a_seek_to_pcm_frame() / m4a_close()
 //
 // FatFs I/O mirrors the flac_fatfs_* callbacks in mp3.h (operates on a FIL*).
-// Sample (= ALAC packet) tables are loaded into RAM at open; for typical
-// music tracks they are a few tens of KB. ALAC packets are independent, so
-// seeking is just "jump to a packet boundary" — no decoder reset needed.
+// Packets/access-units are independent for both codecs, so seeking is just
+// "jump to a packet boundary" — no decoder reset needed.
 //
-// Only the audio decode path is implemented (no editing/writing). Files that
-// turn out to be AAC-in-MP4 (codec != 'alac') are rejected so the caller can
-// skip them gracefully rather than feeding garbage to the ALAC decoder.
+// Memory: instead of a per-sample byte-offset table (heavy for AAC, which has
+// ~4x more packets than ALAC), offsets are computed from the compact chunk map
+// (stco + stsc) via a running cursor; only the sample-size table is held in RAM
+// (as uint16 — both AAC AUs and mono/stereo ALAC packets are < 64 KB).
+//
+// Non-audio / unsupported .m4a (e.g. HE-AAC-only or other codecs) fail cleanly
+// so the caller can skip the track.
 #ifndef M4A_H
 #define M4A_H
 
@@ -29,6 +33,7 @@
 
 #include "ff.h"          // FatFs — FIL, f_read, f_lseek, f_size
 #include "alac_shim.h"
+#include "aac_shim.h"
 
 #define M4A_FOURCC(a, b, c, d) \
     (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
@@ -37,25 +42,38 @@
 #define M4A_MAX_COOKIE   48          // ALACSpecificConfig (24B) + channel layout
 #define M4A_TAG_LEN      96          // matches mp3_tags_t field width in mp3.h
 
-typedef struct {
-    FIL      *file;                  // borrowed, owned by the caller
+typedef enum { M4A_CODEC_ALAC = 0, M4A_CODEC_AAC = 1 } m4a_codec_t;
 
-    alac_ctx *alac;
+typedef struct {
+    FIL        *file;                // borrowed, owned by the caller
+    m4a_codec_t codec;
+
+    alac_ctx   *alac;                // codec == ALAC
+    aac_ctx    *aac;                 // codec == AAC
+
     uint32_t  sample_rate;
     uint32_t  channels;
-    uint32_t  bit_depth;             // 16 / 20 / 24 / 32
-    uint32_t  frames_per_packet;
+    uint32_t  bit_depth;             // 16 (AAC) / 16-32 (ALAC)
+    uint32_t  frames_per_packet;     // 4096 ALAC, 1024 AAC
 
-    // Per-sample (per-packet) tables, indexed [0 .. sample_count).
+    // ---- compact sample/chunk geometry (no per-sample offset table) ----
     uint32_t  sample_count;
-    uint32_t *sample_offsets;        // absolute byte offset of each packet in file
-    uint32_t *sample_sizes;          // packet size in bytes
+    uint16_t *sample_sizes;          // bytes per packet (uint16: < 64 KB)
+    uint32_t  chunk_count;
+    uint32_t *chunk_offsets;         // absolute file offset of each chunk
+    uint32_t  stsc_n;                // sample-to-chunk run count
+    uint32_t *stsc_first;            // first_chunk (1-based) per run
+    uint32_t *stsc_spc;              // samples_per_chunk per run
 
-    uint64_t  total_frames;          // sum of decoded frames (from stts) — duration
+    uint64_t  total_frames;          // sum of decoded frames (stts) — duration
 
-    // Playback cursor + one-packet decode scratch (doubles as the leftover
-    // buffer between pull calls). Holds native interleaved PCM.
+    // ---- playback cursor (current packet's file offset, computed on the fly) ----
     uint32_t  cur_sample;
+    uint32_t  cur_offset;            // file offset of packet `cur_sample`
+    uint32_t  cur_chunk;             // 1-based chunk holding `cur_sample`
+    uint32_t  rem_in_chunk;          // samples left in current chunk
+
+    // ---- one-packet decode scratch (also the inter-call leftover buffer) ----
     uint8_t  *scratch;               // frames_per_packet * channels * 4 bytes
     uint32_t  scratch_frames;
     uint32_t  scratch_pos;
@@ -63,7 +81,7 @@ typedef struct {
     uint8_t  *pkt_buf;               // max packet bytes
     uint32_t  pkt_cap;
 
-    // Native-format conversion params (derived from bit_depth).
+    // ---- native-format conversion params (derived from bit_depth) ----
     uint8_t   native_bytes;          // 2 (16b) / 3 (20/24b) / 4 (32b)
     uint8_t   shift_up;              // native -> left-justified s32  (<<)
     uint8_t   shift_down;            // native -> s16                 (>>)
@@ -98,8 +116,7 @@ static bool m4a_next_box(FIL *f, uint64_t *pos, uint64_t end,
     if (size == 1) { boxsize = m4a_rd_u64(f); hdr = 16; }
     else if (size == 0) { boxsize = end - *pos; }
     if (boxsize < hdr || *pos + boxsize > end) {
-        // size==0 already clamped to end; anything else past end is malformed
-        if (size != 0) return false;
+        if (size != 0) return false;          // malformed
         boxsize = end - *pos;
     }
     *cstart = *pos + hdr;
@@ -109,8 +126,7 @@ static bool m4a_next_box(FIL *f, uint64_t *pos, uint64_t end,
     return true;
 }
 
-// Find the first child box of `want` within [start, end). Returns its content
-// range. Does not descend into containers.
+// Find the first child box of `want` within [start, end). Returns its content range.
 static bool m4a_find_box(FIL *f, uint64_t start, uint64_t end, uint32_t want,
                          uint64_t *cstart, uint64_t *cend) {
     uint64_t pos = start, t_cs, t_ce; uint32_t type;
@@ -134,8 +150,11 @@ static bool m4a_descend(FIL *f, uint64_t *start, uint64_t *end,
 static void m4a_close(m4a_t *m) {
     if (!m) return;
     if (m->alac) alac_destroy(m->alac);
-    free(m->sample_offsets);
+    if (m->aac)  aac_destroy(m->aac);
     free(m->sample_sizes);
+    free(m->chunk_offsets);
+    free(m->stsc_first);
+    free(m->stsc_spc);
     free(m->scratch);
     free(m->pkt_buf);
     memset(m, 0, sizeof(*m));
@@ -159,8 +178,7 @@ static void m4a_copy_tag(FIL *f, uint64_t data_cs, uint64_t data_ce,
 static void m4a_parse_tags(m4a_t *m, uint64_t moov_cs, uint64_t moov_ce) {
     FIL *f = m->file;
     uint64_t cs = moov_cs, ce = moov_ce;
-    const uint32_t udta = M4A_FOURCC('u','d','t','a');
-    if (!m4a_find_box(f, cs, ce, udta, &cs, &ce)) return;
+    if (!m4a_find_box(f, cs, ce, M4A_FOURCC('u','d','t','a'), &cs, &ce)) return;
 
     uint64_t meta_cs, meta_ce;
     if (!m4a_find_box(f, cs, ce, M4A_FOURCC('m','e','t','a'), &meta_cs, &meta_ce)) return;
@@ -188,59 +206,141 @@ static void m4a_parse_tags(m4a_t *m, uint64_t moov_cs, uint64_t moov_ce) {
     }
 }
 
-// Locate the inner 'alac' magic-cookie box inside the stsd 'alac' sample entry
-// and copy the ALACSpecificConfig into m->... cookie out-params. Returns false
-// if the first sample entry is not ALAC (e.g. AAC) or is malformed.
-static bool m4a_read_cookie(FIL *f, uint64_t stsd_cs, uint64_t stsd_ce,
-                            uint8_t *cookie, uint32_t *cookie_len) {
+// MPEG-4 AudioSpecificConfig sampling-frequency-index table.
+static const uint32_t m4a_aac_rate_tab[16] = {
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+    16000, 12000, 11025,  8000,  7350,     0,     0,     0
+};
+
+// Read an MP4 descriptor expandable-length (7 bits/byte, MSB = continue).
+static uint32_t m4a_desc_len(FIL *f) {
+    uint32_t len = 0; uint8_t b; UINT br;
+    for (int i = 0; i < 4; i++) {
+        if (f_read(f, &b, 1, &br) != FR_OK || br < 1) break;
+        len = (len << 7) | (b & 0x7F);
+        if (!(b & 0x80)) break;
+    }
+    return len;
+}
+
+// Parse the 'esds' box of an mp4a sample entry → AAC sample rate + channels.
+// Returns false if it isn't MPEG-4 AAC. SBR/PS (HE-AAC) is decoded as its LC
+// base layer (LC-only build); the core rate/channels are taken from the ASC.
+static bool m4a_parse_esds(FIL *f, uint64_t esds_cs, uint64_t esds_ce,
+                           uint32_t *out_rate, uint32_t *out_chans) {
+    uint8_t tag; UINT br;
+    if (f_lseek(f, (FSIZE_t)(esds_cs + 4)) != FR_OK) return false;  // skip ver/flags
+
+    // ES_Descriptor (0x03): ES_ID(2) + flags(1) [+ optional dependency fields]
+    if (f_read(f, &tag, 1, &br) != FR_OK || br < 1 || tag != 0x03) return false;
+    (void)m4a_desc_len(f);
+    uint8_t esflags = 0; uint8_t tmp2[2];
+    if (f_read(f, tmp2, 2, &br) != FR_OK) return false;            // ES_ID
+    if (f_read(f, &esflags, 1, &br) != FR_OK) return false;        // flags
+    if (esflags & 0x80) { f_read(f, tmp2, 2, &br); }               // streamDependence
+    if (esflags & 0x40) { uint8_t ul; f_read(f, &ul, 1, &br); f_lseek(f, f_tell(f) + ul); } // URL
+    if (esflags & 0x20) { f_read(f, tmp2, 2, &br); }               // OCR
+
+    // DecoderConfigDescriptor (0x04): objectTypeIndication + 12 bytes
+    if (f_read(f, &tag, 1, &br) != FR_OK || br < 1 || tag != 0x04) return false;
+    (void)m4a_desc_len(f);
+    uint8_t oti = 0;
+    if (f_read(f, &oti, 1, &br) != FR_OK || br < 1) return false;
+    if (oti != 0x40) return false;                                 // not MPEG-4 Audio
+    f_lseek(f, f_tell(f) + 12);                                    // streamType+bufSize+bitrates
+
+    // DecoderSpecificInfo (0x05): AudioSpecificConfig
+    if (f_read(f, &tag, 1, &br) != FR_OK || br < 1 || tag != 0x05) return false;
+    uint32_t asc_len = m4a_desc_len(f);
+    if (asc_len < 2) return false;
+    uint8_t asc[2];
+    if (f_read(f, asc, 2, &br) != FR_OK || br < 2) return false;
+
+    uint32_t aot      = (uint32_t)(asc[0] >> 3);              // audioObjectType (5b)
+    uint32_t freq_idx = (uint32_t)(((asc[0] & 0x07) << 1) | (asc[1] >> 7));
+    uint32_t chan_cfg = (uint32_t)((asc[1] >> 3) & 0x0F);
+    (void)aot;  // LC=2, SBR=5, PS=29 — we decode the LC core regardless
+
+    uint32_t rate  = (freq_idx < 13) ? m4a_aac_rate_tab[freq_idx] : 0;
+    uint32_t chans = (chan_cfg >= 1 && chan_cfg <= 2) ? chan_cfg : 2;  // LC build: mono/stereo
+    (void)esds_ce;
+    if (rate == 0) return false;
+
+    *out_rate = rate;
+    *out_chans = chans;
+    return true;
+}
+
+// Inspect the first stsd sample entry. Sets m->codec and, for ALAC, copies the
+// magic cookie out; for AAC, fills rate/channels. Returns false for unsupported.
+static bool m4a_parse_stsd(m4a_t *m, uint64_t stsd_cs, uint64_t stsd_ce,
+                           uint8_t *cookie, uint32_t *cookie_len,
+                           uint32_t *aac_rate, uint32_t *aac_chans) {
+    FIL *f = m->file;
     // stsd content: [4 ver/flags][4 entry_count][ sample entries... ]
     uint64_t pos = stsd_cs + 8;
     uint64_t se_cs, se_ce; uint32_t se_type;
     if (!m4a_next_box(f, &pos, stsd_ce, &se_type, &se_cs, &se_ce)) return false;
-    if (se_type != M4A_FOURCC('a','l','a','c')) return false;   // not ALAC
 
     // Audio sample entry: 28 bytes of fixed fields precede the child boxes.
     uint64_t child = se_cs + 28;
-    uint64_t a_cs, a_ce;
-    if (!m4a_find_box(f, child, se_ce, M4A_FOURCC('a','l','a','c'), &a_cs, &a_ce))
-        return false;
 
-    // Inner 'alac' box content: [4 ver/flags][ ALACSpecificConfig (+layout) ].
-    if (a_ce < a_cs + 4 + 24) return false;
-    uint64_t cfg_start = a_cs + 4;
-    uint64_t len = a_ce - cfg_start;
-    if (len > M4A_MAX_COOKIE) len = M4A_MAX_COOKIE;
-    if (f_lseek(f, (FSIZE_t)cfg_start) != FR_OK) return false;
-    UINT br = 0;
-    if (f_read(f, cookie, (UINT)len, &br) != FR_OK || br < 24) return false;
-    *cookie_len = br;
-    return true;
+    if (se_type == M4A_FOURCC('a','l','a','c')) {
+        uint64_t a_cs, a_ce;
+        if (!m4a_find_box(f, child, se_ce, M4A_FOURCC('a','l','a','c'), &a_cs, &a_ce))
+            return false;
+        // Inner 'alac' box content: [4 ver/flags][ ALACSpecificConfig (+layout) ].
+        if (a_ce < a_cs + 4 + 24) return false;
+        uint64_t cfg_start = a_cs + 4;
+        uint64_t len = a_ce - cfg_start;
+        if (len > M4A_MAX_COOKIE) len = M4A_MAX_COOKIE;
+        if (f_lseek(f, (FSIZE_t)cfg_start) != FR_OK) return false;
+        UINT br = 0;
+        if (f_read(f, cookie, (UINT)len, &br) != FR_OK || br < 24) return false;
+        *cookie_len = br;
+        m->codec = M4A_CODEC_ALAC;
+        return true;
+    }
+
+    if (se_type == M4A_FOURCC('m','p','4','a')) {
+        uint64_t e_cs, e_ce;
+        if (!m4a_find_box(f, child, se_ce, M4A_FOURCC('e','s','d','s'), &e_cs, &e_ce))
+            return false;
+        if (!m4a_parse_esds(f, e_cs, e_ce, aac_rate, aac_chans)) return false;
+        m->codec = M4A_CODEC_AAC;
+        return true;
+    }
+
+    return false;  // unsupported codec in stsd
 }
 
-// Build the per-sample offset/size tables from stsc + stco/co64 + stsz.
+// Build the sample-size table (uint16) + keep the compact chunk map (stco/stsc).
 static bool m4a_build_tables(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
     FIL *f = m->file;
     uint64_t cs, ce;
 
-    // ---- stsz: sample sizes ----
+    // ---- stsz: sample sizes (uint16) ----
     if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','s','z'), &cs, &ce))
         return false;
     f_lseek(f, (FSIZE_t)(cs + 4));            // skip version/flags
     uint32_t uniform = m4a_rd_u32(f);
     uint32_t count   = m4a_rd_u32(f);
     if (count == 0) return false;
-    m->sample_count   = count;
-    m->sample_sizes   = (uint32_t *)malloc((size_t)count * sizeof(uint32_t));
-    m->sample_offsets = (uint32_t *)malloc((size_t)count * sizeof(uint32_t));
-    if (!m->sample_sizes || !m->sample_offsets) return false;
+    m->sample_count = count;
+    m->sample_sizes = (uint16_t *)malloc((size_t)count * sizeof(uint16_t));
+    if (!m->sample_sizes) return false;
     if (uniform != 0) {
-        for (uint32_t i = 0; i < count; i++) m->sample_sizes[i] = uniform;
+        if (uniform > 0xFFFF) return false;   // wouldn't fit our uint16 table
+        for (uint32_t i = 0; i < count; i++) m->sample_sizes[i] = (uint16_t)uniform;
     } else {
-        // sizes table follows immediately (still positioned after count)
-        for (uint32_t i = 0; i < count; i++) m->sample_sizes[i] = m4a_rd_u32(f);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t sz = m4a_rd_u32(f);
+            if (sz > 0xFFFF) return false;     // packet too large for uint16 table
+            m->sample_sizes[i] = (uint16_t)sz;
+        }
     }
 
-    // ---- stco / co64: chunk offsets (transient) ----
+    // ---- stco / co64: chunk offsets ----
     bool is64 = false;
     if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','c','o'), &cs, &ce)) {
         if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('c','o','6','4'), &cs, &ce))
@@ -248,51 +348,28 @@ static bool m4a_build_tables(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
         is64 = true;
     }
     f_lseek(f, (FSIZE_t)(cs + 4));
-    uint32_t chunk_count = m4a_rd_u32(f);
-    if (chunk_count == 0) return false;
-    uint32_t *chunk_off = (uint32_t *)malloc((size_t)chunk_count * sizeof(uint32_t));
-    if (!chunk_off) return false;
-    for (uint32_t i = 0; i < chunk_count; i++)
-        chunk_off[i] = is64 ? (uint32_t)m4a_rd_u64(f) : m4a_rd_u32(f);
+    m->chunk_count = m4a_rd_u32(f);
+    if (m->chunk_count == 0) return false;
+    m->chunk_offsets = (uint32_t *)malloc((size_t)m->chunk_count * sizeof(uint32_t));
+    if (!m->chunk_offsets) return false;
+    for (uint32_t i = 0; i < m->chunk_count; i++)
+        m->chunk_offsets[i] = is64 ? (uint32_t)m4a_rd_u64(f) : m4a_rd_u32(f);
 
-    // ---- stsc: sample-to-chunk runs ----
-    if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','s','c'), &cs, &ce)) {
-        free(chunk_off); return false;
-    }
+    // ---- stsc: sample-to-chunk runs (kept; offsets computed on demand) ----
+    if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','s','c'), &cs, &ce))
+        return false;
     f_lseek(f, (FSIZE_t)(cs + 4));
-    uint32_t stsc_n = m4a_rd_u32(f);
-    if (stsc_n == 0) { free(chunk_off); return false; }
-    // Read stsc entries into a small temp array (entry = first_chunk, spc, sdi).
-    uint32_t *stsc = (uint32_t *)malloc((size_t)stsc_n * 3 * sizeof(uint32_t));
-    if (!stsc) { free(chunk_off); return false; }
-    for (uint32_t i = 0; i < stsc_n; i++) {
-        stsc[i*3+0] = m4a_rd_u32(f);          // first_chunk (1-based)
-        stsc[i*3+1] = m4a_rd_u32(f);          // samples_per_chunk
-        stsc[i*3+2] = m4a_rd_u32(f);          // sample_description_index
+    m->stsc_n = m4a_rd_u32(f);
+    if (m->stsc_n == 0) return false;
+    m->stsc_first = (uint32_t *)malloc((size_t)m->stsc_n * sizeof(uint32_t));
+    m->stsc_spc   = (uint32_t *)malloc((size_t)m->stsc_n * sizeof(uint32_t));
+    if (!m->stsc_first || !m->stsc_spc) return false;
+    for (uint32_t i = 0; i < m->stsc_n; i++) {
+        m->stsc_first[i] = m4a_rd_u32(f);     // first_chunk (1-based)
+        m->stsc_spc[i]   = m4a_rd_u32(f);     // samples_per_chunk
+        (void)m4a_rd_u32(f);                  // sample_description_index (unused)
+        if (m->stsc_first[i] < 1 || m->stsc_spc[i] == 0) return false;
     }
-
-    // ---- expand into per-sample absolute offsets ----
-    uint32_t sample = 0;
-    bool ok = true;
-    for (uint32_t i = 0; i < stsc_n && sample < count; i++) {
-        uint32_t first_chunk = stsc[i*3+0];
-        uint32_t spc         = stsc[i*3+1];
-        uint32_t last_chunk  = (i + 1 < stsc_n) ? stsc[(i+1)*3+0] - 1 : chunk_count;
-        if (first_chunk < 1 || spc == 0) { ok = false; break; }
-        for (uint32_t ch = first_chunk; ch <= last_chunk && sample < count; ch++) {
-            if (ch - 1 >= chunk_count) { ok = false; break; }
-            uint32_t off = chunk_off[ch - 1];
-            for (uint32_t s = 0; s < spc && sample < count; s++) {
-                m->sample_offsets[sample] = off;
-                off += m->sample_sizes[sample];
-                sample++;
-            }
-        }
-        if (!ok) break;
-    }
-    free(stsc);
-    free(chunk_off);
-    if (!ok || sample < count) return false;
 
     // ---- stts: total frame count (for duration) ----
     m->total_frames = 0;
@@ -308,24 +385,82 @@ static bool m4a_build_tables(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
     return true;
 }
 
-// Open an MP4/M4A file (already f_open'd by the caller) and prepare ALAC
-// playback. Returns false (and tears down) for non-ALAC or malformed files.
+// samples_per_chunk for a given 1-based chunk number (from the stsc runs).
+static uint32_t m4a_spc_for_chunk(const m4a_t *m, uint32_t chunk1) {
+    uint32_t spc = m->stsc_spc[0];
+    for (uint32_t i = 0; i < m->stsc_n; i++) {
+        if (chunk1 >= m->stsc_first[i]) spc = m->stsc_spc[i];
+        else break;
+    }
+    return spc;
+}
+
+// Position the playback cursor at packet `p`: find its chunk + offset. O(chunks
+// walked + samples-into-chunk). Sequential playback then advances incrementally.
+static void m4a_cursor_set(m4a_t *m, uint32_t p) {
+    uint32_t sample = 0;
+    for (uint32_t i = 0; i < m->stsc_n; i++) {
+        uint32_t first = m->stsc_first[i];
+        uint32_t spc   = m->stsc_spc[i];
+        uint32_t last  = (i + 1 < m->stsc_n) ? m->stsc_first[i + 1] - 1 : m->chunk_count;
+        for (uint32_t c = first; c <= last; c++) {
+            if (c - 1 >= m->chunk_count) break;
+            if (p < sample + spc) {
+                uint32_t k = p - sample;          // index within chunk c
+                uint32_t off = m->chunk_offsets[c - 1];
+                for (uint32_t j = 0; j < k; j++) off += m->sample_sizes[sample + j];
+                m->cur_sample   = p;
+                m->cur_offset   = off;
+                m->cur_chunk    = c;
+                m->rem_in_chunk = spc - k;
+                return;
+            }
+            sample += spc;
+        }
+    }
+    m->cur_sample = m->sample_count;             // p past end
+    m->rem_in_chunk = 0;
+}
+
+// Advance the cursor past a just-consumed packet of `sz` bytes.
+static void m4a_cursor_advance(m4a_t *m, uint32_t sz) {
+    m->cur_sample++;
+    if (m->rem_in_chunk) m->rem_in_chunk--;
+    if (m->rem_in_chunk == 0) {
+        m->cur_chunk++;
+        if (m->cur_chunk - 1 < m->chunk_count) {
+            m->cur_offset   = m->chunk_offsets[m->cur_chunk - 1];
+            m->rem_in_chunk = m4a_spc_for_chunk(m, m->cur_chunk);
+        }
+    } else {
+        m->cur_offset += sz;                      // samples are contiguous in a chunk
+    }
+}
+
+// Decode one packet/access-unit (already in m->pkt_buf) into m->scratch.
+static uint32_t m4a_decode_one(m4a_t *m, const uint8_t *pkt, uint32_t sz) {
+    if (m->codec == M4A_CODEC_AAC)
+        return aac_decode(m->aac, pkt, sz, (int16_t *)m->scratch);
+    return alac_decode_packet(m->alac, pkt, sz, m->scratch);
+}
+
+// Open an MP4/M4A file (already f_open'd by the caller). Returns false (and
+// tears down) for unsupported codecs or malformed files.
 static bool m4a_open(m4a_t *m, FIL *file) {
     memset(m, 0, sizeof(*m));
     m->file = file;
 
     uint64_t fsize = (uint64_t)f_size(file);
-    uint64_t start = 0, end = fsize;
 
-    // moov
     uint64_t moov_cs, moov_ce;
-    if (!m4a_find_box(file, start, end, M4A_FOURCC('m','o','o','v'), &moov_cs, &moov_ce))
+    if (!m4a_find_box(file, 0, fsize, M4A_FOURCC('m','o','o','v'), &moov_cs, &moov_ce))
         return false;
 
-    // Walk each trak until one yields an ALAC stbl.
+    // Walk each trak until one yields a supported audio stbl.
     uint64_t pos = moov_cs, trak_cs, trak_ce; uint32_t type;
     bool found = false;
     uint8_t  cookie[M4A_MAX_COOKIE]; uint32_t cookie_len = 0;
+    uint32_t aac_rate = 0, aac_chans = 0;
     uint64_t stbl_cs = 0, stbl_ce = 0;
 
     while (!found && m4a_next_box(file, &pos, moov_ce, &type, &trak_cs, &trak_ce)) {
@@ -339,20 +474,29 @@ static bool m4a_open(m4a_t *m, FIL *file) {
         uint64_t stsd_cs, stsd_ce;
         if (!m4a_find_box(file, s, e, M4A_FOURCC('s','t','s','d'), &stsd_cs, &stsd_ce))
             continue;
-        if (!m4a_read_cookie(file, stsd_cs, stsd_ce, cookie, &cookie_len))
-            continue;          // not ALAC — try next trak
+        if (!m4a_parse_stsd(m, stsd_cs, stsd_ce, cookie, &cookie_len, &aac_rate, &aac_chans))
+            continue;          // unsupported codec — try next trak
         stbl_cs = s; stbl_ce = e;
         found = true;
     }
     if (!found) return false;
 
-    // Decoder from the magic cookie.
-    m->alac = alac_create(cookie, cookie_len);
-    if (!m->alac) return false;
-    m->sample_rate       = alac_sample_rate(m->alac);
-    m->channels          = alac_channels(m->alac);
-    m->bit_depth         = alac_bit_depth(m->alac);
-    m->frames_per_packet = alac_frames_per_packet(m->alac);
+    // Bring up the decoder for the detected codec.
+    if (m->codec == M4A_CODEC_ALAC) {
+        m->alac = alac_create(cookie, cookie_len);
+        if (!m->alac) { m4a_close(m); return false; }
+        m->sample_rate       = alac_sample_rate(m->alac);
+        m->channels          = alac_channels(m->alac);
+        m->bit_depth         = alac_bit_depth(m->alac);
+        m->frames_per_packet = alac_frames_per_packet(m->alac);
+    } else { // AAC
+        m->aac = aac_create(aac_rate, aac_chans);
+        if (!m->aac) { m4a_close(m); return false; }
+        m->sample_rate       = aac_sample_rate(m->aac);
+        m->channels          = aac_channels(m->aac);
+        m->bit_depth         = 16;                       // Helix outputs int16
+        m->frames_per_packet = aac_max_frames_per_packet(m->aac);  // 1024
+    }
     if (m->channels == 0 || m->sample_rate == 0 || m->frames_per_packet == 0) {
         m4a_close(m); return false;
     }
@@ -375,12 +519,11 @@ static bool m4a_open(m4a_t *m, FIL *file) {
     m->scratch = (uint8_t *)malloc((size_t)m->frames_per_packet * m->channels * 4);
     if (!m->pkt_buf || !m->scratch) { m4a_close(m); return false; }
 
-    m->cur_sample    = 0;
+    m4a_cursor_set(m, 0);
     m->scratch_frames = 0;
     m->scratch_pos    = 0;
 
-    // Fall back to filename handling happens in the caller; tags may be empty.
-    m4a_parse_tags(m, moov_cs, moov_ce);
+    m4a_parse_tags(m, moov_cs, moov_ce);  // best effort; caller falls back to filename
     return true;
 }
 
@@ -399,14 +542,14 @@ static uint64_t m4a_read_internal(m4a_t *m, uint32_t req, void *dst, bool out_s3
     while (written < req) {
         if (m->scratch_pos >= m->scratch_frames) {
             if (m->cur_sample >= m->sample_count) break;     // EOF
-            uint32_t sz = m->sample_sizes[m->cur_sample];
-            uint32_t off = m->sample_offsets[m->cur_sample];
-            m->cur_sample++;
-            if (sz == 0 || sz > m->pkt_cap) continue;
+            uint32_t sz  = m->sample_sizes[m->cur_sample];
+            uint32_t off = m->cur_offset;
+            if (sz == 0 || sz > m->pkt_cap) { m4a_cursor_advance(m, sz); continue; }
             if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) break;
             UINT br = 0;
             if (f_read(m->file, m->pkt_buf, sz, &br) != FR_OK || br < sz) break;
-            uint32_t frames = alac_decode_packet(m->alac, m->pkt_buf, sz, m->scratch);
+            uint32_t frames = m4a_decode_one(m, m->pkt_buf, sz);
+            m4a_cursor_advance(m, sz);
             if (frames == 0) continue;
             m->scratch_frames = frames;
             m->scratch_pos    = 0;
@@ -459,29 +602,29 @@ static uint64_t m4a_read_pcm_frames_s32(m4a_t *m, uint32_t req, int32_t *dst) {
     return m4a_read_internal(m, req, dst, true);
 }
 
-// Seek to a PCM frame: map to the packet that contains it and discard the
-// sub-packet remainder so the next pull starts mid-packet. ALAC packets are
-// independent, so no decoder state needs resetting.
+// Seek to a PCM frame: map to the packet that contains it (via the chunk map)
+// and discard the sub-packet remainder so the next pull starts mid-packet.
+// Packets are independent for both codecs, so no decoder state needs resetting.
 static bool m4a_seek_to_pcm_frame(m4a_t *m, uint64_t frame) {
     if (m->frames_per_packet == 0) return false;
     uint32_t pkt = (uint32_t)(frame / m->frames_per_packet);
     if (pkt >= m->sample_count) pkt = m->sample_count ? m->sample_count - 1 : 0;
     uint32_t into = (uint32_t)(frame - (uint64_t)pkt * m->frames_per_packet);
 
-    m->cur_sample     = pkt;
+    m4a_cursor_set(m, pkt);
     m->scratch_frames = 0;
     m->scratch_pos    = 0;
     if (into == 0) return true;
 
     // Decode the target packet and drop `into` frames so the cursor lands exactly.
     uint32_t sz  = m->sample_sizes[pkt];
-    uint32_t off = m->sample_offsets[pkt];
+    uint32_t off = m->cur_offset;
     if (sz == 0 || sz > m->pkt_cap) return true;
     if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) return false;
     UINT br = 0;
     if (f_read(m->file, m->pkt_buf, sz, &br) != FR_OK || br < sz) return false;
-    uint32_t frames = alac_decode_packet(m->alac, m->pkt_buf, sz, m->scratch);
-    m->cur_sample     = pkt + 1;
+    uint32_t frames = m4a_decode_one(m, m->pkt_buf, sz);
+    m4a_cursor_advance(m, sz);
     m->scratch_frames = frames;
     m->scratch_pos    = (into < frames) ? into : frames;
     return true;

@@ -62,6 +62,28 @@ set(RP2350_GBC_APP_SOURCES
     ext/alac/ag_dec.c
     ext/alac/dp_dec.c
     ext/alac/matrix_dec.c
+    # AAC-LC decode path — Helix AAC decoder (RPSL, decode only, NO SBR/HE-AAC:
+    # patent-clean AAC-LC) + a C shim. Driven by inc/m4a.h. See inc/aac_shim.h
+    # and LICENSE (the project's GPL carries a linking exception for these RPSL
+    # files). The sbr*.c files are deliberately NOT compiled.
+    ext/aac/aac_shim.c
+    ext/aac/aacdec.c
+    ext/aac/aactabs.c
+    ext/aac/bitstream.c
+    ext/aac/buffers.c
+    ext/aac/dequant.c
+    ext/aac/decelmnt.c
+    ext/aac/huffmanaac.c
+    ext/aac/hufftabs.c
+    ext/aac/imdct.c
+    ext/aac/noiseless.c
+    ext/aac/pns.c
+    ext/aac/stproc.c
+    ext/aac/tns.c
+    ext/aac/trigtabs.c
+    ext/aac/dct4.c
+    ext/aac/fft.c
+    ext/aac/filefmt.c
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
@@ -184,6 +206,10 @@ target_compile_definitions(RP2350_GBC PRIVATE
         PICO_PRINTF_SUPPORT_LONG_LONG=1
         PICO_PRINTF_SUPPORT_PTRDIFF_T=0
         DR_FLAC_NO_PICTURE_METADATA_MALLOC=1
+        # Helix AAC (ext/aac): use the standard C library (malloc/free/memcpy)
+        # instead of its Arduino "hlxclib" shims. HELIX_FEATURE_AUDIO_CODEC_AAC_SBR
+        # is intentionally NOT defined → AAC-LC only, no SBR object files.
+        USE_DEFAULT_STDLIB=1
 
         PICO_STACK_SIZE=0x2000
         PICO_CORE1_STACK_SIZE=0x2000
