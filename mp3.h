@@ -2407,8 +2407,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 }
             }
             if (file_size > audio_start) {
+                // mp3_resume_open() decodes from byte_offset - SEEKBACK (it rewinds
+                // to resync the decoder), so that earlier byte is where audio truly
+                // resumes. Seed the display clock from the same byte, otherwise the
+                // shown time runs ahead by the seekback duration for the rest of the
+                // track (bar/"2:00 / 2:00" complete while seconds of audio remain).
+                const uint32_t decode_start = (g_byte_offset > MP3_RESUME_SEEKBACK_BYTES)
+                                            ? (g_byte_offset - MP3_RESUME_SEEKBACK_BYTES) : 0;
                 uint32_t audio_bytes     = file_size - audio_start;
-                uint32_t offset_in_audio = (g_byte_offset > audio_start) ? (g_byte_offset - audio_start) : 0;
+                uint32_t offset_in_audio = (decode_start > audio_start) ? (decode_start - audio_start) : 0;
                 uint32_t resume_ms = (uint32_t)((uint64_t)offset_in_audio * g_total_duration_ms / audio_bytes);
                 g_time_display_base_frames = played_frames;
                 g_time_display_offset_ms   = (int64_t)resume_ms;
