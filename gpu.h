@@ -175,6 +175,12 @@ uint8_t fps_skip_counter = 0;
 #endif
 static bool core1_parked = false;
 
+// Explicit display freeze (see scanvideo_set_display_enable() in scanvideo.c).
+// When true, render_loop() stops generating scanlines and parks core1; the timing
+// PIO keeps emitting HSYNC/VSYNC/DOTCLK with DE held low, so the DE-mode panel stays
+// synced and holds its last frame from GRAM. Toggle via display_freeze()/display_resume().
+static bool display_frozen = false;
+
 bool wait_for_core1_parked(uint32_t timeout_us) {
     uint64_t start = time_us_64();
 
@@ -196,11 +202,15 @@ void render_loop() {
     static uint8_t  phosphor_step    = 0;
 
     while (true) {
-        if (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE)) {
-            // Park core1
+        if (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&display_frozen, __ATOMIC_ACQUIRE)) {
+            // Park core1 and stop generating scanlines.
+            //  - sd_busy: protects the SD transaction.
+            //  - display_frozen: the timing PIO keeps running with DE low, so the panel
+            //    holds its last frame while core1 + the bus are freed (explicit freeze).
             __atomic_store_n(&core1_parked, true, __ATOMIC_RELEASE);
 
-            // Park until sd_busy clears
+            // Park until sd_busy / display_frozen clears
             sleep_ms(1);
             // this is so much more stable than using wfe here.. 
             // wfe just doesn't always wake up for some reason, even with the doorbell.
@@ -400,8 +410,98 @@ void main_core1(void) {
     gpio_write(GPIO_DPI_DEN, 1);
     #endif
     render_loop();
-    
+
     HEDLEY_UNREACHABLE();
+}
+
+// MARK: - DISPLAY FREEZE / RESUME (explicit API, call from core0)
+//
+// The ILI9488 will NOT self-refresh the glass from GRAM while it is in RGB/DOTCLK
+// display mode (B6h DM=1) — in that mode the panel refresh is locked to the incoming
+// DOTCLK frame stream, so holding DE low just lets the TFT pixels discharge and the
+// image fades over ~1s (datasheet p.53: "If DM = 1, the external DOTCLK cannot be
+// stopped unless it enters the Sleep-In mode").
+//
+// To actually hold a still image we flip B6h's DM bit to 0, which switches the panel
+// to refresh the glass from its GRAM using its own internal oscillator, independent of
+// DOTCLK/DE (our BYPASS=0 means the live frame is already stored in GRAM). The SPI
+// command channel is on separate pins from the DPI bus, so we can send this mid-stream
+// exactly like sleep_lcd()/wake_lcd() do.
+//   B6h param1 = 0x32 -> BYPASS0 RCM0(DE) RM1 DM1 ... : normal RGB/DOTCLK display
+//   B6h param1 = 0x22 -> same but DM0                 : internal-osc display from GRAM
+//
+// Freeze: latch the panel onto GRAM (DM=0), then park core1 + drop DE (now invisible to
+// the panel, which is on its own clock). Resume: re-enable DE + let core1 regenerate a
+// valid stream, then re-lock the panel to DOTCLK (DM=1).
+//
+// Call these from app/menu code on core0 only. They are no-ops if already in the
+// requested state. Safe to leave the display frozen indefinitely.
+void init_spi_lcd(void);     // defined below; needed here for the DM toggle
+void writecommand(uint8_t cmd);
+void writedata(uint8_t data);
+
+// Switch the ILI9488 between internal-oscillator GRAM self-refresh (hold=true, DM=0)
+// and live RGB/DOTCLK display (hold=false, DM=1). Mirrors sleep_lcd()'s runtime SPI
+// bracketing: bitbang the command on the SPI pins, then hand them back to the SPI block.
+static void lcd_hold_from_gram(bool hold) {
+    init_spi_lcd();
+    gpio_write(IOX_LCD_nCS, 0);            // start transmission
+    writecommand(0xB6);
+    writedata(hold ? 0x22 : 0x32);         // DM = 0 (hold) / 1 (live)
+    writedata(0x02);                       // param2 unchanged (GS/SS/SM/ISC)
+    gpio_write(IOX_LCD_nCS, 1);            // end transmission
+    sleep_ms(1);
+    gpio_set_function(GPIO_SPI0_SCK,  GPIO_FUNC_SPI);
+    gpio_set_function(GPIO_SPI0_MOSI, GPIO_FUNC_SPI);
+    gpio_set_function(GPIO_SPI0_MISO, GPIO_FUNC_SPI);
+}
+
+static inline void core1_wake(void) {
+    // Mirror set_sd_busy()'s wake: nudge the doorbell (if claimed) and SEV so a parked
+    // core1 promptly re-evaluates its park condition. Double-SEV per the existing note.
+#if ENABLE_DOORBELL
+    if (doorbell_setup && g_core1_db != 0xFF) {
+        multicore_doorbell_set_other_core(g_core1_db);
+    }
+#endif
+    __sev(); __sev();
+}
+
+// Defined later in battery.h (included after gpu.h). The image-holding freeze reuses these
+// directly via the lcd_keep_alive flag (no backlight dim, no panel reset, no reconfig), so we
+// don't duplicate the core1-park + scanvideo stop/start logic.
+void shutdown_lcd(bool button_leds_off, bool shutdown_core1);
+void start_lcd(bool button_leds_restore, bool start_core1);
+
+void display_freeze(void) {
+    if (__atomic_load_n(&display_frozen, __ATOMIC_ACQUIRE)) return;
+
+    lcd_hold_from_gram(true);
+    sleep_ms(20); // get one frame in gram
+    // 3) Park core1 + stop the video engine via the proven path. lcd_keep_alive makes
+    //    shutdown_lcd skip the backlight-off and the nRST panel reset; DE is already low so no
+    //    missing-scanline fill reaches GRAM while core1 parks.
+    lcd_keep_alive = true;
+    __atomic_store_n(&display_frozen, true, __ATOMIC_RELEASE);
+    shutdown_lcd(false, false);   // false: keep button LEDs; false: don't reset core1
+}
+
+void display_resume(void) {
+    if (!__atomic_load_n(&display_frozen, __ATOMIC_ACQUIRE)) return;
+
+    // Clear the freeze state FIRST so start_lcd's set_sd_busy(false) actually releases core1
+    // (render_loop parks on sd_busy || display_frozen).
+    __atomic_store_n(&display_frozen, false, __ATOMIC_RELEASE);
+
+    // 1) Restart the video engine + unpark core1 via the proven path. lcd_keep_alive makes
+    //    start_lcd skip the power-on-reset/reconfig and the backlight restore (it never dimmed).
+    start_lcd(false, false);
+
+    lcd_keep_alive = false;
+
+    // 3) Let a few fresh, complete frames land in GRAM, then re-lock the panel to the live
+    //    DOTCLK stream (DM=1).
+    lcd_hold_from_gram(false);
 }
 
 void fb_deinit(void)
@@ -540,15 +640,9 @@ void render_scanline(struct scanvideo_scanline_buffer *dest, const uint16_t *fb)
     raw_scanline_finish(dest);
 }
 
-void scanvideo_display_enable(bool enable) {
-    gpio_set_dir(GPIO_DPI_DEN, GPIO_OUT);
-    gpio_write(GPIO_DPI_DEN, enable);
-
-    sleep_ms(1);
-    if (enable) {
-        gpio_set_function(GPIO_DPI_DEN, GPIO_FUNC_PIO0);
-    }
-}
+// NOTE: the old manual scanvideo_display_enable() that bit-banged the DE GPIO was
+// removed. DE is now owned by the scanvideo timing PIO; freeze/unfreeze the display
+// with scanvideo_set_display_enable() in scanvideo.c instead.
 
 #if ENABLE_LCD
 // MARK: CORE0 LCD RETRIEVE LINE
