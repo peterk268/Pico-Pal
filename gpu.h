@@ -233,6 +233,15 @@ void render_loop() {
 
         // Only update frame pointer when a new frame is ready
         if (frame_num != last_frame_num) {
+            // cracked the code for the potential of ui processing on core1 without display glitches
+            // hold the data in gram from somewhere else presumably when we enter the music player
+            // then here in the vblank we can set the DEN pin low to stop the display from 
+            // receiving updates from the dpi which would be garbage while we are doing the processing
+            // then once done we let go of the DEN pin and the display will update with fresh data fed through GRAM.
+            // lcd_hold_from_gram(true); 
+            // scanvideo_set_display_enable(false);
+            // sleep_ms(100); // ensure any in-flight scanlines finish with the old frame pointer before we swap
+            // scanvideo_set_display_enable(true);
             last_frame_num = frame_num;
             y = 0;
 #if SKIP_FRAMES
