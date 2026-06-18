@@ -153,6 +153,12 @@ static bool do_rtc_update = false;
 
 static bool sd_busy = false;
 
+// When set, the LCD park/restart path (set_sd_busy / shutdown_lcd / start_lcd) preserves the
+// LIVE panel + on-screen image instead of blanking it: backlight stays on, the panel is NOT
+// hardware-reset (nRST), and start_lcd skips its power-on-reset/reconfig. Used by the explicit
+// display_freeze()/display_resume() so the frozen frame stays visible while core1 is freed.
+static volatile bool lcd_keep_alive = false;
+
 bool ram_changed = false;
 
 #if ENABLE_FPS_MONITORING

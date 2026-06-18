@@ -74,8 +74,8 @@
 #define GPIO_DPI_R4          40
 #define GPIO_DPI_HSYNC       41
 #define GPIO_DPI_VSYNC       42
-#define GPIO_DPI_PCLK        43
-#define GPIO_DPI_DEN         44
+#define GPIO_DPI_DEN         43
+#define GPIO_DPI_PCLK        44
 
 // Additional Pins
 #define GPIO_PWR_LED         45

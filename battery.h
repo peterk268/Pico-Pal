@@ -958,7 +958,9 @@ void shutdown_lcd(bool button_leds_off, bool shutdown_core1) {
     // Keep core1 parked while SD is active even if LCD is already off.
     set_sd_busy(true);
 
-    if (was_on) {
+    // For an image-holding freeze, leave the panel powered + configured (no hardware reset)
+    // so it keeps self-refreshing its GRAM (DM=0). Otherwise reset it as usual.
+    if (was_on && !lcd_keep_alive) {
         gpio_write(IOX_LCD_nRST, 0);
     }
     if (button_leds_off && button_led_duty_cycle > 0) {
@@ -985,20 +987,25 @@ void shutdown_lcd(bool button_leds_off, bool shutdown_core1) {
 }
 
 void start_lcd(bool button_leds_restore, bool start_core1) {
-    if (lcd_is_on()) return;
+    // For an image-holding freeze the panel was never powered off, so skip the early-out and
+    // the power-on-reset/reconfig (which would blank + re-init it); just restart the video
+    // engine and unpark core1 below.
+    if (!lcd_keep_alive) {
+        if (lcd_is_on()) return;
 
-    // start up core1 and lcd
-    lcd_power_on_reset();
-    init_spi_lcd();
-    gpio_write(IOX_LCD_nCS, 0);
-    lcd_config();
-    gpio_write(IOX_LCD_nCS, 1);
+        // start up core1 and lcd
+        lcd_power_on_reset();
+        init_spi_lcd();
+        gpio_write(IOX_LCD_nCS, 0);
+        lcd_config();
+        gpio_write(IOX_LCD_nCS, 1);
 
-    sleep_ms(1);
-    // Give SPI pins back to SPI controller
-    gpio_set_function(GPIO_SPI0_SCK, GPIO_FUNC_SPI);
-    gpio_set_function(GPIO_SPI0_MOSI, GPIO_FUNC_SPI);
-    gpio_set_function(GPIO_SPI0_MISO, GPIO_FUNC_SPI);
+        sleep_ms(1);
+        // Give SPI pins back to SPI controller
+        gpio_set_function(GPIO_SPI0_SCK, GPIO_FUNC_SPI);
+        gpio_set_function(GPIO_SPI0_MOSI, GPIO_FUNC_SPI);
+        gpio_set_function(GPIO_SPI0_MISO, GPIO_FUNC_SPI);
+    }
 
     __atomic_store_n(&core1_parked, false, __ATOMIC_RELEASE);
 

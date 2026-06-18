@@ -47,13 +47,17 @@ void set_sd_busy(bool is_sd_busy) {
     __sev(); __sev();
 
     if (sd_busy) {
-        sd_prev_lcd_led_duty_cycle = lcd_led_duty_cycle;
-        // LCD LED off
-        decrease_lcd_brightness(MAX_BRIGHTNESS);
-        // sleep_ms(20);
+        // Keep the backlight on for an image-holding freeze (see lcd_keep_alive).
+        if (!lcd_keep_alive) {
+            sd_prev_lcd_led_duty_cycle = lcd_led_duty_cycle;
+            // LCD LED off
+            decrease_lcd_brightness(MAX_BRIGHTNESS);
+            // sleep_ms(20);
+        }
     } else {
         sleep_ms(20); // waiting the 16.7ms to let a frame be output to the lcd.
-        increase_lcd_brightness(sd_prev_lcd_led_duty_cycle);
+        if (!lcd_keep_alive)
+            increase_lcd_brightness(sd_prev_lcd_led_duty_cycle);
     }
 }
 
