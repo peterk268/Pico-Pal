@@ -176,6 +176,12 @@ static void night_profile_tick(bool fade) {
     const uint8_t *enter = (want == NIGHT_PROFILE_NIGHT) ? g_night_brightness
                                                          : g_day_brightness;
     night_apply_profile(enter, fade);
+
+    // GBC warmth rides the same day<->night transition: warm-tint at night, off by
+    // day. active_warmth keys the CGB palette cache, so clearing cache_valid forces
+    // the warm/un-warm rebuild on the next frame.
+    active_warmth = (want == NIGHT_PROFILE_NIGHT) ? night_warmth_setting : 0;
+    cgb_palette_cache_valid = false;
 }
 
 // Called once at boot (after the RTC is synced, before fade_in_leds_startup):
@@ -184,6 +190,9 @@ static void night_profile_tick(bool fade) {
 static void night_profile_init_from_clock(void) {
     int want = night_desired_profile();
     g_active_profile = (uint8_t)want;
+    // Seed the live warmth so a device that boots straight into night starts warm
+    // (the palette cache is built fresh after boot, so no invalidate needed here).
+    active_warmth = (want == NIGHT_PROFILE_NIGHT) ? night_warmth_setting : 0;
     const uint8_t *p = (want == NIGHT_PROFILE_NIGHT) ? g_night_brightness
                                                      : g_day_brightness;
     lcd_target_brightness    = p[0];
@@ -242,4 +251,30 @@ static void night_end_inc(void) {
 static void night_end_dec(void) {
     g_night_end_hour = (uint8_t)((g_night_end_hour + 23) % 24);
     night_profile_tick(true);
+}
+
+// Night Warmth slider: night_warmth_setting is 0..255, displayed 0..10. The warmth
+// only renders while the night profile is active (it rides the night-mode shift),
+// but the level is edited here in Game Settings at any time.
+#define NIGHT_WARMTH_STEP 25
+static void ig_get_night_warmth_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%u",
+             (unsigned)((night_warmth_setting + NIGHT_WARMTH_STEP / 2) / NIGHT_WARMTH_STEP));
+}
+// Reflect a warmth edit immediately when night is already active.
+static void night_warmth_apply_live(void) {
+    if (g_active_profile == NIGHT_PROFILE_NIGHT) {
+        active_warmth = night_warmth_setting;
+        cgb_palette_cache_valid = false;
+    }
+}
+static void night_warmth_inc(void) {
+    uint16_t v = (uint16_t)night_warmth_setting + NIGHT_WARMTH_STEP;
+    night_warmth_setting = (v > 255) ? 255 : (uint8_t)v;
+    night_warmth_apply_live();
+}
+static void night_warmth_dec(void) {
+    night_warmth_setting = (night_warmth_setting > NIGHT_WARMTH_STEP)
+                           ? (uint8_t)(night_warmth_setting - NIGHT_WARMTH_STEP) : 0;
+    night_warmth_apply_live();
 }

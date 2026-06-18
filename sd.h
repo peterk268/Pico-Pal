@@ -3369,6 +3369,13 @@ typedef struct {
     uint8_t night_mode;        // night_mode_t: 0=Auto, 1=On, 2=Off
     uint8_t night_start_hour;  // 0-23, default 19
     uint8_t night_end_hour;    // 0-23, default 7
+    // --- Night warmth (appended after the night block; tolerant read defaults it) ---
+    uint8_t night_warmth;      // 0..255 GBC warm-tint level, default 96
+    // Reserved byte: forces sizeof to grow past the previous 276-byte layout so a
+    // size-based tolerant read can actually tell warmth-aware files apart (without
+    // it, night_warmth would land in the old struct's trailing padding and old
+    // files would read a garbage warmth). Spare for a future appended field.
+    uint8_t night_reserved0;
 } system_settings_t;
 
 system_settings_t g_saved_settings = {0};
@@ -3443,6 +3450,7 @@ static system_settings_t make_system_settings(uint8_t lcd_brightness,
         .night_mode = g_night_mode,
         .night_start_hour = g_night_start_hour,
         .night_end_hour = g_night_end_hour,
+        .night_warmth = night_warmth_setting,
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -3480,7 +3488,12 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     const UINT legacy_size = (UINT)offsetof(system_settings_t, night_lcd_brightness);
     if (fr != FR_OK || s.magic != SYSTEM_MAGIC || br < legacy_size) return false;
 
-    bool has_night = (br >= sizeof(s));
+    // Two-tier tolerant read: the night block and the (later) night_warmth field
+    // were appended at different times, so check each independently — otherwise
+    // adding night_warmth would make older night-block files look "short" and
+    // silently reset their night schedule.
+    bool has_night  = (br >= (UINT)offsetof(system_settings_t, night_warmth));
+    bool has_warmth = (br >= sizeof(s));
     if (!has_night) {
         // Legacy file: default the night profile to L4 display / L2 buttons,
         // with the default Auto schedule.
@@ -3495,6 +3508,9 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
         if (s.night_mode >= NIGHT_MODE_COUNT) s.night_mode = NIGHT_MODE_AUTO;
         if (s.night_start_hour > 23) s.night_start_hour = 19;
         if (s.night_end_hour   > 23) s.night_end_hour   = 7;
+    }
+    if (!has_warmth) {
+        s.night_warmth = 96;   // default warmth for files predating the slider
     }
 
     // Copy to output params (DAY profile = live values applied at boot)
@@ -3520,6 +3536,7 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     g_night_mode          = s.night_mode;
     g_night_start_hour    = s.night_start_hour;
     g_night_end_hour      = s.night_end_hour;
+    night_warmth_setting  = s.night_warmth;
 
     // Save to global (night fields normalized so a later save won't spuriously differ)
     g_saved_settings = s;
@@ -3588,6 +3605,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->night_mode         == b->night_mode &&
            a->night_start_hour   == b->night_start_hour &&
            a->night_end_hour     == b->night_end_hour &&
+           a->night_warmth       == b->night_warmth &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
