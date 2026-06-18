@@ -552,7 +552,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 20
+#define IG_MENU_MAX 21
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -609,14 +609,21 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
 
     // --- Shared system rows: live menu only (the Settings app owns these) ---
     if (full) IG_PUT(((ig_menu_item_t){
-        "Night Mode ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        "Night Mode     ", IG_ITEM_VALUE, ig_get_night_mode_text,
         night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
-        "Night Start   ", IG_ITEM_VALUE, ig_get_night_start_text,
+        "Night Start       ", IG_ITEM_VALUE, ig_get_night_start_text,
         night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
-        "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
+        "Night End        ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    // Grouped with the Night rows here, but kept unconditional (FULL + PREFS) so
+    // it also shows under Settings > Game Settings — unlike the schedule rows
+    // above, which the Settings hub owns and are live-menu only. Warm-tint applies
+    // to the GBC image while the night profile is active (rides the night shift).
+    IG_PUT(((ig_menu_item_t){
+        "Night Warmth ", IG_ITEM_SLIDER, ig_get_night_warmth_text,
+        night_warmth_inc, night_warmth_dec, night_warmth_inc, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
         "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 

@@ -100,6 +100,7 @@ static inline uint8_t crt_compensated_brightness(uint8_t base) {
 #if WALNUT_FULL_GBC_SUPPORT
 static uint16_t cgb_palette_rgb565_cache[0x40];
 static uint8_t cgb_palette_wash_cache = 0xFF;
+static uint8_t cgb_palette_warmth_cache = 0xFF;
 static uint32_t cgb_palette_epoch_cache = UINT32_MAX;
 static bool cgb_palette_cache_valid = false;
 #endif
@@ -884,16 +885,33 @@ void wake_lcd() {
 
 // MARK: - WASH OUT
 uint8_t wash_out_level = 0;
+
+// MARK: - NIGHT WARMTH (blue-light reduction)
+// night_warmth_setting is the user's 0..255 slider (persisted in system.bin).
+// active_warmth is the *live* value: equal to the setting while the night profile
+// is active, 0 by day. night_profile_tick() flips it on the day<->night transition
+// and invalidates the CGB palette cache so the shift is baked into the cached
+// RGB565 entries (zero per-pixel cost in the render hot loop).
+uint8_t night_warmth_setting = 96;
+uint8_t active_warmth        = 0;
+
 static inline void washed_desaturate_level(uint8_t *r, uint8_t *g, uint8_t *b, uint8_t level) {
     // level = 0   -> no change (full vibrant)
     // level = 255 -> full grayscale
-    if (level == 0) return;
+    if (level != 0) {
+        uint8_t gray = (*r + *g + *b) / 3;
 
-    uint8_t gray = (*r + *g + *b) / 3;
+        *r = (*r * (255 - level) + gray * level) / 255;
+        *g = (*g * (255 - level) + gray * level) / 255;
+        *b = (*b * (255 - level) + gray * level) / 255;
+    }
 
-    *r = (*r * (255 - level) + gray * level) / 255;
-    *g = (*g * (255 - level) + gray * level) / 255;
-    *b = (*b * (255 - level) + gray * level) / 255;
+    // Warm tint last: boost red, cut blue (green neutral) to drop color temperature.
+    if (active_warmth) {
+        uint16_t w = active_warmth >> 2;          // 0..63
+        *r = (*r + w > 255) ? 255 : (uint8_t)(*r + w);
+        *b = (*b > w) ? (uint8_t)(*b - w) : 0;
+    }
 }
 
 // MARK: Shift GBC Color
@@ -917,7 +935,7 @@ uint16_t shift_components(uint16_t pixel) {
 #if WALNUT_FULL_GBC_SUPPORT
 // walnut pre-converts fixPalette entries to RGB565; apply wash_out directly on RGB565
 static inline uint16_t cgb_wash_rgb565(uint16_t px) {
-    if (wash_out_level == 0) return px;
+    if (wash_out_level == 0 && active_warmth == 0) return px;
     uint8_t r8 = ((px >> 11) & 0x1F); r8 = (r8 << 3) | (r8 >> 2);
     uint8_t g8 = ((px >>  5) & 0x3F); g8 = (g8 << 2) | (g8 >> 4);
     uint8_t b8 = ( px        & 0x1F); b8 = (b8 << 3) | (b8 >> 2);
@@ -926,12 +944,14 @@ static inline uint16_t cgb_wash_rgb565(uint16_t px) {
 }
 
 static inline void refresh_cgb_palette_cache(struct gb_s *gb) {
-    if (!cgb_palette_cache_valid || cgb_palette_wash_cache != wash_out_level) {
+    if (!cgb_palette_cache_valid || cgb_palette_wash_cache != wash_out_level
+                                 || cgb_palette_warmth_cache != active_warmth) {
         for (uint8_t i = 0; i < 0x40; i++) {
             cgb_palette_rgb565_cache[i] = cgb_wash_rgb565(gb->cgb.fixPalette[i]);
         }
         gb->cgb.paletteDirtyMask = 0;
         cgb_palette_wash_cache = wash_out_level;
+        cgb_palette_warmth_cache = active_warmth;
         cgb_palette_epoch_cache = gb->cgb.paletteEpoch;
         cgb_palette_cache_valid = true;
         return;
