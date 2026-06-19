@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Dev aid: composes the full Now Playing screen (blue vinyl + real-ish metadata
-# text + tonearm) at the device's 160x144 logical layout, rendering the tonearm
-# at BOTH candidate heights so the placement can be chosen visually. Writes
+# text + tonearm) at the device's 160x144 logical layout. The tonearm is the
+# ACTUAL generated sweep frame for a given playback progress, placed exactly
+# where the firmware places it (VINYL_ARM_DX/DY), so this previews how the arm
+# tracks inward across the track. Renders progress 0 / 0.5 / 1 as a 3-up. Writes
 # images/vinyl_np_mockup.png. Does not touch firmware or vinyl_disc_img.h.
 
 import os
@@ -18,6 +20,9 @@ ACCENT = (0, 148, 225)     # 0x0094E1 title
 DARK   = (32, 32, 32)      # 0x202020 metadata
 GREY   = (136, 136, 136)   # 0x888888 time
 
+# The generated tonearm sweep + its placement (same as the firmware uses).
+ARM_FRAMES, ARM_W, ARM_H, ARM_DX, ARM_DY = gv.build_tonearm_frames()
+
 
 def load_font(px):
     for p in ("/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -31,34 +36,22 @@ def load_font(px):
     return ImageFont.load_default()
 
 
-def draw_tonearm(d, pivot, tip):
-    """Draw a turntable tonearm entering from the right: pivot hub -> tube ->
-    headshell + stylus resting on the disc. Coordinates in scaled pixels."""
+def paste_arm(canvas, progress):
+    """Composite the generated arm frame for `progress` at the firmware position."""
     s = SCALE
-    px, py = pivot
-    tx, ty = tip
-    tube = (int(70 * 1), int(75 * 1), int(85 * 1))
-    # tube
-    d.line([(px, py), (tx, ty)], fill=(74, 80, 92), width=int(2.4 * s))
-    d.line([(px, py), (tx, ty)], fill=(120, 128, 142), width=max(1, int(0.8 * s)))  # highlight
-    # pivot hub + counterweight
-    r = int(4.5 * s)
-    d.ellipse([px - r, py - r, px + r, py + r], fill=(96, 102, 114),
-              outline=(60, 64, 72), width=max(1, int(0.5 * s)))
-    d.ellipse([px - int(1.6 * s), py - int(1.6 * s), px + int(1.6 * s), py + int(1.6 * s)],
-              fill=(150, 156, 168))
-    # headshell at the stylus end (small angled block)
-    hw, hh = int(5.5 * s), int(3.2 * s)
-    d.rectangle([tx - hw // 2, ty - hh // 2, tx + hw // 2, ty + hh // 2],
-                fill=(44, 48, 58))
-    # stylus tip touching the disc
-    d.line([(tx, ty + hh // 2), (tx, ty + hh // 2 + int(1.6 * s))],
-           fill=(30, 32, 38), width=max(1, int(0.6 * s)))
+    idx = int(round(progress * (len(ARM_FRAMES) - 1)))
+    rgb, a = ARM_FRAMES[idx]
+    arm = Image.fromarray(np.dstack([rgb, a]), "RGBA").resize(
+        (ARM_W * s, ARM_H * s), Image.NEAREST)
+    # screen top-left = center + offset - half size
+    ox = int(round((ARM_DX + W / 2.0 - ARM_W / 2.0) * s))
+    oy = int(round((ARM_DY + H / 2.0 - ARM_H / 2.0) * s))
+    canvas.alpha_composite(arm, (ox, oy))
 
 
-def compose(needle_label, pivot, tip):
+def compose(progress, label):
     s = SCALE
-    canvas = Image.new("RGB", (W * s, H * s), (255, 255, 255))
+    canvas = Image.new("RGBA", (W * s, H * s), (255, 255, 255, 255))
     d = ImageDraw.Draw(canvas)
 
     # vinyl disc (frame 0), centered
@@ -67,13 +60,8 @@ def compose(needle_label, pivot, tip):
     cx, cy = (W * s) // 2, (H * s) // 2
     canvas.paste(disc_img, (cx - CD_DIAM * s // 2, cy - CD_DIAM * s // 2))
 
-    # faint translucent status bars (top/bottom) like the device
-    bar = Image.new("RGBA", (W * s, 9 * s), (40, 40, 40, 90))
-    canvas.paste(Image.alpha_composite(
-        canvas.crop((0, 0, W * s, 9 * s)).convert("RGBA"), bar).convert("RGB"), (0, 0))
-    canvas.paste(Image.alpha_composite(
-        canvas.crop((0, (H - 8) * s, W * s, H * s)).convert("RGBA"),
-        Image.new("RGBA", (W * s, 8 * s), (40, 40, 40, 90))).convert("RGB"), (0, (H - 8) * s))
+    # arm sits on the disc, behind the text (composite before drawing text)
+    paste_arm(canvas, progress)
 
     f_title = load_font(int(11 * s))
     f_body  = load_font(int(9.5 * s))
@@ -84,34 +72,29 @@ def compose(needle_label, pivot, tip):
     d.text((x, 30 * s), "3 / 25", font=f_body, fill=DARK)
     d.text((x, 45 * s), "Artist: New Order", font=f_body, fill=DARK)
     d.text((x, 60 * s), "Album: Power, Corruption & Lies", font=f_body, fill=DARK)
-    # time (right aligned) + progress bar
-    d.text((x, 90 * s), "1:24 / 7:29", font=f_body, fill=GREY)
+    d.text((x, 90 * s), "%d:%02d / 7:29" % (int(progress * 7), int(progress * 59) % 60),
+           font=f_body, fill=GREY)
     bx0, by0, bx1, by1 = 13 * s, 106 * s, (W - 13) * s, 110 * s
     d.rounded_rectangle([bx0, by0, bx1, by1], radius=2 * s, fill=(208, 208, 208))
-    d.rounded_rectangle([bx0, by0, bx0 + int((bx1 - bx0) * 0.19), by1],
-                        radius=2 * s, fill=ACCENT)
+    fill_w = int((bx1 - bx0) * max(0.04, progress))
+    d.rounded_rectangle([bx0, by0, bx0 + fill_w, by1], radius=2 * s, fill=ACCENT)
 
-    draw_tonearm(d, (pivot[0] * s, pivot[1] * s), (tip[0] * s, tip[1] * s))
-
-    # caption
-    d.text((6 * s, (H - 7) * s), needle_label, font=load_font(int(7 * s)), fill=(255, 255, 255))
-    return canvas
+    d.text((6 * s, (H - 7) * s), label, font=load_font(int(7 * s)), fill=(60, 60, 60))
+    return canvas.convert("RGB")
 
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    # A: needle between title and track-number (upper); pivot upper-right
-    a = compose("A: arm high (title / track #)", pivot=(152, 22), tip=(99, 31))
-    # B: needle between album and time (lower); pivot mid-right
-    b = compose("B: arm low (album / time)", pivot=(153, 80), tip=(99, 88))
-
+    panels = [compose(0.0, "progress 0% (outer)"),
+              compose(0.5, "progress 50%"),
+              compose(1.0, "progress 100% (inner)")]
     pad = 16
-    combo = Image.new("RGB", (a.width * 2 + pad, a.height), (255, 255, 255))
-    combo.paste(a, (0, 0))
-    combo.paste(b, (a.width + pad, 0))
+    combo = Image.new("RGB", (panels[0].width * 3 + pad * 2, panels[0].height), (255, 255, 255))
+    for i, p in enumerate(panels):
+        combo.paste(p, (i * (panels[0].width + pad), 0))
     path = os.path.join(root, "images", "vinyl_np_mockup.png")
     combo.save(path)
-    print("wrote %s  (left = A arm high, right = B arm low)" % path)
+    print("wrote %s  (arm at 0%% / 50%% / 100%% progress)" % path)
 
 
 if __name__ == "__main__":

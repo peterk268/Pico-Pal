@@ -180,7 +180,10 @@ static bool      g_cass_built = false;
 // Vinyl handles
 static lv_obj_t *g_vinyl_root  = NULL;      // container (disc + tonearm)
 static lv_obj_t *g_vinyl_img   = NULL;      // disc image (source swapped to spin)
-static int       g_vinyl_frame = -1;        // current frame index (-1 = force set)
+static int       g_vinyl_frame = -1;        // current disc frame index (-1 = force set)
+static lv_obj_t *g_vinyl_arm   = NULL;      // tonearm (source swapped by progress)
+static int       g_vinyl_arm_frame = -1;    // current tonearm frame index
+static float     g_vinyl_progress  = 0.0f;  // 0..1 playback progress (advances the arm)
 
 #ifdef MP3_HAVE_NP_BG
 static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
@@ -3579,14 +3582,35 @@ static void mp3_vinyl_apply_angle(void)
     lv_img_set_src(g_vinyl_img, &vinyl_disc_frames[idx]);
 }
 
-// Build the vinyl: the spinning disc + a static tonearm overlay, both in one
-// container on the list's PARENT (so the list's top edge can't clip it, same fix
-// as the CD/cassette). Disc is created first (back), tonearm second (drawn over
-// it); the whole container is moved behind the list so the text stays on top.
+// Advance the tonearm: pick the pre-rotated sweep frame for the current playback
+// progress (frame 0 = outer groove .. last = inner near the label), so the stylus
+// tracks inward across the song. Frame-swap only, no runtime rotation. The index
+// changes only a handful of times per track, so this is near-zero invalidation
+// (skips when unchanged); driven from the same source as the cassette winding and
+// frozen on pause (playback, and thus mp3_update_progress, stops).
+static void mp3_vinyl_apply_progress(void)
+{
+    if (!g_vinyl_arm) return;
+    float p = g_vinyl_progress;
+    if (p < 0.0f) p = 0.0f; else if (p > 1.0f) p = 1.0f;
+    int idx = (int)lroundf(p * (float)(VINYL_ARM_FRAMES - 1));
+    if (idx < 0) idx = 0; else if (idx >= VINYL_ARM_FRAMES) idx = VINYL_ARM_FRAMES - 1;
+    if (idx == g_vinyl_arm_frame) return;
+    g_vinyl_arm_frame = idx;
+    lv_img_set_src(g_vinyl_arm, &vinyl_tonearm_frames[idx]);
+}
+
+// Build the vinyl: the spinning disc + a tonearm overlay, both in one container
+// on the list's PARENT (so the list's top edge can't clip it, same fix as the
+// CD/cassette). Disc is created first (back), tonearm second (drawn over it); the
+// whole container is moved behind the list so the text stays on top. The tonearm
+// advances with playback progress (mp3_vinyl_apply_progress), not the spin.
 static void mp3_build_vinyl(lv_obj_t *parent)
 {
     g_vinyl_img = NULL;
     g_vinyl_frame = -1;
+    g_vinyl_arm = NULL;
+    g_vinyl_arm_frame = -1;
 
     lv_obj_t *scr = lv_obj_get_parent(parent);
     if (!scr) scr = parent;
@@ -3608,12 +3632,14 @@ static void mp3_build_vinyl(lv_obj_t *parent)
     lv_obj_align(g_vinyl_img, LV_ALIGN_CENTER, 0, VINYL_Y_OFFSET);
     mp3_vinyl_apply_angle();               // set the frame for the current angle
 
-    // Static tonearm overlay on top of the disc, entering from the right.
-    lv_obj_t *arm = lv_img_create(root);
-    lv_img_set_src(arm, &vinyl_tonearm_img);
-    lv_obj_add_flag(arm, LV_OBJ_FLAG_IGNORE_LAYOUT);
-    lv_obj_clear_flag(arm, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(arm, LV_ALIGN_CENTER, VINYL_ARM_DX, VINYL_ARM_DY + VINYL_Y_OFFSET);
+    // Tonearm overlay on top of the disc, entering from the right. Frame chosen
+    // for the current progress (seed below), then advanced by mp3_np_bg_set_progress.
+    g_vinyl_arm = lv_img_create(root);
+    lv_img_set_src(g_vinyl_arm, &vinyl_tonearm_frames[0]);
+    lv_obj_add_flag(g_vinyl_arm, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(g_vinyl_arm, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(g_vinyl_arm, LV_ALIGN_CENTER, VINYL_ARM_DX, VINYL_ARM_DY + VINYL_Y_OFFSET);
+    mp3_vinyl_apply_progress();            // seed the arm to the current progress
 
     lv_obj_move_background(root);          // behind the list (and its text)
 }
@@ -3753,6 +3779,7 @@ static void mp3_np_bg_reset_handles(void)
     g_cass_cogL = g_cass_cogR = NULL; g_cass_cog_frame = -1;
     g_cass_built = false;
     g_vinyl_root = NULL; g_vinyl_img = NULL; g_vinyl_frame = -1;
+    g_vinyl_arm = NULL; g_vinyl_arm_frame = -1; g_vinyl_progress = 0.0f;
 }
 
 #ifdef MP3_HAVE_NP_BG
@@ -3791,6 +3818,13 @@ static void mp3_np_bg_set_progress(float p)
     if (g_np_bg_mode == MP3_NP_BG_CASSETTE) {
         g_cass_progress = p;
         mp3_cassette_apply_progress();
+        return;
+    }
+#endif
+#ifdef MP3_HAVE_VINYL
+    if (g_np_bg_mode == MP3_NP_BG_VINYL) {
+        g_vinyl_progress = p;
+        mp3_vinyl_apply_progress();
         return;
     }
 #endif
