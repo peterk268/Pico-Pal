@@ -3837,9 +3837,17 @@ static void mp3_np_bg_set_progress(float p)
 static void mp3_np_bg_spin_tick(void)
 {
 #ifdef MP3_HAVE_NP_BG
-    if (!show_now_playing || paused || g_np_bg_mode == MP3_NP_BG_NONE) return;
-
     static uint64_t last_us = 0;
+    // Re-seed the clock whenever we're not actively spinning, so the next active
+    // tick measures dt from NOW — not from before the pause. Otherwise the first
+    // post-resume tick would add the whole pause duration to g_np_bg_angle and
+    // the disc would jump to a "weird position" instead of continuing where it
+    // stopped (the angle itself is preserved in g_np_bg_angle).
+    if (!show_now_playing || paused || g_np_bg_mode == MP3_NP_BG_NONE) {
+        last_us = 0;
+        return;
+    }
+
     uint64_t now = time_us_64();
     if (last_us == 0) { last_us = now; return; }
     uint64_t dt_us = now - last_us;
