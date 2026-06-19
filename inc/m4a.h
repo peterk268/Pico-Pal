@@ -42,6 +42,15 @@
 #define M4A_MAX_COOKIE   48          // ALACSpecificConfig (24B) + channel layout
 #define M4A_TAG_LEN      96          // matches mp3_tags_t field width in mp3.h
 
+// Sample geometry is STREAMED from disk so RAM use is independent of track
+// length (no per-sample arrays) — there is no file-size limit. Tunables:
+#ifndef M4A_STSZ_CACHE
+#define M4A_STSZ_CACHE   512         // sliding window of stsz sizes held in RAM (×4B)
+#endif
+#ifndef M4A_ANCHOR_STEP
+#define M4A_ANCHOR_STEP  512         // record a seek anchor every N packets
+#endif
+
 typedef enum { M4A_CODEC_ALAC = 0, M4A_CODEC_AAC = 1 } m4a_codec_t;
 
 typedef struct {
@@ -56,14 +65,26 @@ typedef struct {
     uint32_t  bit_depth;             // 16 (AAC) / 16-32 (ALAC)
     uint32_t  frames_per_packet;     // 4096 ALAC, 1024 AAC
 
-    // ---- compact sample/chunk geometry (no per-sample offset table) ----
+    // ---- streamed sample/chunk geometry (NOTHING grows with track length) ----
     uint32_t  sample_count;
-    uint16_t *sample_sizes;          // bytes per packet (uint16: < 64 KB)
+    uint64_t  stsz_pos;              // file offset of the stsz size entries
+    uint32_t  stsz_uniform;          // constant packet size, or 0 if a table follows
+    uint64_t  stco_pos;              // file offset of the stco/co64 chunk offsets
+    bool      stco_is64;             // co64 (8-byte) vs stco (4-byte)
     uint32_t  chunk_count;
-    uint32_t *chunk_offsets;         // absolute file offset of each chunk
-    uint32_t  stsc_n;                // sample-to-chunk run count
+    uint32_t  stsc_n;                // sample-to-chunk run count (tiny)
     uint32_t *stsc_first;            // first_chunk (1-based) per run
     uint32_t *stsc_spc;              // samples_per_chunk per run
+
+    // stsz sliding-window cache (sizes read on demand; ~1 refill / M4A_STSZ_CACHE pkts).
+    uint32_t  sz_cache[M4A_STSZ_CACHE];
+    uint32_t  sz_cache_base;         // first sample index held
+    uint32_t  sz_cache_n;            // entries held (0 = empty)
+
+    // Sparse seek index: file offset of every M4A_ANCHOR_STEP-th packet. ~few KB
+    // for hours of audio; NULL if allocation failed (seek then walks from start).
+    uint32_t *anchors;
+    uint32_t  anchor_count;
 
     uint64_t  total_frames;          // sum of decoded frames (stts) — duration
 
@@ -151,10 +172,9 @@ static void m4a_close(m4a_t *m) {
     if (!m) return;
     if (m->alac) alac_destroy(m->alac);
     if (m->aac)  aac_destroy(m->aac);
-    free(m->sample_sizes);
-    free(m->chunk_offsets);
     free(m->stsc_first);
     free(m->stsc_spc);
+    free(m->anchors);
     free(m->scratch);
     free(m->pkt_buf);
     memset(m, 0, sizeof(*m));
@@ -314,48 +334,33 @@ static bool m4a_parse_stsd(m4a_t *m, uint64_t stsd_cs, uint64_t stsd_ce,
     return false;  // unsupported codec in stsd
 }
 
-// Build the sample-size table (uint16) + keep the compact chunk map (stco/stsc).
-static bool m4a_build_tables(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
+// Parse the stbl geometry boxes WITHOUT loading any length-proportional table:
+// record stsz/stco file positions, load the (tiny) stsc runs, sum stts duration.
+static bool m4a_parse_geometry(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
     FIL *f = m->file;
     uint64_t cs, ce;
 
-    // ---- stsz: sample sizes (uint16) ----
+    // ---- stsz: remember where the size entries live (stream them later) ----
     if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','s','z'), &cs, &ce))
         return false;
     f_lseek(f, (FSIZE_t)(cs + 4));            // skip version/flags
-    uint32_t uniform = m4a_rd_u32(f);
-    uint32_t count   = m4a_rd_u32(f);
-    if (count == 0) return false;
-    m->sample_count = count;
-    m->sample_sizes = (uint16_t *)malloc((size_t)count * sizeof(uint16_t));
-    if (!m->sample_sizes) return false;
-    if (uniform != 0) {
-        if (uniform > 0xFFFF) return false;   // wouldn't fit our uint16 table
-        for (uint32_t i = 0; i < count; i++) m->sample_sizes[i] = (uint16_t)uniform;
-    } else {
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t sz = m4a_rd_u32(f);
-            if (sz > 0xFFFF) return false;     // packet too large for uint16 table
-            m->sample_sizes[i] = (uint16_t)sz;
-        }
-    }
+    m->stsz_uniform = m4a_rd_u32(f);          // constant size, or 0 if a table follows
+    m->sample_count = m4a_rd_u32(f);
+    m->stsz_pos     = cs + 12;                // first size entry (when not uniform)
+    if (m->sample_count == 0) return false;
 
-    // ---- stco / co64: chunk offsets ----
-    bool is64 = false;
+    // ---- stco / co64: remember where the chunk offsets live ----
     if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','c','o'), &cs, &ce)) {
         if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('c','o','6','4'), &cs, &ce))
             return false;
-        is64 = true;
+        m->stco_is64 = true;
     }
     f_lseek(f, (FSIZE_t)(cs + 4));
     m->chunk_count = m4a_rd_u32(f);
+    m->stco_pos    = cs + 8;                  // first chunk offset entry
     if (m->chunk_count == 0) return false;
-    m->chunk_offsets = (uint32_t *)malloc((size_t)m->chunk_count * sizeof(uint32_t));
-    if (!m->chunk_offsets) return false;
-    for (uint32_t i = 0; i < m->chunk_count; i++)
-        m->chunk_offsets[i] = is64 ? (uint32_t)m4a_rd_u64(f) : m4a_rd_u32(f);
 
-    // ---- stsc: sample-to-chunk runs (kept; offsets computed on demand) ----
+    // ---- stsc: sample-to-chunk runs (small; kept in RAM) ----
     if (!m4a_find_box(f, stbl_cs, stbl_ce, M4A_FOURCC('s','t','s','c'), &cs, &ce))
         return false;
     f_lseek(f, (FSIZE_t)(cs + 4));
@@ -385,6 +390,51 @@ static bool m4a_build_tables(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
     return true;
 }
 
+// Size (bytes) of packet `s`, streamed from stsz via the sliding-window cache.
+static uint32_t m4a_size_of(m4a_t *m, uint32_t s) {
+    if (m->stsz_uniform) return m->stsz_uniform;
+    if (s < m->sz_cache_base || s >= m->sz_cache_base + m->sz_cache_n) {
+        uint32_t want = M4A_STSZ_CACHE;
+        if ((uint64_t)s + want > m->sample_count) want = m->sample_count - s;
+        if (f_lseek(m->file, (FSIZE_t)(m->stsz_pos + (uint64_t)s * 4)) != FR_OK) return 0;
+        for (uint32_t i = 0; i < want; i++) m->sz_cache[i] = m4a_rd_u32(m->file);
+        m->sz_cache_base = s;
+        m->sz_cache_n    = want;
+    }
+    return m->sz_cache[s - m->sz_cache_base];
+}
+
+// File offset of 1-based chunk `chunk1`, read on demand from stco/co64.
+static uint32_t m4a_chunk_off(m4a_t *m, uint32_t chunk1) {
+    if (chunk1 < 1 || chunk1 > m->chunk_count) return 0;
+    FSIZE_t p = (FSIZE_t)(m->stco_pos + (uint64_t)(chunk1 - 1) * (m->stco_is64 ? 8 : 4));
+    if (f_lseek(m->file, p) != FR_OK) return 0;
+    return m->stco_is64 ? (uint32_t)m4a_rd_u64(m->file) : m4a_rd_u32(m->file);
+}
+
+// Map packet `p` -> its 1-based chunk and remaining samples in that chunk, in
+// O(stsc_n) using the run geometry (no per-chunk walk).
+static void m4a_chunk_of_sample(const m4a_t *m, uint32_t p,
+                                uint32_t *chunk_out, uint32_t *rem_out) {
+    uint32_t cum = 0;
+    for (uint32_t i = 0; i < m->stsc_n; i++) {
+        uint32_t first = m->stsc_first[i];
+        uint32_t spc   = m->stsc_spc[i];
+        uint32_t last  = (i + 1 < m->stsc_n) ? m->stsc_first[i + 1] - 1 : m->chunk_count;
+        if (last < first) { continue; }
+        uint32_t run_samples = (last - first + 1) * spc;
+        if (p < cum + run_samples) {
+            uint32_t into = p - cum;
+            *chunk_out = first + into / spc;
+            *rem_out   = spc - (into % spc);
+            return;
+        }
+        cum += run_samples;
+    }
+    *chunk_out = m->chunk_count;
+    *rem_out   = 0;
+}
+
 // samples_per_chunk for a given 1-based chunk number (from the stsc runs).
 static uint32_t m4a_spc_for_chunk(const m4a_t *m, uint32_t chunk1) {
     uint32_t spc = m->stsc_spc[0];
@@ -395,33 +445,6 @@ static uint32_t m4a_spc_for_chunk(const m4a_t *m, uint32_t chunk1) {
     return spc;
 }
 
-// Position the playback cursor at packet `p`: find its chunk + offset. O(chunks
-// walked + samples-into-chunk). Sequential playback then advances incrementally.
-static void m4a_cursor_set(m4a_t *m, uint32_t p) {
-    uint32_t sample = 0;
-    for (uint32_t i = 0; i < m->stsc_n; i++) {
-        uint32_t first = m->stsc_first[i];
-        uint32_t spc   = m->stsc_spc[i];
-        uint32_t last  = (i + 1 < m->stsc_n) ? m->stsc_first[i + 1] - 1 : m->chunk_count;
-        for (uint32_t c = first; c <= last; c++) {
-            if (c - 1 >= m->chunk_count) break;
-            if (p < sample + spc) {
-                uint32_t k = p - sample;          // index within chunk c
-                uint32_t off = m->chunk_offsets[c - 1];
-                for (uint32_t j = 0; j < k; j++) off += m->sample_sizes[sample + j];
-                m->cur_sample   = p;
-                m->cur_offset   = off;
-                m->cur_chunk    = c;
-                m->rem_in_chunk = spc - k;
-                return;
-            }
-            sample += spc;
-        }
-    }
-    m->cur_sample = m->sample_count;             // p past end
-    m->rem_in_chunk = 0;
-}
-
 // Advance the cursor past a just-consumed packet of `sz` bytes.
 static void m4a_cursor_advance(m4a_t *m, uint32_t sz) {
     m->cur_sample++;
@@ -429,12 +452,62 @@ static void m4a_cursor_advance(m4a_t *m, uint32_t sz) {
     if (m->rem_in_chunk == 0) {
         m->cur_chunk++;
         if (m->cur_chunk - 1 < m->chunk_count) {
-            m->cur_offset   = m->chunk_offsets[m->cur_chunk - 1];
-            m->rem_in_chunk = m4a_spc_for_chunk(m, m->cur_chunk);
+            m->cur_offset   = m4a_chunk_off(m, m->cur_chunk);          // next chunk start
+            m->rem_in_chunk = m4a_spc_for_chunk(m, m->cur_chunk);      // reset run length
         }
     } else {
         m->cur_offset += sz;                      // samples are contiguous in a chunk
     }
+}
+
+// Position the playback cursor at packet `p`. With the sparse anchor index this
+// is O(stsc_n) + at most one M4A_ANCHOR_STEP forward walk; without anchors it
+// walks from the start. Either way memory use is independent of track length.
+static void m4a_cursor_set(m4a_t *m, uint32_t p) {
+    if (p >= m->sample_count) { m->cur_sample = m->sample_count; m->rem_in_chunk = 0; return; }
+
+    uint32_t start;
+    if (m->anchors) {
+        uint32_t a = p / M4A_ANCHOR_STEP;
+        start = a * M4A_ANCHOR_STEP;
+        m->cur_sample = start;
+        m->cur_offset = m->anchors[a];
+        m4a_chunk_of_sample(m, start, &m->cur_chunk, &m->rem_in_chunk);
+    } else {
+        start = 0;
+        m->cur_sample = 0;
+        m->cur_chunk  = 1;
+        m->cur_offset = m4a_chunk_off(m, 1);
+        m4a_chunk_of_sample(m, 0, &m->cur_chunk, &m->rem_in_chunk);
+    }
+    while (m->cur_sample < p)
+        m4a_cursor_advance(m, m4a_size_of(m, m->cur_sample));
+}
+
+// One sequential pass over the geometry at open: build the sparse seek anchors
+// and find the largest packet (for pkt_buf). Reads stsz sequentially via the
+// cache; no length-proportional allocation except the tiny anchor array.
+static void m4a_build_index(m4a_t *m) {
+    m->anchor_count = m->sample_count / M4A_ANCHOR_STEP + 1;
+    m->anchors = (uint32_t *)malloc((size_t)m->anchor_count * sizeof(uint32_t));
+    // anchors == NULL is OK: seeking falls back to walking from the start.
+
+    m->cur_sample   = 0;
+    m->cur_chunk    = 1;
+    m->cur_offset   = m4a_chunk_off(m, 1);
+    m4a_chunk_of_sample(m, 0, &m->cur_chunk, &m->rem_in_chunk);
+
+    uint32_t maxsz = 0;
+    for (uint32_t s = 0; s < m->sample_count; s++) {
+        if (m->anchors && (s % M4A_ANCHOR_STEP) == 0)
+            m->anchors[s / M4A_ANCHOR_STEP] = m->cur_offset;
+        uint32_t sz = m4a_size_of(m, s);
+        if (sz > maxsz) maxsz = sz;
+        m4a_cursor_advance(m, sz);
+    }
+    m->pkt_cap = maxsz;
+
+    m4a_cursor_set(m, 0);   // rewind for playback
 }
 
 // Decode one packet/access-unit (already in m->pkt_buf) into m->scratch.
@@ -501,14 +574,12 @@ static bool m4a_open(m4a_t *m, FIL *file) {
         m4a_close(m); return false;
     }
 
-    if (!m4a_build_tables(m, stbl_cs, stbl_ce)) { m4a_close(m); return false; }
+    if (!m4a_parse_geometry(m, stbl_cs, stbl_ce)) { m4a_close(m); return false; }
 
-    // Largest packet -> read buffer size.
-    uint32_t maxsz = 0;
-    for (uint32_t i = 0; i < m->sample_count; i++)
-        if (m->sample_sizes[i] > maxsz) maxsz = m->sample_sizes[i];
-    m->pkt_cap = maxsz;
-    m->pkt_buf = (uint8_t *)malloc(maxsz ? maxsz : 1);
+    // One sequential pass: build sparse seek anchors + find the largest packet
+    // (sets m->pkt_cap). Memory stays bounded regardless of track length.
+    m4a_build_index(m);
+    m->pkt_buf = (uint8_t *)malloc(m->pkt_cap ? m->pkt_cap : 1);
 
     // Native -> output conversion params.
     m->native_bytes = (m->bit_depth <= 16) ? 2 : (m->bit_depth <= 24) ? 3 : 4;
@@ -519,7 +590,6 @@ static bool m4a_open(m4a_t *m, FIL *file) {
     m->scratch = (uint8_t *)malloc((size_t)m->frames_per_packet * m->channels * 4);
     if (!m->pkt_buf || !m->scratch) { m4a_close(m); return false; }
 
-    m4a_cursor_set(m, 0);
     m->scratch_frames = 0;
     m->scratch_pos    = 0;
 
@@ -542,7 +612,7 @@ static uint64_t m4a_read_internal(m4a_t *m, uint32_t req, void *dst, bool out_s3
     while (written < req) {
         if (m->scratch_pos >= m->scratch_frames) {
             if (m->cur_sample >= m->sample_count) break;     // EOF
-            uint32_t sz  = m->sample_sizes[m->cur_sample];
+            uint32_t sz  = m4a_size_of(m, m->cur_sample);
             uint32_t off = m->cur_offset;
             if (sz == 0 || sz > m->pkt_cap) { m4a_cursor_advance(m, sz); continue; }
             if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) break;
@@ -617,7 +687,7 @@ static bool m4a_seek_to_pcm_frame(m4a_t *m, uint64_t frame) {
     if (into == 0) return true;
 
     // Decode the target packet and drop `into` frames so the cursor lands exactly.
-    uint32_t sz  = m->sample_sizes[pkt];
+    uint32_t sz  = m4a_size_of(m, pkt);
     uint32_t off = m->cur_offset;
     if (sz == 0 || sz > m->pkt_cap) return true;
     if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) return false;
