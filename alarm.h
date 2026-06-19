@@ -57,8 +57,8 @@
 #define ALARM_MAX_BRIGHTNESS ALARM_BRIGHTNESS_MEDIUM  // default
 
 // Audio restart resilience: consecutive failed loop-restarts tolerated before
-// alarm audio gives up for good. mp3_refill() latches ANY f_read error as eof,
-// so a single transient SD hiccup looks exactly like EOF — without a retry
+// alarm audio gives up for good. A decode returning 0 frames means EOF, but a
+// transient SD hiccup (short read) looks exactly the same — without a retry
 // budget one bad read used to tear all audio down permanently (silent alarm).
 // Each retry backs off, and the card is remounted halfway through the budget.
 #define ALARM_AUDIO_MAX_RETRIES      10
@@ -873,23 +873,18 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                         }
                                     }
                                 } else {
-                                    stream->buf = (uint8_t *)malloc(MP3_STREAM_BUF_SIZE);
-                                    if (stream->buf) {
-                                        // Pre-fill ring buffer
-                                        for (int i = 0; i < 4; i++) mp3_refill(stream);
-
-                                        mp3_dec = (drmp3 *)calloc(1, sizeof(drmp3));
-                                        if (mp3_dec && drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
-                                                       stream, &s_drmp3_alloc)) {
-                                            mp3_dec_inited = true;
-                                            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
-                                            if (pcm_buf) {
-                                                audio_available = true;
-                                                audio_open = true;
-                                                set_volume(0, 0);
-                                                i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
-                                                printf("Alarm audio open: %s\n", audio_path);
-                                            }
+                                    // dr_mp3 streams straight from SD (no ring buffer).
+                                    mp3_dec = (drmp3 *)calloc(1, sizeof(drmp3));
+                                    if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
+                                                   stream, &s_drmp3_alloc)) {
+                                        mp3_dec_inited = true;
+                                        pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        if (pcm_buf) {
+                                            audio_available = true;
+                                            audio_open = true;
+                                            set_volume(0, 0);
+                                            i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
+                                            printf("Alarm audio open: %s\n", audio_path);
                                         }
                                     }
                                 }
@@ -899,7 +894,6 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 if (mp3_dec) { free(mp3_dec); mp3_dec = NULL; }
                                 if (wav_dec) { drwav_uninit(wav_dec); free(wav_dec); wav_dec = NULL; }
                                 if (flac_dec) { drflac_close(flac_dec); flac_dec = NULL; }
-                                if (stream->buf) free(stream->buf);
                                 f_close(&stream->file);
                                 free(stream);
                                 stream = NULL;
@@ -962,16 +956,9 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
 #endif
                 }
                 if (frames == 0) {
-                    // drmp3 can return 0 frames transiently without the stream
-                    // being done (the music player handles this the same way at
-                    // its eof check) — just try again, don't tear down.
-                    if (!is_wav && !is_flac && mp3_dec_inited && !stream->eof) {
-                        sleep_ms(20);
-                        continue;
-                    }
-
-                    // EOF or SD read error (both land here — see the retry
-                    // constants above). Restart the file from the top.
+                    // With direct blocking SD reads a 0-frame decode means true
+                    // EOF (or an SD read error) for every format — restart the
+                    // file from the top.
                     audio_retry++;
                     if (audio_retry > ALARM_AUDIO_MAX_RETRIES) {
                         printf("Alarm audio: giving up after %d failed restarts\n",
@@ -981,7 +968,6 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                         if (wav_dec) { drwav_uninit(wav_dec); free(wav_dec); wav_dec = NULL; }
                         if (flac_dec) { drflac_close(flac_dec); flac_dec = NULL; }
                         f_close(&stream->file);
-                        if (stream->buf) free(stream->buf);
                         free(stream);
                         stream = NULL;
                         free(pcm_buf);
@@ -1024,21 +1010,19 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                         drflac_seek_to_pcm_frame(flac_dec, 0);
                         continue;
                     }
-                    // MP3: rewind, reset the ring, re-init the decoder
+                    // MP3: rewind and re-init the decoder
                     FRESULT fr_seek = f_lseek(&stream->file, 0);
                     if (fr_seek != FR_OK) {
                         printf("Alarm audio: f_lseek failed (%d)\n", (int)fr_seek);
                         continue;   // retried (or eventually abandoned) above
                     }
-                    stream->rd = stream->wr = stream->count = 0;
                     stream->eof = false;
                     if (mp3_dec_inited) {
                         drmp3_uninit(mp3_dec);
                         mp3_dec_inited = false;
                     }
                     memset(mp3_dec, 0, sizeof(*mp3_dec));
-                    for (int i = 0; i < 4; i++) mp3_refill(stream);
-                    if (!drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
+                    if (!drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                     stream, &s_drmp3_alloc)) {
                         printf("Alarm audio: drmp3 re-init failed\n");
                         continue;   // decoder is down; guard above routes back here
@@ -1180,18 +1164,15 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
             }
         }
     } else {
-        stream->buf = (uint8_t *)malloc(MP3_STREAM_BUF_SIZE);
-        if (stream->buf) {
-            for (int i = 0; i < 4; i++) mp3_refill(stream);
-            mp3_dec = (drmp3 *)calloc(1, sizeof(drmp3));
-            if (mp3_dec && drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
-                                       stream, &s_drmp3_alloc)) {
-                mp3_dec_inited = true;
-                pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
-                if (pcm_buf) {
-                    i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
-                    ok = true;
-                }
+        // dr_mp3 streams straight from SD (no ring buffer).
+        mp3_dec = (drmp3 *)calloc(1, sizeof(drmp3));
+        if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
+                                   stream, &s_drmp3_alloc)) {
+            mp3_dec_inited = true;
+            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            if (pcm_buf) {
+                i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
+                ok = true;
             }
         }
     }
@@ -1297,13 +1278,9 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 #endif
         }
         if (frames == 0) {
-            // Transient drmp3 stall (stream not done) — retry, don't restart.
-            if (!is_wav && !is_flac && mp3_dec_inited && !stream->eof) {
-                sleep_ms(20);
-                continue;
-            }
-            // EOF or SD read error — restart the file, tolerating transient
-            // card hiccups (same scheme as the sunrise audio, minus remount).
+            // With direct blocking SD reads a 0-frame decode means true EOF (or
+            // an SD read error) — restart the file, tolerating transient card
+            // hiccups (same scheme as the sunrise audio, minus remount).
             audio_retry++;
             if (audio_retry > ALARM_AUDIO_MAX_RETRIES) {
                 printf("Sleep sound: giving up after %d failed restarts\n",
@@ -1327,15 +1304,13 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
                 printf("Sleep sound: f_lseek failed (%d)\n", (int)fr_seek);
                 continue;   // retried (or eventually abandoned) above
             }
-            stream->rd = stream->wr = stream->count = 0;
             stream->eof = false;
             if (mp3_dec_inited) {
                 drmp3_uninit(mp3_dec);
                 mp3_dec_inited = false;
             }
             memset(mp3_dec, 0, sizeof(*mp3_dec));
-            for (int i = 0; i < 4; i++) mp3_refill(stream);
-            if (!drmp3_init(mp3_dec, mp3_stream_read, NULL, NULL, NULL,
+            if (!drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                             stream, &s_drmp3_alloc)) {
                 printf("Sleep sound: MP3 re-init failed\n");
                 continue;   // decoder down; guard above routes back here
@@ -1363,7 +1338,6 @@ cleanup:
     if (wav_dec)  { drwav_uninit(wav_dec); free(wav_dec); }
     if (flac_dec) drflac_close(flac_dec);
     if (stream) {
-        if (stream->buf) free(stream->buf);
         f_close(&stream->file);
         free(stream);
     }
