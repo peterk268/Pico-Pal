@@ -1,7 +1,7 @@
 // ===============================================================
 // Pico Pal MP3 Streaming Player (PLAYLIST + DOUBLE PCM BUFFER)
 // - Scans "/music" for .mp3; if none, falls back to root
-// - PCM_FRAME_COUNT = 6144, 16 KB ring buffer
+// - PCM_FRAME_COUNT = 6144; dr_mp3 streams straight from SD (no ring buffer)
 // - Double PCM buffers (buf_play + buf_decoding)
 // - Non-blocking I2S DMA (i2s_dma_write_non_blocking must be implemented)
 // - Controls:
@@ -30,9 +30,6 @@
 #ifndef PCM_FRAME_COUNT
 #define PCM_FRAME_COUNT 6144 // 16384 takes too long to load next
 #endif
-
-#define MP3_STREAM_BUF_SIZE       (16 * 1024)   // 16 KB ring buffer
-#define MP3_REFILL_CHUNK          (4 * 1024)    // max bytes per SD read
 
 // FLAC dynamic seek cache (built while playing for files without an embedded seektable)
 #define FLAC_SEEK_CACHE_ENTRIES    512           // 512 * 10s = ~85 min coverage at 44100 Hz
@@ -669,10 +666,6 @@ static bool mp3_tags_ensure_alloc(void) {
 
 typedef struct {
     FIL file;
-    uint8_t *buf;                // was: uint8_t buf[MP3_STREAM_BUF_SIZE];
-    uint32_t rd;
-    uint32_t wr;
-    uint32_t count;
     bool eof;
 
     mp3_tags_t tags;
@@ -865,75 +858,23 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 }
 
 // ===================================================================
-// SD ring buffer logic (HEAP-BASED, in PSRAM via malloc)
+// MP3 direct FatFS read callback (no ring buffer — dr_mp3 buffers
+// internally in 64 KB chunks, same shape as the WAV/FLAC/M4A paths).
+// pUserData is the mp3_stream_t* so drmp3_on_meta receives it too.
+//
+// onSeek/onTell are intentionally NOT provided (passed NULL at init).
+// We pre-skip the ID3v2 tag ourselves (mp3_skip_id3v2) and resume by
+// re-opening at a byte offset, so dr_mp3 only ever streams forward. A
+// working onSeek would make drmp3_init() rewind to absolute byte 0 when
+// it doesn't see "ID3" at the current position (our pre-skipped audio
+// frames) and re-read the whole tag — including artwork — through the
+// shared 64 KB persistent allocator. Forward-only avoids that.
 // ===================================================================
-
-// SD → ring buffer refill, capped to MP3_REFILL_CHUNK to avoid stalls
-static void mp3_refill(mp3_stream_t *s) {
-    if (!s || !s->buf) return;
-
-    if (s->eof || s->count >= MP3_STREAM_BUF_SIZE)
-        return;
-
-    UINT br;
-    uint32_t free_space = MP3_STREAM_BUF_SIZE - s->count;
-    uint32_t write_pos  = s->wr;
-
-    uint32_t max_chunk = MP3_STREAM_BUF_SIZE - write_pos;
-    uint32_t to_read   = (free_space < max_chunk) ? free_space : max_chunk;
-
-    // Cap each SD read to avoid long stalls
-    if (to_read > MP3_REFILL_CHUNK)
-        to_read = MP3_REFILL_CHUNK;
-
-    if (to_read == 0)
-        return;
-
-    FRESULT fr = f_read(&s->file, s->buf + write_pos, to_read, &br);
-    if (fr != FR_OK) {
-        s->eof = true;
-        return;
-    }
-
-    s->wr = (write_pos + br) % MP3_STREAM_BUF_SIZE;
-    s->count += br;
-
-    if (br < to_read)
-        s->eof = true;
-}
-
-static size_t mp3_stream_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
+static size_t mp3_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     mp3_stream_t *s = (mp3_stream_t *)pUserData;
-    uint8_t *out = (uint8_t *)pBufferOut;
-    size_t copied = 0;
-
-    if (!s || !s->buf) return 0;
-
-    while (copied < bytesToRead) {
-        if (s->count == 0) {
-            if (s->eof) break;
-            mp3_refill(s);
-            if (s->count == 0) break;
-        }
-
-        size_t chunk = MP3_STREAM_BUF_SIZE - s->rd;
-        if (chunk > s->count) chunk = s->count;
-        if (chunk > (bytesToRead - copied)) chunk = bytesToRead - copied;
-
-        memcpy(out + copied, s->buf + s->rd, chunk);
-        s->rd = (s->rd + chunk) % MP3_STREAM_BUF_SIZE;
-        s->count -= chunk;
-        copied += chunk;
-    }
-
-    return copied;
-}
-
-static drmp3_bool32 mp3_stream_seek(void *pUserData, int offset, drmp3_seek_origin origin) {
-    (void)pUserData;
-    (void)offset;
-    (void)origin;
-    return DRMP3_FALSE;
+    UINT br = 0;
+    f_read(&s->file, pBufferOut, (UINT)bytesToRead, &br);
+    return (size_t)br;
 }
 
 // ===================================================================
@@ -1637,9 +1578,8 @@ void mp3_prefetch_finalize_for_music(void) {
 // MP3 mode — persistent across all tracks:
 //   s_drmp3_pdata  (mp3.h)      64 KB  — drmp3 compressed-data read buffer
 //   s_pcmA + s_pcmB (mp3.h)     48 KB  — PCM double-buffers (24 KB each)
-//   s_mp3_ring_buf (mp3.h)      16 KB  — compressed bitstream ring buffer
 //   I2S DMA buffer (main.c)     24 KB  — PCM_FRAME_COUNT(6144) × 4 bytes
-//   Subtotal persistent        ~152 KB → ~182 KB heap free between tracks
+//   Subtotal persistent        ~136 KB → ~198 KB heap free between tracks
 //
 // Persistent (never freed) SRAM allocations:
 //   drmp3 state                 64 KB  — persistent static via drmp3_sram_malloc
@@ -1799,10 +1739,6 @@ static bool seek_relative_seconds(
     f_lseek(&stream->file, (DWORD)new_pos);
     if (seeked_byte_pos) *seeked_byte_pos = (uint32_t)new_pos;
 
-    // Reset ring buffer
-    stream->rd = 0;
-    stream->wr = 0;
-    stream->count = 0;
     stream->eof = false;
 
     // Mark fill_ready false now so the main loop won't use stale buf_decoding
@@ -1814,7 +1750,7 @@ static bool seek_relative_seconds(
     drmp3_uninit(mp3);
     memset(mp3, 0, sizeof(drmp3));
     if (!drmp3_init(mp3,
-                    mp3_stream_read,
+                    mp3_fatfs_read,
                     NULL,
                     NULL,
                     drmp3_on_meta,
@@ -1869,14 +1805,28 @@ static inline void mp3_select_relative(int delta,
 
 #define MP3_RESUME_SEEKBACK_BYTES (56u * 1024u)
 
-static uint32_t mp3_get_resume_offset(const mp3_stream_t *s) {
+// Byte offset of the current decode position, used as the resume point.
+// f_tell is the absolute FatFS read cursor; dr_mp3 keeps up to a 64 KB cache
+// of bytes it has read but not yet decoded, so the true playback byte is
+// f_tell - mp3->dataSize. (mp3 is NULL for WAV/FLAC/M4A — they map the raw
+// f_tell to a frame by file-size ratio on resume, so return f_tell as-is.)
+static uint32_t mp3_get_resume_offset(const mp3_stream_t *s, const drmp3 *mp3) {
     uint32_t tell = (uint32_t)f_tell((FIL *)&s->file);
-    uint32_t off  = (tell >= s->count) ? (tell - s->count) : 0;
-    return off;
+    if (mp3) {
+        uint32_t buffered = (uint32_t)mp3->dataSize;
+        return (tell >= buffered) ? (tell - buffered) : 0;
+    }
+    return tell;
 }
+
+// Max ID3v2 bytes scanned for text frames. Title/artist/album sit near the
+// front; embedded artwork (APIC) is typically last, so this captures the text
+// we need without pulling a large tag into RAM.
+#define MP3_ID3_SCAN_MAX (16u * 1024u)
+
 // Seek past ID3v2 tag so drmp3_init starts at audio frames immediately.
-// Also parses text metadata into stream->tags using stream->buf as scratch
-// (ring buffer must be empty when called). Returns audio start byte offset.
+// Also parses text metadata into stream->tags using a bounded temporary
+// scratch buffer. Returns audio start byte offset.
 static uint32_t mp3_skip_id3v2(FIL *f, mp3_stream_t *stream) {
     uint8_t hdr[10];
     UINT br;
@@ -1891,22 +1841,21 @@ static uint32_t mp3_skip_id3v2(FIL *f, mp3_stream_t *stream) {
     uint32_t skip_to = 10 + tag_sz;
     if (hdr[5] & 0x10) skip_to += 10; // ID3v2 footer
 
-    // Parse text frames (title/artist/album) from the first chunk of the tag.
-    // Use stream->buf as scratch — ring buffer is empty here, no extra malloc needed.
-    // Text frames are always near the front; artwork (APIC) is typically last,
-    // so MP3_STREAM_BUF_SIZE bytes captures all the text we need.
-    if (stream && stream->buf && tag_sz > 0) {
-        uint32_t read_sz = (10 + tag_sz <= MP3_STREAM_BUF_SIZE)
-                         ? (10 + tag_sz) : MP3_STREAM_BUF_SIZE;
-        UINT tag_br = 0;
-        if (f_lseek(f, 0) == FR_OK)
-            f_read(f, stream->buf, read_sz, &tag_br);
+    // Parse text frames (title/artist/album) from the first chunk of the tag
+    // using a small temporary buffer freed immediately — no persistent alloc.
+    if (stream && tag_sz > 0) {
+        uint32_t read_sz = (10 + tag_sz <= MP3_ID3_SCAN_MAX)
+                         ? (10 + tag_sz) : MP3_ID3_SCAN_MAX;
+        uint8_t *scratch = (uint8_t *)malloc(read_sz);
         memset(&stream->tags, 0, sizeof(stream->tags));
-        if (tag_br >= 10)
-            parse_id3v2(stream->buf, tag_br, &stream->tags);
-        // Ring buffer is now dirty with tag data — reset it
-        stream->rd = stream->wr = stream->count = 0;
-        stream->eof = false;
+        if (scratch) {
+            UINT tag_br = 0;
+            if (f_lseek(f, 0) == FR_OK)
+                f_read(f, scratch, read_sz, &tag_br);
+            if (tag_br >= 10)
+                parse_id3v2(scratch, tag_br, &stream->tags);
+            free(scratch);
+        }
     }
 
     f_lseek(f, skip_to);
@@ -1924,13 +1873,11 @@ bool mp3_resume_open(mp3_stream_t *s, uint32_t byte_offset) {
 
     if (f_lseek(&s->file, start) != FR_OK) return false;
 
-    s->rd = s->wr = 0;
-    s->count = 0;
     s->eof = false;
     return true;
 }
 
-void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_uint32 sampleRate, const mp3_stream_t *s) {
+void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_uint32 sampleRate, const mp3_stream_t *s, const drmp3 *mp3) {
     uint32_t final_position_ms =
     (played_frames * 1000ULL) / sampleRate;
 
@@ -1938,7 +1885,7 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     uint8_t temp_button_led = g_mp3_inactive ? saved_button_brightness : button_led_duty_cycle;
 
     // Save resume info
-    mp3_save_resume(current_track_index, final_position_ms, true, mp3_get_resume_offset(s));
+    mp3_save_resume(current_track_index, final_position_ms, true, mp3_get_resume_offset(s, mp3));
 
     // Save shuffle order
     shuffle_save_state(true);
@@ -2085,7 +2032,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
     // Persistent allocations — see MEMORY STRATEGY comment above s_drmp3_pdata.
     static drmp3    *s_mp3_state    = NULL;
-    static uint8_t  *s_mp3_ring_buf = NULL;
     // PCM decode buffers — persistent to prevent PSRAM spill on subsequent tracks.
     // Always allocate max size (stereo) so mono tracks can reuse without realloc.
     static i2s_sample_t *s_pcmA = NULL;
@@ -2110,17 +2056,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
         printf("mp3_stream_t malloc fail\n");
         return PLAY_RESULT_NEXT;
     }
-
-    // Allocate ring buffer once; reuse on subsequent tracks to keep it in SRAM.
-    if (!s_mp3_ring_buf) {
-        s_mp3_ring_buf = (uint8_t *)malloc(MP3_STREAM_BUF_SIZE);
-        if (!s_mp3_ring_buf) {
-            printf("mp3 ring buf malloc fail\n");
-            free(stream);
-            return PLAY_RESULT_NEXT;
-        }
-    }
-    stream->buf = s_mp3_ring_buf;
 
     fr = f_open(&stream->file, filepath, FA_READ);
     if (fr != FR_OK) {
@@ -2347,17 +2282,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
         if (g_byte_offset > 0) {
             if (!mp3_resume_open(stream, g_byte_offset)) {
                 f_lseek(&stream->file, 0);
-                stream->rd = stream->wr = 0;
-                stream->count = 0;
                 stream->eof = false;
             }
         } else {
             mp3_skip_id3v2(&stream->file, stream); // parses tags + seeks past ID3
-        }
-
-        // Initial small prefill
-        for (int i = 0; i < 4 && !stream->eof; i++) {
-            mp3_refill(stream);
         }
 
         // Allocate drmp3 state once; reuse on subsequent tracks to keep it in SRAM.
@@ -2369,7 +2297,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         memset(mp3, 0, sizeof(drmp3));
 
         if (!drmp3_init(mp3,
-                        mp3_stream_read,
+                        mp3_fatfs_read,
                         NULL,
                         NULL,
                         drmp3_on_meta,
@@ -2464,13 +2392,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
     i2s_sample_t *buf_play     = pcmA;
     i2s_sample_t *buf_decoding = pcmB;
 
-    // Extra prefill for MP3 ring buffer (WAV/FLAC reads directly from FatFS)
-    if (!is_wav && !is_flac && !is_m4a) {
-        for (int i = 0; i < 4 && !stream->eof; i++) {
-            mp3_refill(stream);
-        }
-    }
-
 #if USE_I2S_32BIT
 #define DECODE_FRAMES(dst) \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
@@ -2489,19 +2410,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (is_flac && flac)
         printf("\tflac state:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n", (void *)flac);
     if (!is_wav && !is_flac && !is_m4a)
-        printf("\tpData:%p ring:%p pcmA:%p pcmB:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n",
-               (void *)s_drmp3_pdata, (void *)s_mp3_ring_buf, (void *)s_pcmA, (void *)s_pcmB);
+        printf("\tpData:%p pcmA:%p pcmB:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n",
+               (void *)s_drmp3_pdata, (void *)s_pcmA, (void *)s_pcmB);
 
-    (void)mp3_get_resume_offset(stream); // position snapshot (MP3 byte tracking)
     uint64_t frames_play = DECODE_FRAMES(buf_play);
     if (frames_play > 0) played_frames += frames_play;
     mp3_zero_pcm_tail(buf_play, frames_play, PCM_FRAME_COUNT, channels);
     if (paused) i2s_dma_write_silence(&i2s_config);
     else        i2s_dma_write(&i2s_config, buf_play);
-
-    if (!is_wav && !is_flac && !is_m4a) {
-        for (int i = 0; i < 4 && !stream->eof; i++) mp3_refill(stream);
-    }
 
     uint64_t frames_decoding = DECODE_FRAMES(buf_decoding);
     if (frames_decoding > 0) played_frames += frames_decoding;
@@ -2564,7 +2480,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             watchdog_update();
 
             if (!gpio_read(GPIO_SW_OUT)) {
-                mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream);
+                mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3);
 
 #if ENABLE_SDCARD
                 sd_settle_for_power_off(); // let the card finish committing before Vcc drops
@@ -2574,17 +2490,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 // if we reach here, something went wrong
                 sleep_ms(100);
                 watchdog_reboot(0, 0, 0); // Force reboot
-            }
-
-            // SD mini-refills (MP3 ring buffer only; WAV/FLAC reads directly)
-            // 3 passes keep the ring buffer near-full at high bitrates, reducing
-            // inline SD reads inside drmp3_read_pcm_frames_s16 at VBR spikes.
-            if (!is_wav && !is_flac && !is_m4a) {
-                for (int i = 0;
-                     i < 3 && stream->count < (MP3_STREAM_BUF_SIZE - MP3_REFILL_CHUNK) && !stream->eof;
-                     i++) {
-                    mp3_refill(stream);
-                }
             }
 
             static uint64_t last_i2s = 0;
@@ -2621,12 +2526,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
                 if (replay_previous_chunk) {
                     replayed_chunk_count++;
-                    // Prioritize ring-buffer refill and decode catch-up over UI work on underrun.
-                    if (!is_wav && !is_flac && !is_m4a) {
-                        for (int i = 0; i < 4 && stream->count < (MP3_STREAM_BUF_SIZE / 2) && !stream->eof; i++) {
-                            mp3_refill(stream);
-                        }
-                    }
+                    // Skip UI work this iteration so the next decode catches up.
                     continue;
                 }
             }
@@ -2670,7 +2570,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     }
                 }
 
-                bool at_eof = (is_wav || is_flac || is_m4a) ? (frames == 0) : (frames == 0 && stream->eof);
+                // With direct blocking SD reads, a 0-frame decode means true EOF
+                // for every format (no transient ring-empty underrun anymore).
+                bool at_eof = (frames == 0);
 
                 if (frames == 0) {
                     if (at_eof) {
@@ -2691,12 +2593,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         } else if (is_m4a) {
                             m4a_seek_to_pcm_frame(m4a, 0);
                         } else {
-                            f_lseek(&stream->file, 0);
-                            stream->rd = stream->wr = stream->count = 0;
+                            // Skip the ID3v2 tag like the initial open so drmp3_init
+                            // starts on audio frames (and doesn't re-read the whole
+                            // tag, artwork included, through the shared allocator).
+                            mp3_skip_id3v2(&stream->file, stream);
                             stream->eof = false;
                             drmp3_uninit(mp3);
                             memset(mp3, 0, sizeof(drmp3));
-                            if (!drmp3_init(mp3, mp3_stream_read,
+                            if (!drmp3_init(mp3, mp3_fatfs_read,
                                             NULL, NULL, drmp3_on_meta, stream, &s_drmp3_alloc)) {
                                 printf("E drmp3_init after repeat\n");
                                 result = PLAY_RESULT_NEXT;
@@ -3324,7 +3228,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
         if (low_power_shutdown) {
             shutdown_screen(1500);
-            mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream);
+            mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3);
 
             release_power(); // Cut power hold
             sleep_ms(1);
@@ -3432,7 +3336,6 @@ CLEANUP_FILE:
 
 CLEANUP_STREAM_ONLY:
     if (stream) {
-        // Don't free stream->buf — it points to s_mp3_ring_buf which persists.
         free(stream);
     }
 
