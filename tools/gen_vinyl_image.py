@@ -49,17 +49,23 @@ GLOSS_ANGLE = 125.0
 
 SS = 4  # supersampling factor (box-filter downsample = anti-aliasing)
 
-# ---------------- tonearm (static overlay, does NOT spin) ----------------
+# ---------------- tonearm (overlay; does NOT spin, but ADVANCES) ----------------
 # Placement is "B" (low): the arm enters from the right between the album and
-# time lines, stylus resting on the lower-right of the disc. Coordinates below
-# are in the device's 160x144 logical screen; the emitted image is just the
-# arm's bounding box, and VINYL_ARM_DX/DY (emitted) center it on screen so the
-# firmware can align it CENTER like the disc (robust to the parent's origin).
+# time lines. It pivots about a fixed hub so the stylus tracks the grooves
+# INWARD as the track plays — frame 0 = progress 0 (outer groove), last frame =
+# progress 1 (inner, near the white label). The firmware swaps frames by
+# playback progress (the cassette-cog frame-swap pattern), so there is no runtime
+# rotation. The emitted image is the bounding box of the WHOLE sweep, and
+# VINYL_ARM_DX/DY (emitted) center it on screen so the firmware aligns it CENTER
+# like the disc (robust to the parent's origin).
 SCREEN_W, SCREEN_H = 160, 144
-ARM_PIVOT = (153, 80)        # pivot hub (right edge) in screen coords
-ARM_TIP   = (99, 88)         # stylus / headshell resting on the disc
-ARM_X0, ARM_Y0 = 94, 73      # top-left of the arm image on screen
-ARM_W,  ARM_H  = 64, 20      # arm image size
+ARM_PIVOT  = (153, 80)       # pivot hub (right edge) in screen coords (fixed)
+ARM_TIP    = (99, 88)        # stylus at progress 1 (inner, end of record)
+ARM_SWEEP_DEG = 12.0         # total outward swing at progress 0 (tune via mockup)
+ARM_FRAMES = 12              # stepped sweep frames (progress 0 -> 1)
+# Generous work canvas (screen coords) the sweep is drawn into before auto-crop.
+ARM_WORK_X0, ARM_WORK_Y0 = 90, 72
+ARM_WORK_W,  ARM_WORK_H  = 70, 36
 
 
 def render(size, rot=0.0):
@@ -122,16 +128,27 @@ def render(size, rot=0.0):
     return np.round(out).astype(np.uint8)
 
 
-def render_tonearm():
-    """Draw the tonearm overlay (TRUE_COLOR_ALPHA): pivot hub -> tube -> headshell
-    + stylus, entering from the right. Returns (rgb HxWx3, alpha HxW) at 1x."""
+def arm_tip_for_progress(p):
+    """Stylus position at progress p (0..1): on an arc of fixed arm-length about
+    the pivot, swinging from the outer groove (p=0) to ARM_TIP inner (p=1)."""
+    dx, dy = ARM_TIP[0] - ARM_PIVOT[0], ARM_TIP[1] - ARM_PIVOT[1]
+    length = np.hypot(dx, dy)
+    phi_inner = np.arctan2(dy, dx)
+    phi = phi_inner - np.radians(ARM_SWEEP_DEG) * (1.0 - p)   # smaller phi = outer
+    return ARM_PIVOT[0] + length * np.cos(phi), ARM_PIVOT[1] + length * np.sin(phi)
+
+
+def render_tonearm_frame(p):
+    """Draw one tonearm frame (pivot hub -> tube -> headshell + stylus) for
+    progress p onto the full SS work canvas. Returns an RGBA PIL image."""
     s = SS
-    im = Image.new("RGBA", (ARM_W * s, ARM_H * s), (0, 0, 0, 0))
+    im = Image.new("RGBA", (ARM_WORK_W * s, ARM_WORK_H * s), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    px = (ARM_PIVOT[0] - ARM_X0) * s
-    py = (ARM_PIVOT[1] - ARM_Y0) * s
-    tx = (ARM_TIP[0] - ARM_X0) * s
-    ty = (ARM_TIP[1] - ARM_Y0) * s
+    px = (ARM_PIVOT[0] - ARM_WORK_X0) * s
+    py = (ARM_PIVOT[1] - ARM_WORK_Y0) * s
+    tipx, tipy = arm_tip_for_progress(p)
+    tx = (tipx - ARM_WORK_X0) * s
+    ty = (tipy - ARM_WORK_Y0) * s
     # tube + thin specular highlight along it
     d.line([(px, py), (tx, ty)], fill=(74, 80, 92, 255), width=int(2.4 * s))
     d.line([(px, py), (tx, ty)], fill=(120, 128, 142, 255), width=max(1, int(0.8 * s)))
@@ -141,14 +158,44 @@ def render_tonearm():
               outline=(60, 64, 72, 255), width=max(1, int(0.5 * s)))
     r2 = int(1.6 * s)
     d.ellipse([px - r2, py - r2, px + r2, py + r2], fill=(150, 156, 168, 255))
-    # headshell block at the stylus end + stylus tip onto the disc
+    # headshell block at the stylus end + stylus tip dropping onto the disc
     hw, hh = int(5.5 * s), int(3.2 * s)
     d.rectangle([tx - hw // 2, ty - hh // 2, tx + hw // 2, ty + hh // 2], fill=(44, 48, 58, 255))
     d.line([(tx, ty + hh // 2), (tx, ty + hh // 2 + int(1.6 * s))],
            fill=(30, 32, 38, 255), width=max(1, int(0.6 * s)))
-    im = im.resize((ARM_W, ARM_H), Image.LANCZOS)
-    arr = np.array(im)
-    return arr[..., :3].astype(np.uint8), arr[..., 3].astype(np.uint8)
+    return im
+
+
+def build_tonearm_frames():
+    """Render the sweep, auto-crop to the union bounding box of all frames, and
+    downsample. Returns (frames[(rgb,a)], arm_w, arm_h, dx, dy) where dx/dy are
+    the center-offset placement (px from screen center)."""
+    ss_frames = [render_tonearm_frame(i / (ARM_FRAMES - 1)) for i in range(ARM_FRAMES)]
+    # union alpha bbox (at SS scale)
+    union = np.zeros((ARM_WORK_H * SS, ARM_WORK_W * SS), dtype=np.uint8)
+    for im in ss_frames:
+        union = np.maximum(union, np.array(im)[..., 3])
+    ys, xs = np.where(union > 0)
+    m = SS  # 1px margin
+    x0 = max(0, xs.min() - m); x1 = min(union.shape[1], xs.max() + 1 + m)
+    y0 = max(0, ys.min() - m); y1 = min(union.shape[0], ys.max() + 1 + m)
+    # snap the crop to whole output pixels so downsampling stays aligned
+    x0 -= x0 % SS; y0 -= y0 % SS
+    x1 += (-x1) % SS; y1 += (-y1) % SS
+    arm_w, arm_h = (x1 - x0) // SS, (y1 - y0) // SS
+
+    frames = []
+    for im in ss_frames:
+        crop = im.crop((x0, y0, x1, y1)).resize((arm_w, arm_h), Image.LANCZOS)
+        arr = np.array(crop)
+        frames.append((arr[..., :3].astype(np.uint8), arr[..., 3].astype(np.uint8)))
+
+    # crop origin back to screen coords -> center offset placement
+    ox = ARM_WORK_X0 + x0 / SS
+    oy = ARM_WORK_Y0 + y0 / SS
+    dx = ox + arm_w / 2.0 - SCREEN_W / 2.0
+    dy = oy + arm_h / 2.0 - SCREEN_H / 2.0
+    return frames, arm_w, arm_h, int(round(dx)), int(round(dy))
 
 
 def to_alpha_bytes(rgb, a):
@@ -176,7 +223,7 @@ def to_rgb565_bytes(img):
     return data
 
 
-def write_header(path, frames, size, arm_rgb, arm_a):
+def write_header(path, frames, size, arm_frames, arm_w, arm_h, arm_dx, arm_dy):
     lines = []
     lines.append("// Auto-generated by tools/gen_vinyl_image.py. Do not edit.")
     lines.append("// Now Playing spinning-VINYL artwork: %d pre-rotated %dx%d RGB565 frames" % (len(frames), size, size))
@@ -201,26 +248,31 @@ def write_header(path, frames, size, arm_rgb, arm_a):
     lines.append("};")
     lines.append("")
 
-    # --- static tonearm overlay (TRUE_COLOR_ALPHA; does NOT spin) ---
-    arm = to_alpha_bytes(arm_rgb, arm_a)
-    lines.append("// Tonearm overlay: drawn on top of the disc, entering from the right.")
-    lines.append("static const uint8_t vinyl_tonearm_map[%d] = {" % arm.size)
-    for i in range(0, arm.size, 24):
-        lines.append("    " + ",".join("0x%02x" % b for b in arm[i:i + 24]) + ",")
+    # --- tonearm sweep (TRUE_COLOR_ALPHA frames; swapped by playback progress,
+    #     frame 0 = outer groove .. last = inner near the label) ---
+    lines.append("// Tonearm sweep: %d frames swapped by progress (0=outer groove, last=inner)."
+                 % len(arm_frames))
+    for fi, (rgb, a) in enumerate(arm_frames):
+        arm = to_alpha_bytes(rgb, a)
+        lines.append("static const uint8_t vinyl_tonearm_map_%02d[%d] = {" % (fi, arm.size))
+        for i in range(0, arm.size, 24):
+            lines.append("    " + ",".join("0x%02x" % b for b in arm[i:i + 24]) + ",")
+        lines.append("};")
+    lines.append("#define VINYL_ARM_FRAMES %d" % len(arm_frames))
+    lines.append("static const lv_img_dsc_t vinyl_tonearm_frames[VINYL_ARM_FRAMES] = {")
+    for fi, (rgb, a) in enumerate(arm_frames):
+        sz = rgb.shape[0] * rgb.shape[1] * 3
+        lines.append("    { .header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA, .header.always_zero = 0,")
+        lines.append("      .header.w = %d, .header.h = %d, .data_size = %du, .data = vinyl_tonearm_map_%02d },"
+                     % (arm_w, arm_h, sz, fi))
     lines.append("};")
-    lines.append("static const lv_img_dsc_t vinyl_tonearm_img = {")
-    lines.append("    .header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA, .header.always_zero = 0,")
-    lines.append("    .header.w = %d, .header.h = %d, .data_size = %du, .data = vinyl_tonearm_map };"
-                 % (ARM_W, ARM_H, arm.size))
     lines.append("")
     # Center-offset placement (screen 160x144): align the arm image CENTER with
     # these offsets, like the disc, so it doesn't depend on the parent's origin.
-    dx = ARM_X0 + ARM_W / 2.0 - SCREEN_W / 2.0
-    dy = ARM_Y0 + ARM_H / 2.0 - SCREEN_H / 2.0
-    lines.append("#define VINYL_ARM_W   %d" % ARM_W)
-    lines.append("#define VINYL_ARM_H   %d" % ARM_H)
-    lines.append("#define VINYL_ARM_DX  %d   // center-offset placement (px from screen center)" % int(round(dx)))
-    lines.append("#define VINYL_ARM_DY  %d" % int(round(dy)))
+    lines.append("#define VINYL_ARM_W   %d" % arm_w)
+    lines.append("#define VINYL_ARM_H   %d" % arm_h)
+    lines.append("#define VINYL_ARM_DX  %d   // center-offset placement (px from screen center)" % arm_dx)
+    lines.append("#define VINYL_ARM_DY  %d" % arm_dy)
     lines.append("")
 
     with open(path, "w") as f:
@@ -243,12 +295,31 @@ def main():
     gif = os.path.join(root, "images", "vinyl_disc_spin.gif")
     pils[0].save(gif, save_all=True, append_images=pils[1:], duration=100, loop=0)
 
-    arm_rgb, arm_a = render_tonearm()
+    arm_frames, arm_w, arm_h, arm_dx, arm_dy = build_tonearm_frames()
     header = os.path.join(root, "vinyl_disc_img.h")
-    write_header(header, [to_rgb565_bytes(im) for im in imgs], args.size, arm_rgb, arm_a)
+    write_header(header, [to_rgb565_bytes(im) for im in imgs], args.size,
+                 arm_frames, arm_w, arm_h, arm_dx, arm_dy)
+
+    # Sweep preview: the arm advancing 0->1 over a static disc (frame 0).
+    sweep = os.path.join(root, "images", "vinyl_arm_sweep.gif")
+    base = Image.fromarray(imgs[0], "RGB").convert("RGBA")
+    sw = []
+    # screen-coord top-left of the arm image (inverse of the emitted center offset)
+    ox = int(round(arm_dx + SCREEN_W / 2.0 - arm_w / 2.0))
+    oy = int(round(arm_dy + SCREEN_H / 2.0 - arm_h / 2.0))
+    # the disc image is centered on screen; its top-left in screen coords:
+    dlx, dly = (SCREEN_W - args.size) // 2, (SCREEN_H - args.size) // 2
+    for rgb, a in arm_frames:
+        frame = base.copy()
+        arm_im = Image.fromarray(np.dstack([rgb, a]), "RGBA")
+        frame.alpha_composite(arm_im, (ox - dlx, oy - dly))
+        sw.append(frame.resize((args.size * 4, args.size * 4), Image.NEAREST))
+    sw[0].save(sweep, save_all=True, append_images=sw[1:], duration=160, loop=0)
+
     total = args.frames * args.size * args.size * 2
-    print("wrote %s (%d frames, %.0f KB pixel data, +tonearm %dx%d), %s, %s" %
-          (header, args.frames, total / 1024.0, ARM_W, ARM_H, preview, gif))
+    print("wrote %s (%d disc frames, %.0f KB, +tonearm %d frames %dx%d, DX=%d DY=%d), %s, %s, %s" %
+          (header, args.frames, total / 1024.0, len(arm_frames), arm_w, arm_h,
+           arm_dx, arm_dy, preview, gif, sweep))
 
 
 if __name__ == "__main__":
