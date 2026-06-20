@@ -163,7 +163,13 @@ bool interlacing_field = 1; // 0 = even, 1 = odd
 uint16_t scanline_count = 0;
 
 #define ADD_TOP_PADDING 1
-#define TOP_PADDING 6
+#define TOP_PADDING 6          // default vertical display offset (black scanlines at top)
+#define TOP_PADDING_MAX 30     // clamp for the runtime-adjustable display offset
+// Runtime-adjustable vertical display offset. render_loop() reads this every
+// frame (see the ADD_TOP_PADDING checks below), so edits from the Settings app
+// shift the image live with no reboot. Persisted in system.bin and restored at
+// boot by read_system_settings().
+uint16_t g_top_padding = TOP_PADDING;
 uint16_t top_padding_counter = 0;
 
 #if ENABLE_FRAME_DEBUGGING
@@ -348,12 +354,12 @@ void render_loop() {
 
         render_scanline(scanline_buffer, (y < LCD_HEIGHT)
         && is_content_scanline
-        && (!ADD_TOP_PADDING || (top_padding_counter > TOP_PADDING))
+        && (!ADD_TOP_PADDING || (top_padding_counter > g_top_padding))
         ? (__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE) ? lvgl_fb[y] : fb->data[y]) : black_fb);
 
         scanvideo_end_scanline_generation(scanline_buffer);
 
-        if (advance_y && (!ADD_TOP_PADDING || (top_padding_counter > TOP_PADDING))) {
+        if (advance_y && (!ADD_TOP_PADDING || (top_padding_counter > g_top_padding))) {
             y++;
         }
 #if ADD_TOP_PADDING

@@ -29,7 +29,23 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    9
+#define SETTINGS_HUB_MAX    10
+
+// --- Display Offset: vertical top padding. render_loop() reads g_top_padding
+//     every frame, so adjusting this shifts the whole image (UI + game) down
+//     live; it persists to system.bin on save. ---
+static void settings_get_disp_offset_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%u", (unsigned)g_top_padding);
+}
+#define DISP_OFFSET_STEP 2
+static void settings_disp_offset_inc(void) {
+    g_top_padding = (g_top_padding + DISP_OFFSET_STEP > TOP_PADDING_MAX)
+                  ? TOP_PADDING_MAX : g_top_padding + DISP_OFFSET_STEP;
+}
+static void settings_disp_offset_dec(void) {
+    g_top_padding = (g_top_padding < DISP_OFFSET_STEP)
+                  ? 0 : g_top_padding - DISP_OFFSET_STEP;
+}
 
 // Bottom-bar left hint for the current row (right hint is set by the caller).
 static void settings_set_left_hint(const ig_menu_item_t *it, lv_obj_t *hint_left) {
@@ -266,6 +282,9 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){
         "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){
+        "Display Offset ", IG_ITEM_VALUE, settings_get_disp_offset_text,
+        settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){ "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
     SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
