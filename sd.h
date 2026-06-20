@@ -3376,7 +3376,24 @@ typedef struct {
     // it, night_warmth would land in the old struct's trailing padding and old
     // files would read a garbage warmth). Spare for a future appended field.
     uint8_t night_reserved0;
+    // --- Display offset + battery monitoring (appended; tolerant read defaults
+    // these for older files). ---
+    uint8_t top_padding;       // vertical display offset, 0..TOP_PADDING_MAX, default TOP_PADDING (6)
+    // Reserved bytes: the pre-offset layout was 280 bytes (277 used + 3 trailing
+    // padding for the uint32_t magic). top_padding alone would land inside that
+    // old padding, so a legacy 280-byte file would read it as the zeroed padding
+    // (offset 0) and has_disp couldn't tell it apart. These THREE spares push
+    // sizeof to 284 so the size-based tolerant read distinguishes offset-aware
+    // files. Spare for future appended fields.
+    uint8_t disp_reserved0;
+    uint8_t disp_reserved1;
+    uint8_t disp_reserved2;
 } system_settings_t;
+// Lock the layout: must be strictly larger than the pre-offset 280-byte file so
+// read_system_settings()'s has_disp size check can default legacy files instead
+// of reading top_padding out of the old trailing padding.
+_Static_assert(sizeof(system_settings_t) == 284,
+               "system_settings_t must be 284 bytes (grown past the 280-byte pre-offset layout)");
 
 system_settings_t g_saved_settings = {0};
 
@@ -3451,6 +3468,7 @@ static system_settings_t make_system_settings(uint8_t lcd_brightness,
         .night_start_hour = g_night_start_hour,
         .night_end_hour = g_night_end_hour,
         .night_warmth = night_warmth_setting,
+        .top_padding = (uint8_t)(g_top_padding > TOP_PADDING_MAX ? TOP_PADDING_MAX : g_top_padding),
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -3493,7 +3511,11 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     // adding night_warmth would make older night-block files look "short" and
     // silently reset their night schedule.
     bool has_night  = (br >= (UINT)offsetof(system_settings_t, night_warmth));
-    bool has_warmth = (br >= sizeof(s));
+    // has_warmth threshold = offsetof(top_padding), which equals the OLD struct
+    // size (through night_reserved0) — so warmth-aware files predating the display
+    // offset block still read their warmth correctly instead of being reset.
+    bool has_warmth = (br >= (UINT)offsetof(system_settings_t, top_padding));
+    bool has_disp   = (br >= sizeof(s));
     if (!has_night) {
         // Legacy file: default the night profile to L4 display / L2 buttons,
         // with the default Auto schedule.
@@ -3511,6 +3533,12 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     }
     if (!has_warmth) {
         s.night_warmth = 96;   // default warmth for files predating the slider
+    }
+    if (!has_disp) {
+        // Files predating the display-offset block: default the offset.
+        s.top_padding = TOP_PADDING;
+    } else {
+        if (s.top_padding > TOP_PADDING_MAX) s.top_padding = TOP_PADDING;
     }
 
     // Copy to output params (DAY profile = live values applied at boot)
@@ -3537,6 +3565,7 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     g_night_start_hour    = s.night_start_hour;
     g_night_end_hour      = s.night_end_hour;
     night_warmth_setting  = s.night_warmth;
+    g_top_padding         = s.top_padding;
 
     // Save to global (night fields normalized so a later save won't spuriously differ)
     g_saved_settings = s;
@@ -3606,6 +3635,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->night_start_hour   == b->night_start_hour &&
            a->night_end_hour     == b->night_end_hour &&
            a->night_warmth       == b->night_warmth &&
+           a->top_padding        == b->top_padding &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
