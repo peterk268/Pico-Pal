@@ -143,7 +143,19 @@ void print_memory_usage() {
 
 }
 
-void HardFault_Handler(void) {
+// pico-sdk's HardFault vector is the WEAK symbol `isr_hardfault` (the CMSIS name
+// `HardFault_Handler` is NEVER linked on this SDK, so a handler by that name is
+// dead code and faults fall through to the default that just hangs -> silent
+// watchdog reboot). Defining a strong `isr_hardfault` actually installs it, on
+// BOTH cores (they share one RAM vector table). `naked` keeps the compiler from
+// emitting a prologue that would disturb the exception frame before we capture SP.
+//
+// `used` on the C handler below is REQUIRED: with LTO (-flto) the compiler can't
+// see the inline-asm `B hardfault_handler_c` reference, so it would drop the
+// handler as dead code -> "undefined reference to hardfault_handler_c" at link.
+void hardfault_handler_c(uint32_t *sp); // fwd decl (referenced from asm)
+
+void __attribute__((naked)) isr_hardfault(void) {
     __asm volatile
     (
         "TST lr, #4\n"
@@ -155,28 +167,48 @@ void HardFault_Handler(void) {
 }
 
 // MARK: - Debugging to see file and line that caused crash with this command
-// arm-none-eabi-addr2line -e RP2350_GBC.elf 0xPCXXXX
+// arm-none-eabi-addr2line -e RP2350_GBC.elf 0xPCXXXX   (use the PC value below)
+// Dependency-free UART dump: write STRAIGHT to the UART FIFO, bypassing printf /
+// stdio. printf in a fault context truncates mid-line (the interrupted code can
+// leave stdio's lock/buffer in a bad state), so use uart_putc_raw — no stdio, no
+// locks, no malloc, no PSRAM. Can only fail if the UART hardware itself is dead.
+static void fault_puts(const char *s) { while (*s) uart_putc_raw(uart_default, *s++); }
+static void fault_hex(uint32_t v) {
+    static const char H[] = "0123456789ABCDEF";
+    uart_putc_raw(uart_default, '0'); uart_putc_raw(uart_default, 'x');
+    for (int i = 28; i >= 0; i -= 4) uart_putc_raw(uart_default, H[(v >> i) & 0xF]);
+}
+
+__attribute__((used, noinline))
 void hardfault_handler_c(uint32_t *sp) {
-    uint32_t stacked_r0 = sp[0];
-    uint32_t stacked_r1 = sp[1];
-    uint32_t stacked_r2 = sp[2];
-    uint32_t stacked_r3 = sp[3];
-    uint32_t stacked_r12 = sp[4];
-    uint32_t stacked_lr = sp[5];
-    uint32_t stacked_pc = sp[6];
-    uint32_t stacked_psr = sp[7];
+    watchdog_update();
 
-    printf("\n[HARDFAULT]\n");
-    printf(" R0  = 0x%08lX\n", stacked_r0);
-    printf(" R1  = 0x%08lX\n", stacked_r1);
-    printf(" R2  = 0x%08lX\n", stacked_r2);
-    printf(" R3  = 0x%08lX\n", stacked_r3);
-    printf(" R12 = 0x%08lX\n", stacked_r12);
-    printf(" LR  = 0x%08lX\n", stacked_lr);
-    printf(" PC  = 0x%08lX\n", stacked_pc); // <- This is where it crashed
-    printf(" PSR = 0x%08lX\n", stacked_psr);
+    // Cortex-M33 fault status registers (fixed addrs, always safe to read).
+    uint32_t cfsr  = *(volatile uint32_t *)0xE000ED28u; // UsageFault:BusFault:MemManage
+    uint32_t hfsr  = *(volatile uint32_t *)0xE000ED2Cu; // HardFault status (FORCED bit etc.)
+    uint32_t bfar  = *(volatile uint32_t *)0xE000ED38u; // faulting data addr (BusFault)
 
-    while (1);
+    // Decode the exception frame only if SP is in valid RP2350 SRAM.
+    uint32_t s  = (uint32_t)sp;
+    bool sp_ok  = (s >= 0x20000000u && s <= (0x20082000u - 32u));
+    uint32_t pc = sp_ok ? sp[6] : 0xFFFFFFFFu; // faulting instruction
+    uint32_t lr = sp_ok ? sp[5] : 0xFFFFFFFFu;
+
+    // PC / BFAR / CFSR first — the three that matter — in case anything still cuts.
+    fault_puts("\n[HARDFAULT] core=");
+    uart_putc_raw(uart_default, (char)('0' + (get_core_num() & 1)));
+    fault_puts(" PC=");   fault_hex(pc);
+    fault_puts(" BFAR="); fault_hex(bfar);
+    fault_puts(" CFSR="); fault_hex(cfsr);
+    fault_puts(" LR=");   fault_hex(lr);
+    fault_puts(" SP=");   fault_hex(s);
+    fault_puts(" HFSR="); fault_hex(hfsr);
+    fault_puts("\n");
+    uart_default_tx_wait_blocking();
+
+    // Hold here (feeding the watchdog) so the report stays on screen instead of
+    // being lost to a reboot loop. Power-cycle to recover.
+    while (1) { watchdog_update(); }
 }
 
 // --- System settings ---
