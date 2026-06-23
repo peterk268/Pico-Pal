@@ -2922,12 +2922,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 } else {
                     uint64_t held_ms = (now_us - left_press_us) / 1000;
 
-                    if (!left_held_seek && held_ms >= SEEK_HOLD_TIME_MS && !paused) {
+                    if (!left_held_seek && held_ms >= SEEK_HOLD_TIME_MS) {
                         left_held_seek = true;
                         printf("Start rewind (adaptive)\n");
                     }
 
-                    if (left_held_seek && !paused) {
+                    if (left_held_seek) {
                         uint64_t since_last_ms = (now_us - left_last_seek_us) / 1000;
                         if (since_last_ms >= SEEK_REPEAT_INTERVAL_MS) {
 
@@ -2988,12 +2988,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 } else {
                     uint64_t held_ms = (now_us - right_press_us) / 1000;
 
-                    if (!right_held_seek && held_ms >= SEEK_HOLD_TIME_MS && !paused) {
+                    if (!right_held_seek && held_ms >= SEEK_HOLD_TIME_MS) {
                         right_held_seek = true;
                         printf("Start fast-forward (adaptive)\n");
                     }
 
-                    if (right_held_seek && !paused) {
+                    if (right_held_seek) {
                         uint64_t since_last_ms = (now_us - right_last_seek_us) / 1000;
                         if (since_last_ms >= SEEK_REPEAT_INTERVAL_MS) {
 
