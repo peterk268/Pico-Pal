@@ -117,6 +117,12 @@ int main(void)
 	// Makes LED blink on power up with the phase in, I like it.
 	config_led(GPIO_PWR_LED, 128, false);
 
+	// Boot cause: wdt_reboot=1 => the previous run died on a WATCHDOG timeout (a
+	// silent HANG/deadlock — no fault taken). =0 is a clean power-on/reset. Pairs
+	// with the [HARDFAULT] dump: a fault prints its PC; a hang prints nothing and
+	// just shows up here as wdt_reboot=1 on the next boot.
+	printf("\n=== BOOT (wdt_reboot=%d) ===\n", (int)watchdog_caused_reboot());
+
     // MARK: - Initialise GPIO
 	config_iox_ports();
 	// Set up sleep interrupt asap.
