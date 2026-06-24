@@ -1067,6 +1067,18 @@ void wakeup_and_start_peripherals() {
 
     // Audio again
     setup_dac();
+
+    // setup_dac() unconditionally powers the speaker amp back on. The auto
+    // headphone routing (in read_volume) only switches the speaker off on the
+    // *edge* of headphones being inserted — but across sleep prev_headphones_present
+    // still equals the current state, so that edge never fires and the speaker
+    // plays alongside the headphones. Force a fresh re-evaluation like a cold
+    // boot: detect now, then invert prev so the next read_volume re-applies the
+    // correct routing for whichever way the jack is. (No-op in SPK+HP mode,
+    // where both outputs are meant to stay on.)
+    detect_headphones();
+    prev_headphones_present = !headphones_present;
+
     // Set current volume level to 0 to start reading the pot again because
     // read_volume checks for a change in pot value to set the volume.
     current_volume_level = 0;
