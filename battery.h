@@ -963,9 +963,17 @@ void shutdown_lcd(bool button_leds_off, bool shutdown_core1) {
     if (was_on && !lcd_keep_alive) {
         gpio_write(IOX_LCD_nRST, 0);
     }
-    if (button_leds_off && button_led_duty_cycle > 0) {
+    // Only capture on a genuine on->off transition. Capture the current value
+    // even when it's 0 so the wake-restore in start_lcd reflects the real
+    // pre-sleep state — otherwise turning the button LEDs off before sleeping
+    // would leave a stale non-zero saved value that gets restored on wake
+    // (buttons turn back on). Gate on was_on so a re-entrant shutdown_lcd while
+    // already off (e.g. an SD read during inactive mode) doesn't clobber it.
+    if (button_leds_off && was_on) {
         saved_button_brightness = button_led_duty_cycle;
-        decrease_button_brightness(MAX_BRIGHTNESS);
+        if (button_led_duty_cycle > 0) {
+            decrease_button_brightness(MAX_BRIGHTNESS);
+        }
     }
 
     if (was_on) {
