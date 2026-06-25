@@ -411,6 +411,18 @@ static void extreme_powersave_exit(void) {
     gpio_write(IOX_AUDIO_EN, 1);
     sleep_ms(10); // let LDO stabilise before DAC init
     setup_dac();
+
+    // setup_dac() unconditionally powers the speaker amp back on. The auto
+    // headphone routing (in read_volume) only switches the speaker off on the
+    // *edge* of headphones being inserted — but across a powersave toggle
+    // prev_headphones_present still equals the current state, so that edge never
+    // fires and the speaker plays alongside the headphones. Force a fresh
+    // re-evaluation like a cold boot: detect now, then invert prev so the next
+    // read_volume re-applies the correct routing. (Mirrors the same fix in
+    // wakeup_and_start_peripherals(); no-op in SPK+HP mode.)
+    detect_headphones();
+    prev_headphones_present = !headphones_present;
+
     current_volume_level = 0;
     read_volume();
     button_led_duty_cycle = powersave_saved_button_brightness;
