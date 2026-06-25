@@ -83,6 +83,13 @@
 // Extreme battery save: shuts off audio amp, stops audio processing, kills button LEDs,
 // and fixes LED PWM clkdiv for the 180MHz underclock instead of stepping LCD brightness.
 #define ENABLE_EXTREME_BATTERY_SAVE 1
+// Power-save GRAM self-refresh hold: at 180MHz the DPI refresh halves to ~60Hz and
+// CAN flicker. Latching the panel onto its internal-oscillator GRAM self-refresh
+// (DM=0) hides that, but because the glass read is async to the ~60Hz GRAM writes it
+// trades the flicker for visible scroll tearing. Kept OFF by default (tearing was
+// worse than the flicker in practice); flip to 1 to re-enable if a panel/clock combo
+// ever brings the flicker back. See lcd_hold_from_gram() in gpu.h.
+#define ENABLE_POWERSAVE_GRAM_HOLD 0
 #define BAT_IMMEDIATE_CHECK 1
 #define BATTERY_TIMER_INTERVAL_MS 10000
 #define BAT_MONITOR_DEBUG 0

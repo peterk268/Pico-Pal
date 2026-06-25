@@ -438,6 +438,11 @@ static void extreme_powersave_exit(void) {
 static void ig_set_mode_normal(void) {
     if (run_mode == MODE_POWERSAVE) {
         underclock_cpu(false);
+#if ENABLE_POWERSAVE_GRAM_HOLD
+        // Re-lock the glass to the (now fast) DOTCLK stream — undoes the GRAM
+        // self-refresh hold we used to hide the 180MHz refresh-rate flicker.
+        lcd_hold_from_gram(false);
+#endif
 #if ENABLE_EXTREME_BATTERY_SAVE
         extreme_powersave_exit();
 #endif
@@ -452,6 +457,10 @@ static void ig_set_mode_normal(void) {
 static void ig_set_mode_turbo(void) {
     if (run_mode == MODE_POWERSAVE) {
         underclock_cpu(false);
+#if ENABLE_POWERSAVE_GRAM_HOLD
+        // Re-lock the glass to the live DOTCLK stream (see ig_set_mode_normal).
+        lcd_hold_from_gram(false);
+#endif
 #if ENABLE_EXTREME_BATTERY_SAVE
         extreme_powersave_exit();
 #endif
@@ -465,6 +474,16 @@ static void ig_set_mode_powersave(void) {
     // If we were turbo, we’re switching modes anyway. Just force powersave behavior.
     run_mode = MODE_POWERSAVE;
     underclock_cpu(true);
+#if ENABLE_POWERSAVE_GRAM_HOLD
+    // At 180MHz the scanvideo pixel clock (locked to a boot-time divider) halves
+    // the DPI refresh to ~60Hz, which the glass can show as flicker. Latch the panel
+    // onto its internal-oscillator GRAM self-refresh (DM=0): core1/DPI keeps
+    // writing live frames into GRAM (BYPASS=0), but the glass refreshes from GRAM
+    // on its own stable clock, so the slow DOTCLK no longer drives the visible
+    // refresh. Re-locked to DOTCLK on exit in ig_set_mode_normal/turbo. Disabled by
+    // default — trades flicker for scroll tearing (see ENABLE_POWERSAVE_GRAM_HOLD).
+    lcd_hold_from_gram(true);
+#endif
 #if ENABLE_EXTREME_BATTERY_SAVE
     extreme_powersave_enter();
 #endif
@@ -935,8 +954,9 @@ void in_game_menu() {
 
 #if ENABLE_EXTREME_BATTERY_SAVE
         if (run_mode == MODE_POWERSAVE) {
-            // wakeup restored button LEDs and audio amp — re-suppress them for extreme powersave
-            gpio_write(IOX_AUDIO_EN, 0);
+            // start_lcd restored the button LEDs — re-suppress them for extreme
+            // powersave. (The audio amp is now left off by wakeup_and_start_peripherals
+            // itself in this mode, so no need to re-cut IOX_AUDIO_EN here.)
             decrease_button_brightness(MAX_BRIGHTNESS);
         }
 #endif

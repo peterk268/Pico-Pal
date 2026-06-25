@@ -1059,8 +1059,20 @@ void wakeup_and_start_peripherals() {
 
     // imu_wake();
 
+    // In extreme battery save + power-save the audio amp is deliberately kept
+    // powered down (extreme_powersave_enter cut IOX_AUDIO_EN). Don't spin the DAC
+    // back up on wake — it wastes ~100ms+ and power, and every audio call below
+    // would I2C a DAC that's meant to stay off. The mode setters own the amp's
+    // power state; leave it untouched here. (Alarm wakes run MODE_NORMAL, so they
+    // still bring audio up normally.)
+#if ENABLE_EXTREME_BATTERY_SAVE
+    bool keep_audio_off = (run_mode == MODE_POWERSAVE);
+#else
+    bool keep_audio_off = false;
+#endif
+
     // DAC powered back on (needs time since LDO starts up too)
-    gpio_write(IOX_AUDIO_EN, 1);
+    if (!keep_audio_off) gpio_write(IOX_AUDIO_EN, 1);
 
     // CPU Clock
     underclock_cpu(false); // takes us back to 300MHz and steps voltage back up properly.
@@ -1068,24 +1080,35 @@ void wakeup_and_start_peripherals() {
 
     start_lcd(true, true);
 
-    // Audio again
-    setup_dac();
+#if ENABLE_POWERSAVE_GRAM_HOLD
+    // start_lcd reconfigures the panel (B6h back to DM=1 live DOTCLK). If we woke
+    // back into power-save the glass is again driven by the slow 180MHz refresh and
+    // flickers, so re-latch the internal-oscillator GRAM self-refresh hold that
+    // ig_set_mode_powersave applied. (See lcd_hold_from_gram in gpu.h. Off by
+    // default — the hold trades flicker for scroll tearing.)
+    if (run_mode == MODE_POWERSAVE) lcd_hold_from_gram(true);
+#endif
 
-    // setup_dac() unconditionally powers the speaker amp back on. The auto
-    // headphone routing (in read_volume) only switches the speaker off on the
-    // *edge* of headphones being inserted — but across sleep prev_headphones_present
-    // still equals the current state, so that edge never fires and the speaker
-    // plays alongside the headphones. Force a fresh re-evaluation like a cold
-    // boot: detect now, then invert prev so the next read_volume re-applies the
-    // correct routing for whichever way the jack is. (No-op in SPK+HP mode,
-    // where both outputs are meant to stay on.)
-    detect_headphones();
-    prev_headphones_present = !headphones_present;
+    if (!keep_audio_off) {
+        // Audio again
+        setup_dac();
 
-    // Set current volume level to 0 to start reading the pot again because
-    // read_volume checks for a change in pot value to set the volume.
-    current_volume_level = 0;
-    read_volume();
+        // setup_dac() unconditionally powers the speaker amp back on. The auto
+        // headphone routing (in read_volume) only switches the speaker off on the
+        // *edge* of headphones being inserted — but across sleep prev_headphones_present
+        // still equals the current state, so that edge never fires and the speaker
+        // plays alongside the headphones. Force a fresh re-evaluation like a cold
+        // boot: detect now, then invert prev so the next read_volume re-applies the
+        // correct routing for whichever way the jack is. (No-op in SPK+HP mode,
+        // where both outputs are meant to stay on.)
+        detect_headphones();
+        prev_headphones_present = !headphones_present;
+
+        // Set current volume level to 0 to start reading the pot again because
+        // read_volume checks for a change in pot value to set the volume.
+        current_volume_level = 0;
+        read_volume();
+    }
 
     // The clock may have crossed the day/night boundary while asleep — apply the
     // correct profile now (instant, no fade, since the screen just came back).
