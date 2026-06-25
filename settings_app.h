@@ -134,7 +134,18 @@ static void run_prefs_submenu(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hin
         ig_menu_item_t *it = &items[sel];
         if (le && it->dec)      it->dec();
         if (re && it->inc)      it->inc();
-        if (ae && it->press_a)  it->press_a();
+        if (ae) {
+#ifdef MP3_BG_RUNTIME_SELECT
+            // "Background ->" opens its own picker on this same list; it drains
+            // the B hold before returning, so the loop below just redraws.
+            if (it->action == IG_ACT_MUSIC_BG) {
+                run_mp3_bg_screen(list, hint_left, hint_right, accent);
+                lv_label_set_text(hint_right, "B: Back");
+                b = pb = 1;   // no stale B edge back into this loop
+            } else
+#endif
+            if (it->press_a)    it->press_a();
+        }
 
         if (ue || de || le || re || ae) {
             draw_options_list(list, items, count, sel, page, accent);

@@ -127,6 +127,7 @@ typedef enum {
     IG_ACT_TIME_BATTERY,    // opens run_settings_screen() (RTC + battery)
     IG_ACT_GAME_SETTINGS,   // opens the game persistent-prefs sub-screen
     IG_ACT_MUSIC_SETTINGS,  // opens the music persistent-prefs sub-screen
+    IG_ACT_MUSIC_BG,        // opens the per-filetype Now Playing background picker
     IG_ACT_HOTKEYS          // opens the read-only hotkeys reference (Settings app)
 } ig_menu_action_t;
 
