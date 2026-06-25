@@ -2283,6 +2283,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
         // Seek from power down state; otherwise skip past ID3 tag for fast init
         if (g_byte_offset > 0) {
+            // Resume decodes from mid-file, so the decoder never sees the ID3v2
+            // frame and drmp3_on_meta never fires — parse the tags here first
+            // (from offset 0) so Now Playing isn't stuck on "Unknown". The seek
+            // mp3_skip_id3v2() leaves behind is immediately overridden by
+            // mp3_resume_open(), so it doesn't disturb the resume position.
+            mp3_skip_id3v2(&stream->file, stream);
             if (!mp3_resume_open(stream, g_byte_offset)) {
                 f_lseek(&stream->file, 0);
                 stream->eof = false;
