@@ -34,7 +34,7 @@ static spi_t spis[]={
         .miso_gpio=GPIO_SPI0_MISO,
         .mosi_gpio=GPIO_SPI0_MOSI,
         .sck_gpio=GPIO_SPI0_SCK,
-        .baud_rate=10*1000*1000,
+        .baud_rate=25*1000*1000,   // SPI-mode default-speed ceiling; clk_peri=340MHz -> actual 340/14 = 24.3MHz
         .dma_isr=spi_dma_isr
     }
 };
