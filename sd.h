@@ -3385,7 +3385,10 @@ typedef struct {
     // (offset 0) and has_disp couldn't tell it apart. These THREE spares push
     // sizeof to 284 so the size-based tolerant read distinguishes offset-aware
     // files. Spare for future appended fields.
-    uint8_t disp_reserved0;
+    // always_on repurposes the first spare: 0/1 Music "Always-On Display" flag.
+    // Existing 284-byte files wrote this as 0 (zero-init), so they read back as
+    // off — exactly the default — with no new tolerant-read tier needed.
+    uint8_t always_on;        // g_mp3_always_on: 0=sleep on idle, 1=dim+stay on
     uint8_t disp_reserved1;
     uint8_t disp_reserved2;
 } system_settings_t;
@@ -3469,6 +3472,7 @@ static system_settings_t make_system_settings(uint8_t lcd_brightness,
         .night_end_hour = g_night_end_hour,
         .night_warmth = night_warmth_setting,
         .top_padding = (uint8_t)(g_top_padding > TOP_PADDING_MAX ? TOP_PADDING_MAX : g_top_padding),
+        .always_on = g_mp3_always_on ? 1 : 0,
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -3535,8 +3539,10 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
         s.night_warmth = 96;   // default warmth for files predating the slider
     }
     if (!has_disp) {
-        // Files predating the display-offset block: default the offset.
+        // Files predating the display-offset block: default the offset and the
+        // always-on flag (the latter lives in the same appended block).
         s.top_padding = TOP_PADDING;
+        s.always_on   = 0;
     } else {
         if (s.top_padding > TOP_PADDING_MAX) s.top_padding = TOP_PADDING;
     }
@@ -3566,6 +3572,7 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     g_night_end_hour      = s.night_end_hour;
     night_warmth_setting  = s.night_warmth;
     g_top_padding         = s.top_padding;
+    g_mp3_always_on       = (s.always_on != 0);
 
     // Save to global (night fields normalized so a later save won't spuriously differ)
     g_saved_settings = s;
@@ -3636,6 +3643,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->night_end_hour     == b->night_end_hour &&
            a->night_warmth       == b->night_warmth &&
            a->top_padding        == b->top_padding &&
+           a->always_on          == b->always_on &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 

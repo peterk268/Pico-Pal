@@ -38,6 +38,10 @@ static void mp3_get_3d_text(char *out, size_t sz) {
     snprintf(out, sz, "%s", g_3d_enabled ? "ON" : "OFF");
 }
 
+static void mp3_get_always_on_text(char *out, size_t sz) {
+    snprintf(out, sz, "%s", g_mp3_always_on ? "ON" : "OFF");
+}
+
 static void mp3_get_audio_mode_text(char *out, size_t sz) {
     static const char *names[] = { "Auto", "SPK+HP" };
     snprintf(out, sz, "%s", names[(int)audio_mode % 2]);
@@ -92,6 +96,13 @@ static void mp3_gain_dec(void) {
 static void mp3_toggle_3d(void) {
     g_3d_enabled = !g_3d_enabled;
     if (is_mp3_app) set_3d(g_3d_enabled ? 0x15 : 0x00, 0x00);
+}
+
+// Always-On Display: when ON, the Music app dims + stays lit on idle instead of
+// sleeping. Just flips the flag (persisted in system.bin); the idle loop reads
+// it on the next timeout. No live effect needed — toggling happens while awake.
+static void mp3_toggle_always_on(void) {
+    g_mp3_always_on = !g_mp3_always_on;
 }
 
 static void mp3_audio_mode_inc(void) {
@@ -155,7 +166,7 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-#define MP3_MENU_MAX 16
+#define MP3_MENU_MAX 18
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -189,7 +200,11 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
         "Button Lock   ", IG_ITEM_TOGGLE, mp3_get_lock_text,
         mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE }));
 
-    // --- Persistent audio prefs (FULL + PREFS) ---
+    // --- Persistent prefs (FULL + PREFS) ---
+    // Always-On Display: dim + keep the panel lit on idle instead of sleeping.
+    MP3_PUT(((ig_menu_item_t){
+        "Always-On      ", IG_ITEM_TOGGLE, mp3_get_always_on_text,
+        mp3_toggle_always_on, mp3_toggle_always_on, mp3_toggle_always_on, IG_ACT_NONE }));
 #if ENABLE_EQ
     MP3_PUT(((ig_menu_item_t){
         "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,
