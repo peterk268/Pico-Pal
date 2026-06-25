@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stddef.h>      // offsetof() for the tolerant settings read
 #include <math.h>        // sinf()/cosf() for the rotating-CD label dot
 #include "pico/time.h"   // time_us_64()
 
@@ -141,6 +142,64 @@ static lv_obj_t *g_now_playing_bar         = NULL;
 #define MP3_HAVE_NP_BG 1                    // any animated background compiled in
 #endif
 
+// --- Per-filetype Now Playing background selection (runtime + persisted) ---
+// In the default AUTO build (all three looks compiled in) the user picks the
+// Now Playing look per source filetype from Music Settings -> Background. Each
+// filetype maps to one of these choices; RANDOM picks a fresh look per track,
+// NONE shows the plain screen.
+enum {
+    MP3_BG_CHOICE_CD = 0,
+    MP3_BG_CHOICE_TAPE,
+    MP3_BG_CHOICE_VINYL,
+    MP3_BG_CHOICE_RANDOM,
+    MP3_BG_CHOICE_NONE,
+    MP3_BG_CHOICE_COUNT
+};
+
+// RANDOM picks one of CD/Tape/Vinyl. It's resolved ONCE per track and cached
+// (g_np_bg_resolved_index), because draw_now_playing() runs more than once per
+// track (placeholder then real metadata on boot, plus list<->now-playing
+// toggles) and a per-call reroll made the look flicker between two backgrounds.
+// Undefine MP3_BG_ALLOW_RANDOM to drop the choice from the menu (the load path
+// then rewrites any persisted Random to the filetype default).
+#define MP3_BG_ALLOW_RANDOM 1
+
+// Source filetypes the look can be chosen for (index into g_np_bg_pref).
+enum {
+    MP3_FT_MP3 = 0,
+    MP3_FT_AAC,
+    MP3_FT_ALAC,
+    MP3_FT_WAV,
+    MP3_FT_FLAC,
+    MP3_BG_FT_COUNT
+};
+
+// Per-filetype look choice. Defaults reproduce the original AUTO routing:
+// MP3/AAC -> cassette, ALAC/FLAC -> CD, WAV -> vinyl.
+static const uint8_t g_np_bg_pref_defaults[MP3_BG_FT_COUNT] = {
+    MP3_BG_CHOICE_TAPE,    // MP3_FT_MP3
+    MP3_BG_CHOICE_TAPE,    // MP3_FT_AAC
+    MP3_BG_CHOICE_CD,      // MP3_FT_ALAC
+    MP3_BG_CHOICE_VINYL,   // MP3_FT_WAV
+    MP3_BG_CHOICE_CD       // MP3_FT_FLAC
+};
+static uint8_t g_np_bg_pref[MP3_BG_FT_COUNT] = {
+    MP3_BG_CHOICE_TAPE,    // MP3_FT_MP3
+    MP3_BG_CHOICE_TAPE,    // MP3_FT_AAC
+    MP3_BG_CHOICE_CD,      // MP3_FT_ALAC
+    MP3_BG_CHOICE_VINYL,   // MP3_FT_WAV
+    MP3_BG_CHOICE_CD       // MP3_FT_FLAC
+};
+// Set when a Background pref is edited so the now-playing loop rebuilds the
+// current track's look on return from the menu (see open_mp3_menu caller).
+static bool g_np_bg_pref_dirty = false;
+
+// Runtime per-filetype selection (and the Background settings screen) make sense
+// only when every look is compiled in — i.e. the default AUTO build.
+#if defined(MP3_HAVE_CD) && defined(MP3_HAVE_CASSETTE) && defined(MP3_HAVE_VINYL)
+#define MP3_BG_RUNTIME_SELECT 1
+#endif
+
 // Shared motion config
 #define NP_BG_FRAME_MS      66              // redraw cadence (~15 fps) — keep modest
 #define NP_BG_DEG_PER_SEC   120             // CD spin speed (deg/s)
@@ -189,6 +248,11 @@ static float     g_vinyl_progress  = 0.0f;  // 0..1 playback progress (advances 
 static float     g_np_bg_angle = 0.0f;      // shared rotation (degrees)
 // Which look the CURRENT track uses (set in draw_now_playing from the filename).
 static uint8_t      g_np_bg_mode  = MP3_NP_BG_NONE;
+// Track index g_np_bg_mode was resolved for, so the look (esp. a RANDOM roll) is
+// computed ONCE per track and reused across the multiple redraws of the same
+// track. -1 forces a re-resolve (track change auto-bumps current_index; a pref
+// edit resets this explicitly).
+static int          g_np_bg_resolved_index = -1;
 #endif
 
 // Codec of the currently-open .m4a track (set in m4a_open's caller). Lets the
@@ -420,8 +484,16 @@ typedef struct {
     uint8_t  spk_gain;       // SPK_GAIN_6DB..SPK_GAIN_24DB
     uint8_t  eq_preset;
     bool     three_d_enabled;
-    uint8_t  audio_output_mode;
+    uint8_t  audio_output_mode;             // offset 8 — end of the v1 layout
+    uint8_t  _reserved[3];                  // pad to the original 12-byte size
+    // --- v2 fields begin at offset 12 (= old struct size), so a shorter v1
+    //     file loads cleanly and these keep their defaults. ---
+    uint8_t  np_bg_pref[MP3_BG_FT_COUNT];   // per-filetype background look
 } mp3_audio_settings_t;
+
+// Bytes a v1 (pre-background) file holds; a read at least this long is accepted
+// and the appended fields keep their in-memory defaults (mirrors sd.h's pattern).
+#define MP3_AUDIO_SETTINGS_V1_BYTES  ((UINT)offsetof(mp3_audio_settings_t, np_bg_pref))
 
 static mp3_audio_settings_t g_mp3_saved_settings = {0};  // Track last saved state
 
@@ -432,6 +504,7 @@ static void mp3_init_saved_settings(void) {
     g_mp3_saved_settings.eq_preset = (uint8_t)g_eq_preset;
     g_mp3_saved_settings.three_d_enabled = g_3d_enabled;
     g_mp3_saved_settings.audio_output_mode = (uint8_t)audio_mode;
+    memcpy(g_mp3_saved_settings.np_bg_pref, g_np_bg_pref, sizeof(g_np_bg_pref));
 }
 
 void save_mp3_audio_settings(bool hold_sd_busy) {
@@ -443,6 +516,7 @@ void save_mp3_audio_settings(bool hold_sd_busy) {
         .three_d_enabled   = g_3d_enabled,
         .audio_output_mode = (uint8_t)audio_mode
     };
+    memcpy(s.np_bg_pref, g_np_bg_pref, sizeof(s.np_bg_pref));
 
     // Only save if settings changed
     if (memcmp(&s, &g_mp3_saved_settings, sizeof(s)) == 0) {
@@ -490,6 +564,9 @@ bool load_mp3_audio_settings(bool sd_mounted) {
     }
 
     mp3_audio_settings_t s = {0};
+    // Seed the appended v2 fields with the current defaults so a shorter v1 file
+    // (no background prefs) leaves them untouched after the read.
+    memcpy(s.np_bg_pref, g_np_bg_pref, sizeof(s.np_bg_pref));
     UINT br;
     fr = f_read(&fil, &s, sizeof(s), &br);
     f_close(&fil);
@@ -498,7 +575,7 @@ bool load_mp3_audio_settings(bool sd_mounted) {
         f_unmount(pSD->pcName);
     }
 
-    if (fr != FR_OK || br != sizeof(s) || s.magic != MP3_AUDIO_MAGIC) {
+    if (fr != FR_OK || br < MP3_AUDIO_SETTINGS_V1_BYTES || s.magic != MP3_AUDIO_MAGIC) {
         return false;
     }
 
@@ -508,6 +585,14 @@ bool load_mp3_audio_settings(bool sd_mounted) {
     g_eq_preset   = (eq_preset_t)s.eq_preset;
     g_3d_enabled  = s.three_d_enabled;
     audio_mode    = (audio_output_mode_t)s.audio_output_mode;
+    memcpy(g_np_bg_pref, s.np_bg_pref, sizeof(g_np_bg_pref));
+#ifndef MP3_BG_ALLOW_RANDOM
+    // When Random is disabled at compile time, rewrite any persisted Random back
+    // to that filetype's default so a stale pref can't select a hidden look.
+    for (int i = 0; i < MP3_BG_FT_COUNT; i++)
+        if (g_np_bg_pref[i] == MP3_BG_CHOICE_RANDOM)
+            g_np_bg_pref[i] = g_np_bg_pref_defaults[i];
+#endif
 
     // Apply non-EQ settings immediately — but only when music is the running app
     // (codec is initialised). The Settings app loads these values offline just to
@@ -2775,6 +2860,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         paused = true;
                         toggle_speakers_if_paused();
                         open_mp3_menu();
+#ifdef MP3_BG_RUNTIME_SELECT
+                        // A Background change made in the menu must re-skin the
+                        // now-playing screen the overlay just uncovered.
+                        if (g_np_bg_pref_dirty) {
+                            g_np_bg_pref_dirty = false;
+                            g_np_bg_resolved_index = -1;   // re-resolve with the edited pref
+                            if (show_now_playing) draw_now_playing(mp3_list_obj);
+                        }
+#endif
                         paused = was_paused;
                         toggle_speakers_if_paused();
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
@@ -3509,18 +3603,48 @@ void mp3_apply_now_playing_theme() {
 #endif
 }
 
+#ifdef MP3_BG_RUNTIME_SELECT
+// Tiny LCG for the RANDOM choice (independent of the shuffle PRNG state).
+static uint32_t g_bg_rand_state = 0;
+static uint32_t mp3_bg_rand(void) {
+    if (g_bg_rand_state == 0) g_bg_rand_state = (uint32_t)time_us_64() | 1u;
+    g_bg_rand_state = (g_bg_rand_state * 1664525u) + 1013904223u;
+    return g_bg_rand_state;
+}
+
+// Which filetype slot a path maps to (.m4a split by codec via g_m4a_is_aac).
+static int mp3_bg_ft_for_file(const char *path) {
+    if (has_wav_extension(path))  return MP3_FT_WAV;
+    if (has_flac_extension(path)) return MP3_FT_FLAC;
+    if (has_m4a_extension(path))  return g_m4a_is_aac ? MP3_FT_AAC : MP3_FT_ALAC;
+    return MP3_FT_MP3;
+}
+
+// Map a user choice to a concrete look (RANDOM resolves freshly per call).
+static int mp3_bg_choice_to_mode(uint8_t choice) {
+    switch (choice) {
+        case MP3_BG_CHOICE_CD:    return MP3_NP_BG_CD;
+        case MP3_BG_CHOICE_TAPE:  return MP3_NP_BG_CASSETTE;
+        case MP3_BG_CHOICE_VINYL: return MP3_NP_BG_VINYL;
+        case MP3_BG_CHOICE_NONE:  return MP3_NP_BG_NONE;
+        case MP3_BG_CHOICE_RANDOM: {
+            static const uint8_t looks[3] = { MP3_NP_BG_CD, MP3_NP_BG_CASSETTE, MP3_NP_BG_VINYL };
+            return looks[mp3_bg_rand() % 3];
+        }
+        default: return MP3_NP_BG_NONE;
+    }
+}
+#endif // MP3_BG_RUNTIME_SELECT
+
 #ifdef MP3_HAVE_NP_BG
-// Pick the look for a given file: WAV -> vinyl, FLAC -> CD, MP3 -> cassette.
-// .m4a is decided by codec (set in g_m4a_is_aac when the track opened): lossless
-// ALAC shares FLAC's CD look, lossy AAC shares MP3's cassette. With a forced
+// Pick the look for a given file. In the AUTO build this consults the user's
+// per-filetype Background choice (g_np_bg_pref); .m4a is split by codec
+// (g_m4a_is_aac, set when the track opened) into AAC vs ALAC. With a forced
 // compile-time look, always return that.
 static int mp3_np_bg_mode_for_file(const char *path)
 {
 #if MP3_NOW_PLAYING_BG == MP3_NP_BG_AUTO
-    if (has_wav_extension(path))  return MP3_NP_BG_VINYL;
-    if (has_flac_extension(path)) return MP3_NP_BG_CD;
-    if (has_m4a_extension(path))  return g_m4a_is_aac ? MP3_NP_BG_CASSETTE : MP3_NP_BG_CD;
-    return MP3_NP_BG_CASSETTE;
+    return mp3_bg_choice_to_mode(g_np_bg_pref[mp3_bg_ft_for_file(path)]);
 #else
     (void)path;
     return MP3_NOW_PLAYING_BG;
@@ -3885,7 +4009,13 @@ void draw_now_playing(lv_obj_t *parent)
     // Animated background, chosen for THIS track's format (AUTO: MP3 -> cassette,
     // WAV/FLAC -> CD). Built first so it sits behind the text.
 #ifdef MP3_HAVE_NP_BG
-    g_np_bg_mode = mp3_np_bg_mode_for_file(g_playlist[current_index]);
+    // Resolve the look once per track and cache it. The same track redraws
+    // several times (boot placeholder->real metadata, list<->now-playing); a
+    // per-redraw resolve would reroll RANDOM each time and flicker the look.
+    if (current_index != g_np_bg_resolved_index) {
+        g_np_bg_mode = mp3_np_bg_mode_for_file(g_playlist[current_index]);
+        g_np_bg_resolved_index = current_index;
+    }
 #endif
     mp3_np_bg_build(parent);
 

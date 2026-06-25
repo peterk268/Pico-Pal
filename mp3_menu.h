@@ -155,7 +155,7 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-#define MP3_MENU_MAX 15
+#define MP3_MENU_MAX 16
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -210,6 +210,11 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));
+#ifdef MP3_BG_RUNTIME_SELECT
+    MP3_PUT(((ig_menu_item_t){
+        "Background ->", IG_ITEM_ACTION, NULL,
+        NULL, NULL, NULL, IG_ACT_MUSIC_BG }));
+#endif
 
     // --- Shared system rows: live menu only (the Settings app owns these) ---
     if (full) MP3_PUT(((ig_menu_item_t){
@@ -270,6 +275,231 @@ static void mp3_update_hints(const ig_menu_item_t *it,
         default:             lv_label_set_text(hint_left, "");          break;
     }
 }
+
+// ================================================================
+// Background picker — own sub-screen, one row per source filetype.
+// Each row cycles CD / Tape / Vinyl / Random / None (g_np_bg_pref[]),
+// which drives mp3_np_bg_mode_for_file() on the next/current track.
+// Reached via the "Background ->" row in Music Settings.
+// ================================================================
+#ifdef MP3_BG_RUNTIME_SELECT
+
+static void mp3_bg_get_text(int ft, char *out, size_t sz) {
+    static const char *names[MP3_BG_CHOICE_COUNT] = {
+        "CD", "Tape", "Vinyl", "Random", "None"
+    };
+    snprintf(out, sz, "%s", names[g_np_bg_pref[ft] % MP3_BG_CHOICE_COUNT]);
+}
+
+// The looks the menu cycles through (Random gated out by default — see
+// MP3_BG_ALLOW_RANDOM in mp3.h). inc/dec step within this list, so a pref that
+// holds a now-hidden choice (e.g. a stale Random) lands back on a valid look.
+static const uint8_t mp3_bg_cycle[] = {
+    MP3_BG_CHOICE_CD, MP3_BG_CHOICE_TAPE, MP3_BG_CHOICE_VINYL,
+#ifdef MP3_BG_ALLOW_RANDOM
+    MP3_BG_CHOICE_RANDOM,
+#endif
+    MP3_BG_CHOICE_NONE
+};
+static int mp3_bg_cycle_index(uint8_t choice) {
+    for (int i = 0; i < (int)sizeof(mp3_bg_cycle); i++)
+        if (mp3_bg_cycle[i] == choice) return i;
+    return -1;   // not offered (e.g. stale Random) — step lands on index 0
+}
+static void mp3_bg_inc(int ft) {
+    int n = (int)sizeof(mp3_bg_cycle);
+    int i = mp3_bg_cycle_index(g_np_bg_pref[ft]);
+    i = (i < 0) ? 0 : (i + 1) % n;
+    g_np_bg_pref[ft] = mp3_bg_cycle[i];
+    g_np_bg_pref_dirty = true;
+}
+static void mp3_bg_dec(int ft) {
+    int n = (int)sizeof(mp3_bg_cycle);
+    int i = mp3_bg_cycle_index(g_np_bg_pref[ft]);
+    i = (i < 0) ? 0 : (i - 1 + n) % n;
+    g_np_bg_pref[ft] = mp3_bg_cycle[i];
+    g_np_bg_pref_dirty = true;
+}
+
+// One value getter + inc + dec per filetype (the menu model carries no context).
+#define MP3_BG_ROW_FNS(FT, sfx)                                                   \
+    static void mp3_bg_get_##sfx(char *o, size_t s) { mp3_bg_get_text((FT), o, s); } \
+    static void mp3_bg_inc_##sfx(void) { mp3_bg_inc(FT); }                         \
+    static void mp3_bg_dec_##sfx(void) { mp3_bg_dec(FT); }
+MP3_BG_ROW_FNS(MP3_FT_MP3,  mp3)
+MP3_BG_ROW_FNS(MP3_FT_AAC,  aac)
+MP3_BG_ROW_FNS(MP3_FT_ALAC, alac)
+MP3_BG_ROW_FNS(MP3_FT_WAV,  wav)
+MP3_BG_ROW_FNS(MP3_FT_FLAC, flac)
+#undef MP3_BG_ROW_FNS
+
+static void mp3_bg_reset_defaults(void) {
+    memcpy(g_np_bg_pref, g_np_bg_pref_defaults, sizeof(g_np_bg_pref));
+    g_np_bg_pref_dirty = true;
+}
+
+// Rows: one per filetype (grouped MP3, AAC, ALAC, FLAC, WAV) + a reset action.
+static const ig_menu_item_t mp3_bg_items[] = {
+    { "MP3                    ",  IG_ITEM_VALUE,  mp3_bg_get_mp3,  mp3_bg_inc_mp3,  mp3_bg_dec_mp3,  mp3_bg_inc_mp3,  IG_ACT_NONE },
+    { "AAC                     ",  IG_ITEM_VALUE,  mp3_bg_get_aac,  mp3_bg_inc_aac,  mp3_bg_dec_aac,  mp3_bg_inc_aac,  IG_ACT_NONE },
+    { "ALAC                   ",  IG_ITEM_VALUE,  mp3_bg_get_alac, mp3_bg_inc_alac, mp3_bg_dec_alac, mp3_bg_inc_alac, IG_ACT_NONE },
+    { "FLAC                   ",  IG_ITEM_VALUE,  mp3_bg_get_flac, mp3_bg_inc_flac, mp3_bg_dec_flac, mp3_bg_inc_flac, IG_ACT_NONE },
+    { "WAV                   ",  IG_ITEM_VALUE,  mp3_bg_get_wav,  mp3_bg_inc_wav,  mp3_bg_dec_wav,  mp3_bg_inc_wav,  IG_ACT_NONE },
+    { "Reset to Default", IG_ITEM_ACTION, NULL, NULL, NULL, mp3_bg_reset_defaults, IG_ACT_NONE },
+};
+// Filetype each row edits, matched to mp3_bg_items above (-1 = the reset row).
+static const int mp3_bg_row_ft[] = {
+    MP3_FT_MP3, MP3_FT_AAC, MP3_FT_ALAC, MP3_FT_FLAC, MP3_FT_WAV, -1
+};
+
+// Make the just-drawn rows see-through so the centered preview art shows behind
+// them (Now Playing-style). The selected row keeps a translucent accent so the
+// cursor stays visible. Re-applied after every draw (draw_options_list rebuilds
+// the rows opaque).
+static void mp3_bg_style_rows(lv_obj_t *list, int selected, int page) {
+    uint32_t n = lv_obj_get_child_cnt(list);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *row = lv_obj_get_child(list, i);
+        bool sel = ((int)i + page == selected);
+        lv_obj_set_style_bg_opa(row, sel ? LV_OPA_80 : LV_OPA_TRANSP, LV_PART_MAIN);
+    }
+}
+
+// Build (or rebuild) the centered STATIC preview art for the highlighted row.
+// `choice` is a MP3_BG_CHOICE_* value, or -1 for "no art" (the reset row).
+// `list` is the menu list — mp3_np_bg_build() places the art on the list's
+// PARENT (behind it), exactly like draw_now_playing(); passing the parent
+// directly would build a level too high and hide it under the opaque container.
+// No spin: the disc/reels are drawn once at a fixed angle so the look is visible
+// and steady (the actual Now Playing screen still animates).
+static int g_bg_preview_mode = -999;
+static void mp3_bg_preview_apply(lv_obj_t *list, int choice) {
+    // Random shows NO preview: it rerolls per track at play time, so any single
+    // still would just be misleading. Reset row passes choice < 0 → also no art.
+    int mode = (choice < 0 || choice == MP3_BG_CHOICE_RANDOM)
+                 ? MP3_NP_BG_NONE : mp3_bg_choice_to_mode((uint8_t)choice);
+    if (mode == g_bg_preview_mode) return;
+    g_bg_preview_mode = mode;
+
+    mp3_np_bg_reset_handles();          // drop the previous preview / now-playing art
+    g_np_bg_mode = (uint8_t)mode;
+    if (mode != MP3_NP_BG_NONE) {
+        g_np_bg_angle = 0.0f;           // canonical front frame for a steady still
+        mp3_np_bg_build(list);
+        mp3_np_bg_set_progress(0.45f);  // mid-song look (reels half-wound / arm mid-sweep)
+        mp3_np_bg_apply_angle();
+    }
+}
+
+// Runs on the caller's existing list/hints (no LVGL teardown), exactly like the
+// Settings sub-screens. Up/Down navigate, Left/Right change the look, A on the
+// last row resets to defaults, B returns. The selected row's look is previewed
+// live behind the (made-transparent) list.
+void run_mp3_bg_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right,
+                       uint32_t accent) {
+    const int count = (int)(sizeof(mp3_bg_items) / sizeof(mp3_bg_items[0]));
+    int sel = 0, page = 0;
+
+    // See through the list so the preview art shows; restored on exit.
+    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, LV_PART_MAIN);
+    g_bg_preview_mode = -999;
+
+    #define MP3_BG_PREVIEW_FOR_SEL()                                              \
+        mp3_bg_preview_apply(list, mp3_bg_row_ft[sel] < 0 ? -1                     \
+                                   : (int)g_np_bg_pref[mp3_bg_row_ft[sel]])
+    #define MP3_BG_REFRESH() do {                                                 \
+        draw_options_list(list, mp3_bg_items, count, sel, page, accent);          \
+        mp3_bg_style_rows(list, sel, page);                                       \
+        lv_label_set_text(hint_left,                                              \
+            mp3_bg_items[sel].type == IG_ITEM_ACTION ? "A: Reset" : "L/R: Look"); \
+        MP3_BG_PREVIEW_FOR_SEL();                                                 \
+    } while (0)
+
+    MP3_BG_REFRESH();
+    lv_label_set_text(hint_right, "B: Back");
+
+    bool up=1, down=1, left=1, right=1, a=1, b=1;
+    bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    static uint64_t last_tick = 0;
+    last_tick = time_us_64();
+
+    // Seed prev-state with the live buttons so the A/B still held from the
+    // opening press isn't read as a fresh edge on the first row.
+    read_io_expander_states(0);
+    pa = gpio_read(IOX_B_A); pb = gpio_read(IOX_B_B);
+    pu = gpio_read(IOX_B_UP); pd = gpio_read(IOX_B_DOWN);
+    pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
+
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a     = gpio_read(IOX_B_A);
+            b     = gpio_read(IOX_B_B);
+            up    = gpio_read(IOX_B_UP);
+            down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);
+            right = gpio_read(IOX_B_RIGHT);
+        }
+
+        // B / power switch / low battery → back. Drain the B hold so the parent
+        // menu doesn't see the same press as its own.
+        if (pressed_edge(pb, b) || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
+            do {
+                read_io_expander_states(0);
+                watchdog_update();
+                sleep_ms(5);
+            } while (!gpio_read(IOX_B_B) && gpio_read(GPIO_SW_OUT) && !low_power_shutdown);
+            break;
+        }
+
+        bool ue = pressed_edge(pu, up),  de = pressed_edge(pd, down);
+        bool le = pressed_edge(pl, left), re = pressed_edge(pr, right);
+        bool ae = pressed_edge(pa, a);
+
+        if (ue) {
+            sel = (sel == 0) ? count - 1 : sel - 1;
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+        }
+        if (de) {
+            sel = (sel >= count - 1) ? 0 : sel + 1;
+            if (sel < page) page = sel;
+            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
+        }
+
+        ig_menu_item_t it = mp3_bg_items[sel];
+        if (le && it.dec)      it.dec();
+        if (re && it.inc)      it.inc();
+        if (ae && it.press_a)  it.press_a();   // reset row
+
+        if (ue || de || le || re || ae) {
+            MP3_BG_REFRESH();
+        }
+
+        pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;
+
+        uint64_t now = time_us_64();
+        lv_tick_inc((uint32_t)((now - last_tick) / 1000));
+        last_tick = now;
+        lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+        tight_loop_contents();
+    }
+
+    #undef MP3_BG_PREVIEW_FOR_SEL
+    #undef MP3_BG_REFRESH
+
+    // Tear down the preview art (deletes objects + nulls the shared handles) and
+    // restore the list's opaque white background for the caller's reuse. The
+    // dirty flag makes the now-playing screen rebuild its real look on return.
+    mp3_np_bg_reset_handles();
+    g_bg_preview_mode = -999;
+    g_np_bg_pref_dirty = true;
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
+}
+#endif // MP3_BG_RUNTIME_SELECT
 
 // ================================================================
 // Main menu function — called from mp3.h on START+SELECT
@@ -400,6 +630,13 @@ void open_mp3_menu(void) {
                 // Restore the menu into the same list and reset hints
                 draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);
+#ifdef MP3_BG_RUNTIME_SELECT
+            } else if (it->action == IG_ACT_MUSIC_BG) {
+                run_mp3_bg_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
+                mp3_update_hints(it, hint_left, hint_right);
+                b = prev_b = 1;   // swallow the B that exited the sub-screen
+#endif
             } else if (it->press_a) {
                 it->press_a();
             }
