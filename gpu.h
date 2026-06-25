@@ -200,7 +200,14 @@ bool wait_for_core1_parked(uint32_t timeout_us) {
     return true;
 }
 
-void render_loop() {
+// RAM-resident (.time_critical): core1's scanout hot path must not fetch from
+// XIP flash. A heavy PSRAM burst on core0 (e.g. the 1 MB playlist qsort at
+// "prefetch done") saturates the shared QMI bus and thrashes the XIP cache,
+// stalling flash code fetches just long enough to underrun a scanline = one
+// glitched line. Running render_loop/render_scanline from RAM makes core1
+// immune to that contention. __no_inline_* is required: with LTO these would
+// otherwise inline up into main_core1 (flash) and the section would be dropped.
+void __no_inline_not_in_flash_func(render_loop)() {
     static uint32_t last_frame_num = 0;
     static uint32_t y = 0;
     // Phosphor decay: step (0-3) tracks which decay level to use next bright phase.
@@ -641,7 +648,7 @@ static inline void raw_scanline_finish(struct scanvideo_scanline_buffer *dest) {
 
 
 // MARK: RENDER SCANLINE
-void render_scanline(struct scanvideo_scanline_buffer *dest, const uint16_t *fb) {
+void __no_inline_not_in_flash_func(render_scanline)(struct scanvideo_scanline_buffer *dest, const uint16_t *fb) {
     uint16_t *colour_buf = raw_scanline_prepare(dest, VGA_MODE.width); // VGA_MODE.width = 320
 
 #if ENABLE_V_SCANLINES
@@ -650,7 +657,15 @@ void render_scanline(struct scanvideo_scanline_buffer *dest, const uint16_t *fb)
         colour_buf[x * 2 + 1] = 0x0000;    // black pixel
     }
 #else
-    memcpy(colour_buf, fb, VGA_MODE.width * sizeof(uint16_t));
+    // Inline word copy instead of memcpy(): keeps the whole hot path inside this
+    // RAM-resident function. A memcpy() call lands in flash, which would still
+    // stall under XIP-cache thrash from a core0 PSRAM burst — defeating the point
+    // of __not_in_flash. fb rows and the scanline buffer are all 32-bit aligned
+    // (VGA_MODE.width is even), so a uint32_t copy is safe.
+    const uint32_t *s32 = (const uint32_t *)fb;
+    uint32_t       *d32 = (uint32_t *)colour_buf;
+    for (unsigned i = 0; i < (VGA_MODE.width * sizeof(uint16_t)) / sizeof(uint32_t); i++)
+        d32[i] = s32[i];
 #endif
 
     raw_scanline_finish(dest);
