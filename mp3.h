@@ -402,33 +402,116 @@ static void mp3_place_track_markers(lv_obj_t *list) {
 static bool g_buttons_locked   = false;   // START+SELECT toggle
 static bool select_was_combo   = false;   // tracks if SELECT was used in a combo
 
-// uint8_t saved_lcd_brightness = 0;
+// ===================================================================
+// Always-On Display: dim-on-idle (keep the panel + LVGL alive)
+// -------------------------------------------------------------------
+// When g_mp3_always_on is set, the idle timeout does NOT tear the panel
+// down (no shutdown_lcd / core1 park / LVGL freeze). Instead we keep Now
+// Playing animating and just fade the button LEDs off + dim the backlight
+// to L3. A button press fades both back up. This is a separate, lighter
+// state from g_mp3_inactive (which still drives lock + non-always-on sleep).
+// The fade borrows the night-mode ramp style (1 duty unit / NIGHT_RAMP step).
+// ===================================================================
+#define MP3_DIM_LCD_DUTY 6   // L3 = brightness_levels[2]: backlight target while dimmed
 
-// bool mp3_led_faded = false;
+static bool    g_mp3_dimmed       = false;  // true while in the always-on dim-idle state
+static uint8_t mp3_dim_saved_lcd  = 0;      // pre-dim backlight, restored on wake
+static bool    mp3_dim_touched_lcd = false; // false when we left the backlight alone (already <= L3)
 
-// void fade_out_leds_mp3_inactive(void) {
-//     if (mp3_led_faded) return;
+static repeating_timer_t g_mp3_dim_timer;
+static volatile bool     g_mp3_dim_ramp_running = false;
+static volatile uint8_t  g_mp3_dim_lcd_target   = 0;
+static volatile uint8_t  g_mp3_dim_btn_target   = 0;
 
-//     saved_lcd_brightness    = lcd_led_duty_cycle;
-//     saved_button_brightness = button_led_duty_cycle;
+// One ramp tick: nudge the LCD backlight and the button LEDs 1 duty unit toward
+// their targets. Stops itself once everything has arrived. The PWR LED is left
+// alone on purpose — it stays at the display-set level through the dim.
+static bool mp3_dim_ramp_cb(repeating_timer_t *rt) {
+    (void)rt;
+    bool done = true;
 
-//     // Fade-out DOWN using the correct timer
-//     fade_out_leds_powerdown();
+    if (lcd_led_duty_cycle != g_mp3_dim_lcd_target) {
+        adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 1,
+                          lcd_led_duty_cycle < g_mp3_dim_lcd_target, false);
+        if (lcd_led_duty_cycle != g_mp3_dim_lcd_target) done = false;
+    }
+    if (button_led_duty_cycle != g_mp3_dim_btn_target) {
+        adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 1,
+                          button_led_duty_cycle < g_mp3_dim_btn_target, false);
+        if (button_led_duty_cycle != g_mp3_dim_btn_target) done = false;
+    }
 
-//     mp3_led_faded = true;
-// }
-// void fade_in_leds_mp3_restore(void) {
-//     if (!mp3_led_faded) return;
+    if (done) { g_mp3_dim_ramp_running = false; return false; }
+    return true;
+}
 
-//     lcd_target_brightness    = saved_lcd_brightness;
-//     button_target_brightness = saved_button_brightness;
+static void mp3_dim_start_ramp(uint8_t lcd_target, uint8_t btn_target) {
+    if (g_mp3_dim_ramp_running) {
+        cancel_repeating_timer(&g_mp3_dim_timer);
+        g_mp3_dim_ramp_running = false;
+    }
+    g_mp3_dim_lcd_target = lcd_target;
+    g_mp3_dim_btn_target = btn_target;
+    g_mp3_dim_ramp_running = true;
+    if (!add_repeating_timer_ms(NIGHT_RAMP_INTERVAL_MS, mp3_dim_ramp_cb, NULL, &g_mp3_dim_timer)) {
+        // Timer alloc failed: apply instantly so we never get stuck mid-fade.
+        g_mp3_dim_ramp_running = false;
+        lcd_led_duty_cycle    = lcd_target;
+        button_led_duty_cycle = btn_target;
+        pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_LCD_LED),
+                           pwm_gpio_to_channel(GPIO_LCD_LED), lcd_target);
+        pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_BUTTON_LED),
+                           pwm_gpio_to_channel(GPIO_BUTTON_LED), btn_target);
+        // PWR LED intentionally untouched — stays at the display-set level.
+    }
+}
 
-//     // DO NOT touch pwr_target_brightness (power LED stays on always)
+// Enter dim-idle: stash the live brightness, fade buttons off, and fade the
+// backlight to L3 only if it's currently brighter (leave dim users alone).
+static void mp3_enter_dim(void) {
+    g_mp3_dimmed       = true;
+    saved_button_brightness = button_led_duty_cycle;  // restored on wake (shared w/ shutdown_lcd path)
+    mp3_dim_saved_lcd  = lcd_led_duty_cycle;
 
-//     fade_in_leds_startup(); // fades towards new target brightness levels
+    uint8_t lcd_target = lcd_led_duty_cycle;
+    if (lcd_led_duty_cycle > MP3_DIM_LCD_DUTY) {
+        lcd_target         = MP3_DIM_LCD_DUTY;
+        mp3_dim_touched_lcd = true;
+    } else {
+        mp3_dim_touched_lcd = false;  // already at/below L3 — only the buttons drop
+    }
+    mp3_dim_start_ramp(lcd_target, 0);
+    printf("MP3 -> dim idle (always-on)\n");
+}
 
-//     mp3_led_faded = false;
-// }
+// Leave dim-idle: fade the backlight back to what it was (if we dimmed it) and
+// fade the button LEDs back up to their saved level.
+static void mp3_exit_dim(void) {
+    g_mp3_dimmed = false;
+    uint8_t lcd_target = mp3_dim_touched_lcd ? mp3_dim_saved_lcd : lcd_led_duty_cycle;
+    mp3_dim_start_ramp(lcd_target, saved_button_brightness);
+}
+
+// Called when the Music app returns to the launcher: kill any in-flight fade and
+// snap the LEDs back to their pre-dim levels so the launcher never inherits a
+// dim backlight / dark buttons or an orphaned ramp timer.
+static void mp3_dim_cleanup_on_exit(void) {
+    if (g_mp3_dim_ramp_running) {
+        cancel_repeating_timer(&g_mp3_dim_timer);
+        g_mp3_dim_ramp_running = false;
+    }
+    if (g_mp3_dimmed) {
+        if (mp3_dim_touched_lcd) {
+            lcd_led_duty_cycle = mp3_dim_saved_lcd;
+            pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_LCD_LED),
+                               pwm_gpio_to_channel(GPIO_LCD_LED), mp3_dim_saved_lcd);
+        }
+        button_led_duty_cycle = saved_button_brightness;
+        pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_BUTTON_LED),
+                           pwm_gpio_to_channel(GPIO_BUTTON_LED), saved_button_brightness);
+        g_mp3_dimmed = false;
+    }
+}
 
 // ===================================================================
 // Saving MP3 State and settings
@@ -1969,8 +2052,14 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     uint32_t final_position_ms =
     (played_frames * 1000ULL) / sampleRate;
 
-    uint8_t temp_lcd_led = g_mp3_inactive ? sd_prev_lcd_led_duty_cycle : lcd_led_duty_cycle;
-    uint8_t temp_button_led = g_mp3_inactive ? saved_button_brightness : button_led_duty_cycle;
+    // While dimmed (always-on idle) the live LEDs hold the faded-down values, so
+    // save the pre-dim brightness instead — otherwise a power-off while dimmed
+    // would persist L3 backlight / 0 button LEDs.
+    uint8_t temp_lcd_led = g_mp3_inactive ? sd_prev_lcd_led_duty_cycle
+                         : (g_mp3_dimmed && mp3_dim_touched_lcd) ? mp3_dim_saved_lcd
+                         : lcd_led_duty_cycle;
+    uint8_t temp_button_led = (g_mp3_inactive || g_mp3_dimmed) ? saved_button_brightness
+                                                               : button_led_duty_cycle;
 
     // Save resume info
     mp3_save_resume(current_track_index, final_position_ms, true, mp3_get_resume_offset(s, mp3));
@@ -2777,11 +2866,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 last_interaction_us = now_us;
             }
 
-            if (!g_mp3_inactive &&
+            if (!g_mp3_inactive && !g_mp3_dimmed &&
                 (now_us - last_interaction_us >= MP3_INACTIVE_TIMEOUT_US)) {
 
-                g_mp3_inactive = true;
-                printf("MP3 → inactive mode\n");
+                if (g_mp3_always_on) {
+                    // Always-On: keep the panel + LVGL alive, just dim down.
+                    mp3_enter_dim();
+                } else {
+                    g_mp3_inactive = true;
+                    printf("MP3 → inactive mode\n");
+                }
             }
 
             // Wake LCD before any combo/button handler runs so UI-touching
@@ -2797,6 +2891,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     start_lcd(true, false);
                     prev_inactive = false;
                 }
+            }
+
+            // Always-On dim wake: fade the backlight + button LEDs back up.
+            // Consume the press as wake-only (same as the screen-off wake above)
+            // so e.g. an A press just brightens instead of committing its action
+            // (jumping to the track list / toggling Now Playing).
+            if (g_mp3_dimmed && ANY_BUTTON_PRESSED && !g_buttons_locked) {
+                mp3_exit_dim();
+                woke_from_inactive_this_tick = true;
             }
 
             // ==================================================================
@@ -3362,8 +3465,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
         if (!timer_task_flagged && prev_timer_task_flagged) {
             update_status_label(mp3_status_label_obj);
             // Auto day/night brightness — share the RTC tick. Skip while the
-            // screen is off (inactive); the next tick after wake catches up.
-            if (!g_mp3_inactive) night_profile_tick(true);
+            // screen is off (inactive) or dimmed (always-on idle) so it can't
+            // fight the dim ramp; the next tick after wake catches up.
+            if (!g_mp3_inactive && !g_mp3_dimmed) night_profile_tick(true);
         }
         prev_timer_task_flagged = timer_task_flagged;
 
@@ -4488,6 +4592,8 @@ void play_mp3_stream(const char *start_filename) {
             draw_now_playing(mp3_list_obj);
         }
     }
+
+    mp3_dim_cleanup_on_exit();  // restore brightness if we left while dimmed
 
     f_unmount(pSD->pcName);
     // If you ever want to free playlist:

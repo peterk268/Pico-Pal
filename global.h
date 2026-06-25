@@ -180,6 +180,13 @@ static enum {
 
 static uint8_t powersave_saved_button_brightness = 0;
 
+// Music "Always-On Display": when true, the Music app does NOT tear the panel
+// down on idle. Instead it keeps core1/scanvideo/LVGL alive (Now Playing keeps
+// animating) and just fades the button LEDs off + dims the backlight to L3.
+// A button press fades both back up. Persisted in system.bin; default off.
+// See the dim-idle path in mp3.h and night-mode-style ramp it borrows.
+bool g_mp3_always_on = false;
+
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
 #define SAFE_OVERCLOCK 1
