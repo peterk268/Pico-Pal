@@ -10,7 +10,7 @@
 #define HIGHEST_BRIGHTNESS_LEVEL 5760  // top menu level (~90%, was 230/256)
 #define LOWEST_BRIGHTNESS_LEVEL 0
 
-#define DEFAULT_LED_DC 650           // ~10% (brightness_levels[9]); was 26/256
+#define DEFAULT_LED_DC 650           // ~10% (brightness_levels[6]); was 26/256
 
 // Duty Cycle Values (0..MAX_BRIGHTNESS)
 uint16_t lcd_led_duty_cycle = DEFAULT_LED_DC;
@@ -36,9 +36,9 @@ typedef enum {
 #define NIGHT_PROFILE_NIGHT 1
 
 // Night-profile factory defaults: L4 display, L2 buttons.
-// (L4 = brightness_levels[3] = 8 on the 16-step display curve;
+// (L4 = brightness_levels[3] = 120 on the 16-step display curve;
 //  L2 = button_brightness_levels[1] = 40 on the 6-step button curve.)
-#define NIGHT_DEFAULT_LCD_DC  8    // L4 display
+#define NIGHT_DEFAULT_LCD_DC  120  // L4 display
 #define NIGHT_DEFAULT_BTN_DC  40   // L2 buttons
 
 uint16_t g_day_brightness[3]   = { DEFAULT_LED_DC, DEFAULT_LED_DC, DEFAULT_LED_DC };
@@ -48,14 +48,14 @@ uint8_t g_night_mode          = NIGHT_MODE_AUTO;
 uint8_t g_night_start_hour    = 19;  // 7 PM
 uint8_t g_night_end_hour      = 7;   // 7 AM
 
-// Perceptual brightness curve in 16-bit duty (0..MAX_BRIGHTNESS), tuned for the 25kHz carrier on a
-// 6400-count period. At 25kHz the dim pulses are long enough that the LED responds almost linearly,
-// so the extra resolution buys a genuinely lower floor: the first steps (1,3,8 = down to 1/6400) sit
-// well below the old 1/256 minimum, giving the gradual 0->dim ramp the high carrier used to provide
-// for free. (Low-end values are a starting point; eyeball + tweak on hardware.)
+// Perceptual DISPLAY-backlight curve in 16-bit duty (0..MAX_BRIGHTNESS), 6400-count period @ 25kHz.
+// HW-tuned. L1 (idx0) is a true 0 = off; idx1 (~0.14%) sits at the backlight driver's minimum-pulse
+// floor so L2 is the dimmest visible glow, then the low/mid steps spread out so each is distinct.
+// Going denser at the very bottom (e.g. 1,3,8) fails — those sub-floor pulses all collapse into one
+// faint level that never looks off. Tweak display levels here only (buttons are separate, below).
 static const uint16_t brightness_levels[16] = {
-    LOWEST_BRIGHTNESS_LEVEL, 1,   3,   8,  25,  60, 130, 250,
-    420, 650, 950, 1350, 1900, 2700, 4000, HIGHEST_BRIGHTNESS_LEVEL
+    LOWEST_BRIGHTNESS_LEVEL,  9,   25,  120,  260,  420, DEFAULT_LED_DC,  920,
+    1270, 1700, 2220, 2850, 3550, 4300, 5050, HIGHEST_BRIGHTNESS_LEVEL
 };
 
 // Generalized LED Configuration Function
