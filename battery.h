@@ -1020,7 +1020,15 @@ void start_lcd(bool button_leds_restore, bool start_core1) {
 
     __atomic_store_n(&core1_parked, false, __ATOMIC_RELEASE);
 
+#if SCANVIDEO_FEED_IRQ_ON_CORE1
+    // core1 owns the feed IRQ. If we're relaunching core1 it restarts the engine
+    // itself in main_core1; only restart it from here when core1 stays alive
+    // (parked, e.g. display freeze/resume). This timing_enable won't touch the NVIC
+    // (the fork's guard hands NVIC ownership to core1), it just restarts the engine.
+    if (!start_core1) scanvideo_timing_enable(true);
+#else
     scanvideo_timing_enable(true);
+#endif
 
     // LEDs
     set_sd_busy(false);

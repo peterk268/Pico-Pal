@@ -28,6 +28,19 @@
 
 #define GBC_MAIN_APP 0
 
+// Service the scanvideo PIO/DMA scanline feed IRQ on CORE1 instead of CORE0.
+// The feed IRQ defaults to whichever core ran scanvideo_setup()/timing_enable()
+// (core0). core0 does heavy XIP/PSRAM bursts (ROM load, PNG inflate, playlist
+// qsort) and a Cortex-M33 can't take an IRQ until the in-flight load retires, so
+// those bursts stall the feed past the scanline deadline -> DMA underrun -> white
+// glitch line. core1 only ever touches the SRAM framebuffer, so owning the feed IRQ
+// there keeps the scanout glitch-free while core0 hammers PSRAM (enables a live
+// loading screen, no display teardown for SD ops).
+// REQUIRES the matching peterk268/pico-extras change: scanvideo_feed_irq_enable()
+// + the NVIC-management guard in scanvideo_timing_enable(). Keep 0 until the fork
+// is updated and re-fetched.
+#define SCANVIDEO_FEED_IRQ_ON_CORE1 1
+
 #define DISPLAY_SCALE 2
 #define USE_IPS_LCD 1
 #define ENABLE_FRAME_DEBUGGING 0

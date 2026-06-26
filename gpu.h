@@ -428,6 +428,16 @@ void main_core1(void) {
 #if ENABLE_DOORBELL
     if (!doorbell_setup) core1_doorbell_setup();
 #endif
+#if SCANVIDEO_FEED_IRQ_ON_CORE1
+    // Claim the scanvideo PIO/DMA feed IRQ on CORE1 (priorities + NVIC enable on
+    // THIS core) and start the engine. scanvideo_feed_irq_enable() also latches off
+    // scanvideo_timing_enable()'s NVIC management, so core0's later timing toggles
+    // (shutdown_lcd/start_lcd) only start/stop the engine sources and never re-grab
+    // the IRQ onto core0. Runs on every (re)launch of core1, so it re-claims after a
+    // core1 reset (sleep/wake). See SCANVIDEO_FEED_IRQ_ON_CORE1 in settings.h.
+    scanvideo_feed_irq_enable(true);
+    scanvideo_timing_enable(true);
+#endif
     #if !PICO_SCANVIDEO_ENABLE_DEN_PIN
     #warning "We'll take this out at some point"
     gpio_write(GPIO_DPI_DEN, 1);
@@ -621,7 +631,12 @@ void setup_dpi() {
     fb_init();
 
     scanvideo_setup(&VGA_MODE);
+#if !SCANVIDEO_FEED_IRQ_ON_CORE1
+    // Legacy: core0 owns + starts the scanline feed here.
     scanvideo_timing_enable(true);
+#endif
+    // SCANVIDEO_FEED_IRQ_ON_CORE1: defer the feed-IRQ claim + engine start to
+    // main_core1() so CORE1 (never core0) services the scanline feed.
 }
 
 static inline uint16_t *raw_scanline_prepare(struct scanvideo_scanline_buffer *dest, uint width) {
