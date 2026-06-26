@@ -24,7 +24,7 @@ static bool sd_filename_init(void) {
     return true;
 }
 
-uint8_t sd_prev_lcd_led_duty_cycle;
+uint16_t sd_prev_lcd_led_duty_cycle;
 
 void set_sd_busy(bool is_sd_busy) {
     // Atomic read current state
@@ -3352,9 +3352,13 @@ typedef enum {
 
 typedef struct {
     uint32_t magic;
-    uint8_t lcd_brightness;       // DAY profile
-    uint8_t button_brightness;    // DAY profile
-    uint8_t power_brightness;     // DAY profile
+    // Brightness fields hold a LEVEL INDEX (resolution-independent), not a raw duty,
+    // when bright_fmt==1 (see below). lcd/power index the 16-step display curve
+    // (brightness_levels[]), button indexes the 6-step button curve. Legacy files
+    // (bright_fmt==0) stored an old 0..255 duty here and are migrated on read.
+    uint8_t lcd_brightness;       // DAY profile (level index)
+    uint8_t button_brightness;    // DAY profile (level index)
+    uint8_t power_brightness;     // DAY profile (level index)
     int8_t selected_palette;
     uint8_t wash_out_level;
     char last_filename_raw[FILENAME_MAX_LEN];
@@ -3389,7 +3393,11 @@ typedef struct {
     // Existing 284-byte files wrote this as 0 (zero-init), so they read back as
     // off — exactly the default — with no new tolerant-read tier needed.
     uint8_t always_on;        // g_mp3_always_on: 0=sleep on idle, 1=dim+stay on
-    uint8_t disp_reserved1;
+    // Repurposed from disp_reserved1: brightness storage format. 0 = legacy raw
+    // 0..255 duty (any file written before the 16-bit/level-index change, which
+    // zero-inited this byte); 1 = the six brightness_* fields hold level indices.
+    // Files too short to include this byte are treated as format 0 (legacy).
+    uint8_t bright_fmt;
     uint8_t disp_reserved2;
 } system_settings_t;
 // Lock the layout: must be strictly larger than the pre-offset 280-byte file so
@@ -3430,13 +3438,26 @@ static bool ensure_settings_dir(void) {
     return true;
 }
 
+// Brightness persistence helpers. Settings store a resolution-independent LEVEL
+// INDEX (bright_fmt==1) rather than a raw duty, so changing the PWM resolution never
+// touches saved files. lcd/power use the 16-step display curve, button the 6-step
+// curve. Legacy files (bright_fmt==0) hold an old 0..255 duty; migrate by scaling to
+// the new range (×LED_SCALE) and snapping to the nearest current curve level.
+static inline uint16_t persist_legacy_disp_to_duty(uint8_t old) {
+    return index_to_brightness(brightness_to_index((uint16_t)((uint32_t)old * LED_SCALE)));
+}
+static inline uint16_t persist_legacy_btn_to_duty(uint8_t old) {
+    return index_to_button_brightness(button_brightness_to_index((uint16_t)((uint32_t)old * LED_SCALE)));
+}
+
 // Build a full system_settings_t from the live (active-profile) brightness
 // params plus the stored inactive profile + night-schedule globals.
 // The active profile's fresh values are the params (= live duty cycles); the
 // other profile is preserved from g_day_brightness / g_night_brightness.
-static system_settings_t make_system_settings(uint8_t lcd_brightness,
-                                              uint8_t button_brightness,
-                                              uint8_t power_brightness,
+// Duties are converted to level indices for storage (bright_fmt = 1).
+static system_settings_t make_system_settings(uint16_t lcd_brightness,
+                                              uint16_t button_brightness,
+                                              uint16_t power_brightness,
                                               int8_t selected_palette,
                                               uint8_t wash_out_level,
                                               const char *last_filename_raw,
@@ -3444,7 +3465,7 @@ static system_settings_t make_system_settings(uint8_t lcd_brightness,
                                               uint8_t in_crt_mode,
                                               bool battery_resume_pending,
                                               uint8_t last_used_app) {
-    uint8_t day[3], night[3];
+    uint16_t day[3], night[3];   // live 16-bit duties
     if (g_active_profile == NIGHT_PROFILE_NIGHT) {
         night[0] = lcd_brightness; night[1] = button_brightness; night[2] = power_brightness;
         day[0] = g_day_brightness[0]; day[1] = g_day_brightness[1]; day[2] = g_day_brightness[2];
@@ -3455,24 +3476,25 @@ static system_settings_t make_system_settings(uint8_t lcd_brightness,
 
     system_settings_t s = {
         .magic = SYSTEM_MAGIC,
-        .lcd_brightness = day[0],
-        .button_brightness = day[1],
-        .power_brightness = day[2],
+        .lcd_brightness    = (uint8_t)brightness_to_index(day[0]),
+        .button_brightness = (uint8_t)button_brightness_to_index(day[1]),
+        .power_brightness  = (uint8_t)brightness_to_index(day[2]),
         .selected_palette = selected_palette,
         .wash_out_level = wash_out_level,
         .auto_load_state = auto_load_state,
         .crt_mode = in_crt_mode,
         .battery_resume_pending = battery_resume_pending,
         .last_used_app = last_used_app,
-        .night_lcd_brightness = night[0],
-        .night_button_brightness = night[1],
-        .night_power_brightness = night[2],
+        .night_lcd_brightness    = (uint8_t)brightness_to_index(night[0]),
+        .night_button_brightness = (uint8_t)button_brightness_to_index(night[1]),
+        .night_power_brightness  = (uint8_t)brightness_to_index(night[2]),
         .night_mode = g_night_mode,
         .night_start_hour = g_night_start_hour,
         .night_end_hour = g_night_end_hour,
         .night_warmth = night_warmth_setting,
         .top_padding = (uint8_t)(g_top_padding > TOP_PADDING_MAX ? TOP_PADDING_MAX : g_top_padding),
         .always_on = g_mp3_always_on ? 1 : 0,
+        .bright_fmt = 1,   // brightness_* fields are level indices
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -3480,8 +3502,8 @@ static system_settings_t make_system_settings(uint8_t lcd_brightness,
 }
 
 // --- System settings ---
-bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
-                          uint8_t *power_brightness, int8_t *selected_palette,
+bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
+                          uint16_t *power_brightness, int8_t *selected_palette,
                           uint8_t *wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                           bool *auto_load_state, uint8_t *out_crt_mode,
                           bool *battery_resume_pending,
@@ -3520,12 +3542,12 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     // offset block still read their warmth correctly instead of being reset.
     bool has_warmth = (br >= (UINT)offsetof(system_settings_t, top_padding));
     bool has_disp   = (br >= sizeof(s));
+    // Brightness storage format: indices (1) vs legacy raw 0..255 duty (0). The flag
+    // lives in the display block, so any file too short to include it is legacy.
+    bool bright_is_index = (has_disp && s.bright_fmt == 1);
     if (!has_night) {
-        // Legacy file: default the night profile to L4 display / L2 buttons,
-        // with the default Auto schedule.
-        s.night_lcd_brightness    = NIGHT_DEFAULT_LCD_DC;
-        s.night_button_brightness = NIGHT_DEFAULT_BTN_DC;
-        s.night_power_brightness  = NIGHT_DEFAULT_LCD_DC;
+        // Legacy file: default the night profile to the Auto schedule. (Night
+        // brightness is defaulted below in the duty-conversion step.)
         s.night_mode       = NIGHT_MODE_AUTO;
         s.night_start_hour = 19;
         s.night_end_hour   = 7;
@@ -3547,10 +3569,36 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
         if (s.top_padding > TOP_PADDING_MAX) s.top_padding = TOP_PADDING;
     }
 
+    // Convert stored brightness -> live 16-bit duty (index lookup, or migrate a
+    // legacy raw duty). Night brightness defaults to the factory L4/L2 when absent.
+    uint16_t day_lcd, day_btn, day_pwr, night_lcd, night_btn, night_pwr;
+    if (bright_is_index) {
+        day_lcd = index_to_brightness(s.lcd_brightness);
+        day_btn = index_to_button_brightness(s.button_brightness);
+        day_pwr = index_to_brightness(s.power_brightness);
+    } else {
+        day_lcd = persist_legacy_disp_to_duty(s.lcd_brightness);
+        day_btn = persist_legacy_btn_to_duty(s.button_brightness);
+        day_pwr = persist_legacy_disp_to_duty(s.power_brightness);
+    }
+    if (!has_night) {
+        night_lcd = NIGHT_DEFAULT_LCD_DC;   // already a 16-bit duty
+        night_btn = NIGHT_DEFAULT_BTN_DC;
+        night_pwr = NIGHT_DEFAULT_LCD_DC;
+    } else if (bright_is_index) {
+        night_lcd = index_to_brightness(s.night_lcd_brightness);
+        night_btn = index_to_button_brightness(s.night_button_brightness);
+        night_pwr = index_to_brightness(s.night_power_brightness);
+    } else {
+        night_lcd = persist_legacy_disp_to_duty(s.night_lcd_brightness);
+        night_btn = persist_legacy_btn_to_duty(s.night_button_brightness);
+        night_pwr = persist_legacy_disp_to_duty(s.night_power_brightness);
+    }
+
     // Copy to output params (DAY profile = live values applied at boot)
-    *lcd_brightness    = s.lcd_brightness;
-    *button_brightness = s.button_brightness;
-    *power_brightness  = s.power_brightness;
+    *lcd_brightness    = day_lcd;
+    *button_brightness = day_btn;
+    *power_brightness  = day_pwr;
     *selected_palette  = s.selected_palette;
     *wash_out_level    = s.wash_out_level;
     strncpy(last_filename_raw, s.last_filename_raw, FILENAME_MAX_LEN);
@@ -3560,13 +3608,13 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     *battery_resume_pending = s.battery_resume_pending;
     if (out_last_used_app) *out_last_used_app = s.last_used_app;
 
-    // Populate night-profile runtime globals from the (normalized) struct.
-    g_day_brightness[0]   = s.lcd_brightness;
-    g_day_brightness[1]   = s.button_brightness;
-    g_day_brightness[2]   = s.power_brightness;
-    g_night_brightness[0] = s.night_lcd_brightness;
-    g_night_brightness[1] = s.night_button_brightness;
-    g_night_brightness[2] = s.night_power_brightness;
+    // Populate night-profile runtime globals (live 16-bit duties).
+    g_day_brightness[0]   = day_lcd;
+    g_day_brightness[1]   = day_btn;
+    g_day_brightness[2]   = day_pwr;
+    g_night_brightness[0] = night_lcd;
+    g_night_brightness[1] = night_btn;
+    g_night_brightness[2] = night_pwr;
     g_night_mode          = s.night_mode;
     g_night_start_hour    = s.night_start_hour;
     g_night_end_hour      = s.night_end_hour;
@@ -3574,14 +3622,23 @@ bool read_system_settings(uint8_t *lcd_brightness, uint8_t *button_brightness,
     g_top_padding         = s.top_padding;
     g_mp3_always_on       = (s.always_on != 0);
 
-    // Save to global (night fields normalized so a later save won't spuriously differ)
+    // Normalize the struct's brightness fields to the index format so g_saved_settings
+    // matches what a fresh make_system_settings() produces (no spurious migration save
+    // unless something actually changed).
+    s.lcd_brightness          = (uint8_t)brightness_to_index(day_lcd);
+    s.button_brightness       = (uint8_t)button_brightness_to_index(day_btn);
+    s.power_brightness        = (uint8_t)brightness_to_index(day_pwr);
+    s.night_lcd_brightness    = (uint8_t)brightness_to_index(night_lcd);
+    s.night_button_brightness = (uint8_t)button_brightness_to_index(night_btn);
+    s.night_power_brightness  = (uint8_t)brightness_to_index(night_pwr);
+    s.bright_fmt = 1;
     g_saved_settings = s;
 
     return true;
 }
 
-void save_system_settings(uint8_t lcd_brightness, uint8_t button_brightness,
-                          uint8_t power_brightness, int8_t selected_palette,
+void save_system_settings(uint16_t lcd_brightness, uint16_t button_brightness,
+                          uint16_t power_brightness, int8_t selected_palette,
                           uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                           bool auto_load_state, uint8_t in_crt_mode,
                           bool battery_resume_pending,
@@ -3647,8 +3704,8 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
-void save_system_settings_if_changed(uint8_t lcd_brightness, uint8_t button_brightness,
-                                     uint8_t power_brightness, int8_t selected_palette,
+void save_system_settings_if_changed(uint16_t lcd_brightness, uint16_t button_brightness,
+                                     uint16_t power_brightness, int8_t selected_palette,
                                      uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
                                      bool auto_load_state, uint8_t in_crt_mode,
                                      bool battery_resume_pending,

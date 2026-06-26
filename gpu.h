@@ -88,12 +88,12 @@ extern bool gb_active;         // defined in global.h
 // 4 bright phases per 60Hz cycle at 240Hz BFI: 100%→70%→35%→10%.
 static const uint8_t phosphor_levels[4] = {100, 85, 65, 45};
 
-static inline uint8_t crt_compensated_brightness(uint8_t base) {
+static inline uint16_t crt_compensated_brightness(uint16_t base) {
     float comp = (float)base;
     if (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) comp *= 1.25f;
     // BFI and Phosphor both use 2× to compensate for 50% dark duty cycle.
     if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH || crt_mode == CRT_PHOSPHOR) comp *= 2.0f;
-    return (uint8_t)(comp > 255.0f ? 255.0f : comp);
+    return (uint16_t)(comp > (float)MAX_BRIGHTNESS ? (float)MAX_BRIGHTNESS : comp);
 }
 
 // Cached conversion of CGB 15-bit palette entries to output RGB565.
@@ -333,7 +333,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
         // BFI/Phosphor: fire at every toggle boundary (every BFI_SCANLINES_PER_TOGGLE scanlines).
         if ((scanline_count % BFI_SCANLINES_PER_TOGGLE == 0) && crt_active) {
             bool bright = ((scanline_count / BFI_SCANLINES_PER_TOGGLE) % 2 == 0);
-            uint8_t comp = crt_compensated_brightness(lcd_led_duty_cycle);
+            uint16_t comp = crt_compensated_brightness(lcd_led_duty_cycle);
 
             if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH) {
                 // Hard BFI: full bright or full dark (CRT_STROBE_PCT = 0).

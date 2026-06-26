@@ -189,7 +189,7 @@ static void make_slider_bar(char *out, size_t out_sz, int value, int max, int ba
 // Small UI helpers (accurate for *discrete* stepped values)
 // ================================================================
 
-static int find_level_index_le(uint8_t current, const uint8_t *levels, int n) {
+static int find_level_index_le(uint16_t current, const uint16_t *levels, int n) {
     // Mirrors your stepping logic: first i where current <= levels[i]
     // If above all, returns last.
     if (n <= 1) return 0;
@@ -907,15 +907,15 @@ void in_game_menu() {
         g_request_exit_to_rom_selector = true;
     } else if (requested_action == IG_ACT_SLEEP) {
 
-        uint8_t temp_lcd_led = lcd_led_duty_cycle;
+        uint16_t temp_lcd_led = lcd_led_duty_cycle;
         // sd busy handles lcd led turn off
 #if LED_PHASE_OUT_PWR_DOWN
 #  if ENABLE_EXTREME_BATTERY_SAVE
-        uint8_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
+        uint16_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
 #  else
-        uint8_t temp_button_led = button_led_duty_cycle;
+        uint16_t temp_button_led = button_led_duty_cycle;
 #  endif
-        uint8_t temp_pwr_led = pwr_led_duty_cycle;
+        uint16_t temp_pwr_led = pwr_led_duty_cycle;
         fade_out_leds_powerdown();
 #endif
 
@@ -939,9 +939,9 @@ void in_game_menu() {
         pwr_led_duty_cycle = temp_lcd_led;
 # endif
 #if ENABLE_EXTREME_BATTERY_SAVE
-        uint8_t eff_btn_brightness = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : saved_button_brightness;
+        uint16_t eff_btn_brightness = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : saved_button_brightness;
 #else
-        uint8_t eff_btn_brightness = saved_button_brightness;
+        uint16_t eff_btn_brightness = saved_button_brightness;
 #endif
         save_system_settings_if_changed(temp_lcd_led, eff_btn_brightness, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, true);
 #endif

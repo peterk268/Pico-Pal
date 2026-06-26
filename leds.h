@@ -1,15 +1,21 @@
-#define MAX_BRIGHTNESS 255
+// Brightness is a 16-bit duty on a 0..6400 (= LED_PWM_WRAP+1) scale, so the PWM
+// period has 6400 counts and the dimmest non-zero step is 1/6400 (~16x lower than
+// the old 1/256). This is a straight 25x widening of the historical 0..255 scale
+// (LED_SCALE below), so any constant that used to be expressed against 255/256 is
+// just multiplied by 25. See reconfigure_led_pwm_for_underclock() / LED_PWM_WRAP.
+#define LED_SCALE 25                 // 0..255 (old) -> 0..6375; full = 6400
+#define MAX_BRIGHTNESS 6400          // full-on duty (= LED_PWM_WRAP + 1)
 #define MIN_BRIGHTNESS 0
 
-#define HIGHEST_BRIGHTNESS_LEVEL 230
+#define HIGHEST_BRIGHTNESS_LEVEL 5760  // top menu level (~90%, was 230/256)
 #define LOWEST_BRIGHTNESS_LEVEL 0
 
-#define DEFAULT_LED_DC 26
+#define DEFAULT_LED_DC 650           // ~10% (brightness_levels[9]); was 26/256
 
-// Duty Cycle Values
-uint8_t lcd_led_duty_cycle = DEFAULT_LED_DC;
-uint8_t pwr_led_duty_cycle = DEFAULT_LED_DC;
-uint8_t button_led_duty_cycle = DEFAULT_LED_DC;
+// Duty Cycle Values (0..MAX_BRIGHTNESS)
+uint16_t lcd_led_duty_cycle = DEFAULT_LED_DC;
+uint16_t pwr_led_duty_cycle = DEFAULT_LED_DC;
+uint16_t button_led_duty_cycle = DEFAULT_LED_DC;
 
 // ============================================================
 // Night profile (auto day/night brightness) — runtime state.
@@ -30,35 +36,35 @@ typedef enum {
 #define NIGHT_PROFILE_NIGHT 1
 
 // Night-profile factory defaults: L4 display, L2 buttons.
-// (L4 = brightness_levels[3] = 4 on the 16-step display curve;
-//  L2 = button_brightness_levels[1] = 5 on the 6-step button curve.)
-#define NIGHT_DEFAULT_LCD_DC  4   // L4 display
-#define NIGHT_DEFAULT_BTN_DC  5   // L2 buttons
+// (L4 = brightness_levels[3] = 8 on the 16-step display curve;
+//  L2 = button_brightness_levels[1] = 40 on the 6-step button curve.)
+#define NIGHT_DEFAULT_LCD_DC  8    // L4 display
+#define NIGHT_DEFAULT_BTN_DC  40   // L2 buttons
 
-uint8_t g_day_brightness[3]   = { DEFAULT_LED_DC, DEFAULT_LED_DC, DEFAULT_LED_DC };
-uint8_t g_night_brightness[3] = { NIGHT_DEFAULT_LCD_DC, NIGHT_DEFAULT_BTN_DC, NIGHT_DEFAULT_LCD_DC };
+uint16_t g_day_brightness[3]   = { DEFAULT_LED_DC, DEFAULT_LED_DC, DEFAULT_LED_DC };
+uint16_t g_night_brightness[3] = { NIGHT_DEFAULT_LCD_DC, NIGHT_DEFAULT_BTN_DC, NIGHT_DEFAULT_LCD_DC };
 uint8_t g_active_profile      = NIGHT_PROFILE_DAY;  // which profile the live LEDs reflect
 uint8_t g_night_mode          = NIGHT_MODE_AUTO;
 uint8_t g_night_start_hour    = 19;  // 7 PM
 uint8_t g_night_end_hour      = 7;   // 7 AM
 
-// Perceptual brightness curve, tuned for the 25kHz carrier (see reconfigure_led_pwm_for_underclock).
-// At 25kHz the dim pulses are long enough that the LED responds almost linearly, so the low end was
-// pulled DOWN to keep a gradual 0->dim ramp (the old 625kHz carrier compressed those sub-driver
-// pulses for free; 25kHz does not). The mid/top of the curve is unchanged — it was already near-
-// linear at 625kHz. (Low-end values are a starting point; eyeball + tweak on hardware.)
-static const uint8_t brightness_levels[16] = {
-     LOWEST_BRIGHTNESS_LEVEL,  1,  2,  4,  8, 15, DEFAULT_LED_DC, 36,
-    44, 57, 74, 91,116,146,190,HIGHEST_BRIGHTNESS_LEVEL
+// Perceptual brightness curve in 16-bit duty (0..MAX_BRIGHTNESS), tuned for the 25kHz carrier on a
+// 6400-count period. At 25kHz the dim pulses are long enough that the LED responds almost linearly,
+// so the extra resolution buys a genuinely lower floor: the first steps (1,3,8 = down to 1/6400) sit
+// well below the old 1/256 minimum, giving the gradual 0->dim ramp the high carrier used to provide
+// for free. (Low-end values are a starting point; eyeball + tweak on hardware.)
+static const uint16_t brightness_levels[16] = {
+    LOWEST_BRIGHTNESS_LEVEL, 1,   3,   8,  25,  60, 130, 250,
+    420, 650, 950, 1350, 1900, 2700, 4000, HIGHEST_BRIGHTNESS_LEVEL
 };
 
 // Generalized LED Configuration Function
-void config_led(uint8_t gpio_num, uint8_t duty_cycle, bool is_active_low) {
+void config_led(uint8_t gpio_num, uint16_t duty_cycle, bool is_active_low) {
     gpio_set_function(gpio_num, GPIO_FUNC_PWM);
     uint slice_num = pwm_gpio_to_slice_num(gpio_num);
     uint channel = pwm_gpio_to_channel(gpio_num);
-    pwm_set_wrap(slice_num, 255);
-    uint8_t actual_duty_cycle = is_active_low ? 255 - duty_cycle : duty_cycle;
+    pwm_set_wrap(slice_num, LED_PWM_WRAP);
+    uint16_t actual_duty_cycle = is_active_low ? (uint16_t)(LED_PWM_WRAP - duty_cycle) : duty_cycle;
     pwm_set_chan_level(slice_num, channel, actual_duty_cycle);
     pwm_set_enabled(slice_num, true);
 }
@@ -97,25 +103,25 @@ void setup_fast_blink(uint8_t gpio_num, uint16_t blink_period_ms, bool is_active
     pwm_set_clkdiv(slice_num, clock_divider);
 }
 
-uint8_t increase_clamp(uint8_t val, uint8_t step) {
-    if (val > 255 - step) return 255;
+uint16_t increase_clamp(uint16_t val, uint16_t step) {
+    if (val > MAX_BRIGHTNESS - step) return MAX_BRIGHTNESS;
     return val + step;
 }
 
-uint8_t decrease_clamp(uint8_t val, uint8_t step) {
+uint16_t decrease_clamp(uint16_t val, uint16_t step) {
     if (val < step) return 0;
     return val - step;
 }
 
 // Function to Adjust Brightness
-void adjust_brightness(uint8_t gpio_num, uint8_t *current_duty_cycle, uint8_t step, bool increase, bool is_active_low) {
-    uint8_t new_duty_cycle = increase
+void adjust_brightness(uint8_t gpio_num, uint16_t *current_duty_cycle, uint16_t step, bool increase, bool is_active_low) {
+    uint16_t new_duty_cycle = increase
                              ? (*current_duty_cycle + step > MAX_BRIGHTNESS ? MAX_BRIGHTNESS : *current_duty_cycle + step)
                              : (*current_duty_cycle < step ? MIN_BRIGHTNESS : *current_duty_cycle - step);
 
     uint slice_num = pwm_gpio_to_slice_num(gpio_num);
     uint channel = pwm_gpio_to_channel(gpio_num);
-    uint8_t actual_duty_cycle = is_active_low ? 255 - new_duty_cycle : new_duty_cycle;
+    uint16_t actual_duty_cycle = is_active_low ? (uint16_t)(LED_PWM_WRAP - new_duty_cycle) : new_duty_cycle;
     pwm_set_chan_level(slice_num, channel, actual_duty_cycle);
 
     *current_duty_cycle = new_duty_cycle;
@@ -130,35 +136,35 @@ void config_leds() {
     config_led(GPIO_BUTTON_LED, button_led_duty_cycle, false); // Active High
 }
 
-void increase_lcd_brightness(uint8_t step) {
+void increase_lcd_brightness(uint16_t step) {
     adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, step, true, false);
 }
-void decrease_lcd_brightness(uint8_t step) {
+void decrease_lcd_brightness(uint16_t step) {
     adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, step, false, false);
 }
 
 // Set the LCD backlight PWM directly without modifying lcd_led_duty_cycle.
 // Use this for BFI strobe so the saved brightness value stays correct.
-static inline void lcd_set_pwm_direct(uint8_t level) {
+static inline void lcd_set_pwm_direct(uint16_t level) {
     pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_LCD_LED),
                       pwm_gpio_to_channel(GPIO_LCD_LED), level);
 }
 
-void increase_pwr_brightness(uint8_t step) {
+void increase_pwr_brightness(uint16_t step) {
     adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, step, true, false);
 }
-void decrease_pwr_brightness(uint8_t step) {
+void decrease_pwr_brightness(uint16_t step) {
     adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, step, false, false);
 }
 
-void increase_button_brightness(uint8_t step) {
+void increase_button_brightness(uint16_t step) {
     adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, step, true, false);
 }
-void decrease_button_brightness(uint8_t step) {
+void decrease_button_brightness(uint16_t step) {
     adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, step, false, false);
 }
 
-uint8_t get_next_brightness_level(uint8_t current, bool increase) {
+uint16_t get_next_brightness_level(uint16_t current, bool increase) {
     int idx = 0;
 
     // Find the nearest lower/equal level
@@ -180,12 +186,12 @@ uint8_t get_next_brightness_level(uint8_t current, bool increase) {
 }
 
 // Generic helper for any LED
-void step_brightness(uint8_t gpio, uint8_t *duty, bool increase, bool is_active_low) {
-    uint8_t target = get_next_brightness_level(*duty, increase);
+void step_brightness(uint8_t gpio, uint16_t *duty, bool increase, bool is_active_low) {
+    uint16_t target = get_next_brightness_level(*duty, increase);
     *duty = target;
     uint slice = pwm_gpio_to_slice_num(gpio);
     uint channel = pwm_gpio_to_channel(gpio);
-    uint8_t actual = is_active_low ? 255 - target : target;
+    uint16_t actual = is_active_low ? (uint16_t)(LED_PWM_WRAP - target) : target;
     pwm_set_chan_level(slice, channel, actual);
 }
 
@@ -198,10 +204,30 @@ void step_pwr_brightness(bool increase) {
 }
 
 
-// Low entry pulled down for the 25kHz carrier (see brightness_levels[] above); mid/top unchanged.
-static const uint8_t button_brightness_levels[6] = {LOWEST_BRIGHTNESS_LEVEL, 5, DEFAULT_LED_DC, 57, 132, HIGHEST_BRIGHTNESS_LEVEL};
+// 6-step button curve in 16-bit duty (0..MAX_BRIGHTNESS); idx2 = DEFAULT_LED_DC so the boot default
+// lands on a level, idx1 is the new low floor (well under the old 1/256).
+static const uint16_t button_brightness_levels[6] = {LOWEST_BRIGHTNESS_LEVEL, 40, DEFAULT_LED_DC, 1800, 3500, HIGHEST_BRIGHTNESS_LEVEL};
 
-uint8_t get_next_button_brightness(uint8_t current, bool increase) {
+// Map a live duty <-> its curve level index. Used by persistence (sd.h) to store a
+// resolution-independent level index instead of the raw 16-bit duty. Nearest-lower match.
+static int brightness_to_index(uint16_t duty) {
+    for (int i = 15; i >= 0; i--) if (duty >= brightness_levels[i]) return i;
+    return 0;
+}
+static uint16_t index_to_brightness(int idx) {
+    if (idx < 0) idx = 0; if (idx > 15) idx = 15;
+    return brightness_levels[idx];
+}
+static int button_brightness_to_index(uint16_t duty) {
+    for (int i = 5; i >= 0; i--) if (duty >= button_brightness_levels[i]) return i;
+    return 0;
+}
+static uint16_t index_to_button_brightness(int idx) {
+    if (idx < 0) idx = 0; if (idx > 5) idx = 5;
+    return button_brightness_levels[idx];
+}
+
+uint16_t get_next_button_brightness(uint16_t current, bool increase) {
     int idx = 0;
 
     // Find the closest brightness level
@@ -224,7 +250,7 @@ uint8_t get_next_button_brightness(uint8_t current, bool increase) {
 }
 
 void step_button_brightness(bool increase) {
-    uint8_t target = get_next_button_brightness(button_led_duty_cycle, increase);
+    uint16_t target = get_next_button_brightness(button_led_duty_cycle, increase);
     button_led_duty_cycle = target;
 
     uint slice = pwm_gpio_to_slice_num(GPIO_BUTTON_LED);
@@ -235,7 +261,7 @@ void step_button_brightness(bool increase) {
 
 // Globals
 bool increasing = true;
-uint8_t step = 5; // Amount to change per tick
+uint16_t step = 5 * LED_SCALE; // Amount to change per tick (was 5 on the 0..255 scale)
 
 bool pwr_led_timer_callback(repeating_timer_t *rt) {
     if (increasing) {
@@ -256,7 +282,7 @@ bool pwr_led_timer_callback(repeating_timer_t *rt) {
     return true; // keep running
 }
 
-uint8_t prev_pwr_led_duty_cycle;  
+uint16_t prev_pwr_led_duty_cycle;
 
 void setup_pwr_led_flash(uint32_t interval_ms) {
 #if !TIE_PWR_LED_TO_LCD
@@ -304,15 +330,15 @@ static uint16_t hb_gap1_ticks   = 6;
 static uint16_t hb_pause_ticks  = 40;
 
 // Beat amplitudes (duty targets)
-static uint8_t hb_peak1 = 0;  // set on start
-static uint8_t hb_peak2 = 0;  // set on start
-static uint8_t hb_base  = 0;  // MIN_BRIGHTNESS typically
+static uint16_t hb_peak1 = 0;  // set on start
+static uint16_t hb_peak2 = 0;  // set on start
+static uint16_t hb_base  = 0;  // MIN_BRIGHTNESS typically
 
-// Speed per phase (duty delta per tick)
-static uint8_t hb_step_rise1 = 10;
-static uint8_t hb_step_fall1 = 14;
-static uint8_t hb_step_rise2 = 18; // second beat is snappier
-static uint8_t hb_step_fall2 = 16;
+// Speed per phase (duty delta per tick) — ×LED_SCALE off the old 0..255 values
+static uint16_t hb_step_rise1 = 10 * LED_SCALE;
+static uint16_t hb_step_fall1 = 14 * LED_SCALE;
+static uint16_t hb_step_rise2 = 18 * LED_SCALE; // second beat is snappier
+static uint16_t hb_step_fall2 = 16 * LED_SCALE;
 
 // Optional: independent direction flag (kept similar to your style)
 static bool hb_increasing = true;
@@ -389,8 +415,8 @@ void setup_pwr_led_heartbeat(uint32_t interval_ms) {
     hb_base = MIN_BRIGHTNESS;
 
     // Two peaks: first is stronger, second is a bit smaller (classic heartbeat feel)
-    hb_peak1 = (uint8_t)(MAX_BRIGHTNESS);
-    hb_peak2 = (uint8_t)((uint16_t)MAX_BRIGHTNESS * 70 / 100); // ~70% of max
+    hb_peak1 = (uint16_t)(MAX_BRIGHTNESS);
+    hb_peak2 = (uint16_t)((uint32_t)MAX_BRIGHTNESS * 70 / 100); // ~70% of max
 
     // Reset state machine
     hb_state = HB_RISE_1;
@@ -431,15 +457,15 @@ static uint16_t pulse_pause_ticks = 20;   // pause after the double pulse
 static uint8_t  pulse_peak1_pct   = 100;  // first peak strength (% of MAX)
 static uint8_t  pulse_peak2_pct   = 70;   // second peak strength (% of MAX)
 
-// Speeds (duty per tick)
-static uint8_t pulse_step1_up   = 10;
-static uint8_t pulse_step1_down = 14;
-static uint8_t pulse_step2_up   = 18;     // quicker second pulse up
-static uint8_t pulse_step2_down = 16;
+// Speeds (duty per tick) — ×LED_SCALE off the old 0..255 values
+static uint16_t pulse_step1_up   = 10 * LED_SCALE;
+static uint16_t pulse_step1_down = 14 * LED_SCALE;
+static uint16_t pulse_step2_up   = 18 * LED_SCALE;     // quicker second pulse up
+static uint16_t pulse_step2_down = 16 * LED_SCALE;
 
-static uint8_t pulse_base;   // usually MIN_BRIGHTNESS
-static uint8_t pulse_peak1;  // computed
-static uint8_t pulse_peak2;  // computed
+static uint16_t pulse_base;   // usually MIN_BRIGHTNESS
+static uint16_t pulse_peak1;  // computed
+static uint16_t pulse_peak2;  // computed
 
 bool pwr_led_simple_pulse_timer_callback(repeating_timer_t *rt) {
     if (pulse_state == PULSE_PAUSE) {
@@ -496,8 +522,8 @@ void setup_pwr_led_simple_pulse(uint32_t interval_ms) {
 #endif
 
     pulse_base  = MIN_BRIGHTNESS;
-    pulse_peak1 = (uint8_t)((uint16_t)MAX_BRIGHTNESS * pulse_peak1_pct / 100);
-    pulse_peak2 = (uint8_t)((uint16_t)MAX_BRIGHTNESS * pulse_peak2_pct / 100);
+    pulse_peak1 = (uint16_t)((uint32_t)MAX_BRIGHTNESS * pulse_peak1_pct / 100);
+    pulse_peak2 = (uint16_t)((uint32_t)MAX_BRIGHTNESS * pulse_peak2_pct / 100);
 
     // Start from base (optional but makes it consistent)
     decrease_pwr_brightness(MAX_BRIGHTNESS);
@@ -520,12 +546,12 @@ bool pwr_led_double_pulse_timer_callback(repeating_timer_t *rt) {
     static uint8_t phase = 0;
 
     // Pick your two levels (edit these 2 numbers only)
-    const uint8_t BRIGHT = MAX_BRIGHTNESS/2;              // peak level
-    const uint8_t DIM    = 15;        // never off
+    const uint16_t BRIGHT = MAX_BRIGHTNESS/2;            // peak level
+    const uint16_t DIM    = 15 * LED_SCALE;             // never off
 
     // Step sizes (second rise is quicker)
-    const uint8_t STEP_SLOW = step;                     // use your global step
-    const uint8_t STEP_FAST = (uint8_t)(step * 2);      // quick pulse
+    const uint16_t STEP_SLOW = step;                    // use your global step
+    const uint16_t STEP_FAST = (uint16_t)(step * 2);    // quick pulse
 
     switch (phase) {
         case 0: // up to BRIGHT
@@ -575,9 +601,9 @@ void setup_pwr_led_double_pulse(uint32_t interval_ms) {
 
 // LED Fade in on start up here
 // Target brightness for each LED at startup
-uint8_t lcd_target_brightness    = DEFAULT_LED_DC;
-uint8_t pwr_target_brightness    = DEFAULT_LED_DC;
-uint8_t button_target_brightness = DEFAULT_LED_DC;
+uint16_t lcd_target_brightness    = DEFAULT_LED_DC;
+uint16_t pwr_target_brightness    = DEFAULT_LED_DC;
+uint16_t button_target_brightness = DEFAULT_LED_DC;
 
 static repeating_timer_t led_ramp_timer;
 volatile bool led_ramp_done = false; // flag you can check in main()
@@ -587,8 +613,8 @@ volatile bool led_ramp_done = false; // flag you can check in main()
 
 typedef struct {
     uint gpio;
-    uint8_t *duty;
-    uint8_t *target;
+    uint16_t *duty;
+    uint16_t *target;
     bool is_active_low;
 } led_ramp_t;
 
@@ -603,8 +629,8 @@ bool led_ramp_timer_callback(repeating_timer_t *rt) {
 
     for (size_t i = 0; i < count_of(led_ramps); ++i) {
         led_ramp_t *l = &led_ramps[i];
-        uint8_t duty   = *(l->duty);
-        uint8_t target = *(l->target);
+        uint16_t duty   = *(l->duty);
+        uint16_t target = *(l->target);
 
         if (duty < target) {
             // Progress of current fade (0–1)
@@ -614,7 +640,7 @@ bool led_ramp_timer_callback(repeating_timer_t *rt) {
             // Lower brightness = shorter fade, but never instant
             float min_fade_ms = 300.0f;  // fade time for very dim targets
             float max_fade_ms = 900.0f;  // fade time for max brightness
-            float fade_time_ms = min_fade_ms + (max_fade_ms - min_fade_ms) * (target / 255.0f);
+            float fade_time_ms = min_fade_ms + (max_fade_ms - min_fade_ms) * (target / (float)MAX_BRIGHTNESS);
 
             // Calculate how many timer ticks we’ll run in total
             float total_ticks = fade_time_ms / (float)RAMP_INTERVAL_MS;
@@ -625,9 +651,9 @@ bool led_ramp_timer_callback(repeating_timer_t *rt) {
             // Dynamic step size so that we finish near target within fade_time_ms
             float step_f = ((float)target / total_ticks) * (0.6f + 0.8f * eased);
 
-            uint8_t step = (uint8_t)(step_f < 1 ? 1 : step_f);
+            uint16_t step = (uint16_t)(step_f < 1 ? 1 : step_f);
 
-            uint8_t remaining = (uint8_t)(target - duty);
+            uint16_t remaining = (uint16_t)(target - duty);
             if (step > remaining) step = remaining;   // prevents overshoot
 
             adjust_brightness(l->gpio, l->duty, step, true, l->is_active_low);
@@ -658,7 +684,7 @@ void fade_in_leds_startup(void) {
     }
 }
 
-#define BRIGHTNESS_STEP_DOWN  5
+#define BRIGHTNESS_STEP_DOWN  (5 * LED_SCALE)
 #define FADE_INTERVAL_MS 1
 // Power-down fade uses the same ramp structure, just decreases
 bool led_fadeout_timer_callback(repeating_timer_t *rt) {

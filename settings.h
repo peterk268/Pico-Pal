@@ -227,9 +227,9 @@ void hardfault_handler_c(uint32_t *sp) {
 #define FILENAME_MAX_LEN   256
 #define PATH_MAX_LEN 512
 
-bool read_system_settings(uint8_t *lcd_brightness,
-                          uint8_t *button_brightness,
-                          uint8_t *power_brightness,
+bool read_system_settings(uint16_t *lcd_brightness,
+                          uint16_t *button_brightness,
+                          uint16_t *power_brightness,
                           int8_t  *selected_palette,
                           uint8_t *wash_out_level,
                           char last_filename_raw[FILENAME_MAX_LEN],
@@ -238,9 +238,9 @@ bool read_system_settings(uint8_t *lcd_brightness,
                           bool *battery_resume_pending,
                           uint8_t *out_last_used_app);
 
-void save_system_settings(uint8_t lcd_brightness,
-                          uint8_t button_brightness,
-                          uint8_t power_brightness,
+void save_system_settings(uint16_t lcd_brightness,
+                          uint16_t button_brightness,
+                          uint16_t power_brightness,
                           int8_t  selected_palette,
                           uint8_t wash_out_level,
                           char last_filename_raw[FILENAME_MAX_LEN],

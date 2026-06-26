@@ -942,7 +942,7 @@ void light_sleep_loop(void) {
     gpio_set_irq_enabled(GPIO_SW_OUT,   GPIO_IRQ_EDGE_FALL, false);
 }
 
-uint8_t saved_button_brightness = 0;
+uint16_t saved_button_brightness = 0;
 
 bool lcd_is_on() {
     return iox_state_lookup(IOX_LCD_nRST) != 0;

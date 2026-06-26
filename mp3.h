@@ -412,16 +412,16 @@ static bool select_was_combo   = false;   // tracks if SELECT was used in a comb
 // state from g_mp3_inactive (which still drives lock + non-always-on sleep).
 // The fade borrows the night-mode ramp style (1 duty unit / NIGHT_RAMP step).
 // ===================================================================
-#define MP3_DIM_LCD_DUTY 2   // L3 = brightness_levels[2]: backlight target while dimmed (25kHz-retuned)
+#define MP3_DIM_LCD_DUTY 3   // L3 = brightness_levels[2]: backlight target while dimmed (16-bit scale)
 
-static bool    g_mp3_dimmed       = false;  // true while in the always-on dim-idle state
-static uint8_t mp3_dim_saved_lcd  = 0;      // pre-dim backlight, restored on wake
-static bool    mp3_dim_touched_lcd = false; // false when we left the backlight alone (already <= L3)
+static bool     g_mp3_dimmed       = false;  // true while in the always-on dim-idle state
+static uint16_t mp3_dim_saved_lcd  = 0;      // pre-dim backlight, restored on wake
+static bool     mp3_dim_touched_lcd = false; // false when we left the backlight alone (already <= L3)
 
 static repeating_timer_t g_mp3_dim_timer;
-static volatile bool     g_mp3_dim_ramp_running = false;
-static volatile uint8_t  g_mp3_dim_lcd_target   = 0;
-static volatile uint8_t  g_mp3_dim_btn_target   = 0;
+static volatile bool      g_mp3_dim_ramp_running = false;
+static volatile uint16_t  g_mp3_dim_lcd_target   = 0;
+static volatile uint16_t  g_mp3_dim_btn_target   = 0;
 
 // One ramp tick: nudge the LCD backlight and the button LEDs 1 duty unit toward
 // their targets. Stops itself once everything has arrived. The PWR LED is left
@@ -430,14 +430,23 @@ static bool mp3_dim_ramp_cb(repeating_timer_t *rt) {
     (void)rt;
     bool done = true;
 
+    // Step by LED_SCALE/tick (clamped to the remaining gap so we land exactly on the
+    // target even when it isn't a multiple of LED_SCALE) — keeps the old fade speed
+    // on the 25x-wider duty scale.
     if (lcd_led_duty_cycle != g_mp3_dim_lcd_target) {
-        adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 1,
-                          lcd_led_duty_cycle < g_mp3_dim_lcd_target, false);
+        bool up = lcd_led_duty_cycle < g_mp3_dim_lcd_target;
+        uint16_t gap = up ? g_mp3_dim_lcd_target - lcd_led_duty_cycle
+                          : lcd_led_duty_cycle - g_mp3_dim_lcd_target;
+        adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle,
+                          gap < LED_SCALE ? gap : LED_SCALE, up, false);
         if (lcd_led_duty_cycle != g_mp3_dim_lcd_target) done = false;
     }
     if (button_led_duty_cycle != g_mp3_dim_btn_target) {
-        adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 1,
-                          button_led_duty_cycle < g_mp3_dim_btn_target, false);
+        bool up = button_led_duty_cycle < g_mp3_dim_btn_target;
+        uint16_t gap = up ? g_mp3_dim_btn_target - button_led_duty_cycle
+                          : button_led_duty_cycle - g_mp3_dim_btn_target;
+        adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle,
+                          gap < LED_SCALE ? gap : LED_SCALE, up, false);
         if (button_led_duty_cycle != g_mp3_dim_btn_target) done = false;
     }
 
@@ -445,7 +454,7 @@ static bool mp3_dim_ramp_cb(repeating_timer_t *rt) {
     return true;
 }
 
-static void mp3_dim_start_ramp(uint8_t lcd_target, uint8_t btn_target) {
+static void mp3_dim_start_ramp(uint16_t lcd_target, uint16_t btn_target) {
     if (g_mp3_dim_ramp_running) {
         cancel_repeating_timer(&g_mp3_dim_timer);
         g_mp3_dim_ramp_running = false;
@@ -473,7 +482,7 @@ static void mp3_enter_dim(void) {
     saved_button_brightness = button_led_duty_cycle;  // restored on wake (shared w/ shutdown_lcd path)
     mp3_dim_saved_lcd  = lcd_led_duty_cycle;
 
-    uint8_t lcd_target = lcd_led_duty_cycle;
+    uint16_t lcd_target = lcd_led_duty_cycle;
     if (lcd_led_duty_cycle > MP3_DIM_LCD_DUTY) {
         lcd_target         = MP3_DIM_LCD_DUTY;
         mp3_dim_touched_lcd = true;
@@ -488,7 +497,7 @@ static void mp3_enter_dim(void) {
 // fade the button LEDs back up to their saved level.
 static void mp3_exit_dim(void) {
     g_mp3_dimmed = false;
-    uint8_t lcd_target = mp3_dim_touched_lcd ? mp3_dim_saved_lcd : lcd_led_duty_cycle;
+    uint16_t lcd_target = mp3_dim_touched_lcd ? mp3_dim_saved_lcd : lcd_led_duty_cycle;
     mp3_dim_start_ramp(lcd_target, saved_button_brightness);
 }
 
@@ -2055,11 +2064,11 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     // While dimmed (always-on idle) the live LEDs hold the faded-down values, so
     // save the pre-dim brightness instead — otherwise a power-off while dimmed
     // would persist L3 backlight / 0 button LEDs.
-    uint8_t temp_lcd_led = g_mp3_inactive ? sd_prev_lcd_led_duty_cycle
-                         : (g_mp3_dimmed && mp3_dim_touched_lcd) ? mp3_dim_saved_lcd
-                         : lcd_led_duty_cycle;
-    uint8_t temp_button_led = (g_mp3_inactive || g_mp3_dimmed) ? saved_button_brightness
-                                                               : button_led_duty_cycle;
+    uint16_t temp_lcd_led = g_mp3_inactive ? sd_prev_lcd_led_duty_cycle
+                          : (g_mp3_dimmed && mp3_dim_touched_lcd) ? mp3_dim_saved_lcd
+                          : lcd_led_duty_cycle;
+    uint16_t temp_button_led = (g_mp3_inactive || g_mp3_dimmed) ? saved_button_brightness
+                                                                : button_led_duty_cycle;
 
     // Save resume info
     mp3_save_resume(current_track_index, final_position_ms, true, mp3_get_resume_offset(s, mp3));
