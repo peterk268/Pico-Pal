@@ -408,15 +408,16 @@ static bool select_was_combo   = false;   // tracks if SELECT was used in a comb
 // When g_mp3_always_on is set, the idle timeout does NOT tear the panel
 // down (no shutdown_lcd / core1 park / LVGL freeze). Instead we keep Now
 // Playing animating and just fade the button LEDs off + dim the backlight
-// to L3. A button press fades both back up. This is a separate, lighter
-// state from g_mp3_inactive (which still drives lock + non-always-on sleep).
+// to a level between L2 and L3. A button press fades both back up. This is a
+// separate, lighter state from g_mp3_inactive (which still drives lock +
+// non-always-on sleep).
 // The fade borrows the night-mode ramp style (1 duty unit / NIGHT_RAMP step).
 // ===================================================================
-#define MP3_DIM_LCD_DUTY 25  // L3 = brightness_levels[2]: backlight target while dimmed (16-bit scale)
+#define MP3_DIM_LCD_DUTY 13  // backlight target while dimmed: between L2 and L3 (16-bit scale)
 
 static bool     g_mp3_dimmed       = false;  // true while in the always-on dim-idle state
 static uint16_t mp3_dim_saved_lcd  = 0;      // pre-dim backlight, restored on wake
-static bool     mp3_dim_touched_lcd = false; // false when we left the backlight alone (already <= L3)
+static bool     mp3_dim_touched_lcd = false; // false when we left the backlight alone (already <= dim target)
 
 static repeating_timer_t g_mp3_dim_timer;
 static volatile bool      g_mp3_dim_ramp_running = false;
