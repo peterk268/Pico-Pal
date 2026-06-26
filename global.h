@@ -217,17 +217,20 @@ bool g_mp3_always_on = false;
 // divider can only do 1.0 vs 1.125, so the carrier moved ~0.7% — and at those sub-pulse operating
 // points that moves brightness a lot. The fix is an EXACT match, NOT a lower carrier.
 //
-// 625kHz is the highest carrier whose divider is exactly representable (a multiple of 1/16) at every
-// operating clock, because they're all multiples of 20MHz: div = clk/(256*625k) = clk/160MHz gives
-// 300->1.875, 340->2.125, 180->1.125 — all exact. So the carrier is bit-identical 625kHz in every
-// state and the brightness cannot shift across a switch. (378MHz HDMI lands ~0.6% off, but it's
-// docked and not rapidly switching, so it doesn't matter.)
+// 25kHz is a deliberately MODEST carrier: above the audible band (no coil/panel whine) yet far below
+// the SPI/I2S/scanvideo edges, so it doesn't couple into the other board interfaces the way the old
+// 625kHz carrier could. Crucially it stays exactly representable (a multiple of 1/16) at every
+// operating clock, because they're all multiples of 20MHz: div = clk/(256*25k) = clk/6.4MHz gives
+// 300->46.875 (750/16), 340->53.125 (850/16), 180->28.125 (450/16), and even 378->59.0625 (945/16) —
+// all exact (better than 625kHz, which landed ~0.6% off at 378MHz). So the carrier is bit-identical
+// in every state and the brightness cannot shift across a 340<->300MHz switch.
 //
-// Keeping the carrier high (short pulses) is deliberate: at 625kHz the dimmest levels are sub-
-// driver-response pulses, so the LED naturally compresses the low end. That soft, finely-graded
-// 0->dim behavior is what makes low brightness and the startup fade look gradual — linearising it
-// at ~25kHz fixed the switch but made the low levels snap on abruptly.
-#define LED_PWM_TARGET_HZ 625000u
+// Trade-off vs the old high carrier: at 625kHz the dimmest levels were sub-driver-response pulses, so
+// the LED compressed the low end for free. At 25kHz the period is ~25x longer, so those same duty
+// counts drive the LED almost linearly — the low end gets BRIGHTER and would "snap on" if left alone.
+// The brightness_levels[] curve in leds.h has been retuned DOWN at the low end to put that gradual
+// 0->dim ramp back. The top of the curve is unchanged (already near-linear at 625kHz).
+#define LED_PWM_TARGET_HZ 25000u
 void reconfigure_led_pwm_for_underclock(bool underclocked) {
     (void)underclocked; // divider now derives from the live clock, not a fixed ratio
     // wrap is 255 (256 counts per period): div = clk_sys / (256 * target_freq).

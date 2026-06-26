@@ -412,7 +412,7 @@ static bool select_was_combo   = false;   // tracks if SELECT was used in a comb
 // state from g_mp3_inactive (which still drives lock + non-always-on sleep).
 // The fade borrows the night-mode ramp style (1 duty unit / NIGHT_RAMP step).
 // ===================================================================
-#define MP3_DIM_LCD_DUTY 6   // L3 = brightness_levels[2]: backlight target while dimmed
+#define MP3_DIM_LCD_DUTY 2   // L3 = brightness_levels[2]: backlight target while dimmed (25kHz-retuned)
 
 static bool    g_mp3_dimmed       = false;  // true while in the always-on dim-idle state
 static uint8_t mp3_dim_saved_lcd  = 0;      // pre-dim backlight, restored on wake
