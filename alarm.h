@@ -51,9 +51,9 @@
 // Color for unselected fields
 #define ALARM_COLOR_DIM      0x666666u
 // Max brightness presets for LEDs during alarm
-#define ALARM_BRIGHTNESS_LOW    26u
-#define ALARM_BRIGHTNESS_MEDIUM 116u
-#define ALARM_BRIGHTNESS_HIGH   230u
+#define ALARM_BRIGHTNESS_LOW    650u    // 16-bit duty scale (0..MAX_BRIGHTNESS)
+#define ALARM_BRIGHTNESS_MEDIUM 2900u
+#define ALARM_BRIGHTNESS_HIGH   5760u
 #define ALARM_MAX_BRIGHTNESS ALARM_BRIGHTNESS_MEDIUM  // default
 
 // Audio restart resilience: consecutive failed loop-restarts tolerated before
@@ -225,7 +225,7 @@ static uint8_t to_24h(uint8_t h12, bool pm) {
 }
 
 // Convert brightness preset to actual value
-static uint8_t brightness_preset_to_value(alarm_brightness_preset_t preset) {
+static uint16_t brightness_preset_to_value(alarm_brightness_preset_t preset) {
     switch (preset) {
         case ALARM_BRIGHTNESS_PRESET_LOW:    return ALARM_BRIGHTNESS_LOW;
         case ALARM_BRIGHTNESS_PRESET_MEDIUM: return ALARM_BRIGHTNESS_MEDIUM;
@@ -774,7 +774,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     sd_card_t *pSD = sd_get_by_num(0);
 
     // ── Main sunrise loop ────────────────────────────────────────
-    uint8_t max_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
+    uint16_t max_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
 
     while (true) {
         watchdog_update();
@@ -806,29 +806,29 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
             alarm_fill_screen_rgb(col.r, col.g, col.b);
 
             // Backlight: ramp to brightness over phase 1, then hold
-            uint8_t target_bl = (cur_s >= ALARM_PHASE1_END_S)
+            uint16_t target_bl = (cur_s >= ALARM_PHASE1_END_S)
                 ? max_brightness
-                : (uint8_t)(((uint32_t)cur_s * max_brightness) / ALARM_PHASE1_END_S);
+                : (uint16_t)(((uint32_t)cur_s * max_brightness) / ALARM_PHASE1_END_S);
             if (lcd_led_duty_cycle < target_bl) {
-                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 1, true, false);
+                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, LED_SCALE, true, false);
             }
         }
 
         // ── Phase 2: Button LEDs (420-600s) ───────────────────────
         if (cur_s >= ALARM_PHASE1_END_S) {
-            uint8_t target_bl;
+            uint16_t target_bl;
             if (cur_s >= ALARM_PHASE2_END_S) {
                 target_bl = max_brightness;
             } else {
                 int phase2_s = cur_s - ALARM_PHASE1_END_S;
                 int phase2_dur = ALARM_PHASE2_END_S - ALARM_PHASE1_END_S;
-                target_bl = (uint8_t)(((uint32_t)phase2_s * max_brightness) / (uint32_t)phase2_dur);
+                target_bl = (uint16_t)(((uint32_t)phase2_s * max_brightness) / (uint32_t)phase2_dur);
             }
             if (button_led_duty_cycle < target_bl) {
-                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 1, true, false);
+                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, LED_SCALE, true, false);
             }
             if (pwr_led_duty_cycle < target_bl) {
-                adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 1, true, false);
+                adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, LED_SCALE, true, false);
             }
         }
 
@@ -1517,7 +1517,7 @@ void run_alarm_clock(void) {
 
         // Live brightness preview when brightness field is selected
         if (field == ALARM_FIELD_BRIGHTNESS && (prev_field != ALARM_FIELD_BRIGHTNESS || changed)) {
-            uint8_t preview_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
+            uint16_t preview_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
             lcd_led_duty_cycle = preview_brightness;
             button_led_duty_cycle = preview_brightness;
             adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);

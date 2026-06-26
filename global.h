@@ -178,7 +178,7 @@ static enum {
     MODE_POWERSAVE
 } run_mode = MODE_NORMAL;
 
-static uint8_t powersave_saved_button_brightness = 0;
+static uint16_t powersave_saved_button_brightness = 0;
 
 // Music "Always-On Display": when true, the Music app does NOT tear the panel
 // down on idle. Instead it keeps core1/scanvideo/LVGL alive (Now Playing keeps
@@ -231,10 +231,15 @@ bool g_mp3_always_on = false;
 // The brightness_levels[] curve in leds.h has been retuned DOWN at the low end to put that gradual
 // 0->dim ramp back. The top of the curve is unchanged (already near-linear at 625kHz).
 #define LED_PWM_TARGET_HZ 25000u
+// PWM period = LED_PWM_WRAP+1 = 6400 counts, giving 16-bit-ish duty resolution (floor 1/6400).
+// 6400 still keeps the 25kHz divider exact at every 20MHz-multiple clock: div = clk/(6400*25k) =
+// clk/160MHz -> 300->1.875, 340->2.125, 180->1.125, even 378->2.3625 (only the docked HDMI clock is
+// off, same as before). NOTE 6400*25000 = 160MHz, i.e. the period reuses the proven 625kHz divider.
+#define LED_PWM_WRAP 6399u
 void reconfigure_led_pwm_for_underclock(bool underclocked) {
     (void)underclocked; // divider now derives from the live clock, not a fixed ratio
-    // wrap is 255 (256 counts per period): div = clk_sys / (256 * target_freq).
-    float led_div = (float)clock_get_hz(clk_sys) / (256.0f * (float)LED_PWM_TARGET_HZ);
+    // div = clk_sys / ((LED_PWM_WRAP+1) * target_freq).
+    float led_div = (float)clock_get_hz(clk_sys) / ((float)(LED_PWM_WRAP + 1u) * (float)LED_PWM_TARGET_HZ);
     pwm_set_clkdiv(pwm_gpio_to_slice_num(GPIO_LCD_LED),    led_div);
     pwm_set_clkdiv(pwm_gpio_to_slice_num(GPIO_PWR_LED),    led_div);
     pwm_set_clkdiv(pwm_gpio_to_slice_num(GPIO_BUTTON_LED), led_div);

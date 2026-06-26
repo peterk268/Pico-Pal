@@ -115,7 +115,7 @@ int main(void)
 	config_battery_monitor();
 
 	// Makes LED blink on power up with the phase in, I like it.
-	config_led(GPIO_PWR_LED, 128, false);
+	config_led(GPIO_PWR_LED, MAX_BRIGHTNESS / 2, false);
 
 	// Boot cause: wdt_reboot=1 => the previous run died on a WATCHDOG timeout (a
 	// silent HANG/deadlock — no fault taken). =0 is a clean power-on/reset. Pairs
@@ -478,17 +478,17 @@ while(true)
 			// I don't think anyone will miss their Pico Pal taking longer to turn off just for the LEDs to fade out lol.
 			// Power on made sense because that takes like a second to init everything but power off is instant.
 
-			uint8_t temp_lcd_led = lcd_led_duty_cycle;
+			uint16_t temp_lcd_led = lcd_led_duty_cycle;
 #if ENABLE_EXTREME_BATTERY_SAVE
-			uint8_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
+			uint16_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
 #else
-			uint8_t temp_button_led = button_led_duty_cycle;
+			uint16_t temp_button_led = button_led_duty_cycle;
 #endif
 			decrease_button_brightness(MAX_BRIGHTNESS);
 			// sd busy handles lcd led turn off
 #if LED_PHASE_OUT_PWR_DOWN
-			uint8_t temp_button_led = button_led_duty_cycle;
-			uint8_t temp_pwr_led = pwr_led_duty_cycle;
+			uint16_t temp_button_led = button_led_duty_cycle;
+			uint16_t temp_pwr_led = pwr_led_duty_cycle;
 			fade_out_leds_powerdown();
 #endif
 
@@ -542,11 +542,11 @@ while(true)
 			// need this before everything else because sd busy will shut off lcd
 			shutdown_screen(1500);
 
-			uint8_t temp_lcd_led = lcd_led_duty_cycle;
+			uint16_t temp_lcd_led = lcd_led_duty_cycle;
 #if ENABLE_EXTREME_BATTERY_SAVE
-			uint8_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
+			uint16_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
 #else
-			uint8_t temp_button_led = button_led_duty_cycle;
+			uint16_t temp_button_led = button_led_duty_cycle;
 #endif
 			decrease_button_brightness(MAX_BRIGHTNESS);
 			// sd busy handles lcd led turn off

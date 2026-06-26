@@ -416,8 +416,8 @@ void run_settings_app(void) {
     pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
 
     // Track the live brightness so the bars can follow the async night-mode fade.
-    uint8_t last_lcd_dc = lcd_led_duty_cycle;
-    uint8_t last_btn_dc = button_led_duty_cycle;
+    uint16_t last_lcd_dc = lcd_led_duty_cycle;
+    uint16_t last_btn_dc = button_led_duty_cycle;
 
     while (true) {
         // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we

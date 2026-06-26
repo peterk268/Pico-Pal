@@ -70,8 +70,8 @@ static inline bool night_buttons_suppressed(void) {
 // Snapshot the live LEDs into the profile we are leaving, so a later swap back
 // restores exactly what the user last had (including uncommitted edits).
 static void night_snapshot_active(void) {
-    uint8_t *p = (g_active_profile == NIGHT_PROFILE_NIGHT) ? g_night_brightness
-                                                           : g_day_brightness;
+    uint16_t *p = (g_active_profile == NIGHT_PROFILE_NIGHT) ? g_night_brightness
+                                                            : g_day_brightness;
     p[0] = lcd_led_duty_cycle;
     p[1] = night_buttons_suppressed() ? powersave_saved_button_brightness
                                       : button_led_duty_cycle;
@@ -81,28 +81,28 @@ static void night_snapshot_active(void) {
 // --- Non-blocking fade between profiles -----------------------------------
 static repeating_timer_t g_night_ramp_timer;
 static volatile bool     g_night_ramp_running = false;
-static volatile uint8_t  g_nr_lcd_target, g_nr_btn_target, g_nr_pwr_target;
+static volatile uint16_t g_nr_lcd_target, g_nr_btn_target, g_nr_pwr_target;
 static volatile bool     g_nr_do_buttons;
+
+// One fade step toward target: LED_SCALE/tick, clamped to the remaining gap so we
+// land exactly on target even when it isn't a multiple of LED_SCALE. Returns true
+// once arrived.
+static inline bool nr_step_to(uint8_t gpio, uint16_t *duty, uint16_t target) {
+    if (*duty == target) return true;
+    bool up = *duty < target;
+    uint16_t gap = up ? (uint16_t)(target - *duty) : (uint16_t)(*duty - target);
+    adjust_brightness(gpio, duty, gap < LED_SCALE ? gap : LED_SCALE, up, false);
+    return (*duty == target);
+}
 
 static bool night_ramp_cb(repeating_timer_t *rt) {
     (void)rt;
     bool done = true;
 
-    if (lcd_led_duty_cycle != g_nr_lcd_target) {
-        adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 1,
-                          lcd_led_duty_cycle < g_nr_lcd_target, false);
-        if (lcd_led_duty_cycle != g_nr_lcd_target) done = false;
-    }
-    if (pwr_led_duty_cycle != g_nr_pwr_target) {
-        adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 1,
-                          pwr_led_duty_cycle < g_nr_pwr_target, false);
-        if (pwr_led_duty_cycle != g_nr_pwr_target) done = false;
-    }
-    if (g_nr_do_buttons && button_led_duty_cycle != g_nr_btn_target) {
-        adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 1,
-                          button_led_duty_cycle < g_nr_btn_target, false);
-        if (button_led_duty_cycle != g_nr_btn_target) done = false;
-    }
+    if (!nr_step_to(GPIO_LCD_LED, &lcd_led_duty_cycle, g_nr_lcd_target)) done = false;
+    if (!nr_step_to(GPIO_PWR_LED, &pwr_led_duty_cycle, g_nr_pwr_target)) done = false;
+    if (g_nr_do_buttons &&
+        !nr_step_to(GPIO_BUTTON_LED, &button_led_duty_cycle, g_nr_btn_target)) done = false;
 
     if (done) {
         g_night_ramp_running = false;
@@ -111,10 +111,10 @@ static bool night_ramp_cb(repeating_timer_t *rt) {
     return true;
 }
 
-static void night_apply_profile(const uint8_t bright[3], bool fade) {
-    uint8_t lcd = bright[0];
-    uint8_t btn = bright[1];
-    uint8_t pwr = bright[2];
+static void night_apply_profile(const uint16_t bright[3], bool fade) {
+    uint16_t lcd = bright[0];
+    uint16_t btn = bright[1];
+    uint16_t pwr = bright[2];
 #if TIE_PWR_LED_TO_LCD
     pwr = lcd;  // power LED mirrors the LCD backlight
 #endif
@@ -173,8 +173,8 @@ static void night_profile_tick(bool fade) {
 
     night_snapshot_active();              // preserve what we are leaving
     g_active_profile = (uint8_t)want;
-    const uint8_t *enter = (want == NIGHT_PROFILE_NIGHT) ? g_night_brightness
-                                                         : g_day_brightness;
+    const uint16_t *enter = (want == NIGHT_PROFILE_NIGHT) ? g_night_brightness
+                                                          : g_day_brightness;
     night_apply_profile(enter, fade);
 
     // GBC warmth rides the same day<->night transition: warm-tint at night, off by
@@ -193,8 +193,8 @@ static void night_profile_init_from_clock(void) {
     // Seed the live warmth so a device that boots straight into night starts warm
     // (the palette cache is built fresh after boot, so no invalidate needed here).
     active_warmth = (want == NIGHT_PROFILE_NIGHT) ? night_warmth_setting : 0;
-    const uint8_t *p = (want == NIGHT_PROFILE_NIGHT) ? g_night_brightness
-                                                     : g_day_brightness;
+    const uint16_t *p = (want == NIGHT_PROFILE_NIGHT) ? g_night_brightness
+                                                      : g_day_brightness;
     lcd_target_brightness    = p[0];
     button_target_brightness = p[1];
 #if TIE_PWR_LED_TO_LCD
