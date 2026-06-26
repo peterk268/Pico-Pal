@@ -30,10 +30,10 @@ typedef enum {
 #define NIGHT_PROFILE_NIGHT 1
 
 // Night-profile factory defaults: L4 display, L2 buttons.
-// (L4 = brightness_levels[3] = 8 on the 16-step display curve;
-//  L2 = button_brightness_levels[1] = 10 on the 6-step button curve.)
-#define NIGHT_DEFAULT_LCD_DC  8   // L4 display
-#define NIGHT_DEFAULT_BTN_DC  10  // L2 buttons
+// (L4 = brightness_levels[3] = 4 on the 16-step display curve;
+//  L2 = button_brightness_levels[1] = 5 on the 6-step button curve.)
+#define NIGHT_DEFAULT_LCD_DC  4   // L4 display
+#define NIGHT_DEFAULT_BTN_DC  5   // L2 buttons
 
 uint8_t g_day_brightness[3]   = { DEFAULT_LED_DC, DEFAULT_LED_DC, DEFAULT_LED_DC };
 uint8_t g_night_brightness[3] = { NIGHT_DEFAULT_LCD_DC, NIGHT_DEFAULT_BTN_DC, NIGHT_DEFAULT_LCD_DC };
@@ -42,12 +42,13 @@ uint8_t g_night_mode          = NIGHT_MODE_AUTO;
 uint8_t g_night_start_hour    = 19;  // 7 PM
 uint8_t g_night_end_hour      = 7;   // 7 AM
 
-// Perceptual brightness curve. The low end relies on the high (625kHz) PWM carrier compressing the
-// sub-driver-response pulses — see reconfigure_led_pwm_for_underclock — which is what makes 4,6,8,11
-// read as distinct, gradual steps near black. (Dim entries were retuned down when the carrier moved
-// from ~1.17MHz to the fixed 625kHz: pulses got ~1.9x longer per count, brightening the low end.)
+// Perceptual brightness curve, tuned for the 25kHz carrier (see reconfigure_led_pwm_for_underclock).
+// At 25kHz the dim pulses are long enough that the LED responds almost linearly, so the low end was
+// pulled DOWN to keep a gradual 0->dim ramp (the old 625kHz carrier compressed those sub-driver
+// pulses for free; 25kHz does not). The mid/top of the curve is unchanged — it was already near-
+// linear at 625kHz. (Low-end values are a starting point; eyeball + tweak on hardware.)
 static const uint8_t brightness_levels[16] = {
-     LOWEST_BRIGHTNESS_LEVEL,  4,  6,  8, 11, 16, DEFAULT_LED_DC, 36,
+     LOWEST_BRIGHTNESS_LEVEL,  1,  2,  4,  8, 15, DEFAULT_LED_DC, 36,
     44, 57, 74, 91,116,146,190,HIGHEST_BRIGHTNESS_LEVEL
 };
 
@@ -197,7 +198,8 @@ void step_pwr_brightness(bool increase) {
 }
 
 
-static const uint8_t button_brightness_levels[6] = {LOWEST_BRIGHTNESS_LEVEL, 10, DEFAULT_LED_DC, 57, 132, HIGHEST_BRIGHTNESS_LEVEL};
+// Low entry pulled down for the 25kHz carrier (see brightness_levels[] above); mid/top unchanged.
+static const uint8_t button_brightness_levels[6] = {LOWEST_BRIGHTNESS_LEVEL, 5, DEFAULT_LED_DC, 57, 132, HIGHEST_BRIGHTNESS_LEVEL};
 
 uint8_t get_next_button_brightness(uint8_t current, bool increase) {
     int idx = 0;
