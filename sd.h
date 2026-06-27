@@ -1201,7 +1201,14 @@ bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
 
 void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
-    
+
+    // We're committed to this ROM now — the prefetched picker list (if any) is no
+    // longer needed, so free its ~1 MB PSRAM block before the ROM malloc below.
+    // `filename` is the caller's own buffer (page array / last_filename_raw), not
+    // a pointer into g_rom_list, so this can't invalidate it. No-op (and no SD
+    // touch) when nothing was prefetched, e.g. the boot-shortcut / resume paths.
+    rom_prefetch_discard();
+
     shutdown_lcd(false, false);
 
     // Don't touch again please..
@@ -1422,84 +1429,235 @@ static bool has_gb_extension(const char *name) {
     return false;
 }
 
+// ===================================================================
+// Background ROM-list prefetch (home-screen preload)
+//
+// Mirror of the music playlist prefetch ([[project_playlist_prefetch]]) but for
+// the .gb/.gbc browser. The launcher builds the FULL alphabetical ROM list in
+// PSRAM while the user idles on the home screen, so the picker opens sorted and
+// instant even for huge libraries — the old picker re-walked the FatFs stream
+// per page and showed files in raw directory order (no sort possible on a
+// streamed read). The scan is incremental (rom_prefetch_step processes a bounded
+// number of entries per call) so the launcher carousel stays smooth, and it owns
+// its own SD mount only for the active-scan window. NO display_freeze around the
+// sort (deliberate — matches the music prefetch's bare qsort, which ships fine).
+//
+// On exit the launcher keeps the result for Games via
+// rom_prefetch_finalize_for_games(), or frees the ~1 MB block via
+// rom_prefetch_discard() (any other app / shutdown). The 1 MB is also freed at
+// the top of load_cart_rom_file() so the big ROM malloc has the PSRAM back.
+// ===================================================================
+#define ROM_PF_MAX_FILES  4096                 // cap (matches MP3_MAX_TRACKS)
+#define ROM_PF_PATH_LEN   256                  // "GBC/<name>" relative path
+
+static char (*g_rom_list)[ROM_PF_PATH_LEN] = NULL;  // sorted PSRAM list
+static int   g_rom_count = 0;
+static bool  g_rom_list_prefetched = false;    // true once built + sorted + safe to slice
+
+typedef enum {
+    ROM_PF_IDLE = 0,    // nothing started / nothing allocated
+    ROM_PF_SCAN_ROOT,   // reading .gb* entries from the card root
+    ROM_PF_SCAN_GBC,    // reading .gb* entries from the GBC/ folder
+    ROM_PF_SORT,        // alphabetical sort (single step)
+    ROM_PF_DONE,        // ready; g_rom_list_prefetched set if any ROMs found
+    ROM_PF_FAILED,      // mount/alloc/opendir failed — fall back to live scan
+} rom_prefetch_phase_t;
+
+static rom_prefetch_phase_t g_rpf_phase = ROM_PF_IDLE;
+static DIR  g_rpf_dir;
+static bool g_rpf_dir_open = false;
+static bool g_rpf_mounted  = false;
+
+// Case-insensitive ASCII compare on the basename (ignores the "GBC/" prefix), so
+// a root ROM and a GBC/ ROM interleave alphabetically — same ordering rule the
+// music playlist uses across its music/ + root sources.
+static int rom_list_cmp(const void *a, const void *b) {
+    const char *pa = basename_from_path((const char *)a);
+    const char *pb = basename_from_path((const char *)b);
+    while (*pa && *pb) {
+        unsigned char ca = (unsigned char)*pa;
+        unsigned char cb = (unsigned char)*pb;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+        pa++; pb++;
+    }
+    return (int)(unsigned char)*pa - (int)(unsigned char)*pb;
+}
+
+// Release the SD resources the prefetch holds (open dir + our mount). No-op when
+// nothing is held (e.g. after the SORT phase already unmounted).
+static void rom_prefetch_release_sd(void) {
+    if (g_rpf_dir_open) { f_closedir(&g_rpf_dir); g_rpf_dir_open = false; }
+    if (g_rpf_mounted) {
+        sd_card_t *pSD = sd_get_by_num(0);
+        f_unmount(pSD->pcName);
+        g_rpf_mounted = false;
+    }
+}
+
+// Append one directory entry to the list if it's a real .gb/.gbc ROM. `prefix`
+// is "" for root or "GBC/" for the folder (the same relative path the live
+// scanner stores, so load_cart_rom_file / build_save_path keep working).
+static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno) {
+    if (fno->fattrib & AM_DIR)        return;   // skip directories
+    if (fno->fname[0] == '.')         return;   // skip hidden / ._ metadata
+    if (!has_gb_extension(fno->fname)) return;  // rejects .gba and non-ROMs
+    if (g_rom_count >= ROM_PF_MAX_FILES) return;
+    snprintf(g_rom_list[g_rom_count], ROM_PF_PATH_LEN, "%s%s", prefix, fno->fname);
+    g_rom_count++;
+}
+
+// Advance the background scan by up to `budget` directory entries (or perform one
+// of the one-shot phases: mount/alloc, opendir, sort). Cheap no-op once finished
+// or failed. Call once per launcher loop iteration.
+void rom_prefetch_step(int budget) {
+    switch (g_rpf_phase) {
+    case ROM_PF_DONE:
+    case ROM_PF_FAILED:
+        return;
+
+    case ROM_PF_IDLE: {
+        // First call: mount, allocate the list, open the root directory.
+        sd_card_t *pSD = sd_get_by_num(0);
+        if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) {
+            g_rpf_phase = ROM_PF_FAILED;
+            return;
+        }
+        g_rpf_mounted = true;
+        if (!g_rom_list)
+            g_rom_list = (char (*)[ROM_PF_PATH_LEN])malloc(ROM_PF_MAX_FILES * ROM_PF_PATH_LEN);
+        if (!g_rom_list) {
+            rom_prefetch_release_sd();
+            g_rpf_phase = ROM_PF_FAILED;
+            return;
+        }
+        g_rom_count = 0;
+        if (f_opendir(&g_rpf_dir, "") == FR_OK) {
+            g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_ROOT;
+        } else if (f_opendir(&g_rpf_dir, "GBC") == FR_OK) {
+            g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
+        } else {
+            g_rpf_phase = ROM_PF_SORT;   // no readable dirs -> sort 0 entries
+        }
+        return;
+    }
+
+    case ROM_PF_SCAN_ROOT:
+    case ROM_PF_SCAN_GBC: {
+        const char *prefix = (g_rpf_phase == ROM_PF_SCAN_ROOT) ? "" : "GBC/";
+        FILINFO fno;
+        for (int i = 0; i < budget; i++) {
+            // End of this directory (read error or empty name) or list full.
+            if (f_readdir(&g_rpf_dir, &fno) != FR_OK || fno.fname[0] == '\0' ||
+                g_rom_count >= ROM_PF_MAX_FILES) {
+                f_closedir(&g_rpf_dir); g_rpf_dir_open = false;
+                if (g_rpf_phase == ROM_PF_SCAN_ROOT &&
+                    g_rom_count < ROM_PF_MAX_FILES &&
+                    f_opendir(&g_rpf_dir, "GBC") == FR_OK) {
+                    g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
+                } else {
+                    g_rpf_phase = ROM_PF_SORT;
+                }
+                return;
+            }
+            rom_prefetch_consider(prefix, &fno);
+        }
+        return;     // budget spent; resume next call
+    }
+
+    case ROM_PF_SORT:
+        qsort(g_rom_list, g_rom_count, ROM_PF_PATH_LEN, rom_list_cmp);
+        rom_prefetch_release_sd();
+        g_rom_list_prefetched = (g_rom_count > 0);
+        g_rpf_phase = ROM_PF_DONE;
+        printf("ROM-list prefetch done: %d ROMs\n", g_rom_count);
+        return;
+    }
+}
+
+// True once the background scan has finished (or failed) and no longer owns the
+// SD card. The launcher uses this to scope its power-hold + watchdog window.
+bool rom_prefetch_done(void) {
+    return g_rpf_phase == ROM_PF_DONE || g_rpf_phase == ROM_PF_FAILED;
+}
+
+// Free any prefetched/partial list and reset state (user picked a non-Games app,
+// shutdown, or we need the PSRAM back for the ROM). The picker falls back to its
+// live per-page scan if Games is somehow reached afterwards.
+void rom_prefetch_discard(void) {
+    rom_prefetch_release_sd();
+    if (g_rom_list) { free(g_rom_list); g_rom_list = NULL; }
+    g_rom_count = 0;
+    g_rom_list_prefetched = false;
+    g_rpf_phase = ROM_PF_IDLE;
+}
+
+// Called when leaving the launcher for Games. Finishes any in-progress scan
+// synchronously (SD already mounted, most work already done) so the picker opens
+// sorted-and-instant, and leaves the card unmounted for rom_file_selector.
+void rom_prefetch_finalize_for_games(void) {
+    int guard = 0;
+    while (g_rpf_phase != ROM_PF_DONE && g_rpf_phase != ROM_PF_FAILED && guard++ < 100000) {
+        rom_prefetch_step(256);
+        watchdog_update();   // pet in case the launcher armed the dog for a long sync finish
+    }
+    if (g_rpf_phase == ROM_PF_FAILED) {
+        // Couldn't prefetch (mount/alloc error) — clear so the picker does its
+        // own live scan (and surfaces its own error if the card is truly bad).
+        rom_prefetch_discard();
+    }
+    rom_prefetch_release_sd();   // defensive: ensure the card is unmounted
+}
+
 /**
  * Function used by the rom file selector to display one page of .gb rom files
  */
 uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t num_page) {
     if (!sd_filename_init()) return 0;
     char (*names)[256] = filename;
-	sd_card_t *pSD=sd_get_by_num(0);
-    DIR dj;
-    FILINFO fno;
-    FRESULT fr;
 
-    // Protect the SD read like the launcher paths: latch power so a switch-off
-    // can't cut Vcc on the mounted card, and arm the watchdog so a hang reboots
-    // instead of bricking (with power latched, nothing else would cut Vcc). The
-    // rom picker browses power-unlatched with the watchdog off (fresh boot:
-    // main.c disables both; return-from-game: main.c releases both before
-    // looping back here), so this is a self-contained transient hold released
-    // before every return below. The dir scan pets the dog so a huge directory
-    // can't trip it. Read-only (findfirst/findnext), so no sd_settle needed.
-    hold_power();
-    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
-
-    fr=f_mount(&pSD->fatfs,pSD->pcName,1);
-    if (FR_OK!=fr) {
-        printf("E f_mount error: %s (%d)\n",FRESULT_str(fr),fr);
+    // Every page is now a RAM slice of the full ALPHABETICALLY-SORTED ROM list
+    // ([[project_playlist_prefetch]]-style). If the launcher already prefetched it
+    // while idle this is instant; otherwise — boot shortcut straight to the picker
+    // (hold-A), or returning from a game (main.c loops back here after
+    // load_cart_rom_file freed the old list) — build it now, ONCE, synchronously.
+    // That one-time build is a readdir+sort (no file opens), wrapped in the same
+    // power-latch + watchdog the old per-page live scan used; subsequent
+    // page-turns just slice from PSRAM. This replaces the old streamed
+    // findfirst/findnext walk, which couldn't sort (it only ever saw one page's
+    // worth of the directory at a time, in raw FatFs order).
+    if (!g_rom_list_prefetched || !g_rom_list) {
+        hold_power();
+        watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+        rom_prefetch_finalize_for_games();   // builds from IDLE; mounts + scans + sorts
+        watchdog_update();
         release_power();
         watchdog_disable();
+    }
+
+    // Empty card or build failure: no ROMs to show (caller routes to the
+    // friendly no-games dead-end). finalize already unmounted the card.
+    if (!g_rom_list_prefetched || !g_rom_list) {
+        for (uint8_t ifile = 0; ifile < MAX_FILES; ifile++) strcpy(names[ifile], "");
         return 0;
     }
 
-	/* clear the filenames array */
-	for(uint8_t ifile=0;ifile<MAX_FILES;ifile++) {
-		strcpy(names[ifile],"");
-	}
-
-	// Scan TWO locations for *.gb* ROMs: the card ROOT (stored as a bare name)
-	// and the GBC/ folder (stored as "GBC/<name>"). draw_rom_list shows only the
-	// basename and load_cart_rom_file / build_save_path take the full relative
-	// path, so the GBC/ prefix flows through cleanly — same root+subfolder idea as
-	// the music scanner (which scans "music" + root). Pagination re-walks the
-	// combined stream each call: skip the first num_page*MAX_FILES matches, then
-	// collect up to MAX_FILES.
-	const uint32_t skip = (uint32_t)num_page * MAX_FILES;
-	uint32_t seen = 0;        // matching ROMs walked so far (across both sources)
-	uint16_t num_file = 0;    // ROMs placed on this page
-
-	// src 0 = root (no prefix), src 1 = the GBC/ folder.
-	for (int src = 0; src < 2 && num_file < MAX_FILES; src++) {
-		const char *dir    = (src == 0) ? "" : "GBC";
-		const char *prefix = (src == 0) ? "" : "GBC/";
-		fr = f_findfirst(&dj, &fno, dir, "*.gb*");
-		if (fr != FR_OK) continue;   // source missing (e.g. no GBC/ folder yet)
-		while (fr == FR_OK && fno.fname[0] && num_file < MAX_FILES) {
-			if (fno.fname[0] != '.' && !(fno.fattrib & AM_DIR) &&
-			    has_gb_extension(fno.fname)) {   // reject .gba and other non-.gb/.gbc
-				if (seen >= skip) {
-					snprintf(names[num_file], 256, "%s%s", prefix, fno.fname);
-					num_file++;
-				}
-				seen++;
-			}
-			fr = f_findnext(&dj, &fno);
-			watchdog_update();   // keep a huge directory from tripping the dog
-		}
-		f_closedir(&dj);
-	}
-
-	f_unmount(pSD->pcName);
-	// SD read done + unmounted: drop the protection. release_power() also powers
-	// off cleanly if the switch was flipped off during the load.
-	watchdog_update();
-	release_power();
-	watchdog_disable();
-
-	for(uint8_t ifile=0;ifile<num_file;ifile++) {
-		printf("ROM[%u]: %s\n", ifile, filename[ifile]);
-	}
-	return num_file;
+    for (uint8_t ifile = 0; ifile < MAX_FILES; ifile++) strcpy(names[ifile], "");
+    const uint32_t start = (uint32_t)num_page * MAX_FILES;
+    uint16_t num_file = 0;
+    while (num_file < MAX_FILES && (start + num_file) < (uint32_t)g_rom_count) {
+        snprintf(names[num_file], 256, "%s", g_rom_list[start + num_file]);
+        num_file++;
+    }
+    // Per-page debug listing is OFF by default: stdio is blocking UART, so 9
+    // lines on every page-turn would add ~10 ms of pure UART stall to what is now
+    // an instant RAM slice. Flip ROM_SELECTOR_DEBUG_LOG on to bring it back.
+#ifdef ROM_SELECTOR_DEBUG_LOG
+    for (uint8_t ifile = 0; ifile < num_file; ifile++)
+        printf("ROM[%u]: %s\n", ifile, filename[ifile]);
+#endif
+    return num_file;
 }
 
 // Forward declaration
@@ -4225,6 +4383,7 @@ launcher_app_t run_launcher(void) {
 #if ENABLE_BAT_MONITORING
         if (low_power_shutdown) {
             mp3_prefetch_discard();   // unmount the card if a scan was in flight
+            rom_prefetch_discard();
             scan_protected = false;
             release_power();
             sleep_ms(1);
@@ -4246,6 +4405,7 @@ launcher_app_t run_launcher(void) {
         // as a fallback so a spurious read can't wedge us with power latched.
         if (scan_protected && !gpio_read(GPIO_SW_OUT)) {
             mp3_prefetch_discard();   // close dir + unmount (read-only; no settle)
+            rom_prefetch_discard();
             scan_protected = false;
             release_power();          // switch already off + hold dropped -> Vcc falls
             sleep_ms(100);
@@ -4301,18 +4461,33 @@ launcher_app_t run_launcher(void) {
         prev_a = a; prev_start = start;
         prev_up = up; prev_down = down; prev_b = b;
 
-        // Chew through a small slice of the music scan on idle frames, holding
-        // power + petting the watchdog for as long as the scan owns the card.
-        if (time_us_64() >= prefetch_start_us && !mp3_prefetch_done()) {
+        // Chew through a small slice of the background scans on idle frames,
+        // holding power + petting the watchdog for as long as a scan owns the
+        // card. TWO lists are prefetched now — the music playlist AND the sorted
+        // ROM list — so picking either Music or Games is instant. They run
+        // SEQUENTIALLY (each owns the single SD mount only while active), in
+        // PRIORITY ORDER: whichever app was used last is built first, so the most
+        // likely pick is ready soonest. The other follows on remaining idle time.
+        // We never block on the "wrong" list: if the user picks an app whose list
+        // is already done, the cleanup below abandons the other mid-flight scan
+        // and launches immediately (see the result handling).
+        bool both_done = mp3_prefetch_done() && rom_prefetch_done();
+        if (time_us_64() >= prefetch_start_us && !both_done) {
             if (!scan_protected) {
                 hold_power();
                 watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
                 scan_protected = true;
             }
             watchdog_update();
-            mp3_prefetch_step(32);
-            if (mp3_prefetch_done()) {
-                // Scan finished + card unmounted: drop the protection.
+            if (last_used_app == APP_MUSIC) {
+                if (!mp3_prefetch_done())       mp3_prefetch_step(32);
+                else if (!rom_prefetch_done())  rom_prefetch_step(32);
+            } else {
+                if (!rom_prefetch_done())       rom_prefetch_step(32);
+                else if (!mp3_prefetch_done())  mp3_prefetch_step(32);
+            }
+            if (mp3_prefetch_done() && rom_prefetch_done()) {
+                // Both scans finished + card unmounted: drop the protection.
                 release_power();
                 watchdog_disable();
                 scan_protected = false;
@@ -4324,20 +4499,36 @@ launcher_app_t run_launcher(void) {
         sleep_ms(3);
     }
 
-    // Keep the prefetched playlist for instant Music playback; free the ~1 MB
-    // block (and unmount, if a scan was still in flight) for any other app.
-    // Protect the SD the same way if the scan is still running here (e.g. the
-    // user picked an app before it finished, or before it even started).
+    // Keep the prefetched list the chosen app needs; ABANDON the other one no
+    // matter what state it's in. This is the "never wait for the irrelevant scan"
+    // rule: if Music is picked we discard the (possibly half-built) ROM scan and
+    // finalize the playlist, and vice-versa for Games — so a finished list always
+    // launches instantly and an unfinished one for the OTHER app is just dropped.
+    // Discard the abandoned scan FIRST: if it was the one holding the SD mount,
+    // that releases the card so the picked app's finalize can mount and finish.
+    // Re-establish SD protection if the picked app's list isn't done yet (its
+    // finalize will mount to finish synchronously — relevant wait only).
     if (result == APP_MUSIC) {
         if (!scan_protected && !mp3_prefetch_done()) {
             hold_power();
             watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
             scan_protected = true;
         }
-        mp3_prefetch_finalize_for_music();   // finishes the scan synchronously if needed
+        rom_prefetch_discard();              // abandon the irrelevant ROM scan
+        mp3_prefetch_finalize_for_music();   // finish the playlist synchronously if needed
+        if (scan_protected) watchdog_update();
+    } else if (result == APP_GAMES) {
+        if (!scan_protected && !rom_prefetch_done()) {
+            hold_power();
+            watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+            scan_protected = true;
+        }
+        mp3_prefetch_discard();              // abandon the irrelevant music scan
+        rom_prefetch_finalize_for_games();   // finish the ROM list synchronously if needed
         if (scan_protected) watchdog_update();
     } else {
         mp3_prefetch_discard();
+        rom_prefetch_discard();
     }
     // Drop our scan protection before handing off; the chosen app re-establishes
     // power-hold + watchdog as it needs (gameplay @ main.c, music in
