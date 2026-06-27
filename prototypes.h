@@ -33,6 +33,15 @@ bool mp3_prefetch_done(void);
 void mp3_prefetch_discard(void);
 void mp3_prefetch_finalize_for_music(void);
 
+// Home-screen ROM-list prefetch (defined + driven entirely in sd.h). Same idea
+// as the playlist prefetch above but for the .gb/.gbc browser: builds the full
+// alphabetical list in PSRAM while idle so the picker opens sorted and instant.
+// Forward-declared here because load_cart_rom_file() (earlier in sd.h) frees it.
+void rom_prefetch_step(int budget);
+bool rom_prefetch_done(void);
+void rom_prefetch_discard(void);
+void rom_prefetch_finalize_for_games(void);
+
 size_t sfe_mem_size(void);
 size_t sfe_mem_max_free_size(void);
 size_t sfe_mem_used(void);
