@@ -1788,7 +1788,7 @@ void draw_settings(lv_obj_t *list, uint32_t accent) {
     lv_obj_clean(list);
 
     uint16_t bat_percent = get_bat_charge_percent();
-    int16_t current_mA = get_average_current_mA();
+    int16_t current_mA = get_smoothed_current_mA();
     uint16_t remaining_cap = get_remaining_bat_capacity_mAh();
     uint16_t full_cap = get_full_bat_capacity_mAh();
     uint16_t voltage_mV = read_voltage_mV();
