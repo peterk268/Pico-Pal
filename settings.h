@@ -85,6 +85,10 @@
 #define USE_I2S_32BIT 0
 #endif
 
+// 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
+// TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
+#define PRINT_MEM_STATS 1
+
 #define SKIP_FRAMES 0
 // Its not stable unfortunately.. processor ain't fast enough.. yet. I might overclock more
 #define ENABLE_120FPS_FASTFORWARD 0

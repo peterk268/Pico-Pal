@@ -223,6 +223,45 @@ size_t sfe_mem_used(void)
     return total_size;
 }
 
+// Per-pool stats — same walkers as above, but each pool individually so callers
+// can distinguish on-chip SRAM from external PSRAM. Return 0 if the pool is
+// absent (e.g. PSRAM not detected, or SRAM pool only when wrapped).
+size_t sfe_mem_sram_size(void)
+{
+    if (!sfe_pico_alloc_init() || !_mem_sram_pool)
+        return 0;
+    size_t total = 0;
+    tlsf_walk_pool(_mem_sram_pool, memory_size_walker, &total);
+    return total;
+}
+
+size_t sfe_mem_sram_used(void)
+{
+    if (!sfe_pico_alloc_init() || !_mem_sram_pool)
+        return 0;
+    size_t total = 0;
+    tlsf_walk_pool(_mem_sram_pool, memory_used_walker, &total);
+    return total;
+}
+
+size_t sfe_mem_psram_size(void)
+{
+    if (!sfe_pico_alloc_init() || !_mem_psram_pool)
+        return 0;
+    size_t total = 0;
+    tlsf_walk_pool(_mem_psram_pool, memory_size_walker, &total);
+    return total;
+}
+
+size_t sfe_mem_psram_used(void)
+{
+    if (!sfe_pico_alloc_init() || !_mem_psram_pool)
+        return 0;
+    size_t total = 0;
+    tlsf_walk_pool(_mem_psram_pool, memory_used_walker, &total);
+    return total;
+}
+
 // Wrappers for the standard malloc/free/realloc/calloc routines - set the wrapper functions
 // in the cmake file ...
 #if defined(SFE_PICO_ALLOC_WRAP)

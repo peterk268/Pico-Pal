@@ -42,6 +42,11 @@ extern "C"
     size_t sfe_mem_max_free_size(void);
     size_t sfe_mem_size(void);
     size_t sfe_mem_used(void);
+    // Per-pool breakdown: on-chip SRAM vs external PSRAM.
+    size_t sfe_mem_sram_size(void);
+    size_t sfe_mem_sram_used(void);
+    size_t sfe_mem_psram_size(void);
+    size_t sfe_mem_psram_used(void);
     bool sfe_pico_alloc_init();
 
 #if defined(SFE_PICO_ALLOC_WRAP)

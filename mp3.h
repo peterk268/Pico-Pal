@@ -3583,7 +3583,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
             timer_task_flagged = false;
         }
 #endif
-        
+        if (timer_task_flagged) print_mem_stats();
+
         // we typically don't want to check the battery and update the rtc at the same time
         // this is due to both using i2c which we don't want to block for too long with audio running.
         // so we are going to do the rtc update only when the timer task flag goes from true to false
