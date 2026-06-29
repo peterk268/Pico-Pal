@@ -524,6 +524,56 @@ static void mp3_dim_cleanup_on_exit(void) {
 }
 
 // ===================================================================
+// Idle check-in: "Still listening?"
+// -------------------------------------------------------------------
+// When a track has been looping on repeat with no button input for
+// MUSIC_CHECKIN_TIMEOUT_US, a full-screen overlay asks whether you're still
+// there. Any button dismisses it; if it's ignored for MP3_CHECKIN_DISMISS_US it
+// just goes idle the usual way (screen off / dim) while playback continues, and
+// re-arms for another window. Opt-out via g_music_idle_checkin (Music Settings).
+// ===================================================================
+static bool       g_mp3_checkin_active = false;  // overlay currently shown
+static uint64_t   g_mp3_checkin_shown_us = 0;    // when the overlay went up
+static lv_obj_t  *g_mp3_checkin_overlay = NULL;  // full-screen modal (NULL when hidden)
+
+// Build the opaque full-screen "Still listening?" overlay over the live UI.
+static void mp3_checkin_show_overlay(void) {
+    if (g_mp3_checkin_overlay) return;
+    lv_obj_t *ov = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(ov, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_set_pos(ov, 0, 0);
+    lv_obj_set_style_radius(ov, 0, 0);
+    lv_obj_set_style_border_width(ov, 0, 0);
+    lv_obj_set_style_pad_all(ov, 0, 0);
+    lv_obj_set_style_bg_color(ov, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(ov, LV_OPA_COVER, 0);
+    lv_obj_set_scrollbar_mode(ov, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(ov);
+    lv_label_set_text(title, "Still listening?");
+    lv_obj_set_style_text_color(title, lv_color_white(), 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_10, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -8);
+
+    lv_obj_t *hint = lv_label_create(ov);
+    lv_label_set_text(hint, "Press any button");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0xAAAAAA), 0);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, 0);
+    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 10);
+
+    g_mp3_checkin_overlay = ov;
+}
+
+// Tear the overlay down; the live UI underneath redraws on the next handler pass.
+static void mp3_checkin_hide_overlay(void) {
+    if (g_mp3_checkin_overlay) {
+        lv_obj_del(g_mp3_checkin_overlay);
+        g_mp3_checkin_overlay = NULL;
+    }
+}
+
+// ===================================================================
 // Saving MP3 State and settings
 // ===================================================================
 typedef struct {
@@ -2666,6 +2716,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
     bool prev_inactive = g_mp3_inactive;
 
+    // Idle check-in starts disarmed each track (overlay objects belong to this
+    // play session's LVGL screen).
+    g_mp3_checkin_active  = false;
+    g_mp3_checkin_overlay = NULL;
+    // After a prompt is dismissed by a button, swallow that button until it (and
+    // every other) is released so neither its press nor its release edge leaks
+    // into a GUI action (play/pause, repeat cycle, now-playing toggle).
+    bool checkin_swallow  = false;
+
     // ================================================================
     // MAIN PLAYBACK LOOP
     // ================================================================
@@ -2876,7 +2935,64 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 last_interaction_us = now_us;
             }
 
-            if (!g_mp3_inactive && !g_mp3_dimmed &&
+            // ---- Idle check-in: "Still listening?" (only while looping) --------
+            // Arm a full-screen prompt once a track has been looping on repeat
+            // with no button input for MUSIC_CHECKIN_TIMEOUT_US. Wake out of any
+            // idle state first so the overlay is actually on-screen.
+            if (g_music_idle_checkin && !g_mp3_checkin_active && !g_buttons_locked &&
+                !paused && g_repeat_mode != REPEAT_OFF &&
+                (now_us - last_interaction_us >= MUSIC_CHECKIN_TIMEOUT_US)) {
+                if (g_mp3_dimmed) mp3_exit_dim();
+                if (g_mp3_inactive) {
+                    g_mp3_inactive = false;
+                    if (prev_inactive) { start_lcd(true, false); prev_inactive = false; }
+                }
+                mp3_checkin_show_overlay();
+                g_mp3_checkin_active   = true;
+                g_mp3_checkin_shown_us = now_us;
+                printf("MP3 -> Still listening? (idle check-in)\n");
+            }
+
+            if (g_mp3_checkin_active) {
+                if (ANY_BUTTON_PRESSED && !g_buttons_locked) {
+                    // Any button dismisses: tear the overlay down, re-arm the
+                    // window, and swallow this button (and the rest) until release
+                    // so nothing leaks into a GUI action.
+                    mp3_checkin_hide_overlay();
+                    g_mp3_checkin_active = false;
+                    last_interaction_us  = now_us;
+                    checkin_swallow      = true;
+                    goto STORE_PREV_BUTTONS;
+                }
+                if (now_us - g_mp3_checkin_shown_us >= MP3_CHECKIN_DISMISS_US) {
+                    // Ignored past MP3_CHECKIN_DISMISS_US: assume the user walked away — pause playback
+                    // and fall into the usual idle (screen off / dim). A button
+                    // wakes + (B) resumes as normal.
+                    mp3_checkin_hide_overlay();
+                    g_mp3_checkin_active = false;
+                    last_interaction_us  = now_us;
+                    if (!paused) {
+                        paused = true;
+                        toggle_speakers_if_paused();
+                        update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
+                        printf("Still listening? ignored -> paused\n");
+                    }
+                    if (g_mp3_always_on) mp3_enter_dim();
+                    else                 g_mp3_inactive = true;
+                }
+            }
+
+            // Swallow the dismiss button until everything is released: keep
+            // skipping the action handlers (and their press/release edges) while
+            // any button is held, and swallow the final release tick too so no
+            // edge fires the moment normal handling resumes.
+            if (checkin_swallow) {
+                if (ANY_BUTTON_PRESSED) last_interaction_us = now_us;
+                else                    checkin_swallow = false;
+                goto STORE_PREV_BUTTONS;
+            }
+
+            if (!g_mp3_inactive && !g_mp3_dimmed && !g_mp3_checkin_active &&
                 (now_us - last_interaction_us >= MP3_INACTIVE_TIMEOUT_US)) {
 
                 if (g_mp3_always_on) {
@@ -3500,6 +3616,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
     }
 
 END_PLAYBACK:
+    // Drop the check-in overlay if we left the loop with it still up (e.g. a
+    // track transition) so the next screen doesn't inherit it.
+    mp3_checkin_hide_overlay();
+    g_mp3_checkin_active = false;
+
     if (replayed_chunk_count > 0) {
         printf("MP3 underrun recovery events: %lu\n", (unsigned long)replayed_chunk_count);
     }

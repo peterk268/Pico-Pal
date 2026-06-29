@@ -42,6 +42,10 @@ static void mp3_get_always_on_text(char *out, size_t sz) {
     snprintf(out, sz, "%s", g_mp3_always_on ? "ON" : "OFF");
 }
 
+static void mp3_get_idle_checkin_text(char *out, size_t sz) {
+    snprintf(out, sz, "%s", g_music_idle_checkin ? "ON" : "OFF");
+}
+
 static void mp3_get_audio_mode_text(char *out, size_t sz) {
     static const char *names[] = { "Auto", "SPK+HP" };
     snprintf(out, sz, "%s", names[(int)audio_mode % 2]);
@@ -105,6 +109,13 @@ static void mp3_toggle_always_on(void) {
     g_mp3_always_on = !g_mp3_always_on;
 }
 
+// Idle Check-In: when ON, a "Still listening?" prompt appears after 20 min of
+// looping the same track with no input. Just flips the persisted flag; the
+// playback loop reads it on the next check.
+static void mp3_toggle_idle_checkin(void) {
+    g_music_idle_checkin = !g_music_idle_checkin;
+}
+
 static void mp3_audio_mode_inc(void) {
     audio_mode = (audio_output_mode_t)((audio_mode + 1) % 2);
     if (is_mp3_app) apply_audio_mode();
@@ -166,7 +177,7 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-#define MP3_MENU_MAX 18
+#define MP3_MENU_MAX 19
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -205,6 +216,10 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Always-On      ", IG_ITEM_TOGGLE, mp3_get_always_on_text,
         mp3_toggle_always_on, mp3_toggle_always_on, mp3_toggle_always_on, IG_ACT_NONE }));
+    // Idle Check-In: "Still listening?" prompt after 20 min looping on repeat.
+    MP3_PUT(((ig_menu_item_t){
+        "Idle Check-In ", IG_ITEM_TOGGLE, mp3_get_idle_checkin_text,
+        mp3_toggle_idle_checkin, mp3_toggle_idle_checkin, mp3_toggle_idle_checkin, IG_ACT_NONE }));
 #if ENABLE_EQ
     MP3_PUT(((ig_menu_item_t){
         "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,

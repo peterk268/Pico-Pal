@@ -288,6 +288,15 @@ static void ig_get_auto_load_state_text(char *out, size_t out_sz) {
     snprintf(out, out_sz, "%s", auto_load_state ? "ON" : "OFF");
 }
 
+static void ig_get_idle_checkin_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_game_idle_checkin ? "ON" : "OFF");
+}
+// Idle Check-In: when ON, a "Still playing?" prompt appears after 20 min with no
+// input; if ignored another 10 min the device sleeps. Persisted in system.bin.
+static void ig_toggle_idle_checkin(void) {
+    g_game_idle_checkin = !g_game_idle_checkin;
+}
+
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
 #if ENABLE_CRT_PHOSPHOR
     const char *names[] = { "Off", "Scanlines", "BFI", "Scanlines+BFI", "Phosphor" };
@@ -584,7 +593,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 21
+#define IG_MENU_MAX 22
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -627,6 +636,10 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     IG_PUT(((ig_menu_item_t){
         "Auto Load State ", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
         ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE }));
+    // Idle Check-In: "Still playing?" prompt after 20 min idle, then auto-sleep.
+    IG_PUT(((ig_menu_item_t){
+        "Idle Check-In      ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
@@ -682,6 +695,115 @@ static void ig_menu_items_free_heap(void) {
     menu_count = 0;
 }
 
+
+// Save the game + persist settings, then sleep the device (panel off, 20MHz,
+// WFI until a button) and bring everything back on wake. Shared by the in-game
+// menu's "Sleep" action and the idle "Still playing?" auto-sleep. Defined below.
+static void ig_enter_sleep(void);
+
+// Idle check-in: "Still playing?" After GAME_CHECKIN_TIMEOUT_US of no input the
+// main loop calls this. It shows a full-screen prompt; any button press resumes
+// the game, otherwise the device auto-sleeps after GAME_CHECKIN_SLEEP_US. Mirrors
+// the in-game menu's LVGL bring-up/teardown so it overlays the game cleanly.
+void ig_idle_checkin(void) {
+    g_in_game_menu = true;   // tells core1 / the rest of the system a GUI is up
+
+    lv_deinit();
+    if (lvgl_fb) {
+        for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) {
+            ((uint16_t*)lvgl_fb)[i] = 0x0000;   // black backdrop
+        }
+    }
+    lv_init();
+
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res = DISP_HOR_RES;
+    disp_drv.ver_res = DISP_VER_RES;
+    disp_drv.flush_cb = lvgl_flush_cb;
+    disp_drv.draw_buf = &draw_buf;
+    lv_disp_t *disp = lv_disp_drv_register(&disp_drv);
+    (void)disp;
+
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+    lv_obj_t *title = lv_label_create(scr);
+    lv_label_set_text(title, "Still playing?");
+    lv_obj_set_style_text_color(title, lv_color_white(), 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -8);
+
+    lv_obj_t *hint = lv_label_create(scr);
+    lv_label_set_text(hint, "Press any button");
+    lv_obj_set_style_text_color(hint, lv_color_hex(0xAAAAAA), 0);
+    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 10);
+
+    lv_tick_inc(1);
+    lv_timer_handler();
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+
+    uint64_t start_us = time_us_64();
+    uint64_t last_lvgl_tick = start_us;
+
+    // Baseline button levels (active-low). Nothing is held on entry (20 min idle),
+    // so dismiss on the first press edge of any button.
+    bool prev_a = true, prev_b = true, prev_up = true, prev_down = true;
+    bool prev_left = true, prev_right = true, prev_start = true, prev_select = true;
+    bool first_pass = true;
+
+    while (1) {
+        // Power switch off / low battery: bail out and let the main loop run its
+        // own save + power-off path.
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) break;
+
+        bool a = true, b = true, up = true, down = true, left = true, right = true, start = true;
+        bool select_btn = gpio_read(GPIO_B_SELECT);
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a     = gpio_read(IOX_B_A);
+            b     = gpio_read(IOX_B_B);
+            up    = gpio_read(IOX_B_UP);
+            down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);
+            right = gpio_read(IOX_B_RIGHT);
+            start = gpio_read(IOX_B_START);
+        }
+
+        if (!first_pass) {
+            bool any_edge = pressed_edge(prev_a, a) || pressed_edge(prev_b, b) ||
+                            pressed_edge(prev_up, up) || pressed_edge(prev_down, down) ||
+                            pressed_edge(prev_left, left) || pressed_edge(prev_right, right) ||
+                            pressed_edge(prev_start, start) || pressed_edge(prev_select, select_btn);
+            if (any_edge) break;   // any button dismisses -> resume game
+        }
+        prev_a = a; prev_b = b; prev_up = up; prev_down = down;
+        prev_left = left; prev_right = right; prev_start = start; prev_select = select_btn;
+        first_pass = false;
+
+        // Ignored long enough: auto-sleep (save + WFI until button), then resume.
+        if (time_us_64() - start_us >= GAME_CHECKIN_SLEEP_US) {
+            ig_enter_sleep();
+            break;
+        }
+
+        uint64_t now = time_us_64();
+        lv_tick_inc((uint32_t)((now - last_lvgl_tick) / 1000));
+        last_lvgl_tick = now;
+        lv_timer_handler();
+
+        watchdog_update();
+        sleep_ms(5);
+        tight_loop_contents();
+    }
+
+    lv_deinit();
+    sleep_ms(20);
+    g_in_game_menu = false;
+    __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+}
 
 void in_game_menu() {
     g_in_game_menu = true;
@@ -906,9 +1028,19 @@ void in_game_menu() {
     } else if (requested_action == IG_ACT_EXIT_NOSAVE) {
         g_request_exit_to_rom_selector = true;
     } else if (requested_action == IG_ACT_SLEEP) {
+        // Save + sleep (panel off, 20MHz, WFI until a button) then resume.
+        ig_enter_sleep();
+    }
 
-        uint16_t temp_lcd_led = lcd_led_duty_cycle;
-        // sd busy handles lcd led turn off
+    g_request_exit_menu = false;
+    g_in_game_menu = false;
+    __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+}
+
+// Prototype is declared above (near in_game_menu) for ig_idle_checkin's use.
+static void ig_enter_sleep(void) {
+    uint16_t temp_lcd_led = lcd_led_duty_cycle;
+    // sd busy handles lcd led turn off
 #if LED_PHASE_OUT_PWR_DOWN
 #  if ENABLE_EXTREME_BATTERY_SAVE
         uint16_t temp_button_led = (run_mode == MODE_POWERSAVE) ? powersave_saved_button_brightness : button_led_duty_cycle;
@@ -960,9 +1092,4 @@ void in_game_menu() {
             decrease_button_brightness(MAX_BRIGHTNESS);
         }
 #endif
-    }
-
-    g_request_exit_menu = false;
-    g_in_game_menu = false;
-    __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
 }
