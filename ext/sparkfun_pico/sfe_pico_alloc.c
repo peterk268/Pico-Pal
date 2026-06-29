@@ -68,9 +68,19 @@ static bool _bInitalized = false;
 // Bytes carved off the top of PSRAM for the explicit psram_malloc() heap. The
 // remainder stays in the main (auto) pool so large ROM allocations still spill
 // into PSRAM. 384 KB comfortably holds the 32-bit stereo PCM double-buffer
-// (~192 KB) with headroom; only carved when PSRAM is at least twice this size.
+// (~96 KB) with headroom; only carved when PSRAM is at least twice this size.
+//
+// Carve ONLY when 32-bit audio is on — that's the sole consumer (the PSRAM-
+// resident PCM buffers, see PCM_ALLOC). With 16-bit audio the PCM buffers stay
+// in SRAM and psram_malloc is unused, so leave ALL of PSRAM in the main pool
+// (full ROM headroom). USE_I2S_32BIT reaches this file because sfe_pico_alloc.c
+// is an INTERFACE source compiled into the RP2350_GBC target (which -D's it).
 #ifndef SFE_PSRAM_EXPLICIT_BYTES
-#define SFE_PSRAM_EXPLICIT_BYTES (384u * 1024u)
+#  if defined(USE_I2S_32BIT) && (USE_I2S_32BIT)
+#    define SFE_PSRAM_EXPLICIT_BYTES (384u * 1024u)
+#  else
+#    define SFE_PSRAM_EXPLICIT_BYTES 0u
+#  endif
 #endif
 
 #if defined(SFE_PICO_ALLOC_WRAP)
@@ -130,10 +140,11 @@ bool sfe_pico_alloc_init(void)
 
         if (_psram_size > 0)
         {
+            size_t psram_main = _psram_size;
+#if SFE_PSRAM_EXPLICIT_BYTES > 0
             // Carve a dedicated slice off the TOP of PSRAM for the explicit
             // psram_malloc() heap; give the rest to the main (auto) pool so big
-            // ROM allocations still spill into PSRAM as before.
-            size_t psram_main = _psram_size;
+            // ROM allocations still spill into PSRAM as before. (32-bit audio only.)
             if (_psram_size > (size_t)SFE_PSRAM_EXPLICIT_BYTES * 2)
             {
                 psram_main = _psram_size - (size_t)SFE_PSRAM_EXPLICIT_BYTES;
@@ -142,6 +153,7 @@ bool sfe_pico_alloc_init(void)
                     (size_t)SFE_PSRAM_EXPLICIT_BYTES, 64 * 1024 * 1024);
                 _psram_explicit_pool = tlsf_get_pool(_psram_heap);
             }
+#endif
             _mem_psram_pool = tlsf_add_pool(_mem_heap, (void *)PSRAM_LOCATION, psram_main);
         }
     }
