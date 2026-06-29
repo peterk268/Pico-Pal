@@ -51,6 +51,39 @@ int16_t get_average_current_mA() {
     return read_register(0x10);
 }
 
+// --- Rolling current-draw average ---------------------------------------
+// Ring buffer of the last 10 current readings (sampled in process_bat_percent,
+// ~every BATTERY_TIMER_INTERVAL_MS). The Time & Battery page shows the average
+// of these instead of the instantaneous reading — but only once at least 5
+// samples have been collected; before that it falls back to the live value.
+// Whole feature compiles out (vars + recording) when AVG_CURRENT_DRAW is 0.
+#if AVG_CURRENT_DRAW
+#define CURRENT_HIST_LEN 10
+#define CURRENT_HIST_MIN 5
+static int16_t g_current_hist[CURRENT_HIST_LEN];
+static uint8_t g_current_hist_count = 0;
+static uint8_t g_current_hist_head  = 0;
+
+void record_current_sample(int16_t mA) {
+    g_current_hist[g_current_hist_head] = mA;
+    g_current_hist_head = (g_current_hist_head + 1) % CURRENT_HIST_LEN;
+    if (g_current_hist_count < CURRENT_HIST_LEN) g_current_hist_count++;
+}
+#endif
+
+// Average of the recorded samples once we have at least CURRENT_HIST_MIN;
+// otherwise the live instantaneous current.
+int16_t get_smoothed_current_mA() {
+#if AVG_CURRENT_DRAW
+    if (g_current_hist_count < CURRENT_HIST_MIN) return get_average_current_mA();
+    int32_t sum = 0;
+    for (uint8_t i = 0; i < g_current_hist_count; i++) sum += g_current_hist[i];
+    return (int16_t)(sum / g_current_hist_count);
+#else
+    return get_average_current_mA();
+#endif
+}
+
 uint16_t get_bat_charge_percent() {
     return read_register(0x1C);
 }
@@ -115,6 +148,10 @@ void process_bat_percent() {
     uint16_t percent = get_bat_charge_percent();
     int16_t current_mA = get_average_current_mA();
     uint16_t voltage_mV = read_voltage_mV();
+
+#if AVG_CURRENT_DRAW
+    record_current_sample(current_mA);
+#endif
 
     printf("Battery Percent: %d, rem_cap: %d, full_cap: %d, current: %d, voltage: %d\n",
            percent, get_remaining_bat_capacity_mAh(), get_full_bat_capacity_mAh(), current_mA, voltage_mV);
