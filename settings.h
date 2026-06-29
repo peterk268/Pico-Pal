@@ -181,7 +181,14 @@ void print_memory_usage() {
 // `used` on the C handler below is REQUIRED: with LTO (-flto) the compiler can't
 // see the inline-asm `B hardfault_handler_c` reference, so it would drop the
 // handler as dead code -> "undefined reference to hardfault_handler_c" at link.
+// 1 = after dumping a fault, HOLD forever (feed the watchdog) so the crash
+//     report stays on UART/screen for debugging. Device must be power-cycled.
+// 0 = after dumping, release the power hold and watchdog_reboot() so a fault
+//     self-recovers instead of bricking into a frozen, can't-power-off state.
+#define HARDFAULT_HOLD 0
+
 void hardfault_handler_c(uint32_t *sp); // fwd decl (referenced from asm)
+void release_power(void);               // defined in gpio.h (included later)
 
 void __attribute__((naked)) isr_hardfault(void) {
     __asm volatile
@@ -234,9 +241,17 @@ void hardfault_handler_c(uint32_t *sp) {
     fault_puts("\n");
     uart_default_tx_wait_blocking();
 
-    // Hold here (feeding the watchdog) so the report stays on screen instead of
-    // being lost to a reboot loop. Power-cycle to recover.
+#if HARDFAULT_HOLD
+    // Debug: hold here (feeding the watchdog) so the report stays on screen
+    // instead of being lost to a reboot. Power-cycle to recover.
     while (1) { watchdog_update(); }
+#else
+    // Self-recover: drop the power hold (so a switched-off device can die here)
+    // and reboot. Both are register-only ops, safe in a fault context.
+    release_power();
+    watchdog_reboot(0, 0, 0);
+    while (1) { tight_loop_contents(); } // wait for the reboot to land
+#endif
 }
 
 // --- System settings ---
