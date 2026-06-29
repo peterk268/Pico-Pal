@@ -598,7 +598,7 @@ while(true)
 				audio_callback(NULL, (int16_t *)stream, AUDIO_BUFFER_SIZE_BYTES);
 #if USE_I2S_32BIT
 				static int32_t *gb_stream_int32 = NULL;
-				if (!gb_stream_int32) gb_stream_int32 = (int32_t *)malloc(AUDIO_SAMPLES * 2 * sizeof(int32_t));
+				if (!gb_stream_int32) gb_stream_int32 = (int32_t *)psram_malloc(AUDIO_SAMPLES * 2 * sizeof(int32_t));
 				if (gb_stream_int32) {
 					const int16_t *src = (const int16_t *)stream;
 					for (uint32_t i = 0; i < AUDIO_SAMPLES * 2; i++)

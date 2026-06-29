@@ -82,7 +82,7 @@
 // NOTE: This is mirrored as a compile definition in CMakeLists.txt so that
 // i2s.h/c can see it without including settings.h. Keep both in sync.
 #ifndef USE_I2S_32BIT
-#define USE_I2S_32BIT 0
+#define USE_I2S_32BIT 1
 #endif
 
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The

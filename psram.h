@@ -18,13 +18,16 @@ static inline void print_mem_stats(void)
     size_t sram_used   = sfe_mem_sram_used();
     size_t psram_total = sfe_mem_psram_size();
     size_t psram_used  = sfe_mem_psram_used();
-    printf("[MEM] SRAM %u/%u KB (%.1f%% free %u KB) | PSRAM %u/%u KB (%.1f%% free %u KB)\n",
+    size_t pex_total   = psram_explicit_size();
+    size_t pex_used    = psram_explicit_used();
+    printf("[MEM] SRAM %u/%u KB (%.1f%% free %u KB) | PSRAM %u/%u KB (%.1f%% free %u KB) | PSRAM-aud %u/%u KB\n",
            (unsigned)(sram_used / 1024), (unsigned)(sram_total / 1024),
            sram_total ? (float)(sram_total - sram_used) * 100.0f / (float)sram_total : 0.0f,
            (unsigned)((sram_total - sram_used) / 1024),
            (unsigned)(psram_used / 1024), (unsigned)(psram_total / 1024),
            psram_total ? (float)(psram_total - psram_used) * 100.0f / (float)psram_total : 0.0f,
-           (unsigned)((psram_total - psram_used) / 1024));
+           (unsigned)((psram_total - psram_used) / 1024),
+           (unsigned)(pex_used / 1024), (unsigned)(pex_total / 1024));
 #endif
 }
 

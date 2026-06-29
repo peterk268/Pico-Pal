@@ -47,6 +47,12 @@ extern "C"
     size_t sfe_mem_sram_used(void);
     size_t sfe_mem_psram_size(void);
     size_t sfe_mem_psram_used(void);
+    // Explicit PSRAM-only allocator (dedicated heap carved off the top of PSRAM).
+    void *psram_malloc(size_t size);
+    void psram_free(void *ptr);
+    void *psram_calloc(size_t num, size_t size);
+    size_t psram_explicit_size(void);
+    size_t psram_explicit_used(void);
     bool sfe_pico_alloc_init();
 
 #if defined(SFE_PICO_ALLOC_WRAP)
