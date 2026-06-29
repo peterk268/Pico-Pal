@@ -1777,6 +1777,13 @@ void mp3_prefetch_finalize_for_music(void) {
 // filling SRAM first. PSRAM reads are ~5x slower than SRAM.
 // Game ROM is explicitly malloc'd into PSRAM and is never in SRAM.
 //
+// 32-bit audio only: a SECOND TLSF heap is carved off the top of PSRAM
+// (sfe_pico_alloc.c, ~384 KB) and served by psram_malloc()/psram_free().
+// The PCM decode double-buffers go there via the PCM_ALLOC macro so the
+// doubled 32-bit buffers stay off scarce SRAM. The realtime I2S dma_buf
+// stays in SRAM (never DMA from PSRAM). With 16-bit audio nothing is
+// carved and PCM_ALLOC == malloc (SRAM), i.e. the legacy layout below.
+//
 // ── ACTUAL SRAM LAYOUT (from linker_custom.ld + build map) ──────
 //
 //   Region        Address                  Size   Notes
@@ -1806,14 +1813,23 @@ void mp3_prefetch_finalize_for_music(void) {
 //   cart_ram                    ≤32 KB  — cartridge SRAM (game-dependent)
 //   Subtotal                   ~263 KB → ~71 KB heap free
 //
-// MP3 mode — persistent across all tracks:
-//   s_drmp3_pdata  (mp3.h)      64 KB  — drmp3 compressed-data read buffer
-//   s_pcmA + s_pcmB (mp3.h)     48 KB  — PCM double-buffers (24 KB each)
-//   I2S DMA buffer (main.c)     24 KB  — PCM_FRAME_COUNT(6144) × 4 bytes
-//   Subtotal persistent        ~136 KB → ~198 KB heap free between tracks
+// Music mode SRAM budget (16-bit shown; 32-bit notes inline):
+//   s_drmp3_pdata  (mp3.h)      64 KB  — drmp3 read buffer; MP3 TRACKS ONLY now.
+//                                        Freed up front for WAV/FLAC/M4A tracks
+//                                        (they never use it) → +64 KB SRAM for them.
+//   s_pcmA + s_pcmB (mp3.h)     48 KB  — PCM double-buffers (24 KB each @16-bit).
+//                                        @32-bit these are 96 KB and live in PSRAM
+//                                        (PCM_ALLOC), NOT SRAM.
+//   I2S DMA buffer (main.c)     24 KB  — PCM_FRAME_COUNT(6144) × 4 B (@32-bit: 48 KB,
+//                                        stays in SRAM).
+//   Subtotal (16-bit MP3)      ~136 KB → ~198 KB heap free between tracks
+//   @32-bit non-MP3 (e.g. ALAC): only the 48 KB SRAM dma_buf is audio-resident in
+//                                SRAM; PCM(96 KB) in PSRAM, drmp3 buffer freed.
 //
-// Persistent (never freed) SRAM allocations:
-//   drmp3 state                 64 KB  — persistent static via drmp3_sram_malloc
+// Persistent SRAM allocations:
+//   drmp3 pData                 64 KB  — static via drmp3_sram_malloc; persists
+//                                        across MP3 tracks but FREED up front when
+//                                        a WAV/FLAC/M4A track starts (MP3-only buffer)
 //   drflac state                64 KB  — persistent static via drflac_sram_malloc
 //                                        (only when DRFLAC_PERSISTENT_SRAM=1;
 //                                         when 0, drflac uses normal malloc/free per track)
@@ -1838,8 +1854,11 @@ void mp3_prefetch_finalize_for_music(void) {
 // Persistent buffer for drmp3's internal pData.
 // drmp3 uses onRealloc(NULL, 64KB) for its first allocation (equivalent
 // to malloc). Our custom callbacks intercept this and return s_drmp3_pdata
-// instead of calling system malloc, keeping pData in SRAM permanently.
-// The onFree callback is a no-op — the buffer is never released.
+// instead of calling system malloc, keeping pData in SRAM (always SRAM — hot,
+// random-access — never PSRAM). The onFree callback is a no-op, so it survives
+// across MP3 tracks; it is instead freed EXPLICITLY at the top of
+// mp3_play_single_track when a non-MP3 (WAV/FLAC/M4A) track starts, since only
+// the MP3 decoder uses it (reclaims 64 KB SRAM for those formats).
 static uint8_t *s_drmp3_pdata = NULL;
 static size_t   s_drmp3_pdata_cap = 0;
 #define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 64KB
@@ -2287,6 +2306,18 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool is_wav  = has_wav_extension(filepath);
     bool is_flac = has_flac_extension(filepath);
     bool is_m4a  = has_m4a_extension(filepath);
+    bool is_mp3  = !is_wav && !is_flac && !is_m4a;
+
+    // The 64KB drmp3 read buffer (s_drmp3_pdata) is only used by the MP3 decoder.
+    // Release it for WAV/FLAC/M4A tracks so they reclaim that SRAM — freed here,
+    // up front (before their decoders allocate) so there's no transient
+    // double-allocation peak. An MP3 track re-creates it below / via the drmp3
+    // alloc callback. Always SRAM (hot, random-access) — never PCM_ALLOC/PSRAM.
+    if (!is_mp3 && s_drmp3_pdata) {
+        free(s_drmp3_pdata);
+        s_drmp3_pdata = NULL;
+        s_drmp3_pdata_cap = 0;
+    }
 
     mp3_stream_t *stream = (mp3_stream_t *)calloc(1, sizeof(mp3_stream_t));
     if (!stream) {
@@ -2616,8 +2647,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
     // DMA source (dma_buf stays in SRAM), so PSRAM latency is harmless here.
     if (!s_pcmA) s_pcmA = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
     if (!s_pcmB) s_pcmB = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
-    // Pre-allocate drmp3 pData buffer to guarantee SRAM placement.
-    if (!s_drmp3_pdata) {
+    // Pre-allocate drmp3 pData buffer to guarantee SRAM placement — MP3 only.
+    // WAV/FLAC/M4A freed it above and never touch it.
+    if (is_mp3 && !s_drmp3_pdata) {
         s_drmp3_pdata = (uint8_t *)malloc(DRMP3_PDATA_INIT_SIZE);
         s_drmp3_pdata_cap = s_drmp3_pdata ? DRMP3_PDATA_INIT_SIZE : 0;
     }
@@ -3639,7 +3671,9 @@ END_PLAYBACK:
     i2s_dma_write_silence(&i2s_config);
 
     // pcmA/B are persistent (s_pcmA/B) — don't free them.
-    // drmp3 pData is persistent (s_drmp3_pdata) — don't free it.
+    // drmp3 pData (s_drmp3_pdata) persists across MP3 tracks — don't free it here.
+    // It IS freed up front when a non-MP3 (WAV/FLAC/M4A) track starts, since only
+    // the MP3 decoder uses it (see top of mp3_play_single_track).
     // drflac state is freed by drflac_close() via its allocator callbacks:
     //   DRFLAC_PERSISTENT_SRAM=1 → onFree is a no-op (buffer persists in SRAM)
     //   DRFLAC_PERSISTENT_SRAM=0 → default free() releases ~64KB per track
