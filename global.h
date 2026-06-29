@@ -195,9 +195,9 @@ bool g_mp3_always_on = false;
 //          usual, then re-arms for another window.
 //   Game:  after GAME_CHECKIN_TIMEOUT a "Still playing?" prompt appears; any
 //          button resumes, otherwise the device sleeps after GAME_CHECKIN_SLEEP.
-// Both default OFF; each can be enabled independently (persisted in system.bin).
-bool g_music_idle_checkin = false;  // Music "Still listening?"
-bool g_game_idle_checkin  = false;  // Game  "Still playing?"
+// One universal toggle covers both Music and Game; default OFF (persisted in
+// system.bin). Surfaced in both Music Settings and Game Settings — same flag.
+bool g_idle_checkin = false;
 
 #define MUSIC_CHECKIN_TIMEOUT_US (15ULL * 60ULL * 1000000ULL)  // 15 min looping -> prompt
 #define MP3_CHECKIN_DISMISS_US   (1ULL * 60ULL  * 1000000ULL)  // prompt ignored 1 min -> pause + idle

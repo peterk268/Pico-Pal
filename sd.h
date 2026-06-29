@@ -3556,13 +3556,11 @@ typedef struct {
     // zero-inited this byte); 1 = the six brightness_* fields hold level indices.
     // Files too short to include this byte are treated as format 0 (legacy).
     uint8_t bright_fmt;
-    // Repurposed from disp_reserved2: idle check-in ENABLE bits. Stored as
-    // "enabled" flags so existing 284-byte files — which zero-inited this byte —
-    // read back as 0 = both check-ins OFF, matching the default. bit0 = music
-    // "Still listening?" enabled, bit1 = game "Still playing?" enabled.
+    // Repurposed from disp_reserved2: idle check-in ENABLE bit (universal, covers
+    // both Music and Game). Stored as an "enabled" flag so existing 284-byte
+    // files — which zero-inited this byte — read back as 0 = OFF, the default.
     uint8_t idle_flags;
-#define SETTINGS_IDLE_MUSIC_ENABLED 0x01
-#define SETTINGS_IDLE_GAME_ENABLED  0x02
+#define SETTINGS_IDLE_ENABLED 0x01
 } system_settings_t;
 // Lock the layout: must be strictly larger than the pre-offset 280-byte file so
 // read_system_settings()'s has_disp size check can default legacy files instead
@@ -3659,8 +3657,7 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .top_padding = (uint8_t)(g_top_padding > TOP_PADDING_MAX ? TOP_PADDING_MAX : g_top_padding),
         .always_on = g_mp3_always_on ? 1 : 0,
         .bright_fmt = 1,   // brightness_* fields are level indices
-        .idle_flags = (uint8_t)((g_music_idle_checkin ? SETTINGS_IDLE_MUSIC_ENABLED : 0) |
-                                (g_game_idle_checkin  ? SETTINGS_IDLE_GAME_ENABLED  : 0)),
+        .idle_flags = (uint8_t)(g_idle_checkin ? SETTINGS_IDLE_ENABLED : 0),
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -3789,8 +3786,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     night_warmth_setting  = s.night_warmth;
     g_top_padding         = s.top_padding;
     g_mp3_always_on       = (s.always_on != 0);
-    g_music_idle_checkin  = (s.idle_flags & SETTINGS_IDLE_MUSIC_ENABLED) != 0;
-    g_game_idle_checkin   = (s.idle_flags & SETTINGS_IDLE_GAME_ENABLED)  != 0;
+    g_idle_checkin        = (s.idle_flags & SETTINGS_IDLE_ENABLED) != 0;
 
     // Normalize the struct's brightness fields to the index format so g_saved_settings
     // matches what a fresh make_system_settings() produces (no spurious migration save

@@ -289,12 +289,13 @@ static void ig_get_auto_load_state_text(char *out, size_t out_sz) {
 }
 
 static void ig_get_idle_checkin_text(char *out, size_t out_sz) {
-    snprintf(out, out_sz, "%s", g_game_idle_checkin ? "ON" : "OFF");
+    snprintf(out, out_sz, "%s", g_idle_checkin ? "ON" : "OFF");
 }
-// Idle Check-In: when ON, a "Still playing?" prompt appears after 20 min with no
-// input; if ignored another 10 min the device sleeps. Persisted in system.bin.
+// Idle Check-In (universal flag, shared with Music): when ON, a "Still playing?"
+// prompt appears after GAME_CHECKIN_TIMEOUT with no input; if ignored the device
+// sleeps after GAME_CHECKIN_SLEEP. Persisted in system.bin.
 static void ig_toggle_idle_checkin(void) {
-    g_game_idle_checkin = !g_game_idle_checkin;
+    g_idle_checkin = !g_idle_checkin;
 }
 
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
