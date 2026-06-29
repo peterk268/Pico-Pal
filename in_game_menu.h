@@ -637,8 +637,8 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     IG_PUT(((ig_menu_item_t){
         "Auto Load State ", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
         ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE }));
-    // Idle Check-In: "Still playing?" prompt after 20 min idle, then auto-sleep.
-    IG_PUT(((ig_menu_item_t){
+    // Idle Check-In: "Still playing?" prompt after GAME_CHECKIN_TIMEOUT_US idle, then auto-sleep after GAME_CHECKIN_SLEEP_US.
+    if (full) IG_PUT(((ig_menu_item_t){
         "Idle Check-In      ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
@@ -749,7 +749,8 @@ void ig_idle_checkin(void) {
     uint64_t start_us = time_us_64();
     uint64_t last_lvgl_tick = start_us;
 
-    // Baseline button levels (active-low). Nothing is held on entry (20 min idle),
+    // Baseline button levels (active-low). Nothing is held on entry (we only get
+    // here after GAME_CHECKIN_TIMEOUT_US of no input),
     // so dismiss on the first press edge of any button.
     bool prev_a = true, prev_b = true, prev_up = true, prev_down = true;
     bool prev_left = true, prev_right = true, prev_start = true, prev_select = true;

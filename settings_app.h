@@ -29,7 +29,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    10
+#define SETTINGS_HUB_MAX    11
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
@@ -293,6 +293,10 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){
         "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    // Idle Check-In (universal): "Still listening?"/"Still playing?" anti-AFK.
+    SET_PUT(((ig_menu_item_t){
+        "Idle Check-In  ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
         "Display Offset ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
