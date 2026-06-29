@@ -9,6 +9,25 @@ static void memory_stats()
     printf("\tMax free block size: 0x%X (%u) \n", max_block, max_block);
 }
 
+// One-line SRAM/PSRAM heap usage, printed on the battery-timer cadence.
+// Gated by PRINT_MEM_STATS so it compiles out entirely when disabled.
+static inline void print_mem_stats(void)
+{
+#if PRINT_MEM_STATS
+    size_t sram_total  = sfe_mem_sram_size();
+    size_t sram_used   = sfe_mem_sram_used();
+    size_t psram_total = sfe_mem_psram_size();
+    size_t psram_used  = sfe_mem_psram_used();
+    printf("[MEM] SRAM %u/%u KB (%.1f%% free %u KB) | PSRAM %u/%u KB (%.1f%% free %u KB)\n",
+           (unsigned)(sram_used / 1024), (unsigned)(sram_total / 1024),
+           sram_total ? (float)(sram_total - sram_used) * 100.0f / (float)sram_total : 0.0f,
+           (unsigned)((sram_total - sram_used) / 1024),
+           (unsigned)(psram_used / 1024), (unsigned)(psram_total / 1024),
+           psram_total ? (float)(psram_total - psram_used) * 100.0f / (float)psram_total : 0.0f,
+           (unsigned)((psram_total - psram_used) / 1024));
+#endif
+}
+
 void __not_in_flash_func(enable_psram_cs1)(void) {
     gpio_set_function(GPIO_QSPI_CS1, GPIO_FUNC_XIP_CS1);
 }

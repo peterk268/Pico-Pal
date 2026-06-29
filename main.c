@@ -521,6 +521,7 @@ while(true)
 		// Periodic task: RTC sync always runs; battery check only when enabled
 		if (battery_task_flag) {
 			battery_task_flag = false;
+			print_mem_stats();
 
 			// best to not have too much i2c bus contention in the same frame cycle
 			// so we alternate between rtc and battery checks (each every 20s when both enabled)

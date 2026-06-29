@@ -45,4 +45,8 @@ void rom_prefetch_finalize_for_games(void);
 size_t sfe_mem_size(void);
 size_t sfe_mem_max_free_size(void);
 size_t sfe_mem_used(void);
+size_t sfe_mem_sram_size(void);
+size_t sfe_mem_sram_used(void);
+size_t sfe_mem_psram_size(void);
+size_t sfe_mem_psram_used(void);
 void imu_read_accel_raw(int16_t *ax, int16_t *ay, int16_t *az);
