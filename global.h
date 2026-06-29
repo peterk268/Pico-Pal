@@ -187,6 +187,23 @@ static uint16_t powersave_saved_button_brightness = 0;
 // See the dim-idle path in mp3.h and night-mode-style ramp it borrows.
 bool g_mp3_always_on = false;
 
+// Idle check-in ("Still listening?" / "Still playing?"). Anti-AFK nudge: after a
+// long stretch with no button input the device asks whether you're still there.
+//   Music: only while a track is looping on repeat — after MUSIC_CHECKIN_TIMEOUT
+//          a full-screen "Still listening?" appears. Any button dismisses it; if
+//          ignored for MP3_CHECKIN_DISMISS it pauses playback and goes idle as
+//          usual, then re-arms for another window.
+//   Game:  after GAME_CHECKIN_TIMEOUT a "Still playing?" prompt appears; any
+//          button resumes, otherwise the device sleeps after GAME_CHECKIN_SLEEP.
+// Both default OFF; each can be enabled independently (persisted in system.bin).
+bool g_music_idle_checkin = false;  // Music "Still listening?"
+bool g_game_idle_checkin  = false;  // Game  "Still playing?"
+
+#define MUSIC_CHECKIN_TIMEOUT_US (15ULL * 60ULL * 1000000ULL)  // 15 min looping -> prompt
+#define MP3_CHECKIN_DISMISS_US   (1ULL * 60ULL  * 1000000ULL)  // prompt ignored 1 min -> pause + idle
+#define GAME_CHECKIN_TIMEOUT_US  (15ULL * 60ULL * 1000000ULL)  // 15 min no input -> prompt
+#define GAME_CHECKIN_SLEEP_US    (1ULL * 60ULL * 1000000ULL)   // prompt ignored 1 min -> sleep
+
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
 #define SAFE_OVERCLOCK 1

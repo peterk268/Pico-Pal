@@ -648,6 +648,28 @@ while(true)
 			gb.direct.joypad_bits.b       = gpio_read(IOX_B_B);
 			gb.direct.joypad_bits.start   = gpio_read(IOX_B_START);
 		}
+
+		// MARK: - Idle check-in ("Still playing?")
+		// After GAME_CHECKIN_TIMEOUT_US with no button input, prompt the user;
+		// any button resumes, otherwise the device auto-sleeps. (joypad_bits are
+		// active-low, so a 0 on any line means that button is currently held.)
+		{
+			static uint64_t last_input_us = 0;
+			uint64_t ig_now = time_us_64();
+			if (last_input_us == 0) last_input_us = ig_now;
+			bool any_btn = !(gb.direct.joypad_bits.up && gb.direct.joypad_bits.down &&
+			                 gb.direct.joypad_bits.left && gb.direct.joypad_bits.right &&
+			                 gb.direct.joypad_bits.a && gb.direct.joypad_bits.b &&
+			                 gb.direct.joypad_bits.start && gb.direct.joypad_bits.select);
+			if (any_btn) {
+				last_input_us = ig_now;
+			} else if (g_game_idle_checkin &&
+			           (ig_now - last_input_us >= GAME_CHECKIN_TIMEOUT_US)) {
+				ig_idle_checkin();           // blocks: dismiss resumes, else sleeps
+				last_input_us = time_us_64(); // re-arm after dismiss / wake
+			}
+		}
+
 		// MARK: - Hotkeys
 		// (select + * combo)
 		if(!gb.direct.joypad_bits.select) {
