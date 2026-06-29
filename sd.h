@@ -1669,6 +1669,7 @@ uint16_t get_remaining_bat_capacity_mAh();
 uint16_t get_full_bat_capacity_mAh();
 uint16_t read_voltage_mV();
 int16_t get_average_current_mA();
+int16_t get_smoothed_current_mA();
 
 static int powman_example_off(void);
 
