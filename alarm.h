@@ -851,7 +851,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 if (is_wav) {
                                     wav_dec = (drwav *)calloc(1, sizeof(drwav));
                                     if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek, wav_fatfs_tell, &stream->file, NULL)) {
-                                        pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -863,7 +863,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 } else if (is_flac) {
                                     flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek, flac_fatfs_tell, &stream->file, NULL);
                                     if (flac_dec) {
-                                        pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -878,7 +878,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                     if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                                    stream, &s_drmp3_alloc)) {
                                         mp3_dec_inited = true;
-                                        pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -970,7 +970,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                         f_close(&stream->file);
                         free(stream);
                         stream = NULL;
-                        free(pcm_buf);
+                        PCM_FREE(pcm_buf);
                         pcm_buf = NULL;
                         f_mount(NULL, pSD->pcName, 0);
                         if (fs_audio) { free(fs_audio); fs_audio = NULL; }
@@ -1147,7 +1147,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         wav_dec = (drwav *)calloc(1, sizeof(drwav));
         if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek,
                                   wav_fatfs_tell, &stream->file, NULL)) {
-            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, wav_dec->sampleRate, false);
                 ok = true;
@@ -1157,7 +1157,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek,
                                flac_fatfs_tell, &stream->file, NULL);
         if (flac_dec) {
-            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, flac_dec->sampleRate, false);
                 ok = true;
@@ -1169,7 +1169,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                    stream, &s_drmp3_alloc)) {
             mp3_dec_inited = true;
-            pcm_buf = (i2s_sample_t *)malloc(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
                 ok = true;
@@ -1332,7 +1332,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     current_volume_level = 0;
 
 cleanup:
-    if (pcm_buf) free(pcm_buf);
+    if (pcm_buf) PCM_FREE(pcm_buf);
     if (mp3_dec_inited) drmp3_uninit(mp3_dec);
     if (mp3_dec)  free(mp3_dec);
     if (wav_dec)  { drwav_uninit(wav_dec); free(wav_dec); }

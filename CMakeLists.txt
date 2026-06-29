@@ -160,7 +160,7 @@ add_dependencies(RP2350_GBC launcher_assets)
 # Mirror USE_I2S_32BIT from settings.h as a compile definition so i2s.h/c can
 # see it without including settings.h (which is not header-guarded and has
 # function definitions). Keep these in sync if changing the default.
-target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=0)
+target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=1)
 
 
 # Add the standard library to the build

@@ -54,9 +54,24 @@ static tlsf_t _mem_heap = NULL;
 static pool_t _mem_sram_pool = NULL;
 static pool_t _mem_psram_pool = NULL;
 
+// Dedicated, independent TLSF instance carved off the TOP of PSRAM, served by
+// psram_malloc()/psram_free(). Lets callers force a small allocation into PSRAM
+// (the main wrapped malloc serves small blocks from SRAM and only spills big
+// ones to PSRAM, so it can't be used to target PSRAM for a small buffer).
+static tlsf_t _psram_heap = NULL;
+static pool_t _psram_explicit_pool = NULL;
+
 static size_t _psram_size = 0;
 
 static bool _bInitalized = false;
+
+// Bytes carved off the top of PSRAM for the explicit psram_malloc() heap. The
+// remainder stays in the main (auto) pool so large ROM allocations still spill
+// into PSRAM. 384 KB comfortably holds the 32-bit stereo PCM double-buffer
+// (~192 KB) with headroom; only carved when PSRAM is at least twice this size.
+#ifndef SFE_PSRAM_EXPLICIT_BYTES
+#define SFE_PSRAM_EXPLICIT_BYTES (384u * 1024u)
+#endif
 
 #if defined(SFE_PICO_ALLOC_WRAP)
 static bool _bUseHeapPool = true;
@@ -114,7 +129,21 @@ bool sfe_pico_alloc_init(void)
         _mem_sram_pool = tlsf_get_pool(_mem_heap);
 
         if (_psram_size > 0)
-            _mem_psram_pool = tlsf_add_pool(_mem_heap, (void *)PSRAM_LOCATION, _psram_size);
+        {
+            // Carve a dedicated slice off the TOP of PSRAM for the explicit
+            // psram_malloc() heap; give the rest to the main (auto) pool so big
+            // ROM allocations still spill into PSRAM as before.
+            size_t psram_main = _psram_size;
+            if (_psram_size > (size_t)SFE_PSRAM_EXPLICIT_BYTES * 2)
+            {
+                psram_main = _psram_size - (size_t)SFE_PSRAM_EXPLICIT_BYTES;
+                _psram_heap = tlsf_create_with_pool(
+                    (void *)(PSRAM_LOCATION + psram_main),
+                    (size_t)SFE_PSRAM_EXPLICIT_BYTES, 64 * 1024 * 1024);
+                _psram_explicit_pool = tlsf_get_pool(_psram_heap);
+            }
+            _mem_psram_pool = tlsf_add_pool(_mem_heap, (void *)PSRAM_LOCATION, psram_main);
+        }
     }
     _bInitalized = true;
     return true;
@@ -259,6 +288,58 @@ size_t sfe_mem_psram_used(void)
         return 0;
     size_t total = 0;
     tlsf_walk_pool(_mem_psram_pool, memory_used_walker, &total);
+    return total;
+}
+
+//-------------------------------------------------------------------------------
+// Explicit PSRAM allocator — same malloc/free signature, served from the carved
+// PSRAM-only heap. Falls back to the wrapped allocator only when no dedicated
+// PSRAM heap exists (PSRAM absent or too small), so callers never get NULL just
+// because the device lacks PSRAM. A FULL explicit heap returns NULL (a real
+// error), preserving the caller's existing out-of-memory handling.
+//-------------------------------------------------------------------------------
+void *psram_malloc(size_t size)
+{
+    if (!sfe_pico_alloc_init())
+        return NULL;
+    if (_psram_heap)
+        return tlsf_malloc(_psram_heap, size);
+    return sfe_mem_malloc(size);
+}
+
+void psram_free(void *ptr)
+{
+    if (!ptr)
+        return;
+    if (_psram_heap)
+        tlsf_free(_psram_heap, ptr);
+    else
+        sfe_mem_free(ptr);
+}
+
+void *psram_calloc(size_t num, size_t size)
+{
+    void *ptr = psram_malloc(num * size);
+    if (ptr)
+        memset(ptr, 0, num * size);
+    return ptr;
+}
+
+size_t psram_explicit_size(void)
+{
+    if (!sfe_pico_alloc_init() || !_psram_explicit_pool)
+        return 0;
+    size_t total = 0;
+    tlsf_walk_pool(_psram_explicit_pool, memory_size_walker, &total);
+    return total;
+}
+
+size_t psram_explicit_used(void)
+{
+    if (!sfe_pico_alloc_init() || !_psram_explicit_pool)
+        return 0;
+    size_t total = 0;
+    tlsf_walk_pool(_psram_explicit_pool, memory_used_walker, &total);
     return total;
 }
 

@@ -49,4 +49,21 @@ size_t sfe_mem_sram_size(void);
 size_t sfe_mem_sram_used(void);
 size_t sfe_mem_psram_size(void);
 size_t sfe_mem_psram_used(void);
+void  *psram_malloc(size_t size);
+void   psram_free(void *ptr);
+void  *psram_calloc(size_t num, size_t size);
+size_t psram_explicit_size(void);
+size_t psram_explicit_used(void);
+
+// PCM decode buffers live in PSRAM when 32-bit audio is on — the larger 32-bit
+// buffers would not fit alongside the decoders in scarce SRAM. 16-bit keeps the
+// legacy SRAM path unchanged. (USE_I2S_32BIT is always defined via CMake -D.)
+#if USE_I2S_32BIT
+#define PCM_ALLOC(sz)  psram_malloc(sz)
+#define PCM_FREE(p)    psram_free(p)
+#else
+#define PCM_ALLOC(sz)  malloc(sz)
+#define PCM_FREE(p)    free(p)
+#endif
+
 void imu_read_accel_raw(int16_t *ax, int16_t *ay, int16_t *az);

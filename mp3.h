@@ -2611,8 +2611,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
     uint8_t channels = track_channels;
     // Persistent decode buffers — allocated once at max (stereo) size, reused across tracks.
-    if (!s_pcmA) s_pcmA = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
-    if (!s_pcmB) s_pcmB = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+    // PCM_ALLOC routes these to PSRAM under 32-bit audio (keeps the doubled buffers
+    // off SRAM); they are only the i2s_dma_write() memcpy source, never the realtime
+    // DMA source (dma_buf stays in SRAM), so PSRAM latency is harmless here.
+    if (!s_pcmA) s_pcmA = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
+    if (!s_pcmB) s_pcmB = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
     // Pre-allocate drmp3 pData buffer to guarantee SRAM placement.
     if (!s_drmp3_pdata) {
         s_drmp3_pdata = (uint8_t *)malloc(DRMP3_PDATA_INIT_SIZE);
