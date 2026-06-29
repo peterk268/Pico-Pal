@@ -43,7 +43,7 @@ static void mp3_get_always_on_text(char *out, size_t sz) {
 }
 
 static void mp3_get_idle_checkin_text(char *out, size_t sz) {
-    snprintf(out, sz, "%s", g_music_idle_checkin ? "ON" : "OFF");
+    snprintf(out, sz, "%s", g_idle_checkin ? "ON" : "OFF");
 }
 
 static void mp3_get_audio_mode_text(char *out, size_t sz) {
@@ -109,11 +109,11 @@ static void mp3_toggle_always_on(void) {
     g_mp3_always_on = !g_mp3_always_on;
 }
 
-// Idle Check-In: when ON, a "Still listening?" prompt appears after 20 min of
-// looping the same track with no input. Just flips the persisted flag; the
-// playback loop reads it on the next check.
+// Idle Check-In (universal): when ON, a "Still listening?" prompt appears after
+// MUSIC_CHECKIN_TIMEOUT of looping the same track with no input (and the game
+// equivalent applies in-game). Just flips the shared persisted flag.
 static void mp3_toggle_idle_checkin(void) {
-    g_music_idle_checkin = !g_music_idle_checkin;
+    g_idle_checkin = !g_idle_checkin;
 }
 
 static void mp3_audio_mode_inc(void) {

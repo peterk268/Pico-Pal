@@ -663,7 +663,7 @@ while(true)
 			                 gb.direct.joypad_bits.start && gb.direct.joypad_bits.select);
 			if (any_btn) {
 				last_input_us = ig_now;
-			} else if (g_game_idle_checkin &&
+			} else if (g_idle_checkin &&
 			           (ig_now - last_input_us >= GAME_CHECKIN_TIMEOUT_US)) {
 				ig_idle_checkin();           // blocks: dismiss resumes, else sleeps
 				last_input_us = time_us_64(); // re-arm after dismiss / wake

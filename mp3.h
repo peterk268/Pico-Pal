@@ -530,7 +530,7 @@ static void mp3_dim_cleanup_on_exit(void) {
 // MUSIC_CHECKIN_TIMEOUT_US, a full-screen overlay asks whether you're still
 // there. Any button dismisses it; if it's ignored for MP3_CHECKIN_DISMISS_US it
 // just goes idle the usual way (screen off / dim) while playback continues, and
-// re-arms for another window. Opt-out via g_music_idle_checkin (Music Settings).
+// re-arms for another window. Opt-in via g_idle_checkin (Music/Game Settings).
 // ===================================================================
 static bool       g_mp3_checkin_active = false;  // overlay currently shown
 static uint64_t   g_mp3_checkin_shown_us = 0;    // when the overlay went up
@@ -2939,7 +2939,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // Arm a full-screen prompt once a track has been looping on repeat
             // with no button input for MUSIC_CHECKIN_TIMEOUT_US. Wake out of any
             // idle state first so the overlay is actually on-screen.
-            if (g_music_idle_checkin && !g_mp3_checkin_active && !g_buttons_locked &&
+            if (g_idle_checkin && !g_mp3_checkin_active && !g_buttons_locked &&
                 !paused && g_repeat_mode != REPEAT_OFF &&
                 (now_us - last_interaction_us >= MUSIC_CHECKIN_TIMEOUT_US)) {
                 if (g_mp3_dimmed) mp3_exit_dim();
