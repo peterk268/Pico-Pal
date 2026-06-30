@@ -54,6 +54,12 @@ void i2s_resize_dma(i2s_config_t *i2s_config, uint32_t dma_trans_count);
 void i2s_write(const i2s_config_t *i2s_config, const i2s_sample_t *samples, size_t len);
 void i2s_dma_write(i2s_config_t *i2s_config, const i2s_sample_t *samples);
 bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *samples);
+#if USE_I2S_32BIT
+// Zero-copy feed (32-bit audio only): DMA reads directly from `samples` (PSRAM).
+// Caller must keep `samples` stable until the next accepted call (double-buffering).
+bool i2s_dma_write_direct_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *samples);
+void i2s_dma_write_direct(i2s_config_t *i2s_config, const i2s_sample_t *samples);
+#endif
 void i2s_dma_write_silence(i2s_config_t *i2s_config);
 bool i2s_dma_write_silence_non_blocking(i2s_config_t *i2s_config);
 void i2s_volume(i2s_config_t *i2s_config, float volume);
