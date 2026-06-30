@@ -1223,30 +1223,20 @@ static inline void mp3_zero_pcm_tail(i2s_sample_t *pcm,
 }
 
 #if USE_I2S_32BIT
-// dr_mp3 has no native int32 read API. Decode in float chunks and saturate to int32.
-static inline int32_t mp3_f32_to_s32(float s) {
-    if (s >= 1.0f) return INT32_MAX;
-    if (s <= -1.0f) return INT32_MIN;
-    return (int32_t)(s * 2147483647.0f);
-}
 
+// dr_mp3 is fixed-point — s16 is its NATIVE output. Decode straight into the s32
+// destination as s16 (fills the low half), then widen each sample <<16 in place,
+// back-to-front so a write never clobbers a not-yet-read sample. No scratch buffer,
+// no chunking. (Must NOT use drmp3_read_pcm_frames_f32(): it puts a 16KB
+// `float pTempF32[4096]` on the stack, overflowing the 8KB core stack.) Same <<16
+// widening the GB path uses, and matches how drflac writes s32 straight into this buffer.
 static inline drmp3_uint64 mp3_read_pcm_frames_s32(drmp3 *mp3, drmp3_uint64 frames_to_read, int32_t *out_s32) {
-    enum { CHUNK_FRAMES = 256 };
-    static float chunk[CHUNK_FRAMES * 2]; // stereo max
-    drmp3_uint64 total = 0;
+    drmp3_uint64 got = drmp3_read_pcm_frames_s16(mp3, frames_to_read, (int16_t *)out_s32);
     uint32_t channels = mp3->channels ? mp3->channels : 2;
-    while (total < frames_to_read) {
-        drmp3_uint64 want = frames_to_read - total;
-        if (want > CHUNK_FRAMES) want = CHUNK_FRAMES;
-        drmp3_uint64 got = drmp3_read_pcm_frames_f32(mp3, want, chunk);
-        if (got == 0) break;
-        size_t n = (size_t)got * channels;
-        int32_t *dst = out_s32 + (size_t)total * channels;
-        for (size_t i = 0; i < n; i++) dst[i] = mp3_f32_to_s32(chunk[i]);
-        total += got;
-        if (got < want) break;
-    }
-    return total;
+    const int16_t *src = (const int16_t *)out_s32;
+    for (size_t i = (size_t)got * channels; i-- > 0; )
+        out_s32[i] = (int32_t)src[i] << 16;
+    return got;
 }
 #endif
 
