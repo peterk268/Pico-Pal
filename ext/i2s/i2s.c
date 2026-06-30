@@ -1,4 +1,34 @@
 #include "i2s.h"
+#include "pico/platform.h"  // __not_in_flash_func
+
+// ---------------------------------------------------------------------------
+// 32-bit-audio feed tuning (gated behind USE_I2S_32BIT).
+//
+// Under 32-bit audio the PCM buffers live in PSRAM. RP2350 flash (XIP) and
+// PSRAM share ONE QMI/QSPI bus, so the realtime feed writers are placed in SRAM
+// (I2S_FEED_SECTION) and copy with word loops (not the flash-resident libc
+// memcpy/memset) so the only QMI traffic during a feed is the PSRAM data
+// itself. (The actual crackle fix is the zero-copy *_direct path below, which
+// skips the copy entirely; this placement is kept as cheap insurance.)
+//
+// Under 16-bit the PCM buffers are SRAM and there is no QMI involvement, so we
+// leave the original behaviour untouched: writers in flash, libc memcpy/memset.
+// ---------------------------------------------------------------------------
+#if USE_I2S_32BIT
+#define I2S_FEED_SECTION(name) __no_inline_not_in_flash_func(name)
+static inline void i2s_copy_words(uint32_t *dst, const uint32_t *src, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+}
+static inline void i2s_zero_words(uint32_t *dst, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) dst[i] = 0u;
+}
+#define I2S_COPY(dst, src, words) i2s_copy_words((uint32_t *)(dst), (const uint32_t *)(src), (words))
+#define I2S_ZERO(dst, words)      i2s_zero_words((uint32_t *)(dst), (words))
+#else
+#define I2S_FEED_SECTION(name) name
+#define I2S_COPY(dst, src, words) memcpy((dst), (src), (words) * sizeof(uint32_t))
+#define I2S_ZERO(dst, words)      memset((dst), 0, (words) * sizeof(uint32_t))
+#endif
 
 // I2S
 #define I2S_PIO              pio1
@@ -195,13 +225,13 @@ void i2s_write(const i2s_config_t *i2s_config, const i2s_sample_t *samples, cons
  * i2s_config: I2S context obtained by i2s_get_default_config()
  *     sample: pointer to an array of dma_trans_count x 32 bits samples
  */
-void i2s_dma_write(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
+void I2S_FEED_SECTION(i2s_dma_write)(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
     if (!i2s_config || !samples || !i2s_config->dma_buf) return;
 
     // Wait for previous DMA transfer to finish
     dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
 
-    memcpy(i2s_config->dma_buf, samples, i2s_config->dma_trans_count * sizeof(uint32_t));
+    I2S_COPY(i2s_config->dma_buf, samples, i2s_config->dma_trans_count);
     dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
                                         i2s_config->dma_buf,
                                         i2s_config->dma_trans_count);
@@ -211,10 +241,10 @@ void i2s_dma_write(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
  * Write silence (zeros) to DMA buffer and initiate DMA transfer (blocking).
  * Avoids needing a separate silence buffer allocation.
  */
-void i2s_dma_write_silence(i2s_config_t *i2s_config) {
+void I2S_FEED_SECTION(i2s_dma_write_silence)(i2s_config_t *i2s_config) {
     if (!i2s_config || !i2s_config->dma_buf) return;
     dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
-    memset(i2s_config->dma_buf, 0, i2s_config->dma_trans_count * sizeof(uint32_t));
+    I2S_ZERO(i2s_config->dma_buf, i2s_config->dma_trans_count);
     dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
                                         i2s_config->dma_buf,
                                         i2s_config->dma_trans_count);
@@ -223,12 +253,12 @@ void i2s_dma_write_silence(i2s_config_t *i2s_config) {
 /**
  * Non-blocking silence write. Returns true if DMA accepted, false if still busy.
  */
-bool i2s_dma_write_silence_non_blocking(i2s_config_t *i2s_config) {
+bool I2S_FEED_SECTION(i2s_dma_write_silence_non_blocking)(i2s_config_t *i2s_config) {
     if (!i2s_config || !i2s_config->dma_buf)
         return true;
     if (dma_channel_is_busy(i2s_config->dma_channel))
         return false;
-    memset(i2s_config->dma_buf, 0, i2s_config->dma_trans_count * sizeof(uint32_t));
+    I2S_ZERO(i2s_config->dma_buf, i2s_config->dma_trans_count);
     dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
                                         i2s_config->dma_buf,
                                         i2s_config->dma_trans_count);
@@ -247,7 +277,7 @@ bool i2s_dma_write_silence_non_blocking(i2s_config_t *i2s_config) {
  *   - Caller should retry until true is returned.
  *   - `samples` must contain dma_trans_count 32-bit I2S words.
  */
-bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
+bool I2S_FEED_SECTION(i2s_dma_write_non_blocking)(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
     if (!i2s_config || !samples || !i2s_config->dma_buf)
         return true; // treat invalid state as "ready" to avoid locking
 
@@ -257,12 +287,55 @@ bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *sa
     }
 
     // DMA is free → copy new data and start next transfer.
-    memcpy(i2s_config->dma_buf, samples, i2s_config->dma_trans_count * sizeof(uint32_t));
+    I2S_COPY(i2s_config->dma_buf, samples, i2s_config->dma_trans_count);
     dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
                                         i2s_config->dma_buf,
                                         i2s_config->dma_trans_count);
     return true;
 }
+
+/**
+ * ZERO-COPY non-blocking feed. The DMA reads directly from `samples` — which may
+ * live in PSRAM — so there is NO per-buffer copy into dma_buf.
+ *
+ * Why this exists: the copy-based writers above read the whole PCM buffer into
+ * the SRAM dma_buf *after* the previous DMA drains, with only the PIO FIFO
+ * (~4 frames ≈ 90us) of slack. At 16-bit (24KB, SRAM source) that copy is ~18us
+ * and fits. At 32-bit the source is a 49KB PSRAM buffer; the burst read is
+ * ~0.9ms — far past the FIFO slack — so the I2S FIFO underruns every buffer =
+ * crackle. Pointing the DMA straight at the PSRAM buffer drops the per-buffer
+ * cost to a couple register writes (~1us); the DMA then streams PSRAM at only
+ * the audio rate (~353KB/s), which the FIFO absorbs with huge margin.
+ *
+ * CONTRACT: `samples` MUST stay stable until the NEXT accepted feed (the caller's
+ * double-buffer guarantees this — DMA reads buf_play while the decoder fills the
+ * other buffer). dma_buf is not used here and may be a small silence buffer.
+ */
+#if USE_I2S_32BIT
+bool __no_inline_not_in_flash_func(i2s_dma_write_direct_non_blocking)(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
+    if (!i2s_config || !samples)
+        return true; // treat invalid state as "ready" to avoid locking
+    if (dma_channel_is_busy(i2s_config->dma_channel))
+        return false;
+    dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
+                                        samples,
+                                        i2s_config->dma_trans_count);
+    return true;
+}
+
+/**
+ * Blocking zero-copy prime (used once to start playback). Waits for any in-flight
+ * transfer, then points the DMA at `samples` directly. See the non-blocking
+ * variant above for the rationale.
+ */
+void __no_inline_not_in_flash_func(i2s_dma_write_direct)(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
+    if (!i2s_config || !samples) return;
+    dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
+    dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
+                                        samples,
+                                        i2s_config->dma_trans_count);
+}
+#endif // USE_I2S_32BIT
 
 
 /**

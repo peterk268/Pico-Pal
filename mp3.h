@@ -2685,7 +2685,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (frames_play > 0) played_frames += frames_play;
     mp3_zero_pcm_tail(buf_play, frames_play, PCM_FRAME_COUNT, channels);
     if (paused) i2s_dma_write_silence(&i2s_config);
+#if USE_I2S_32BIT
+    else        i2s_dma_write_direct(&i2s_config, buf_play); // zero-copy: DMA reads PSRAM buf directly
+#else
     else        i2s_dma_write(&i2s_config, buf_play);
+#endif
 
     uint64_t frames_decoding = DECODE_FRAMES(buf_decoding);
     if (frames_decoding > 0) played_frames += frames_decoding;
@@ -2787,7 +2791,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     dma_src = buf_play;
                     replay_previous_chunk = true;
                 }
+#if USE_I2S_32BIT
+                dma_accepted = i2s_dma_write_direct_non_blocking(&i2s_config, dma_src); // zero-copy from PSRAM
+#else
                 dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
+#endif
             }
 
             if (dma_accepted) {
