@@ -261,22 +261,44 @@ void step_button_brightness(bool increase) {
 
 // Globals
 bool increasing = true;
-uint16_t step = 5 * LED_SCALE; // Amount to change per tick (was 5 on the 0..255 scale)
+// Low-power flash SPEED: phase units advanced per 40ms tick. Bigger = faster
+// breathe (fewer ticks per half-cycle). Set by battery level in battery.h
+// (see LOW_POWER_THRESHOLD tiers). Default = slow warning speed.
+uint16_t step = 1;
+
+// Low-power breathe: ramp in PERCEPTUAL (gamma) space, not linear duty.
+// At the 25kHz carrier the LED's light output is ~linear with duty, but the eye
+// is logarithmic, so a constant additive duty step snaps to near-full and holds
+// ("stuck at a single level"). Squaring a linear phase (gamma ~2.0) spreads the
+// visible breathe across the whole cycle, the way the old 625kHz sub-driver-min
+// low end used to for free. See project_led_pwm_carrier.
+// PHASE_MAX = ramp resolution/base length; `step` = phase advance/tick = speed.
+// @16: step=1 -> 16 ticks -> ~0.64s half-breathe; step=2 -> ~0.32s; step=4 -> ~0.16s.
+#define PWR_FLASH_PHASE_MAX 16
+int pwr_flash_phase = 0;
 
 bool pwr_led_timer_callback(repeating_timer_t *rt) {
     if (increasing) {
-        increase_pwr_brightness(step);
-        if (pwr_led_duty_cycle >= MAX_BRIGHTNESS) {
-            pwr_led_duty_cycle = MAX_BRIGHTNESS;
+        pwr_flash_phase += step;
+        if (pwr_flash_phase >= PWR_FLASH_PHASE_MAX) {
+            pwr_flash_phase = PWR_FLASH_PHASE_MAX;
             increasing = false;
         }
     } else {
-        decrease_pwr_brightness(step);
-        if (pwr_led_duty_cycle <= MIN_BRIGHTNESS) {
-            pwr_led_duty_cycle = MIN_BRIGHTNESS;
+        pwr_flash_phase -= step;
+        if (pwr_flash_phase <= 0) {
+            pwr_flash_phase = 0;
             increasing = true;
         }
     }
+
+    // duty = (phase / PHASE_MAX)^2 * MAX_BRIGHTNESS  (gamma ~2.0)
+    uint32_t p = (uint32_t)pwr_flash_phase;
+    uint16_t duty = (uint16_t)((p * p * (uint32_t)MAX_BRIGHTNESS) /
+                               (PWR_FLASH_PHASE_MAX * PWR_FLASH_PHASE_MAX));
+    pwr_led_duty_cycle = duty;
+    pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_PWR_LED),
+                       pwm_gpio_to_channel(GPIO_PWR_LED), duty);
 
     // watchdog_update();
     return true; // keep running
@@ -288,6 +310,8 @@ void setup_pwr_led_flash(uint32_t interval_ms) {
 #if !TIE_PWR_LED_TO_LCD
     prev_pwr_led_duty_cycle = pwr_led_duty_cycle; // Save current brightness
 #endif
+    pwr_flash_phase = 0;   // always start the breathe from the bottom
+    increasing = true;
     if (!add_repeating_timer_ms(interval_ms, pwr_led_timer_callback, NULL, &pwr_led_timer)) {
         printf("Failed to add repeating timer\n");
     }
