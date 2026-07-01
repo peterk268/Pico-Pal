@@ -298,6 +298,16 @@ static void ig_toggle_idle_checkin(void) {
     g_idle_checkin = !g_idle_checkin;
 }
 
+static void ig_get_pocket_detect_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_pocket_detect ? "ON" : "OFF");
+}
+// Pocket Detection (universal flag, shared with Music): when ON, if the device is
+// slipped into a pocket (pointing down) while a game is idle for GAME_POCKET_SLEEP_US
+// it sleeps, and only wakes when taken back out of the pocket. Persisted in system.bin.
+static void ig_toggle_pocket_detect(void) {
+    g_pocket_detect = !g_pocket_detect;
+}
+
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
 #if ENABLE_CRT_PHOSPHOR
     const char *names[] = { "Off", "Scanlines", "BFI", "Scanlines+BFI", "Phosphor" };
@@ -641,6 +651,10 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Idle Check-In      ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+    // Pocket Detect (universal): sleep when the device sits in a pocket (pointing down) idle.
+    if (full) IG_PUT(((ig_menu_item_t){
+        "Pocket Detect     ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
@@ -1040,7 +1054,10 @@ void in_game_menu() {
 }
 
 // Prototype is declared above (near in_game_menu) for ig_idle_checkin's use.
-static void ig_enter_sleep(void) {
+// Shared body for both the normal (button-wake) and pocket (leave-pocket-wake)
+// sleep entries. `pocket` picks which sleep loop runs after the identical save +
+// teardown; on wake both restore peripherals the same way.
+static void ig_enter_sleep_impl(bool pocket) {
     uint16_t temp_lcd_led = lcd_led_duty_cycle;
     // sd busy handles lcd led turn off
 #if LED_PHASE_OUT_PWR_DOWN
@@ -1081,7 +1098,11 @@ static void ig_enter_sleep(void) {
 #endif
 
 
-        sleep_and_shutdown_peripherals();
+        if (pocket) {
+            sleep_and_shutdown_peripherals_pocket();
+        } else {
+            sleep_and_shutdown_peripherals();
+        }
 
         // start back up everything
         wakeup_and_start_peripherals();
@@ -1095,3 +1116,6 @@ static void ig_enter_sleep(void) {
         }
 #endif
 }
+
+static void ig_enter_sleep(void)        { ig_enter_sleep_impl(false); }
+static void ig_enter_sleep_pocket(void) { ig_enter_sleep_impl(true);  }

@@ -840,25 +840,34 @@ static void gpio_wake_cb(uint gpio, uint32_t events) {
 #endif
 }
 
-// TIMER alarm 0 IRQ: every 50s
+// Maintenance-tick reload interval (us). Default 50s; the pocket sleep loop
+// uses a much shorter interval so it can re-check the IMU orientation.
+static volatile uint32_t g_tick_reload_us = 50u * 1000u * 1000u;
+
+// TIMER alarm 0 IRQ: fires every g_tick_reload_us
 static void __isr alarm0_irq(void) {
     // clear alarm0 interrupt
     hw_clear_bits(&timer_hw->intr, 1u << 0);
 
     g_wake_tick = true;
 
-    // re-arm for +50s
+    // re-arm for +reload
     uint32_t now = timer_hw->timerawl;
-    timer_hw->alarm[0] = now + 50u * 1000u * 1000u; // 50 seconds in us
+    timer_hw->alarm[0] = now + g_tick_reload_us;
 }
 
-static void tick_timer_start_50s(void) {
+static void tick_timer_start_us(uint32_t reload_us) {
+    g_tick_reload_us = reload_us;
     uint32_t now = timer_hw->timerawl;
-    timer_hw->alarm[0] = now + 50u * 1000u * 1000u;
+    timer_hw->alarm[0] = now + reload_us;
 
     hw_set_bits(&timer_hw->inte, 1u << 0);
     irq_set_exclusive_handler(TIMER0_IRQ_0, alarm0_irq);
     irq_set_enabled(TIMER0_IRQ_0, true);
+}
+
+static void tick_timer_start_50s(void) {
+    tick_timer_start_us(50u * 1000u * 1000u);
 }
 
 static void tick_timer_stop(void) {
@@ -981,6 +990,88 @@ void light_sleep_loop(void) {
     gpio_set_irq_enabled(GPIO_SW_OUT,   GPIO_IRQ_EDGE_FALL, false);
 }
 
+// How often the pocket sleep loop wakes to re-check IMU orientation.
+#define POCKET_SLEEP_TICK_US   (1500u * 1000u)   // ~1.5s
+
+// Pocket variant of light_sleep_loop(): mirrors the normal sleep, but instead of
+// waking on a button press it wakes only when the device LEAVES the pocket
+// (IMU orientation no longer "pointing down"). Uses a short (~1.5s) maintenance
+// tick to re-poll the IMU; button/IOX presses are intentionally ignored so the
+// device can ride out accidental in-pocket presses. Power switch + low battery
+// still break out. Battery maintenance still runs about every 50s.
+void light_sleep_loop_pocket(void) {
+    g_wake_button = false;
+#if USE_IOX_TO_WAKEUP
+    g_wake_iox    = false;
+#endif
+    g_wake_swlow  = false;
+    g_wake_tick   = true;   // run first IMU/maintenance check immediately
+
+    // Make sure the accel's 6D engine is configured before we rely on it.
+    imu_pocket_ensure_ready();
+
+    release_power();
+    watchdog_disable();
+
+    // We still enable the switch IRQ (power-off) and IOX IRQ (only to ACK/clear
+    // nINT so it doesn't hold the line low), but NOT to wake on button.
+    gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, true);
+#if USE_IOX_TO_WAKEUP
+    gpio_set_irq_enabled_with_callback(GPIO_IOX_nINT, GPIO_IRQ_EDGE_FALL, true, &gpio_wake_cb);
+#endif
+
+    // Battery is sampled roughly every 50s even though we tick ~1.5s.
+    const uint32_t bat_every = (50u * 1000u * 1000u) / POCKET_SLEEP_TICK_US;
+    uint32_t ticks_since_bat = 0;
+    bool left_pocket = false;
+
+    tick_timer_start_us(POCKET_SLEEP_TICK_US);
+
+    while (gpio_read(GPIO_SW_OUT) && !low_power_shutdown && !left_pocket) {
+        if (g_wake_swlow) break;
+
+#if USE_IOX_TO_WAKEUP
+        // ACK the IOX interrupt so nINT deasserts, but do NOT wake on it.
+        if (g_wake_iox) {
+            read_io_expander_states(0);
+            g_wake_iox = false;
+        }
+#endif
+
+        if (g_wake_tick) {
+            g_wake_tick = false;
+
+            watchdog_update();
+
+            // Re-check orientation: if we're no longer pointing down, wake up.
+            if (!imu_in_pocket()) {
+                left_pocket = true;
+            }
+
+#if ENABLE_BAT_MONITORING
+            if (++ticks_since_bat >= bat_every) {
+                ticks_since_bat = 0;
+                process_bat_percent();
+            }
+#endif
+        }
+
+        if (left_pocket) break;
+
+        __wfi();
+        tight_loop_contents();
+    }
+
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    hold_power();
+    tick_timer_stop();
+
+#if USE_IOX_TO_WAKEUP
+    gpio_set_irq_enabled(GPIO_IOX_nINT, GPIO_IRQ_EDGE_FALL, false);
+#endif
+    gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
+}
+
 uint16_t saved_button_brightness = 0;
 
 bool lcd_is_on() {
@@ -1098,6 +1189,16 @@ void sleep_and_shutdown_peripherals() {
     sleep_ms(100);
 
     light_sleep_loop();
+}
+
+// Pocket variant: same teardown as sleep_and_shutdown_peripherals(), but sleeps
+// in the pocket loop (wakes on leaving the pocket, not on a button press).
+void sleep_and_shutdown_peripherals_pocket() {
+    shutdown_lcd(true, true);
+    gpio_write(IOX_AUDIO_EN, 0);
+    hyper_underclock_cpu(true); // goes to 20MHz
+    sleep_ms(100);
+    light_sleep_loop_pocket();
 }
 
 void wakeup_and_start_peripherals() {

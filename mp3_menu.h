@@ -209,6 +209,10 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Idle Check-In ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+    // Pocket Detect (universal): turn the always-on display off when pocketed (pointing down).
+    MP3_PUT(((ig_menu_item_t){
+        "Pocket Detect", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
 #if ENABLE_EQ
     MP3_PUT(((ig_menu_item_t){
         "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,

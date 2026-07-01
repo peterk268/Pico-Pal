@@ -204,6 +204,17 @@ bool g_idle_checkin = false;
 #define GAME_CHECKIN_TIMEOUT_US  (15ULL * 60ULL * 1000000ULL)  // 15 min no input -> prompt
 #define GAME_CHECKIN_SLEEP_US    (1ULL * 60ULL * 1000000ULL)   // prompt ignored 1 min -> sleep
 
+// Pocket detection (IMU 6D orientation). One universal toggle covers both:
+//   Music: while a track plays, if the device is slipped into a pocket (pointing
+//          down) the always-on display panel is turned off to save power; it is
+//          restored automatically when removed from the pocket.
+//   Game:  after GAME_POCKET_SLEEP_US of no button input while in the pocket, the
+//          device sleeps (menu-sleep path) and only wakes when taken out of the
+//          pocket (in-pocket button presses are ignored).
+// Default OFF (persisted in system.bin, shares the idle_flags byte).
+bool g_pocket_detect = false;
+#define GAME_POCKET_SLEEP_US     (3ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
+
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
 #define SAFE_OVERCLOCK 1

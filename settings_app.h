@@ -297,6 +297,10 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){
         "Idle Check-In  ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+    // Pocket Detect (universal): pocket-off music always-on display + pocket auto-sleep in game.
+    SET_PUT(((ig_menu_item_t){
+        "Pocket Detect ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
         "Display Offset ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
