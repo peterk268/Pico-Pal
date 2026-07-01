@@ -63,9 +63,9 @@
 #include "audio.h"
 #include "rtc.h"
 #include "night_profile.h"
+#include "imu.h"
 #include "battery.h"
 #include "mp3.h"
-#include "imu.h"
 #include "imu_dash.h"
 #include "in_game_menu.h"
 #include "alarm.h"
@@ -668,6 +668,33 @@ while(true)
 			           (ig_now - last_input_us >= GAME_CHECKIN_TIMEOUT_US)) {
 				ig_idle_checkin();           // blocks: dismiss resumes, else sleeps
 				last_input_us = time_us_64(); // re-arm after dismiss / wake
+			}
+
+			// MARK: - Pocket auto-sleep
+			// If the device sits in a pocket (pointing down) with no button input
+			// for GAME_POCKET_SLEEP_US, sleep and only wake when taken back out of
+			// the pocket. Poll the IMU ~1s (cached between polls) so we don't hammer
+			// the shared I2C bus; the pocket-idle window resets on any button press
+			// or as soon as the device is no longer pointing down.
+			if (g_pocket_detect) {
+				static uint64_t last_pocket_poll_us = 0;
+				static uint64_t pocket_idle_since   = 0;
+				static bool     in_pocket           = false;
+				if (pocket_idle_since == 0) pocket_idle_since = ig_now;
+
+				if (ig_now - last_pocket_poll_us >= 1000000ULL) {
+					last_pocket_poll_us = ig_now;
+					in_pocket = imu_pocket_ensure_ready() && imu_in_pocket();
+				}
+
+				if (any_btn || !in_pocket) {
+					pocket_idle_since = ig_now;     // reset unless idle AND pocketed
+				} else if (ig_now - pocket_idle_since >= GAME_POCKET_SLEEP_US) {
+					ig_enter_sleep_pocket();        // wakes only on leaving the pocket
+					last_input_us     = time_us_64();
+					pocket_idle_since = last_input_us;
+					last_pocket_poll_us = 0;        // force a fresh IMU read next tick
+				}
 			}
 		}
 

@@ -3631,6 +3631,41 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
         prev_timer_task_flagged = timer_task_flagged;
 
+        // ================= Pocket detection (Always-On off/restore) =========
+        // When enabled, poll the IMU ~1s: if the device is pocketed (pointing
+        // down) turn the panel OFF to save power (even in Always-On), and restore
+        // it when removed. Skipped on the battery-service tick so we don't pile
+        // onto the same I2C window as the fuel gauge / RTC.
+        {
+            static uint64_t last_pocket_poll_us = 0;
+            static bool     pocket_forced_off   = false;
+            if (g_pocket_detect && !timer_task_flagged &&
+                (now - last_pocket_poll_us >= 1000000ULL)) {
+                last_pocket_poll_us = now;
+                if (imu_pocket_ensure_ready()) {
+                    bool in_pocket = imu_in_pocket();
+                    if (in_pocket) {
+                        if (!g_mp3_inactive) {
+                            // Collapse any dim state (restores the duty vars) then
+                            // let the inactivity edge below tear the panel down.
+                            if (g_mp3_dimmed) mp3_dim_cleanup_on_exit();
+                            g_mp3_inactive    = true;
+                            pocket_forced_off = true;
+                            printf("MP3 -> pocket: display off\n");
+                        }
+                    } else if (pocket_forced_off) {
+                        // Left the pocket: wake the panel (edge below restarts the
+                        // LCD). Treat as fresh activity so the normal idle timer
+                        // re-dims after MP3_INACTIVE_TIMEOUT_US if Always-On is on.
+                        g_mp3_inactive      = false;
+                        pocket_forced_off   = false;
+                        last_interaction_us = now;
+                        printf("MP3 -> pocket cleared: display restored\n");
+                    }
+                }
+            }
+        }
+
         // ================= MP3 Inactivity Handling =================
         if (g_mp3_inactive && !prev_inactive) {
             shutdown_lcd(true, false);

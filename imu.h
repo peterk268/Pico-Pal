@@ -96,6 +96,16 @@
 #define IMU_TAP_SINGLE_TAP        (1u << 5)
 #define IMU_TAP_TAP_IA            (1u << 6)
 
+/* ---------- D6D_SRC bits (0x1D): 6D/4D orientation flags ---------- */
+/* b6 D6D_IA (orientation changed), then per-axis "this face is pointing down" */
+#define IMU_D6D_XL                (1u << 0)  // -X points down
+#define IMU_D6D_XH                (1u << 1)  // +X points down
+#define IMU_D6D_YL                (1u << 2)  // -Y points down
+#define IMU_D6D_YH                (1u << 3)  // +Y points down
+#define IMU_D6D_ZL                (1u << 4)  // -Z points down
+#define IMU_D6D_ZH                (1u << 5)  // +Z points down
+#define IMU_D6D_IA                (1u << 6)  // orientation change detected
+
 /* ---------- Simple scale enums ---------- */
 typedef enum {
     IMU_ACCEL_SCALE_4G  = 0b00,  // FS_XL = ±4 g
@@ -637,6 +647,83 @@ static inline void imu_preset_device_dropped_int1(void) {
 static inline bool imu_poll_motion(imu_motion_event_t *ev) {
     imu_get_motion_events(ev);
     return ev->wake_event || ev->free_fall || ev->single_tap || ev->double_tap;
+}
+
+/* ============================================================
+ * Pocket detection (6D orientation), POLLED (no INT pin).
+ *
+ * Uses the IMU's embedded 6D orientation engine: D6D_SRC reports which face
+ * is pointing down. "In pocket" == the device is pointing down (a specific
+ * face) per the tuned IMU_POCKET_FACE_MASK. All debounce (the 6D angle) is
+ * done in hardware, so callers just poll imu_in_pocket() on their own cadence.
+ *
+ * NOTE: orientation-only by design — a phone in a pocket while walking is
+ * MOVING, so we must NOT require "stationary" (SLEEP_STATE) to call it pocket.
+ * REQUIRE_STATIONARY is left as an opt-in for a face-down-on-table use case.
+ * ============================================================ */
+
+/* Which face == "in pocket / pointing down". VERIFY ON HARDWARE (empirical,
+ * like the MBC7_TILT_* signs): the device points down in a pocket, so gravity
+ * lands on the in-screen vertical axis (IMU X). Tune by logging imu_read_d6d_src(). */
+#ifndef IMU_POCKET_FACE_MASK
+#define IMU_POCKET_FACE_MASK  IMU_D6D_XH
+#endif
+/* SIXD_THS (TAP_THS_6D bits [6:5]): 00=80°, 01=70°, 10=60°, 11=50° */
+#ifndef IMU_SIXD_THS
+#define IMU_SIXD_THS          0b10
+#endif
+/* Opt-in: also require the accel's inactivity flag (SLEEP_STATE). Off by
+ * default so pocket detection still works while the user is walking. */
+#ifndef IMU_POCKET_REQUIRE_STATIONARY
+#define IMU_POCKET_REQUIRE_STATIONARY 0
+#endif
+
+static bool s_imu_pocket_ready = false;
+
+/* Lazy one-time config for pocket detection. Safe to call every loop; it only
+ * touches the IMU on the first successful call. Keeps accel at 104 Hz / ±4g so
+ * it coexists with MBC7 raw reads (which may have already run imu_init()). */
+static inline bool imu_pocket_ensure_ready(void) {
+    if (s_imu_pocket_ready) return true;
+    if (!imu_check_whoami()) return false;
+
+    // BDU + auto-increment; accel 104 Hz, ±4g (matches imu_basic_config / MBC7)
+    imu_write_reg(IMU_REG_CTRL3_C, 0b01000100);
+    imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2));
+
+    // 6D orientation angle threshold; D4D_EN=0 -> full 6D (all six faces)
+    imu_write_reg(IMU_REG_TAP_THS_6D, (uint8_t)(IMU_SIXD_THS << 5));
+
+#if IMU_POCKET_REQUIRE_STATIONARY
+    // Enable the inactivity engine so WAKE_UP_SRC.SLEEP_STATE is meaningful.
+    // TAP_CFG2: bit7 INTERRUPTS_ENABLE, bits[6:5] INACT_EN=01 (accel->12.5Hz LP).
+    imu_write_reg(IMU_REG_WAKE_UP_THS, 0x02);   // ~125 mg wake threshold
+    imu_write_reg(IMU_REG_WAKE_UP_DUR, 0x00);   // shortest sleep-detect duration
+    imu_write_reg(IMU_REG_TAP_CFG2, 0xA0);
+#else
+    // Enable the interrupt/embedded engine (needed for the 6D block to run),
+    // but do NOT change ODR on inactivity (keeps MBC7 tilt behavior intact).
+    imu_write_reg(IMU_REG_TAP_CFG2, 0x80);
+#endif
+
+    s_imu_pocket_ready = true;
+    return true;
+}
+
+/* Read D6D_SRC (0x1D): current 6D orientation face flags. */
+static inline uint8_t imu_read_d6d_src(void) {
+    uint8_t v = 0;
+    imu_read_reg(IMU_REG_D6D_SRC, &v);
+    return v;
+}
+
+/* True when the device is in the tuned pocket orientation (pointing down). */
+static inline bool imu_in_pocket(void) {
+    bool down = (imu_read_d6d_src() & IMU_POCKET_FACE_MASK) != 0;
+#if IMU_POCKET_REQUIRE_STATIONARY
+    if (down) down = (imu_read_wake_src() & IMU_WAKE_SLEEP_STATE) != 0;
+#endif
+    return down;
 }
 
 #endif /* IMU_H */
