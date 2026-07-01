@@ -160,15 +160,17 @@ void process_bat_percent() {
 
     // --- Low-power warning ---
     if (percent <= LOW_POWER_THRESHOLD) {
+        // step = flash phase advance per tick (see pwr_led_timer_callback):
+        // higher = faster breathe. PWR_FLASH_PHASE_MAX(16) ticks at step=1.
         if (percent <= LOW_POWER_THRESHOLD / 2) {
-            // 10% and below fast flash
-            step = 20;
+            // 10% and below: fast flash (~0.16s per half-breathe)
+            step = 4;
         } else if (percent <= (LOW_POWER_THRESHOLD * 3 / 4)) {
-            // 15-10% medium flash
-            step = 10;
+            // 15-10%: medium flash (~0.32s)
+            step = 2;
         } else {
-            // 20-15% slow flash
-            step = 5;
+            // 20-15%: slow flash (~0.64s)
+            step = 1;
         }
         if (!low_power) {
             low_power = true;
