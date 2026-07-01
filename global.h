@@ -213,7 +213,7 @@ bool g_idle_checkin = false;
 //          pocket (in-pocket button presses are ignored).
 // Default OFF (persisted in system.bin, shares the idle_flags byte).
 bool g_pocket_detect = false;
-#define GAME_POCKET_SLEEP_US     (3ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
+#define GAME_POCKET_SLEEP_US     (2ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
 
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
