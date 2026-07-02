@@ -1078,6 +1078,18 @@ static void ig_enter_sleep_impl(bool pocket) {
         // No longer needed due to modularization and better state management in shutdown lcd calls
         // shutdown_lcd(true, true);
 
+#if !LED_PHASE_OUT_PWR_DOWN
+        // Turn the button LEDs off NOW, together with the LCD backlight (which the
+        // SD save below cuts via set_sd_busy), instead of leaving them lit until the
+        // later shutdown_lcd. Stash the real level first so the post-sleep wake can
+        // still restore it — shutdown_lcd would otherwise re-capture the now-zero
+        // value and the buttons would come back dark. (The LED_PHASE_OUT fade path
+        // already fades everything off together, so this only applies otherwise.)
+        uint16_t sleep_btn_led = button_led_duty_cycle;
+        saved_button_brightness = sleep_btn_led;
+        if (sleep_btn_led > 0) decrease_button_brightness(MAX_BRIGHTNESS);
+#endif
+
 #if ENABLE_SDCARD
         in_game_save_auto_state(true);
         in_game_save_game(true);
@@ -1103,6 +1115,13 @@ static void ig_enter_sleep_impl(bool pocket) {
         } else {
             sleep_and_shutdown_peripherals();
         }
+
+#if !LED_PHASE_OUT_PWR_DOWN
+        // shutdown_lcd re-captured saved_button_brightness as 0 (the LEDs were
+        // already off above); restore the real pre-sleep level so start_lcd brings
+        // the button LEDs back on wake.
+        saved_button_brightness = sleep_btn_led;
+#endif
 
         // start back up everything
         wakeup_and_start_peripherals();

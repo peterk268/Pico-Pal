@@ -523,6 +523,25 @@ static void mp3_dim_cleanup_on_exit(void) {
     }
 }
 
+// Collapse the dim-idle state WITHOUT ramping the LEDs back up. Used when going
+// straight from Always-On dim to a full panel-off (pocket detection): restoring
+// the pre-dim brightness via PWM (as mp3_dim_cleanup_on_exit does) briefly flashes
+// the backlight + button LEDs up right before shutdown_lcd turns them off. Here we
+// only fix the duty-cycle VARIABLES (no PWM write), so the upcoming shutdown_lcd
+// captures the real pre-dim levels for the wake-restore while the hardware stays
+// dark — dim fades straight to off with no flash.
+static void mp3_dim_drop_silent(void) {
+    if (g_mp3_dim_ramp_running) {
+        cancel_repeating_timer(&g_mp3_dim_timer);
+        g_mp3_dim_ramp_running = false;
+    }
+    if (g_mp3_dimmed) {
+        if (mp3_dim_touched_lcd) lcd_led_duty_cycle = mp3_dim_saved_lcd;
+        button_led_duty_cycle = saved_button_brightness;
+        g_mp3_dimmed = false;
+    }
+}
+
 // ===================================================================
 // Idle check-in: "Still listening?"
 // -------------------------------------------------------------------
@@ -3646,9 +3665,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     bool in_pocket = imu_in_pocket();
                     if (in_pocket) {
                         if (!g_mp3_inactive) {
-                            // Collapse any dim state (restores the duty vars) then
-                            // let the inactivity edge below tear the panel down.
-                            if (g_mp3_dimmed) mp3_dim_cleanup_on_exit();
+                            // Collapse any dim state WITHOUT flashing the LEDs back
+                            // up, then let the inactivity edge below tear the panel
+                            // down (it captures the restored duty vars for wake).
+                            if (g_mp3_dimmed) mp3_dim_drop_silent();
                             g_mp3_inactive    = true;
                             pocket_forced_off = true;
                             printf("MP3 -> pocket: display off\n");
