@@ -20,8 +20,9 @@ static inline void mp3_select_relative(int delta,
 
 void update_mp3_bottom_bar_shuffle_repeat(lv_obj_t *right,
                                             uint8_t repeat_state,
-                                            bool shuffle, 
+                                            bool shuffle,
                                             bool paused);
+void update_mp3_bottom_bar_left(lv_obj_t *left, const char *text);
 void mp3_apply_now_playing_theme();
 void open_mp3_menu(void);
 

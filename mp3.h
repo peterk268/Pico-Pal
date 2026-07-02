@@ -58,6 +58,8 @@
 #define SEEK_HOLD_TIME_MS        350
 // How long to hold A on a track in the list to queue it as "play next"
 #define A_HOLD_PLAYNEXT_MS       450
+// Keep holding A past this to clear the entire play-next queue
+#define A_HOLD_CLEAR_QUEUE_MS    1500
 
 // How long you need to hold before paging instead of 1-by-1
 #define NAV_PAGE_HOLD_TIME_MS       200   // tweak to taste
@@ -327,10 +329,67 @@ static int g_manual_track_override = -1;
 // play indicator on that row in the track list. (-1 = nothing playing yet)
 static int g_now_playing_index = -1;
 
-// Track the user queued with "hold A" in the list to play right after the
-// current one finishes (or on the next skip). Shown with a ">" marker in the
-// track list's left margin. (-1 = nothing queued)
-static int g_play_next_queued = -1;
+// Multi-song "play next" queue. A FIFO of up to 9 playlist indices the user
+// builds by holding A on rows in the track list. The front of the queue plays
+// as soon as the current track ends (or on the next skip); the whole queue is
+// persisted to SD in the resume file. In the track list's left margin the front
+// entry shows a ">" marker and the rest show their 1-based position digit (2..9)
+// — so 9 is the hard cap (no room for a two-char "10" in that margin).
+#define MP3_QUEUE_MAX 9
+// Entries are full `int` playlist indices to match g_track_count/current_index/
+// etc. — no ceiling below INT_MAX (well past the 4096+ tracks the player supports).
+static int     g_queue[MP3_QUEUE_MAX];   // playlist indices; only [0..g_queue_len) valid
+static uint8_t g_queue_len = 0;          // entries currently in the queue
+
+// Transient "Queue full (9)" notice shown in the left hint bar when a hold-A add
+// is rejected because the queue is already at MP3_QUEUE_MAX. Non-zero = flashing
+// until this us deadline, then the hint reverts to the now-playing track name.
+#define MP3_QUEUE_FULL_FLASH_MS 1200
+static uint64_t g_queue_full_flash_until = 0;
+
+// Set by the menu's "Clear Queue" action; the mp3 loop rebuilds the track list
+// once the menu overlay is gone so the position markers refresh.
+static bool g_queue_dirty = false;
+
+// The digit shown in the margin per queue slot: slot 0 is "up next" (">"),
+// the rest show their position number.
+static const char *const MP3_QUEUE_MARK_STR[MP3_QUEUE_MAX] = {
+    ">", "2", "3", "4", "5", "6", "7", "8", "9"
+};
+
+// Position of a track in the queue (0-based), or -1 if it isn't queued.
+static int8_t mp3_queue_pos(int idx) {
+    for (uint8_t i = 0; i < g_queue_len; i++)
+        if (g_queue[i] == idx) return (int8_t)i;
+    return -1;
+}
+
+// Hold-A on a row: add it to the back of the queue if it isn't queued, else
+// remove it (and shift the rest down so positions renumber).
+static void mp3_queue_toggle(int idx) {
+    int8_t pos = mp3_queue_pos(idx);
+    if (pos >= 0) {
+        for (uint8_t i = (uint8_t)pos; i + 1 < g_queue_len; i++)
+            g_queue[i] = g_queue[i + 1];
+        g_queue_len--;
+    } else if (g_queue_len < MP3_QUEUE_MAX) {
+        g_queue[g_queue_len++] = idx;
+    }
+}
+
+static void mp3_queue_clear(void) {
+    g_queue_len = 0;
+}
+
+// Take the next queued track (front of the FIFO), or -1 if the queue is empty.
+static int mp3_queue_pop(void) {
+    if (g_queue_len == 0) return -1;
+    int v = g_queue[0];
+    for (uint8_t i = 0; i + 1 < g_queue_len; i++)
+        g_queue[i] = g_queue[i + 1];
+    g_queue_len--;
+    return v;
+}
 
 // --- Track-list status markers (now-playing play glyph / play-next ">") ------
 // Drawn as a small overlay layer rather than as part of each row, so they sit
@@ -338,18 +397,20 @@ static int g_play_next_queued = -1;
 // (The list has clip_corner=true and would otherwise clip anything a row drew
 // into that margin.) They are children of the list's parent container and
 // re-created on every list redraw.
-#define MP3_MAX_TRACK_MARKERS 2     // at most: one now-playing + one play-next
+// At most one marker per visible row (now-playing glyph OR a queue-position
+// digit), so cap at the number of rows on screen.
+#define MP3_MAX_TRACK_MARKERS VISIBLE_ITEMS
 #define MP3_TRACK_MARK_NUDGE  (-1)  // x offset of the marker's right edge vs the row's left edge
 // Glyph for the currently-playing row.
 #define MP3_NOW_PLAYING_GLYPH  LV_SYMBOL_PLAY
 // The play triangle sits a touch high vs the row text; nudge it down a pixel.
 #define MP3_NOW_PLAYING_Y_NUDGE 1
 
-static lv_obj_t   *g_track_marker_objs[MP3_MAX_TRACK_MARKERS] = { NULL, NULL };
-static lv_obj_t   *g_track_mark_rows[MP3_MAX_TRACK_MARKERS]   = { NULL, NULL };
-static const char *g_track_mark_glyph[MP3_MAX_TRACK_MARKERS]  = { NULL, NULL };
+static lv_obj_t   *g_track_marker_objs[MP3_MAX_TRACK_MARKERS] = {0};
+static lv_obj_t   *g_track_mark_rows[MP3_MAX_TRACK_MARKERS]   = {0};
+static const char *g_track_mark_glyph[MP3_MAX_TRACK_MARKERS]  = {0};
 static lv_color_t  g_track_mark_color[MP3_MAX_TRACK_MARKERS];
-static lv_coord_t  g_track_mark_yofs[MP3_MAX_TRACK_MARKERS]   = { 0, 0 };
+static lv_coord_t  g_track_mark_yofs[MP3_MAX_TRACK_MARKERS]   = {0};
 static uint8_t     g_track_mark_pending = 0;
 
 // Delete the overlay markers currently on screen (call when leaving / rebuilding
@@ -603,10 +664,17 @@ typedef struct {
     uint8_t  repeat_mode;
     uint32_t byte_offset;     // resume point in file
     int      manual_override; // -1 if none, otherwise manually selected track to play next
+    // --- v2 fields appended here so a shorter v1 file still loads: the play-next
+    //     queue (front = up next). queue_len==0 for files written before this. ---
+    int      queue[MP3_QUEUE_MAX];
+    uint8_t  queue_len;
 } mp3_resume_t;
 
 #define RESUME_MAGIC 0x504D3352   // "PM3R"
 #define RESUME_FILE  "mp3_resume.bin"
+// A read at least this long is accepted; the appended queue fields keep their
+// zeroed defaults (empty queue) for older files. Mirrors the audio-settings v1 pattern.
+#define RESUME_V1_BYTES  ((UINT)offsetof(mp3_resume_t, queue))
 
 static mp3_resume_t g_resume = {0};
 
@@ -623,6 +691,9 @@ static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_
     g_resume.repeat_mode     = (uint8_t)g_repeat_mode;
     g_resume.byte_offset     = byte_offset;
     g_resume.manual_override = g_manual_track_override;
+    g_resume.queue_len       = g_queue_len;
+    for (uint8_t i = 0; i < MP3_QUEUE_MAX; i++)
+        g_resume.queue[i] = (i < g_queue_len) ? g_queue[i] : -1;
 
     if (f_open(&wf, RESUME_FILE, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
         f_write(&wf, &g_resume, sizeof(g_resume), &bw);
@@ -872,13 +943,15 @@ void draw_track_list(lv_obj_t *list,
         // after layout so we don't touch row styling/indent. On the selected
         // row the marker goes white to read against the accent highlight,
         // otherwise accent on the white margin.
-        if (idx == g_now_playing_index || idx == g_play_next_queued) {
+        int8_t qpos = mp3_queue_pos(idx);
+        if (idx == g_now_playing_index || qpos >= 0) {
             bool now_playing = (idx == g_now_playing_index);
             lv_color_t mark_color = (idx == selected)
                 ? lv_color_hex(0xFFFFFF)
                 : lv_color_hex(ACCENT_COLOR);
+            // Now-playing glyph wins if this row is both playing and queued.
             mp3_mark_remember(item,
-                now_playing ? MP3_NOW_PLAYING_GLYPH : ">",
+                now_playing ? MP3_NOW_PLAYING_GLYPH : MP3_QUEUE_MARK_STR[qpos],
                 mark_color,
                 now_playing ? MP3_NOW_PLAYING_Y_NUDGE : 0);
         }
@@ -2736,10 +2809,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool     unlock_hold       = false;
     uint64_t unlock_release_us = 0;
 
-    // A button: tap vs hold (hold in the list queues a "play next" track)
-    uint64_t a_press_us   = 0;
-    bool     a_hold_fired = false;   // hold action already taken this press
-    bool     a_press_wake = false;   // this press only woke the screen
+    // A button: tap vs hold. Two hold tiers while browsing the list:
+    //   ~450ms  -> toggle the selected track in the play-next queue
+    //   ~1500ms -> keep holding to clear the whole queue
+    uint64_t a_press_us    = 0;
+    bool     a_hold_fired  = false;  // tier-1 (queue toggle) already fired this press
+    bool     a_clear_fired = false;  // tier-2 (clear queue) already fired this press
+    bool     a_press_wake  = false;  // this press only woke the screen
 
     // For LEFT/RIGHT hold detection
     uint64_t left_press_us      = 0;
@@ -2983,6 +3059,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
             uint64_t now_us = time_us_64();
             bool woke_from_inactive_this_tick = false;
 
+            // Expire the transient "Queue full" notice: restore the left hint to
+            // the now-playing track name (only meaningful in the track-list view;
+            // Now Playing owns the left label itself).
+            if (g_queue_full_flash_until && now_us >= g_queue_full_flash_until) {
+                g_queue_full_flash_until = 0;
+                if (!show_now_playing && mp3_hint_left_obj)
+                    update_mp3_bottom_bar_left(mp3_hint_left_obj, g_playlist[current_index]);
+            }
+
             if (ANY_BUTTON_PRESSED && !g_buttons_locked) {
                 last_interaction_us = now_us;
             }
@@ -3150,6 +3235,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             if (show_now_playing) draw_now_playing(mp3_list_obj);
                         }
 #endif
+                        // A "Clear Queue" from the menu must refresh the track list
+                        // the overlay just uncovered (drop the stale markers). Only
+                        // when the list is the visible view — Now Playing has none.
+                        if (g_queue_dirty) {
+                            g_queue_dirty = false;
+                            if (!show_now_playing)
+                                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
+                                                g_selected_file, g_selected_file);
+                        }
                         paused = was_paused;
                         toggle_speakers_if_paused();
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
@@ -3245,29 +3339,54 @@ static play_result_t mp3_play_single_track(const char *filepath,
             //     hold (in the track list): queue the selected track to play
             //     next, without interrupting what's playing now.
             if (!prev_btn_a && btn_a) {
-                a_press_us   = now_us;
-                a_hold_fired = false;
+                a_press_us    = now_us;
+                a_hold_fired  = false;
+                a_clear_fired = false;
                 // If A woke the screen this tick, consume the whole press as
                 // wake-only so neither tap nor hold fires.
                 a_press_wake = woke_from_inactive_this_tick;
             }
 
-            // HOLD while browsing the list → queue / un-queue "play next".
+            // HOLD tier 1 (~450ms) while browsing the list → add/remove the
+            // selected track in the play-next queue.
             if (btn_a && !a_hold_fired && !a_press_wake &&
                 !g_mp3_inactive && !show_now_playing &&
                 (now_us - a_press_us) / 1000 >= A_HOLD_PLAYNEXT_MS) {
 
                 a_hold_fired = true;
-                if (g_play_next_queued == g_selected_file) {
-                    g_play_next_queued = -1;            // hold the same row again to clear
-                    printf("Play-next cleared\n");
-                } else {
-                    g_play_next_queued = g_selected_file;
-                    printf("Play-next queued: track %d\n", g_selected_file);
-                }
-                // Redraw so the ">" marker appears/disappears immediately.
+                // A new track (not already queued) can't fit once the queue is full.
+                bool full_add = (mp3_queue_pos(g_selected_file) < 0 &&
+                                 g_queue_len >= MP3_QUEUE_MAX);
+                mp3_queue_toggle(g_selected_file);
+                printf("Queue toggle: track %d (len=%u)%s\n",
+                       g_selected_file, g_queue_len, full_add ? " [FULL]" : "");
+                // Redraw so the position markers appear/disappear immediately.
                 draw_track_list(mp3_list_obj, g_playlist, g_track_count,
                                 g_selected_file, g_selected_file);
+                if (full_add) {
+                    // Nothing was added — flash a notice in the left hint bar.
+                    lv_label_set_text(mp3_hint_left_obj, "Queue full (9)");
+                    g_queue_full_flash_until = now_us + (uint64_t)MP3_QUEUE_FULL_FLASH_MS * 1000;
+                } else {
+                    g_queue_full_flash_until = 0;  // a real add/remove cancels any pending flash
+                }
+            }
+
+            // HOLD tier 2 (~1500ms) → keep holding to clear the whole queue.
+            if (btn_a && a_hold_fired && !a_clear_fired && !a_press_wake &&
+                !g_mp3_inactive && !show_now_playing &&
+                (now_us - a_press_us) / 1000 >= A_HOLD_CLEAR_QUEUE_MS) {
+
+                a_clear_fired = true;
+                mp3_queue_clear();
+                printf("Queue cleared\n");
+                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
+                                g_selected_file, g_selected_file);
+                if (g_queue_full_flash_until) {
+                    // The full-queue notice from tier-1 is now stale — drop it.
+                    g_queue_full_flash_until = 0;
+                    update_mp3_bottom_bar_left(mp3_hint_left_obj, g_playlist[current_index]);
+                }
             }
 
             // TAP (released without a hold) → original behaviour.
@@ -4589,7 +4708,7 @@ void play_mp3_stream(const char *start_filename) {
     static UINT br;
     if (f_open(&rf, RESUME_FILE, FA_READ) == FR_OK) {
         if (f_read(&rf, &g_resume, sizeof(g_resume), &br) == FR_OK &&
-            br == sizeof(g_resume) &&
+            br >= RESUME_V1_BYTES &&
             g_resume.magic == RESUME_MAGIC) {
 
             printf("Resume loaded: track=%d pos=%ums\n",
@@ -4650,8 +4769,17 @@ void play_mp3_stream(const char *start_filename) {
         g_repeat_mode        = (repeat_mode_t)g_resume.repeat_mode;
         g_manual_track_override = g_resume.manual_override;  // Restore manual override if any
 
-        printf("Resuming track %d at %u ms manual_override=%d\n",
-            current_index, resume_position_ms, g_manual_track_override);
+        // Restore the play-next queue, dropping any indices that no longer point
+        // at a valid track (the playlist may have changed since last session).
+        g_queue_len = 0;
+        for (uint8_t k = 0; k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++) {
+            int qi = g_resume.queue[k];
+            if (qi >= 0 && qi < g_track_count)
+                g_queue[g_queue_len++] = qi;
+        }
+
+        printf("Resuming track %d at %u ms manual_override=%d queue=%u\n",
+            current_index, resume_position_ms, g_manual_track_override, g_queue_len);
 
         if (g_shuffle_enabled) {
             // Try to restore existing shuffle order from disk
@@ -4687,7 +4815,7 @@ void play_mp3_stream(const char *start_filename) {
     mp3_hint_right_obj = hint_right;
     g_selected_file = current_index;
     g_now_playing_index = current_index;
-    g_play_next_queued  = -1;
+    // Note: g_queue is left as restored above (empty if there was no resume).
 
     // Land directly on the Now Playing view (the default), drawn *before* the
     // track is opened, so the track list never flashes by first. Title shows the
@@ -4752,12 +4880,12 @@ void play_mp3_stream(const char *start_filename) {
             if (show_now_playing) g_selected_file = current_index;
 
         } else if (r == PLAY_RESULT_NEXT) {
-            if (g_play_next_queued >= 0 && g_play_next_queued < g_track_count) {
+            int q_next = mp3_queue_pop();
+            if (q_next >= 0 && q_next < g_track_count) {
                 // A "play next" track was queued — play it now, then resume the
                 // normal queue afterwards (same one-off override semantics as a
                 // manual selection).
-                current_index = g_play_next_queued;
-                g_play_next_queued = -1;
+                current_index = q_next;
                 if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
                     g_manual_track_override = current_index;
                     for (int i = 0; i < g_track_count; i++) {
