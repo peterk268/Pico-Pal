@@ -604,7 +604,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 22
+#define IG_MENU_MAX 23
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
