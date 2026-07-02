@@ -29,7 +29,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    11
+#define SETTINGS_HUB_MAX    12
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
