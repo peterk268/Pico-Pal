@@ -140,6 +140,20 @@ static void mp3_spk_gain_dec(void) {
     if (g_spk_gain > SPK_GAIN_6DB) mp3_spk_gain_set((spk_gain_t)(g_spk_gain - 1));
 }
 
+// Clear the play-next queue from the menu (the same thing a long hold-A on a
+// track row does). The track list redraws with the markers gone when the menu
+// closes. Shows the current depth so the row doubles as a queue indicator.
+static void mp3_get_queue_text(char *out, size_t sz) {
+    snprintf(out, sz, "%u", g_queue_len);
+}
+static void mp3_menu_clear_queue(void) {
+    mp3_queue_clear();
+    // Mark the track list dirty so the mp3 loop rebuilds it when the menu overlay
+    // is torn down (same pattern as the Background dirty flag) — otherwise the
+    // now-stale position markers linger until the next up/down redraw.
+    g_queue_dirty = true;
+}
+
 static void mp3_reset_audio_defaults(void) {
     g_analog_gain = ANALOG_GAIN;
     g_3d_enabled  = true;
@@ -166,7 +180,9 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-#define MP3_MENU_MAX 19
+// FULL scope: 5 top + Always-On + Idle Check-In + Pocket + EQ + 3D + Gain +
+// SpkGain + Output + Reset + Background + 3 Night + Time&Battery + Clear Queue.
+#define MP3_MENU_MAX 20
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -199,6 +215,11 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Button Lock   ", IG_ITEM_TOGGLE, mp3_get_lock_text,
         mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE }));
+    // Play-next queue: hold A on a track row to add/remove it, long-hold A to
+    // clear; this row shows the depth and clears it from the menu too.
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Clear Queue   ", IG_ITEM_ACTION, mp3_get_queue_text,
+        mp3_menu_clear_queue, NULL, mp3_menu_clear_queue, IG_ACT_NONE }));
 
     // --- Persistent prefs (FULL + PREFS) ---
     // Always-On Display: dim + keep the panel lit on idle instead of sleeping.
