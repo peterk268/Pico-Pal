@@ -85,6 +85,18 @@
 #define USE_I2S_32BIT 1
 #endif
 
+// 32-bit audio only: where the PCM decode double-buffer lives.
+// 0 = SRAM-first (plain malloc; spills to PSRAM only if SRAM can't fit it). The
+//     I2S DMA then reads SRAM, so it never contends on the QMI bus -> no white
+//     scanline glitch. This is the default.
+// 1 = force the PCM buffers into PSRAM (psram_malloc). Frees ~96KB SRAM but the
+//     I2S DMA reads PSRAM directly, reintroducing the subtle white-line glitch
+//     (mitigated but not eliminated by the scanline-DMA priority bump). Only
+//     needed if a future codec/feature genuinely needs that SRAM back.
+#ifndef PCM_FORCE_PSRAM
+#define PCM_FORCE_PSRAM 0
+#endif
+
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
 // TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
 #define PRINT_MEM_STATS 0
