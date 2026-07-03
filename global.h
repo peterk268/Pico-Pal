@@ -215,6 +215,13 @@ bool g_idle_checkin = false;
 bool g_pocket_detect = false;
 #define GAME_POCKET_SLEEP_US     (2ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
 
+// Gyro "twist-flick" menu gesture (IMU). When ON, a quick wrist-twist of the
+// device opens the in-game menu / MP3 menu — an alternative to SELECT+START.
+// Default OFF (persisted in system.bin idle_flags byte).
+bool g_imu_menu_gesture = false;
+// Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
+#define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
+
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
 #define SAFE_OVERCLOCK 1

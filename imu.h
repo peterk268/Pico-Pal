@@ -687,23 +687,38 @@ static inline bool imu_pocket_ensure_ready(void) {
     if (s_imu_pocket_ready) return true;
     if (!imu_check_whoami()) return false;
 
-    // BDU + auto-increment; accel 104 Hz, ±4g (matches imu_basic_config / MBC7)
+    // BDU + auto-increment; accel 104 Hz, ±4g (matches imu_basic_config / MBC7).
+    // Only power the accel up if it's off — never DOWNGRADE a higher ODR another
+    // feature may have chosen. 6D orientation is happy to run at any ODR.
     imu_write_reg(IMU_REG_CTRL3_C, 0b01000100);
-    imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2));
+    { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
+      if ((xl >> 4) == 0)
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
 
-    // 6D orientation angle threshold; D4D_EN=0 -> full 6D (all six faces)
-    imu_write_reg(IMU_REG_TAP_THS_6D, (uint8_t)(IMU_SIXD_THS << 5));
+    // 6D orientation angle threshold; D4D_EN=0 -> full 6D (all six faces).
+    // TAP_THS_6D bits[6:5] are the 6D angle; bits[4:0] are the Z-axis hardware
+    // tap threshold (unused here) — read-modify-write only our [7:5] bits so we
+    // don't disturb the low bits.
+    { uint8_t v6 = 0; imu_read_reg(IMU_REG_TAP_THS_6D, &v6);
+      v6 = (uint8_t)((v6 & 0x1F) | (IMU_SIXD_THS << 5));
+      imu_write_reg(IMU_REG_TAP_THS_6D, v6); }
 
 #if IMU_POCKET_REQUIRE_STATIONARY
     // Enable the inactivity engine so WAKE_UP_SRC.SLEEP_STATE is meaningful.
     // TAP_CFG2: bit7 INTERRUPTS_ENABLE, bits[6:5] INACT_EN=01 (accel->12.5Hz LP).
-    imu_write_reg(IMU_REG_WAKE_UP_THS, 0x02);   // ~125 mg wake threshold
+    // Read-modify-write WAKE_UP_THS so we only set our wake bits and leave the
+    // upper bit (SINGLE_DOUBLE_TAP) untouched.
+    { uint8_t vw = 0; imu_read_reg(IMU_REG_WAKE_UP_THS, &vw);
+      imu_write_reg(IMU_REG_WAKE_UP_THS, (uint8_t)((vw & 0x80) | 0x02)); } // ~125 mg wake threshold
     imu_write_reg(IMU_REG_WAKE_UP_DUR, 0x00);   // shortest sleep-detect duration
-    imu_write_reg(IMU_REG_TAP_CFG2, 0xA0);
+    { uint8_t v2 = 0; imu_read_reg(IMU_REG_TAP_CFG2, &v2);
+      imu_write_reg(IMU_REG_TAP_CFG2, (uint8_t)((v2 & 0x1F) | 0xA0)); }
 #else
     // Enable the interrupt/embedded engine (needed for the 6D block to run),
     // but do NOT change ODR on inactivity (keeps MBC7 tilt behavior intact).
-    imu_write_reg(IMU_REG_TAP_CFG2, 0x80);
+    // Preserve TAP_CFG2 low bits (Y tap threshold, owned by the tap gesture).
+    { uint8_t v2 = 0; imu_read_reg(IMU_REG_TAP_CFG2, &v2);
+      imu_write_reg(IMU_REG_TAP_CFG2, (uint8_t)((v2 & 0x1F) | 0x80)); }
 #endif
 
     s_imu_pocket_ready = true;
@@ -724,6 +739,121 @@ static inline bool imu_in_pocket(void) {
     if (down) down = (imu_read_wake_src() & IMU_WAKE_SLEEP_STATE) != 0;
 #endif
     return down;
+}
+
+/* ============================================================
+ * Gyro "twist-flick" menu gesture, POLLED.
+ *
+ * A deliberate wrist twist spins the device fast (hundreds of deg/s) about one
+ * axis — the gyro reads that angular velocity directly. Unlike a tap (a damped,
+ * ambiguous impulse when the device is hand-held), a twist is a huge, clean
+ * signal that normal gameplay handling never produces. We watch the |angular
+ * rate| about one axis (IMU_TWIST_AXIS — a sideways roll) and fire once it
+ * crosses a threshold, with a refractory lockout so the flick out AND its return
+ * swing open the menu exactly once.
+ *
+ * Needs the GYRO powered (accel-only features like pocket/MBC7 don't enable it),
+ * so ensure() turns on CTRL2_G. Accel is left untouched, so pocket 6D + MBC7
+ * tilt are unaffected. Cost: the gyro draws ~0.6 mA while this is enabled.
+ * ============================================================ */
+
+/* Peak angular rate (deg/s) that counts as a twist. Normal handling stays well
+ * under ~150 dps; a deliberate flick is 300-800+. Raise to demand a sharper
+ * twist (fewer false opens); lower if it's hard to trigger. */
+#ifndef IMU_TWIST_THS_DPS
+#define IMU_TWIST_THS_DPS        500.0f
+#endif
+/* Which gyro axis the trigger twist drives. The wanted gesture — tilt the left/
+ * right side down and back while the screen keeps facing you — is a ROLL about
+ * the screen-normal axis = gyro Z. Front/back pitch is a different axis (Y), so
+ * Z-only rejects it. If the debug X=/Y=/Z= values show your twist on another
+ * axis, change this: 0=X, 1=Y, 2=Z. */
+#ifndef IMU_TWIST_AXIS
+#define IMU_TWIST_AXIS           2
+#endif
+/* After a twist fires, ignore further twists this long so the return half of the
+ * flick (and any wobble) doesn't re-open the menu. */
+#ifndef IMU_TWIST_REFRACTORY_US
+#define IMU_TWIST_REFRACTORY_US  600000ULL
+#endif
+/* Serial debug: prints fires + near-misses (to help set the threshold) + a
+ * heartbeat. Set 0 once it's dialed in. */
+#ifndef IMU_TWIST_DEBUG
+#define IMU_TWIST_DEBUG          0
+#endif
+
+static bool s_imu_twist_ready = false;
+
+/* Lazy one-time config. Safe to call every poll; touches the IMU only the first
+ * successful time. Independent of pocket/MBC7 (accel untouched). */
+static inline bool imu_twist_ensure_ready(void) {
+    if (s_imu_twist_ready) return true;
+    if (!imu_check_whoami()) {
+#if IMU_TWIST_DEBUG
+        printf("[TWIST] ensure: WHOAMI FAIL (IMU not on I2C)\n");
+#endif
+        return false;
+    }
+
+    uint8_t v = 0;
+    // BDU + auto-increment (idempotent with pocket / MBC7 setup).
+    imu_read_reg(IMU_REG_CTRL3_C, &v);
+    imu_write_reg(IMU_REG_CTRL3_C, (uint8_t)(v | 0b01000100));
+
+    // Gyro ON: 208 Hz (snappy enough for a fast twist), ±2000 dps (huge headroom
+    // so even a violent flick never clips).
+    imu_write_reg(IMU_REG_CTRL2_G, (IMU_ODR_208_HZ << 4) | (IMU_GYRO_SCALE_2000DPS << 2));
+
+    s_imu_twist_ready = true;
+#if IMU_TWIST_DEBUG
+    uint8_t c2=0, c3=0, who=0;
+    imu_read_reg(IMU_REG_WHO_AM_I, &who);
+    imu_read_reg(IMU_REG_CTRL2_G, &c2);
+    imu_read_reg(IMU_REG_CTRL3_C, &c3);
+    printf("[TWIST] cfg applied whoami=0x%02X CTRL2_G=0x%02X CTRL3_C=0x%02X ths=%.0f dps\n",
+           who, c2, c3, (double)IMU_TWIST_THS_DPS);
+#endif
+    return true;
+}
+
+/* Poll the gyro; returns true on a deliberate twist-flick. Poll often (~40 ms)
+ * so the short twist peak isn't sampled between reads. */
+static inline bool imu_poll_menu_gesture(void) {
+    float gx, gy, gz;
+    imu_read_gyro_dps(&gx, &gy, &gz, IMU_GYRO_SCALE_2000DPS);
+    // Rate about the selected axis only (IMU_TWIST_AXIS) — a sideways roll is one
+    // axis; watching only it rejects front/back pitch on the others.
+    float g3[3] = { gx, gy, gz };
+    float sel = g3[IMU_TWIST_AXIS];
+    float peak = sel < 0 ? -sel : sel;
+
+    static uint64_t refractory_until = 0;
+    uint64_t now = time_us_64();
+    bool fire = false;
+    if (peak >= IMU_TWIST_THS_DPS && now >= refractory_until) {
+        fire = true;
+        refractory_until = now + IMU_TWIST_REFRACTORY_US;
+    }
+
+#if IMU_TWIST_DEBUG
+    // For visibility, gate near-miss logging on ANY axis moving (not just the
+    // selected one) so you can see which axis your gesture actually drives.
+    float amax = g3[0] < 0 ? -g3[0] : g3[0];
+    for (int k = 1; k < 3; k++) { float a = g3[k] < 0 ? -g3[k] : g3[k]; if (a > amax) amax = a; }
+    static unsigned beat = 0;
+    if (fire) {
+        printf("[TWIST] FIRE axis%d=%.0f dps (X=%.0f Y=%.0f Z=%.0f) -> OPEN\n",
+               IMU_TWIST_AXIS, (double)peak, (double)gx, (double)gy, (double)gz);
+    } else if (amax >= (IMU_TWIST_THS_DPS * 0.5f)) {
+        printf("[TWIST] near: sel(axis%d)=%.0f  X=%.0f Y=%.0f Z=%.0f\n",
+               IMU_TWIST_AXIS, (double)peak, (double)gx, (double)gy, (double)gz);
+    } else if (++beat >= 25) {   // ~1s at 40 ms poll
+        beat = 0;
+        printf("[TWIST] poll alive  X=%.0f Y=%.0f Z=%.0f\n",
+               (double)gx, (double)gy, (double)gz);
+    }
+#endif
+    return fire;
 }
 
 #endif /* IMU_H */

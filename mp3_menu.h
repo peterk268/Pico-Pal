@@ -180,9 +180,10 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-// FULL scope: 5 top + Always-On + Idle Check-In + Pocket + EQ + 3D + Gain +
-// SpkGain + Output + Reset + Background + 3 Night + Time&Battery + Clear Queue.
-#define MP3_MENU_MAX 20
+// FULL scope: 5 top + Always-On + Idle Check-In + Pocket + Twist-to-Menu + EQ +
+// 3D + Gain + SpkGain + Output + Reset + Background + 3 Night + Time&Battery +
+// Clear Queue.
+#define MP3_MENU_MAX 21
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -234,6 +235,10 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Pocket Detect", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
+    // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
+    MP3_PUT(((ig_menu_item_t){
+        "Twist to Menu", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
 #if ENABLE_EQ
     MP3_PUT(((ig_menu_item_t){
         "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,

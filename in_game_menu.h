@@ -308,6 +308,16 @@ static void ig_toggle_pocket_detect(void) {
     g_pocket_detect = !g_pocket_detect;
 }
 
+static void ig_get_twistmenu_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_imu_menu_gesture ? "ON" : "OFF");
+}
+// Twist to Menu (universal flag, shared with Music): when ON, a quick sideways
+// wrist-twist of the device opens this menu (or the MP3 menu), an alternative to
+// SELECT+START. Persisted in system.bin.
+static void ig_toggle_twistmenu(void) {
+    g_imu_menu_gesture = !g_imu_menu_gesture;
+}
+
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
 #if ENABLE_CRT_PHOSPHOR
     const char *names[] = { "Off", "Scanlines", "BFI", "Scanlines+BFI", "Phosphor" };
@@ -604,7 +614,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 23
+#define IG_MENU_MAX 24
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -655,6 +665,10 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Pocket Detect     ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
+    // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
+    if (full) IG_PUT(((ig_menu_item_t){
+        "Twist to Menu     ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
