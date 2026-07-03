@@ -110,6 +110,17 @@
 #define GB_AUDIO_FORCE_PSRAM 0
 #endif
 
+// Alarm audio: where the alarm wake-sound + sleep-sound PCM buffer (pcm_buf,
+// ~48KB) lives. Like the game, the alarm feeds via the copy path (i2s_dma_write
+// into the SRAM dma_buf), so the realtime DMA reads SRAM either way (no white
+// lines) — but with pcm_buf in PSRAM the 48KB PSRAM->SRAM copy is the SAME copy
+// that crackled 32-bit music before it went direct, so SRAM is the clean default.
+// 0 = SRAM (default; copy is SRAM->SRAM, no crackle; ~48KB during the alarm app).
+// 1 = PSRAM escape hatch — reclaim ~48KB SRAM if the alarm app ever runs tight.
+#ifndef ALARM_AUDIO_FORCE_PSRAM
+#define ALARM_AUDIO_FORCE_PSRAM 0
+#endif
+
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
 // TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
 #define PRINT_MEM_STATS 0
