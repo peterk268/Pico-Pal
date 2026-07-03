@@ -598,7 +598,18 @@ while(true)
 				audio_callback(NULL, (int16_t *)stream, AUDIO_BUFFER_SIZE_BYTES);
 #if USE_I2S_32BIT
 				static int32_t *gb_stream_int32 = NULL;
-				if (!gb_stream_int32) gb_stream_int32 = (int32_t *)psram_malloc(AUDIO_SAMPLES * 2 * sizeof(int32_t));
+				// GB_AUDIO_FORCE_PSRAM=0 (default): SRAM via plain malloc (SRAM-first).
+				// This ~5.8KB buffer is widened here then copied by i2s_dma_write into the
+				// SRAM dma_buf, so keeping it in PSRAM was a pointless round-trip that added
+				// QMI traffic competing with the ROM-in-PSRAM fetches; SRAM makes both copies
+				// SRAM-fast. =1: force PSRAM to reclaim ~5.8KB SRAM (see settings.h).
+				if (!gb_stream_int32) {
+#if GB_AUDIO_FORCE_PSRAM
+					gb_stream_int32 = (int32_t *)psram_malloc(AUDIO_SAMPLES * 2 * sizeof(int32_t));
+#else
+					gb_stream_int32 = (int32_t *)malloc(AUDIO_SAMPLES * 2 * sizeof(int32_t));
+#endif
+				}
 				if (gb_stream_int32) {
 					const int16_t *src = (const int16_t *)stream;
 					for (uint32_t i = 0; i < AUDIO_SAMPLES * 2; i++)
