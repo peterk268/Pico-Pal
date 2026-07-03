@@ -97,6 +97,19 @@
 #define PCM_FORCE_PSRAM 0
 #endif
 
+// Game (GBC) audio: where gb_stream_int32 (~5.8KB widened int32 APU buffer) lives.
+// UNLIKE music's PCM_FORCE_PSRAM, this costs NO glitch either way — the game's
+// realtime DMA reads the SRAM dma_buf regardless (copy path). PSRAM just adds a
+// pointless round-trip (widen into PSRAM, then i2s_dma_write copies it back to the
+// SRAM dma_buf) whose QMI traffic competes with ROM-in-PSRAM fetches.
+// 0 = SRAM (default; both copies SRAM-fast, ~5.8KB off the game's ~19KB headroom).
+// 1 = PSRAM escape hatch — reclaim ~5.8KB SRAM if gameplay ever runs tight.
+// SRAM-reclaim escape hatches, tightest apps first: PCM_FORCE_PSRAM (music, +96KB
+// but re-glitches) and GB_AUDIO_FORCE_PSRAM (game, +5.8KB, no downside but a round-trip).
+#ifndef GB_AUDIO_FORCE_PSRAM
+#define GB_AUDIO_FORCE_PSRAM 0
+#endif
+
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
 // TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
 #define PRINT_MEM_STATS 0
