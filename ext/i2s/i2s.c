@@ -30,6 +30,52 @@ static inline void i2s_zero_words(uint32_t *dst, uint32_t n) {
 #define I2S_ZERO(dst, words)      memset((dst), 0, (words) * sizeof(uint32_t))
 #endif
 
+// ---------------------------------------------------------------------------
+// Silence source.
+//
+// Normally silence zeroes and streams the malloc'd dma_buf (used by the gameplay
+// APU + alarm copy-path feeders in every mode, and by 16-bit music).
+//
+// 32-bit MUSIC releases dma_buf via i2s_release_dma_buf() to reclaim ~48KB SRAM
+// for the PCM double-buffer (music feeds directly from those PCM buffers, never
+// via dma_buf). Once released, dma_buf points at the static i2s_silence_word and
+// silence streams that SINGLE word with read-increment DISABLED (the DMA re-reads
+// one address dma_trans_count times). Because that clears INCR_READ, every direct
+// DATA feed re-asserts it (see i2s_dma_set_incr_read). The branch is at runtime on
+// dma_buf, so game/alarm (real dma_buf) and music (released) coexist correctly.
+// ---------------------------------------------------------------------------
+#if USE_I2S_32BIT
+static uint32_t i2s_silence_word = 0;
+
+static inline void i2s_dma_set_incr_read(i2s_config_t *cfg, bool incr) {
+    if (incr)
+        hw_set_bits(&dma_hw->ch[cfg->dma_channel].al1_ctrl, DMA_CH0_CTRL_TRIG_INCR_READ_BITS);
+    else
+        hw_clear_bits(&dma_hw->ch[cfg->dma_channel].al1_ctrl, DMA_CH0_CTRL_TRIG_INCR_READ_BITS);
+}
+#define I2S_START_SILENCE(cfg) do {                                              \
+    if ((cfg)->dma_buf == &i2s_silence_word) {                                  \
+        /* music released dma_buf: 1 zero word, no read-increment */            \
+        i2s_dma_set_incr_read((cfg), false);                                    \
+        dma_channel_transfer_from_buffer_now((cfg)->dma_channel,                \
+                                             &i2s_silence_word,                 \
+                                             (cfg)->dma_trans_count);           \
+    } else {                                                                    \
+        I2S_ZERO((cfg)->dma_buf, (cfg)->dma_trans_count);                       \
+        dma_channel_transfer_from_buffer_now((cfg)->dma_channel,                \
+                                             (cfg)->dma_buf,                     \
+                                             (cfg)->dma_trans_count);           \
+    }                                                                           \
+} while (0)
+#else
+#define I2S_START_SILENCE(cfg) do {                                              \
+    I2S_ZERO((cfg)->dma_buf, (cfg)->dma_trans_count);                           \
+    dma_channel_transfer_from_buffer_now((cfg)->dma_channel,                    \
+                                         (cfg)->dma_buf,                        \
+                                         (cfg)->dma_trans_count);               \
+} while (0)
+#endif
+
 // I2S
 #define I2S_PIO              pio1
 #define I2S_PIO_GPIO         GPIO_FUNC_PIO1
@@ -165,7 +211,10 @@ void i2s_init(i2s_config_t *i2s_config) {
 
     pio_sm_set_enabled(i2s_config->pio, i2s_config->sm, false);
 
-    /* Allocate memory for the DMA buffer */
+    /* Allocate memory for the DMA buffer. Needed by the copy-path feeders
+     * (gameplay APU + alarm, i2s_dma_write*) in every mode. The MUSIC app, which
+     * feeds directly from its PCM buffers (i2s_dma_write_direct*), releases this
+     * ~48KB later via i2s_release_dma_buf() to reclaim the SRAM. */
     i2s_config->dma_buf=malloc(i2s_config->dma_trans_count*sizeof(uint32_t));
 
     /* Direct Memory Access setup */
@@ -176,6 +225,13 @@ void i2s_init(i2s_config_t *i2s_config) {
     channel_config_set_write_increment(&dma_config, false);
     channel_config_set_dreq(&dma_config, pio_get_dreq(i2s_config->pio, i2s_config->sm, true));
     channel_config_set_transfer_data_size(&dma_config, DMA_SIZE_32);
+    // Keep the audio feed at LOW bus priority: under USE_I2S_32BIT it reads
+    // directly from PSRAM (QMI) and must lose arbitration ties to the latency-
+    // critical scanline DMA (set HIGH_PRIORITY in setup_dpi) so a slow PSRAM read
+    // can't stall the video FIFO -> white scanline. DREQ-paced audio has ~45us of
+    // FIFO slack per word, so losing ties never underruns the I2S FIFO. (Default
+    // is already low; set explicitly to document the dependency.)
+    channel_config_set_high_priority(&dma_config, false);
     dma_channel_configure(i2s_config->dma_channel,
                           &dma_config,
                           &(i2s_config->pio->txf[i2s_config->sm]),    // Destination pointer
@@ -194,6 +250,15 @@ void i2s_init(i2s_config_t *i2s_config) {
 
 void i2s_resize_dma(i2s_config_t *i2s_config, uint32_t dma_trans_count) {
     if (!i2s_config || dma_trans_count == 0) return;
+#if USE_I2S_32BIT
+    // If music already released dma_buf (points at the static zero word), don't
+    // free/realloc it — just track the new length; the source addr is per-transfer.
+    if (i2s_config->dma_buf == &i2s_silence_word) {
+        i2s_config->dma_trans_count = dma_trans_count;
+        dma_channel_set_trans_count(i2s_config->dma_channel, dma_trans_count, false);
+        return;
+    }
+#endif
     if (i2s_config->dma_buf && i2s_config->dma_trans_count == dma_trans_count) return;
 
     if (i2s_config->dma_buf) free(i2s_config->dma_buf);
@@ -244,10 +309,7 @@ void I2S_FEED_SECTION(i2s_dma_write)(i2s_config_t *i2s_config, const i2s_sample_
 void I2S_FEED_SECTION(i2s_dma_write_silence)(i2s_config_t *i2s_config) {
     if (!i2s_config || !i2s_config->dma_buf) return;
     dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
-    I2S_ZERO(i2s_config->dma_buf, i2s_config->dma_trans_count);
-    dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
-                                        i2s_config->dma_buf,
-                                        i2s_config->dma_trans_count);
+    I2S_START_SILENCE(i2s_config);
 }
 
 /**
@@ -258,10 +320,7 @@ bool I2S_FEED_SECTION(i2s_dma_write_silence_non_blocking)(i2s_config_t *i2s_conf
         return true;
     if (dma_channel_is_busy(i2s_config->dma_channel))
         return false;
-    I2S_ZERO(i2s_config->dma_buf, i2s_config->dma_trans_count);
-    dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
-                                        i2s_config->dma_buf,
-                                        i2s_config->dma_trans_count);
+    I2S_START_SILENCE(i2s_config);
     return true;
 }
 
@@ -317,6 +376,7 @@ bool __no_inline_not_in_flash_func(i2s_dma_write_direct_non_blocking)(i2s_config
         return true; // treat invalid state as "ready" to avoid locking
     if (dma_channel_is_busy(i2s_config->dma_channel))
         return false;
+    i2s_dma_set_incr_read(i2s_config, true); // silence may have cleared INCR_READ
     dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
                                         samples,
                                         i2s_config->dma_trans_count);
@@ -331,9 +391,26 @@ bool __no_inline_not_in_flash_func(i2s_dma_write_direct_non_blocking)(i2s_config
 void __no_inline_not_in_flash_func(i2s_dma_write_direct)(i2s_config_t *i2s_config, const i2s_sample_t *samples) {
     if (!i2s_config || !samples) return;
     dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
+    i2s_dma_set_incr_read(i2s_config, true); // silence may have cleared INCR_READ
     dma_channel_transfer_from_buffer_now(i2s_config->dma_channel,
                                         samples,
                                         i2s_config->dma_trans_count);
+}
+
+/**
+ * MUSIC-ONLY: release the large SRAM dma_buf and switch the channel to zero-word
+ * silence. Music feeds directly from its PCM buffers (i2s_dma_write_direct*) and
+ * never uses dma_buf for data, so freeing it reclaims ~48KB SRAM for the PCM
+ * double-buffer. Do NOT call this from gameplay/alarm — they feed via the copy
+ * path (i2s_dma_write*) and need dma_buf. Idempotent.
+ */
+void i2s_release_dma_buf(i2s_config_t *i2s_config) {
+    if (!i2s_config) return;
+    if (i2s_config->dma_buf == &i2s_silence_word) return; // already released
+    dma_channel_wait_for_finish_blocking(i2s_config->dma_channel);
+    if (i2s_config->dma_buf) free(i2s_config->dma_buf);
+    i2s_config->dma_buf = &i2s_silence_word;
+    dma_channel_set_read_addr(i2s_config->dma_channel, &i2s_silence_word, false);
 }
 #endif // USE_I2S_32BIT
 

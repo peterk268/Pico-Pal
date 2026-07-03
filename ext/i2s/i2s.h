@@ -59,6 +59,9 @@ bool i2s_dma_write_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *sa
 // Caller must keep `samples` stable until the next accepted call (double-buffering).
 bool i2s_dma_write_direct_non_blocking(i2s_config_t *i2s_config, const i2s_sample_t *samples);
 void i2s_dma_write_direct(i2s_config_t *i2s_config, const i2s_sample_t *samples);
+// Music-only: free the ~48KB dma_buf (music feeds direct from PCM buffers) to
+// reclaim SRAM. Game/alarm keep dma_buf (copy path). See i2s.c for details.
+void i2s_release_dma_buf(i2s_config_t *i2s_config);
 #endif
 void i2s_dma_write_silence(i2s_config_t *i2s_config);
 bool i2s_dma_write_silence_non_blocking(i2s_config_t *i2s_config);

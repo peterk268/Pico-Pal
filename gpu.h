@@ -631,6 +631,23 @@ void setup_dpi() {
     fb_init();
 
     scanvideo_setup(&VGA_MODE);
+
+    // Give the scanline feed DMA channels bus-arbitration priority over every
+    // other DMA master. The DPI PIO FIFO drains at pixel rate with tiny slack,
+    // so the scanline DMA is the latency-critical master: a single lower-priority
+    // read winning an arbitration tie (notably the 32-bit-audio DMA now streaming
+    // straight from PSRAM over the shared QMI, see i2s_dma_write_direct*) can
+    // stall the SRAM->PIO refill past the FIFO deadline -> one white scanline.
+    // HIGH_PRIORITY only wins ties; DREQ-paced audio has ~45us of FIFO slack per
+    // word so it never underruns from losing them. scanvideo claims DMA channels
+    // 0..2 (scanline data) + 3..4 (chain/CB) in scanvideo_setup(), before sd/i2s
+    // init grab any channel, so these numbers are stable; setting the bit on an
+    // idle/unclaimed channel is harmless. al1_ctrl is the non-trigger CTRL alias,
+    // so this is a safe atomic set-bit even while the feed is running.
+    for (uint ch = 0; ch <= 4; ch++) {
+        hw_set_bits(&dma_hw->ch[ch].al1_ctrl, DMA_CH0_CTRL_TRIG_HIGH_PRIORITY_BITS);
+    }
+
 #if !SCANVIDEO_FEED_IRQ_ON_CORE1
     // Legacy: core0 owns + starts the scanline feed here.
     scanvideo_timing_enable(true);

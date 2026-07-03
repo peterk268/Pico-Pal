@@ -2724,11 +2724,43 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
     uint8_t channels = track_channels;
     // Persistent decode buffers — allocated once at max (stereo) size, reused across tracks.
-    // PCM_ALLOC routes these to PSRAM under 32-bit audio (keeps the doubled buffers
-    // off SRAM); they are only the i2s_dma_write() memcpy source, never the realtime
-    // DMA source (dma_buf stays in SRAM), so PSRAM latency is harmless here.
+    // Under 32-bit audio the I2S DMA reads these buffers DIRECTLY (i2s_dma_write_direct*),
+    // so their placement matters: SRAM means the DMA never touches the QMI, which removes
+    // the read-master contention that starves the scanline DMA -> white scanlines. So
+    // prefer SRAM (the reclaimed dma_buf makes room), and fall back to PSRAM only if this
+    // codec's decoder leaves too little SRAM for 2x48KB. The direct feed works identically
+    // from either pool; PSRAM just reintroduces the (priority-mitigated) subtle glitch.
+    // Buffers persist for the whole music session and are cleared by the reboot that exits
+    // the app (apps never return — main.c), so there's no alloc churn or fragmentation, and
+    // this SRAM is never held into the game app.
+#if USE_I2S_32BIT
+    // PCM_FORCE_PSRAM=0 (default): plain malloc(), NOT PCM_ALLOC/psram_malloc.
+    // The wrapped allocator (sfe_pico_alloc) serves from SRAM first and only
+    // spills to the main PSRAM pool if SRAM can't satisfy the request, so a plain
+    // malloc already gives us "SRAM if it fits, PSRAM otherwise" — no explicit
+    // fallback needed. Since these persistent buffers are allocated on the FIRST
+    // track (SRAM at its emptiest), 96KB comfortably fits SRAM in practice. The
+    // I2S DMA then reads SRAM -> no QMI contention -> no white-line glitch. We
+    // report the landing pool by address so a silent PSRAM spill is visible.
+    // PCM_FORCE_PSRAM=1: force PSRAM (frees ~96KB SRAM, glitch returns).
+    bool pcm_first_alloc = (!s_pcmA || !s_pcmB);
+#if PCM_FORCE_PSRAM
+    if (!s_pcmA) s_pcmA = (i2s_sample_t *)psram_malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+    if (!s_pcmB) s_pcmB = (i2s_sample_t *)psram_malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+#else
+    if (!s_pcmA) s_pcmA = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+    if (!s_pcmB) s_pcmB = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+#endif
+    if (pcm_first_alloc && s_pcmA && s_pcmB) {
+        // RP2350 SRAM heap is 0x20xxxxxx; PSRAM (QMI XIP) is 0x11xxxxxx.
+        bool in_sram = (((uintptr_t)s_pcmA | (uintptr_t)s_pcmB) & 0xFF000000u) == 0x20000000u;
+        printf("[MP3] PCM double-buffer in %s (pcmA=%p pcmB=%p)\n",
+               in_sram ? "SRAM" : "PSRAM", (void *)s_pcmA, (void *)s_pcmB);
+    }
+#else
     if (!s_pcmA) s_pcmA = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
     if (!s_pcmB) s_pcmB = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
+#endif
     // Pre-allocate drmp3 pData buffer to guarantee SRAM placement — MP3 only.
     // WAV/FLAC/M4A freed it above and never touch it.
     if (is_mp3 && !s_drmp3_pdata) {
@@ -4655,6 +4687,15 @@ void play_mp3_stream(const char *start_filename) {
 	if (free_fb) { free(free_fb); free_fb = NULL; }
     lvgl_fb = front_fb->data;
     lv_buf1 = (lv_color_t *)write_fb->data;
+
+#if USE_I2S_32BIT
+    // MUSIC feeds directly from its PCM buffers (i2s_dma_write_direct*), so it
+    // never needs the ~48KB SRAM dma_buf the copy-path (game/alarm) uses. Release
+    // it here to make room for the SRAM PCM double-buffer allocated per-track in
+    // mp3_play_single_track. Silence then streams from the zero word. Game/alarm
+    // never enter here, so they keep their dma_buf.
+    i2s_release_dma_buf(&i2s_config);
+#endif
 
     static lv_disp_draw_buf_t draw_buf;
     lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
