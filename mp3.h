@@ -3166,6 +3166,46 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
 
             // ==================================================================
+            // Twist-flick menu gesture (alt to SELECT+START). Polled ~40ms so the
+            // short gyro twist peak isn't missed. Ignored when locked or while the
+            // panel is off/dim so a jostle can't pop the menu — mirrors the open
+            // sequence in the SELECT+START handler.
+            // ==================================================================
+            if (g_imu_menu_gesture && !g_buttons_locked &&
+                !g_mp3_inactive && !g_mp3_dimmed && !woke_from_inactive_this_tick) {
+                static uint64_t last_twist_poll_us = 0;
+                if (now_us - last_twist_poll_us >= IMU_MENU_GESTURE_POLL_US) {
+                    last_twist_poll_us = now_us;
+                    if (imu_twist_ensure_ready() && imu_poll_menu_gesture()) {
+                        bool was_paused = paused;
+                        paused = true;
+                        toggle_speakers_if_paused();
+                        open_mp3_menu();
+#ifdef MP3_BG_RUNTIME_SELECT
+                        if (g_np_bg_pref_dirty) {
+                            g_np_bg_pref_dirty = false;
+                            g_np_bg_resolved_index = -1;
+                            if (show_now_playing) draw_now_playing(mp3_list_obj);
+                        }
+#endif
+                        if (g_queue_dirty) {
+                            g_queue_dirty = false;
+                            if (!show_now_playing)
+                                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
+                                                g_selected_file, g_selected_file);
+                        }
+                        paused = was_paused;
+                        toggle_speakers_if_paused();
+                        update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
+                                                             g_repeat_mode,
+                                                             g_shuffle_enabled,
+                                                             paused);
+                        last_interaction_us = now_us;  // menu counts as activity
+                    }
+                }
+            }
+
+            // ==================================================================
             // NEW: SELECT combos (brightness + lock) + SELECT tap handling
             // ==================================================================
 

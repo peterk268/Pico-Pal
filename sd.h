@@ -3563,6 +3563,7 @@ typedef struct {
     uint8_t idle_flags;
 #define SETTINGS_IDLE_ENABLED   0x01
 #define SETTINGS_POCKET_ENABLED 0x02   // g_pocket_detect (IMU pocket detection)
+#define SETTINGS_TWISTMENU_ENABLED 0x04  // g_imu_menu_gesture (twist-to-menu gesture)
 } system_settings_t;
 // Lock the layout: must be strictly larger than the pre-offset 280-byte file so
 // read_system_settings()'s has_disp size check can default legacy files instead
@@ -3660,7 +3661,8 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .always_on = g_mp3_always_on ? 1 : 0,
         .bright_fmt = 1,   // brightness_* fields are level indices
         .idle_flags = (uint8_t)((g_idle_checkin ? SETTINGS_IDLE_ENABLED : 0) |
-                                (g_pocket_detect ? SETTINGS_POCKET_ENABLED : 0)),
+                                (g_pocket_detect ? SETTINGS_POCKET_ENABLED : 0) |
+                                (g_imu_menu_gesture ? SETTINGS_TWISTMENU_ENABLED : 0)),
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -3791,6 +3793,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_mp3_always_on       = (s.always_on != 0);
     g_idle_checkin        = (s.idle_flags & SETTINGS_IDLE_ENABLED) != 0;
     g_pocket_detect       = (s.idle_flags & SETTINGS_POCKET_ENABLED) != 0;
+    g_imu_menu_gesture    = (s.idle_flags & SETTINGS_TWISTMENU_ENABLED) != 0;
 
     // Normalize the struct's brightness fields to the index format so g_saved_settings
     // matches what a fresh make_system_settings() produces (no spurious migration save

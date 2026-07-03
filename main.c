@@ -696,6 +696,35 @@ while(true)
 					last_pocket_poll_us = 0;        // force a fresh IMU read next tick
 				}
 			}
+
+			// MARK: - Twist-flick menu gesture
+			// When enabled, a quick wrist-twist of the device opens the in-game
+			// menu (alternative to SELECT+START). Polled ~40ms so the short gyro
+			// twist peak isn't missed.
+			if (g_imu_menu_gesture) {
+				static uint64_t last_twist_poll_us = 0;
+				if (ig_now - last_twist_poll_us >= IMU_MENU_GESTURE_POLL_US) {
+					last_twist_poll_us = ig_now;
+					if (imu_twist_ensure_ready() && imu_poll_menu_gesture()) {
+						in_game_menu();
+						// Invalidate button edges like the SELECT+START path so
+						// stale combos don't fire on return from the menu.
+						gb.direct.joypad_bits.start  = true;
+						gb.direct.joypad_bits.select = true;
+						prev_joypad_bits.start       = true;
+						prev_joypad_bits.select      = true;
+						gb.direct.joypad_bits.b      = true;
+						prev_joypad_bits.b           = true;
+						gb.direct.joypad_bits.a      = true;
+						prev_joypad_bits.a           = true;
+						last_input_us = time_us_64();  // menu counts as activity
+						if (g_request_exit_to_rom_selector) {
+							g_request_exit_to_rom_selector = false;
+							goto out;
+						}
+					}
+				}
+			}
 		}
 
 		// MARK: - Hotkeys
