@@ -22,6 +22,18 @@
 
 // ── Constants ───────────────────────────────────────────────────
 
+// Alarm PCM buffer placement (mirrors the game's GB_AUDIO_FORCE_PSRAM). Default
+// SRAM so the i2s_dma_write copy is SRAM->SRAM (no crackle); force PSRAM via
+// ALARM_AUDIO_FORCE_PSRAM to reclaim ~48KB SRAM. Alloc/free MUST match pools
+// (SRAM=malloc/free, PSRAM=psram_malloc/psram_free) or the heap corrupts.
+#if USE_I2S_32BIT && ALARM_AUDIO_FORCE_PSRAM
+#define ALARM_PCM_ALLOC(sz) psram_malloc(sz)
+#define ALARM_PCM_FREE(p)   psram_free(p)
+#else
+#define ALARM_PCM_ALLOC(sz) malloc(sz)
+#define ALARM_PCM_FREE(p)   free(p)
+#endif
+
 #define ALARM_MAGIC          0xA1A4C10Du
 #define ALARM_AUDIO_DIR      "/alarm"
 #define ALARM_AUDIO_FILE     "/alarm/dawn.mp3"
@@ -851,7 +863,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 if (is_wav) {
                                     wav_dec = (drwav *)calloc(1, sizeof(drwav));
                                     if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek, wav_fatfs_tell, &stream->file, NULL)) {
-                                        pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -863,7 +875,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 } else if (is_flac) {
                                     flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek, flac_fatfs_tell, &stream->file, NULL);
                                     if (flac_dec) {
-                                        pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -878,7 +890,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                     if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                                    stream, &s_drmp3_alloc)) {
                                         mp3_dec_inited = true;
-                                        pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -918,6 +930,10 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 if (!power_held) {
                     hold_power();
                     power_held = true;
+                    // One-shot alarm-app memory snapshot (pcm_buf placement + heap).
+                    printf("Alarm wake audio: pcm_buf @ %p (%s)\n", (void *)pcm_buf,
+                           (((uintptr_t)pcm_buf & 0xFF000000u) == 0x20000000u) ? "SRAM" : "PSRAM");
+                    print_mem_stats();
                 }
                 // Ramp volume over phase 3
                 int phase3_s = cur_s - ALARM_PHASE2_END_S;
@@ -970,7 +986,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                         f_close(&stream->file);
                         free(stream);
                         stream = NULL;
-                        PCM_FREE(pcm_buf);
+                        ALARM_PCM_FREE(pcm_buf);
                         pcm_buf = NULL;
                         f_mount(NULL, pSD->pcName, 0);
                         if (fs_audio) { free(fs_audio); fs_audio = NULL; }
@@ -1147,7 +1163,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         wav_dec = (drwav *)calloc(1, sizeof(drwav));
         if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek,
                                   wav_fatfs_tell, &stream->file, NULL)) {
-            pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, wav_dec->sampleRate, false);
                 ok = true;
@@ -1157,7 +1173,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek,
                                flac_fatfs_tell, &stream->file, NULL);
         if (flac_dec) {
-            pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, flac_dec->sampleRate, false);
                 ok = true;
@@ -1169,7 +1185,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                    stream, &s_drmp3_alloc)) {
             mp3_dec_inited = true;
-            pcm_buf = (i2s_sample_t *)PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
                 ok = true;
@@ -1181,6 +1197,11 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         printf("Sleep sound: decoder init failed\n");
         goto cleanup;
     }
+
+    // One-shot alarm sleep-sound memory snapshot (pcm_buf placement + heap).
+    printf("Sleep sound: pcm_buf @ %p (%s)\n", (void *)pcm_buf,
+           (((uintptr_t)pcm_buf & 0xFF000000u) == 0x20000000u) ? "SRAM" : "PSRAM");
+    print_mem_stats();
 
     // Make sure audio path is energized and start silent — read_volume() will
     // ramp to wherever the knob is sitting on the very first call.
@@ -1332,7 +1353,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     current_volume_level = 0;
 
 cleanup:
-    if (pcm_buf) PCM_FREE(pcm_buf);
+    if (pcm_buf) ALARM_PCM_FREE(pcm_buf);
     if (mp3_dec_inited) drmp3_uninit(mp3_dec);
     if (mp3_dec)  free(mp3_dec);
     if (wav_dec)  { drwav_uninit(wav_dec); free(wav_dec); }
