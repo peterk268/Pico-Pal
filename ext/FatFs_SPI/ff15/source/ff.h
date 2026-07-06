@@ -246,6 +246,8 @@ typedef struct {
 	FSIZE_t	fsize;			/* File size */
 	WORD	fdate;			/* Modified date */
 	WORD	ftime;			/* Modified time */
+	WORD	fcrdate;		/* Created date (LOCAL CHANGE RP2350-GBC: "date added to card") */
+	WORD	fcrtime;		/* Created time (LOCAL CHANGE RP2350-GBC) */
 	BYTE	fattrib;		/* File attribute */
 #if FF_USE_LFN
 	TCHAR	altname[FF_SFN_BUF + 1];/* Alternative file name */
