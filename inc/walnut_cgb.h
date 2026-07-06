@@ -144,6 +144,16 @@
 # define WALNUT_FULL_GBC_SUPPORT 1
 #endif
 
+/* Refuse to boot ROMs whose header checksum byte (0x014D) does not match.
+ * Real DMG/CGB hardware enforces this in the boot ROM, but we bypass the boot
+ * ROM, so it serves no purpose here. Leaving it off (0) lets colorized/ROM-hack
+ * carts that never recomputed the byte still run — matches most emulators.
+ * Set to 1 for strict, hardware-accurate rejection. Not IP protection: that is
+ * the Nintendo logo (0x0104-0x0133), which is left untouched either way. */
+#ifndef WALNUT_GB_STRICT_HEADER_CHECKSUM
+# define WALNUT_GB_STRICT_HEADER_CHECKSUM 0
+#endif
+
 #if (WALNUT_GB_12_COLOUR != WALNUT_FULL_GBC_SUPPORT)
 #error "WALNUT_GB_12_COLOUR and WALNUT_FULL_GBC_SUPPORT must both be enabled or both be disabled"
 #endif
@@ -8048,8 +8058,20 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 		for(i = 0x0134; i <= 0x014C; i++)
 			x = x - gb->gb_rom_read(gb, i) - 1;
 
+		/* A bad header checksum only matters to the DMG/CGB boot ROM, which we
+		 * bypass. Many ROM hacks (e.g. colorized DMG games) patch header bytes
+		 * without recomputing this byte. Gate the behaviour on
+		 * WALNUT_GB_STRICT_HEADER_CHECKSUM: default (0) warns and continues to
+		 * match most emulators; 1 rejects like real hardware. */
 		if(x != gb->gb_rom_read(gb, ROM_HEADER_CHECKSUM_LOC))
+		{
+#if WALNUT_GB_STRICT_HEADER_CHECKSUM
 			return GB_INIT_INVALID_CHECKSUM;
+#else
+			printf("Warning: header checksum mismatch (got %02X, want %02X) — continuing\n",
+			       x, gb->gb_rom_read(gb, ROM_HEADER_CHECKSUM_LOC));
+#endif
+		}
 	}
 
 	/* Check if cartridge type is supported, and set MBC type. */
