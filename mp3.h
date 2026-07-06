@@ -706,6 +706,11 @@ static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_
         start_lcd(false, false);
 }
 
+// Track list ordering: 0 = alphabetical by filename (default, legacy behaviour),
+// 1 = "newest added" (by FAT creation date, oldest first / newest at the bottom).
+// Persisted in mp3.bin; togglable from the now-playing menu.
+static uint8_t g_music_sort_newest = 0;
+
 // ===================================================================
 // MP3 audio settings persistence (gain, 3D, EQ, output mode, speaker gain)
 // ===================================================================
@@ -718,7 +723,8 @@ typedef struct {
     uint8_t  eq_preset;
     bool     three_d_enabled;
     uint8_t  audio_output_mode;             // offset 8 — end of the v1 layout
-    uint8_t  _reserved[3];                  // pad to the original 12-byte size
+    uint8_t  sort_newest;                   // offset 9 (was _reserved[0]): 0=name, 1=newest-added
+    uint8_t  _reserved[2];                  // pad to the original 12-byte size
     // --- v2 fields begin at offset 12 (= old struct size), so a shorter v1
     //     file loads cleanly and these keep their defaults. ---
     uint8_t  np_bg_pref[MP3_BG_FT_COUNT];   // per-filetype background look
@@ -737,6 +743,7 @@ static void mp3_init_saved_settings(void) {
     g_mp3_saved_settings.eq_preset = (uint8_t)g_eq_preset;
     g_mp3_saved_settings.three_d_enabled = g_3d_enabled;
     g_mp3_saved_settings.audio_output_mode = (uint8_t)audio_mode;
+    g_mp3_saved_settings.sort_newest = g_music_sort_newest;
     memcpy(g_mp3_saved_settings.np_bg_pref, g_np_bg_pref, sizeof(g_np_bg_pref));
 }
 
@@ -747,7 +754,8 @@ void save_mp3_audio_settings(bool hold_sd_busy) {
         .spk_gain          = (uint8_t)g_spk_gain,
         .eq_preset         = (uint8_t)g_eq_preset,
         .three_d_enabled   = g_3d_enabled,
-        .audio_output_mode = (uint8_t)audio_mode
+        .audio_output_mode = (uint8_t)audio_mode,
+        .sort_newest       = g_music_sort_newest
     };
     memcpy(s.np_bg_pref, g_np_bg_pref, sizeof(s.np_bg_pref));
 
@@ -818,6 +826,7 @@ bool load_mp3_audio_settings(bool sd_mounted) {
     g_eq_preset   = (eq_preset_t)s.eq_preset;
     g_3d_enabled  = s.three_d_enabled;
     audio_mode    = (audio_output_mode_t)s.audio_output_mode;
+    g_music_sort_newest = s.sort_newest ? 1 : 0;
     memcpy(g_np_bg_pref, s.np_bg_pref, sizeof(g_np_bg_pref));
 #ifndef MP3_BG_ALLOW_RANDOM
     // When Random is disabled at compile time, rewrite any persisted Random back
@@ -1342,6 +1351,12 @@ static char (*g_playlist)[MP3_MAX_PATH_LEN] = NULL;
 static int   g_track_count  = 0;
 static int   g_playlist_cap = 0;
 
+// Parallel to g_playlist: a per-track "date added to the SD card" key, taken from
+// the FAT *creation* timestamp (not the modified time, which is usually the file's
+// original encode date). Packed (fcrdate<<16 | fcrtime) so a plain unsigned
+// compare is chronological. Kept in lockstep with g_playlist through every sort.
+static uint32_t *g_track_crt = NULL;
+
 // ===================================================================
 // Playlist shuffle order (full playlist shuffling)
 // ===================================================================
@@ -1588,6 +1603,13 @@ static bool mp3_playlist_init(void) {
         return false;
     }
 
+    // Parallel creation-date keys for the "newest added" sort. If this small
+    // allocation fails we can still run alphabetically, so don't fail the whole
+    // init — the sort code guards on g_track_crt being non-NULL.
+    g_track_crt = (uint32_t *)malloc(MP3_MAX_TRACKS * sizeof(uint32_t));
+    if (g_track_crt)
+        memset(g_track_crt, 0, MP3_MAX_TRACKS * sizeof(uint32_t));
+
     g_playlist_cap = MP3_MAX_TRACKS;
     memset(g_playlist, 0, MP3_MAX_TRACKS * MP3_MAX_PATH_LEN);
     return true;
@@ -1638,6 +1660,10 @@ static int mp3_scan_dir(const char *dir) {
         else
             snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s", name);
 
+        // Record the "date added to card" (FAT creation timestamp) for this track.
+        if (g_track_crt)
+            g_track_crt[g_track_count] = ((uint32_t)fno.fcrdate << 16) | fno.fcrtime;
+
 #ifdef MP3_PLAYLIST_DEBUG_LOG
         printf("Found track: %s\n", g_playlist[g_track_count]);
 #endif
@@ -1650,10 +1676,10 @@ static int mp3_scan_dir(const char *dir) {
 }
 
 // Case-insensitive ASCII compare on filename only (ignores directory prefix).
-// Used for alphabetical playlist sort across the combined music/ + root list.
-static int mp3_playlist_cmp(const void *a, const void *b) {
-    const char *pa = basename_from_path((const char *)a);
-    const char *pb = basename_from_path((const char *)b);
+// Used for the alphabetical playlist order across the combined music/ + root list.
+static int mp3_name_cmp(const char *pa, const char *pb) {
+    pa = basename_from_path(pa);
+    pb = basename_from_path(pb);
     while (*pa && *pb) {
         unsigned char ca = (unsigned char)*pa;
         unsigned char cb = (unsigned char)*pb;
@@ -1663,6 +1689,89 @@ static int mp3_playlist_cmp(const void *a, const void *b) {
         pa++; pb++;
     }
     return (int)(unsigned char)*pa - (int)(unsigned char)*pb;
+}
+
+// qsort adaptor over whole g_playlist records (used only as an OOM fallback).
+static int mp3_playlist_cmp(const void *a, const void *b) {
+    return mp3_name_cmp((const char *)a, (const char *)b);
+}
+
+// qsort adaptor over an int index array: compares two tracks by the current sort
+// mode. "Newest added" orders by FAT creation date ascending (oldest first,
+// newest at the bottom) and tie-breaks by name; alphabetical orders by name.
+static int mp3_sort_idx_cmp(const void *a, const void *b) {
+    int ia = *(const int *)a;
+    int ib = *(const int *)b;
+    if (g_music_sort_newest && g_track_crt) {
+        uint32_t ka = g_track_crt[ia], kb = g_track_crt[ib];
+        if (ka != kb) return (ka < kb) ? -1 : 1;
+    }
+    int c = mp3_name_cmp(g_playlist[ia], g_playlist[ib]);
+    if (c != 0) return c;
+    return ia - ib;   // stable tie-break: keep scan order for equal keys
+}
+
+// Reorder g_playlist (and its parallel g_track_crt) per the current sort mode.
+// If newpos != NULL it is filled with the old->new position map (length
+// g_track_count) so a live re-sort can re-anchor playback/queue state.
+static void mp3_sort_playlist(int *newpos) {
+    int n = g_track_count;
+    if (n <= 1 || !g_playlist) {
+        if (newpos) for (int i = 0; i < n; i++) newpos[i] = i;
+        return;
+    }
+
+    // Sort an index array so the comparator sees the original (still-parallel)
+    // arrays; then apply that permutation to the real data in place.
+    int *order = (int *)malloc((size_t)n * sizeof(int));
+    if (!order) {
+        // No room for the index array. When a caller wants the remap (newpos), we
+        // must NOT reorder — an identity map with unchanged data stays coherent.
+        // At build time (newpos == NULL) fall back to the plain name qsort so the
+        // list is at least alphabetical rather than unsorted.
+        if (newpos) { for (int i = 0; i < n; i++) newpos[i] = i; return; }
+        qsort(g_playlist, n, MP3_MAX_PATH_LEN, mp3_playlist_cmp);
+        return;
+    }
+    for (int i = 0; i < n; i++) order[i] = i;
+    qsort(order, n, sizeof(int), mp3_sort_idx_cmp);   // order[k] = old index at new slot k
+
+    int done_words = (n + 31) / 32;
+    uint32_t *done = (uint32_t *)calloc((size_t)done_words, sizeof(uint32_t));
+    if (!done) {
+        // Can't permute — leave data in scan order and report identity so the
+        // caller's stored indices remain valid (no reorder happened).
+        if (newpos) for (int i = 0; i < n; i++) newpos[i] = i;
+        free(order);
+        return;
+    }
+
+    if (newpos) for (int k = 0; k < n; k++) newpos[order[k]] = k;   // inverse: old->new
+
+    // Apply new[k] = old[order[k]] one cycle at a time with a single record temp,
+    // moving g_playlist and g_track_crt together so they stay in lockstep.
+    char tmp_path[MP3_MAX_PATH_LEN];
+    for (int start = 0; start < n; start++) {
+        if (done[start >> 5] & (1u << (start & 31))) continue;
+        memcpy(tmp_path, g_playlist[start], MP3_MAX_PATH_LEN);
+        uint32_t tmp_crt = g_track_crt ? g_track_crt[start] : 0;
+        int cur = start;
+        for (;;) {
+            int src = order[cur];
+            done[cur >> 5] |= (1u << (cur & 31));
+            if (src == start) {
+                memcpy(g_playlist[cur], tmp_path, MP3_MAX_PATH_LEN);
+                if (g_track_crt) g_track_crt[cur] = tmp_crt;
+                break;
+            }
+            memcpy(g_playlist[cur], g_playlist[src], MP3_MAX_PATH_LEN);
+            if (g_track_crt) g_track_crt[cur] = g_track_crt[src];
+            cur = src;
+        }
+    }
+
+    free(done);
+    free(order);
 }
 
 // Build playlist: scan MUSIC_DIR and root, combining all results
@@ -1680,11 +1789,12 @@ static void mp3_build_playlist(void) {
     printf("Playlist: %d from '%s', %d from root, %d total\n",
            from_music, MUSIC_DIR, from_root, g_track_count);
 
-    // Sort combined list alphabetically by filename (case-insensitive).
+    // Order the combined list per the user's sort preference (name or newest-added).
     uint64_t t_sort_start = time_us_64();
-    qsort(g_playlist, g_track_count, MP3_MAX_PATH_LEN, mp3_playlist_cmp);
+    mp3_sort_playlist(NULL);
     uint64_t t_sort_us = time_us_64() - t_sort_start;
-    printf("Playlist sort: %llu us (%llu ms) for %d tracks\n",
+    printf("Playlist sort (%s): %llu us (%llu ms) for %d tracks\n",
+           g_music_sort_newest ? "newest" : "name",
            (unsigned long long)t_sort_us,
            (unsigned long long)(t_sort_us / 1000ULL),
            g_track_count);
@@ -1743,6 +1853,8 @@ static inline void mp3_prefetch_consider(const char *dir, const FILINFO *fno) {
         snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s/%s", dir, fno->fname);
     else
         snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s", fno->fname);
+    if (g_track_crt)
+        g_track_crt[g_track_count] = ((uint32_t)fno->fcrdate << 16) | fno->fcrtime;
     g_track_count++;
 }
 
@@ -1803,7 +1915,7 @@ void mp3_prefetch_step(int budget) {
     }
 
     case MP3_PF_SORT:
-        qsort(g_playlist, g_track_count, MP3_MAX_PATH_LEN, mp3_playlist_cmp);
+        mp3_sort_playlist(NULL);
         mp3_prefetch_release_sd();
         g_playlist_prefetched = (g_track_count > 0);
         g_pf_phase = MP3_PF_DONE;
@@ -1825,6 +1937,7 @@ bool mp3_prefetch_done(void) {
 void mp3_prefetch_discard(void) {
     mp3_prefetch_release_sd();
     if (g_playlist) { free(g_playlist); g_playlist = NULL; }
+    if (g_track_crt) { free(g_track_crt); g_track_crt = NULL; }
     g_playlist_cap = 0;
     g_track_count  = 0;
     g_playlist_prefetched = false;
@@ -4809,6 +4922,10 @@ void play_mp3_stream(const char *start_filename) {
     // already prefetched it in the background (instant playback path).
     if (g_playlist_prefetched && g_track_count > 0) {
         printf("Playlist prefetched: %d tracks (skipping scan)\n", g_track_count);
+        // The background prefetch sorted before mp3.bin was loaded, so it used the
+        // default order. Re-apply the sort now that g_music_sort_newest reflects the
+        // saved pref (cheap, and a no-op if the prefetch already matched).
+        mp3_sort_playlist(NULL);
     } else {
         uint64_t t_scan_start = time_us_64();
         mp3_build_playlist();

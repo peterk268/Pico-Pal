@@ -80,6 +80,49 @@ static void mp3_toggle_lock(void) {
     g_mp3_inactive   = g_buttons_locked;
 }
 
+static void mp3_get_sort_text(char *out, size_t sz) {
+    snprintf(out, sz, "%s", g_music_sort_newest ? "Newest" : "Name");
+}
+
+// Toggle the track-list order between alphabetical and newest-added (by the FAT
+// creation date = "date added to the card"). The pref is persisted to mp3.bin.
+//
+// When music is running we re-sort the live list under the playing track and
+// re-anchor every stored playlist index (current/now-playing/selection/queue)
+// through the old->new map so nothing points at whatever slid into its old slot.
+// Offline (Settings app), we just flip the pref — it applies on the next launch.
+static void mp3_toggle_sort(void) {
+    g_music_sort_newest = !g_music_sort_newest;
+
+    if (!is_mp3_app || g_track_count <= 1 || !g_playlist)
+        return;
+
+    int n = g_track_count;
+    int *newpos = (int *)malloc((size_t)n * sizeof(int));
+    if (!newpos)
+        return;   // pref still flips + persists; order rebuilds correctly next launch
+
+    mp3_sort_playlist(newpos);
+
+    #define MP3_REMAP(v) do { if ((v) >= 0 && (v) < n) (v) = newpos[(v)]; } while (0)
+    MP3_REMAP(current_index);
+    MP3_REMAP(g_now_playing_index);
+    MP3_REMAP(g_selected_file);
+    MP3_REMAP(g_manual_track_override);
+    for (uint8_t i = 0; i < g_queue_len; i++) MP3_REMAP(g_queue[i]);
+    #undef MP3_REMAP
+
+    // Shuffle order is a permutation of indices; rebuild it around the (remapped)
+    // current track so it stays coherent after the reorder.
+    if (g_shuffle_enabled)
+        build_shuffle_order(current_index);
+
+    free(newpos);
+
+    // Redraw the track list when the menu overlay closes (same hook Clear Queue uses).
+    g_queue_dirty = true;
+}
+
 // These same setters back both the live now-playing menu and the Settings
 // app's "Music Settings ->" sub-screen. When music isn't the running app
 // (is_mp3_app == false, e.g. editing from the home-screen Settings app) the
@@ -183,7 +226,7 @@ static int             mp3_menu_count = 0;   // rows actually built (scope-depen
 // FULL scope: 5 top + Always-On + Idle Check-In + Pocket + Twist-to-Menu + EQ +
 // 3D + Gain + SpkGain + Output + Reset + Background + 3 Night + Time&Battery +
 // Clear Queue.
-#define MP3_MENU_MAX 21
+#define MP3_MENU_MAX 22
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -213,6 +256,10 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Repeat            ", IG_ITEM_VALUE, mp3_get_repeat_text,
         mp3_repeat_inc, mp3_repeat_dec, mp3_repeat_inc, IG_ACT_NONE }));
+    // Track-list order: alphabetical ("Name") vs newest-added by SD creation date.
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Sort                 ", IG_ITEM_VALUE, mp3_get_sort_text,
+        mp3_toggle_sort, mp3_toggle_sort, mp3_toggle_sort, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
         "Button Lock   ", IG_ITEM_TOGGLE, mp3_get_lock_text,
         mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE }));

@@ -2665,6 +2665,8 @@ static void get_fileinfo (
 		fno->fsize = (fno->fattrib & AM_DIR) ? 0 : ld_qword(fs->dirbuf + XDIR_FileSize);	/* Size */
 		fno->ftime = ld_word(fs->dirbuf + XDIR_ModTime + 0);	/* Time */
 		fno->fdate = ld_word(fs->dirbuf + XDIR_ModTime + 2);	/* Date */
+		fno->fcrtime = ld_word(fs->dirbuf + XDIR_CrtTime + 0);	/* LOCAL CHANGE RP2350-GBC: created time */
+		fno->fcrdate = ld_word(fs->dirbuf + XDIR_CrtTime + 2);	/* LOCAL CHANGE RP2350-GBC: created date */
 		return;
 	} else
 #endif
@@ -2745,6 +2747,8 @@ static void get_fileinfo (
 	fno->fsize = ld_dword(dp->dir + DIR_FileSize);		/* Size */
 	fno->ftime = ld_word(dp->dir + DIR_ModTime + 0);	/* Time */
 	fno->fdate = ld_word(dp->dir + DIR_ModTime + 2);	/* Date */
+	fno->fcrtime = ld_word(dp->dir + DIR_CrtTime + 0);	/* LOCAL CHANGE RP2350-GBC: created time ("date added to card") */
+	fno->fcrdate = ld_word(dp->dir + DIR_CrtTime + 2);	/* LOCAL CHANGE RP2350-GBC: created date */
 }
 
 #endif /* FF_FS_MINIMIZE <= 1 || FF_FS_RPATH >= 2 */
