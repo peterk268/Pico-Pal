@@ -1697,14 +1697,14 @@ static int mp3_playlist_cmp(const void *a, const void *b) {
 }
 
 // qsort adaptor over an int index array: compares two tracks by the current sort
-// mode. "Newest added" orders by FAT creation date ascending (oldest first,
-// newest at the bottom) and tie-breaks by name; alphabetical orders by name.
+// mode. "Newest added" orders by FAT creation date descending (newest-added at the
+// top, oldest last) and tie-breaks by name; alphabetical orders by name.
 static int mp3_sort_idx_cmp(const void *a, const void *b) {
     int ia = *(const int *)a;
     int ib = *(const int *)b;
     if (g_music_sort_newest && g_track_crt) {
         uint32_t ka = g_track_crt[ia], kb = g_track_crt[ib];
-        if (ka != kb) return (ka < kb) ? -1 : 1;
+        if (ka != kb) return (ka > kb) ? -1 : 1;   // newest first (top)
     }
     int c = mp3_name_cmp(g_playlist[ia], g_playlist[ib]);
     if (c != 0) return c;
