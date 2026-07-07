@@ -231,12 +231,18 @@ bool g_imu_menu_gesture = false;
 uint32_t g_step_total_today = 0;   // steps counted so far today
 bool     g_step_ready       = false;  // pedometer up + at least one sample taken
 void     step_counter_tick(void);  // fwd decl (defined in step_counter.h); called by update_status_label
-// Top bar swaps between time+battery and the step count every this many us.
-// Tied to the 10s status-bar refresh (BATTERY_TIMER_INTERVAL_MS): the bar only
-// re-renders on that tick, so the flip period must match it (each refresh lands
-// in the next phase) — a shorter period would be an even multiple of 10s and
-// never appear to alternate. Full cycle = 20s (10s time, 10s steps).
-#define STEP_BAR_ALTERNATE_US (10ULL * 1000000ULL)
+// The top bar shows time+battery by default and briefly FADES IN the step count
+// on its own LVGL timer (create_top_bar) — independent of the slow 10s status
+// refresh, so it doesn't linger. update_status_label() caches the two strings
+// into these; the flash timer is the sole thing that renders + fades the label.
+char g_status_time_str[32]  = "";   // "3:15PM  85%"
+char g_status_steps_str[24] = "";   // "1234 steps"
+// Flash cadence (ms). Every PERIOD, the steps fade in, hold, then fade back to
+// time+battery. Quick + frequent by design; all tunable.
+#define STEP_FLASH_PERIOD_MS   10000   // one steps flash this often
+#define STEP_FLASH_FADE_MS      250   // fade in / fade out duration
+#define STEP_FLASH_HOLD_MS     3500   // steps held fully visible
+#define STEP_FLASH_TICK_MS       33   // timer granularity (~30 fps fade)
 
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.

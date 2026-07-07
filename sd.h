@@ -2039,6 +2039,52 @@ void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uin
     }
 }
 
+// Delete the status-bar flash timer when its label (the bar) is destroyed, so
+// the timer never fires against a freed object.
+static void status_flash_del_cb(lv_event_t *e) {
+    lv_timer_t *t = (lv_timer_t *)lv_event_get_user_data(e);
+    if (t) lv_timer_del(t);
+}
+
+// Sole renderer of the right-hand status label: shows time+battery, and once a
+// step reading exists, briefly fades the step count in on the STEP_FLASH_*
+// schedule. Phase is wall-clock based (stateless, every bar agrees). Text is
+// swapped only at the fully-transparent points so time/steps never overlap.
+static void status_flash_timer_cb(lv_timer_t *t) {
+    lv_obj_t *label = (lv_obj_t *)t->user_data;
+    if (!label) return;
+
+    bool steps;      // which string to show
+    uint32_t opa;    // 0..255
+    if (!g_step_ready) {
+        // No step reading yet (or no IMU): time+battery solid, no flashing.
+        steps = false; opa = 255;
+    } else {
+        const uint32_t FADE = STEP_FLASH_FADE_MS;
+        const uint32_t HOLD = STEP_FLASH_HOLD_MS;
+        const uint32_t WIN  = 4u * FADE + HOLD;           // full steps-flash window
+        uint32_t ph = (uint32_t)((time_us_64() / 1000ULL) % (uint64_t)STEP_FLASH_PERIOD_MS);
+        if (ph + WIN <= STEP_FLASH_PERIOD_MS) {           // resting: time shown solid
+            steps = false; opa = 255;
+        } else {
+            uint32_t w = ph - (STEP_FLASH_PERIOD_MS - WIN);
+            if (w < FADE)                 { steps = false; opa = 255u * (FADE - w) / FADE; }        // time fade out
+            else if (w < 2u*FADE)         { steps = true;  opa = 255u * (w - FADE) / FADE; }        // steps fade in
+            else if (w < 2u*FADE + HOLD)  { steps = true;  opa = 255; }                             // steps hold
+            else if (w < 3u*FADE + HOLD)  { steps = true;  opa = 255u * (3u*FADE + HOLD - w) / FADE; } // steps fade out
+            else                          { steps = false; opa = 255u * (w - (3u*FADE + HOLD)) / FADE; } // time fade in
+        }
+    }
+
+    // Only touch the object when something actually changes (avoids redrawing a
+    // static label ~30x/s during the long resting phase).
+    static uint32_t last_opa = 0xFFFF; static bool last_steps = false; static const void *last_lbl = NULL;
+    const char *want = steps ? g_status_steps_str : g_status_time_str;
+    if (label != last_lbl || steps != last_steps) lv_label_set_text(label, want);
+    if (label != last_lbl || opa != last_opa)     lv_obj_set_style_text_opa(label, (lv_opa_t)opa, 0);
+    last_opa = opa; last_steps = steps; last_lbl = label;
+}
+
 lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     lv_obj_t *top_bar = lv_obj_create(parent);
     lv_obj_set_size(top_bar, DISP_HOR_RES, 20);
@@ -2069,47 +2115,44 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     lv_obj_set_style_text_color(title_label, bar_text, 0);
     lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 5, 0);
 
-    // Right label (time + battery)
+    // Right label (time + battery, with the step count fading in periodically).
+    // Rendered/animated entirely by status_flash_timer_cb; update_status_label
+    // only refreshes the cached strings it draws from.
     lv_obj_t *status_label = lv_label_create(top_bar);
     lv_obj_set_style_text_font(status_label, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(status_label, bar_text, 0);
     lv_obj_align(status_label, LV_ALIGN_RIGHT_MID, -5, 0);
+    lv_label_set_text(status_label, g_status_time_str);   // immediate populate
+
+    // Own fade timer, auto-deleted with the bar (LV_EVENT_DELETE).
+    lv_timer_t *ft = lv_timer_create(status_flash_timer_cb, STEP_FLASH_TICK_MS, status_label);
+    lv_obj_add_event_cb(status_label, status_flash_del_cb, LV_EVENT_DELETE, ft);
 
     if (status_label_out) *status_label_out = status_label;
     return top_bar;
 }
 
+// Refresh the strings the status bar draws from. Does NOT touch the label — the
+// per-bar flash timer is the sole renderer (so its fade is never clobbered).
+// Safe to call at any cadence; the visible time updates within one flash cycle.
 void update_status_label(lv_obj_t *status_label) {
+    (void)status_label;   // label is driven by status_flash_timer_cb, not here
+
     // Keep the background step count fresh (throttled internally; one tiny I2C
     // read at most every STEP_SAMPLE_MIN_US).
     step_counter_tick();
 
-    char status_text[32];
+    uint16_t bat_percent = get_bat_charge_percent_with_learning(read_voltage_mV(), get_bat_charge_percent());
+    struct tm now;
+    mcp7940n_get_tm(RTC_I2C_PORT, &now);
+    int hour12 = now.tm_hour % 12;
+    if (hour12 == 0) hour12 = 12;
+    const char *ampm = (now.tm_hour >= 12) ? "PM" : "AM";
+    snprintf(g_status_time_str, sizeof(g_status_time_str), "%d:%02d%s  %d%%",
+             hour12, now.tm_min, ampm, bat_percent);
 
-    // Alternate the bar every STEP_BAR_ALTERNATE_US: odd window shows the step
-    // count (once the pedometer has produced a reading), even window shows the
-    // usual time + battery. Phase is wall-clock based so every screen agrees and
-    // the flip is independent of how often this is called.
-    bool show_steps = g_step_ready &&
-                      ((time_us_64() / STEP_BAR_ALTERNATE_US) & 1ULL);
-    if (show_steps) {
-        snprintf(status_text, sizeof(status_text), "%lu steps",
-                 (unsigned long)g_step_total_today);
-    } else {
-        uint16_t bat_percent = get_bat_charge_percent_with_learning(read_voltage_mV(), get_bat_charge_percent());
-
-        struct tm now;
-        mcp7940n_get_tm(RTC_I2C_PORT, &now);
-
-        int hour12 = now.tm_hour % 12;
-        if (hour12 == 0) hour12 = 12;
-        const char *ampm = (now.tm_hour >= 12) ? "PM" : "AM";
-
-        snprintf(status_text, sizeof(status_text), "%d:%02d%s  %d%%",
-                 hour12, now.tm_min, ampm, bat_percent);
-    }
-
-    lv_label_set_text(status_label, status_text);
+    snprintf(g_status_steps_str, sizeof(g_status_steps_str), "%lu steps",
+             (unsigned long)g_step_total_today);
 }
 
 lv_obj_t *create_bottom_bar(lv_obj_t *parent, lv_obj_t **left_out, lv_obj_t **right_out) {
