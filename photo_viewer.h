@@ -1,0 +1,811 @@
+// photo_viewer.h — Home-screen Photo Viewer app (APP_PHOTOS).
+//
+// A full-screen picture browser for every .png on the SD card (game
+// screenshots live in GBC/Saves/<rom>/screenshotN.png; a future camera will
+// drop shots here too). Pictures are shown one at a time, native size
+// (screenshots are already 160x144 = the panel's native res, hardware-upscaled
+// like every other UI, so no scaling is needed), newest-first by FAT creation
+// date.
+//
+//   Left / Right   previous / next picture
+//   Up   / Down    jump back / forward 5
+//   A              overlay menu: Set as Homescreen / Delete / Info / Exit
+//   B              exit to the home screen (reboots, like Settings)
+//
+// A bottom overlay shows "N/M" and the picture's capture date/time; in-game
+// screenshots also get a top banner with the game title. The title is recovered
+// EXACTLY by matching the screenshot's (lossily-sanitized) save-folder name
+// against the real ROM filenames found in the same card scan; if the ROM is no
+// longer on the card it falls back to a prettified folder name.
+//
+// SD safety mirrors the music/gameplay apps: power is latched (hold_power) and
+// the watchdog armed for the whole session so a mid-decode switch-off can't
+// corrupt the card; the card stays mounted and the dog is fed every loop. A
+// power-switch flip or low battery tears the card down cleanly before Vcc drops.
+//
+// Include order: AFTER sd.h (PNG decoder, top/bottom bars, launcher enum,
+// str_endswith_ci, hold_power/watchdog helpers, PATH_MAX_LEN) and
+// in_game_menu.h (pressed_edge). Header-only; run_photo_viewer() is dispatched
+// from main.c when APP_PHOTOS is chosen and never returns (B reboots home, the
+// power switch cuts Vcc).
+#pragma once
+
+// The homescreen background the launcher already loads (homescreen/bg.png).
+// "Set as Homescreen" copies the current picture here; the launcher fades it in
+// on the next boot. Kept in sync with LAUNCHER_BG_PATH in sd.h.
+#ifndef PHOTO_HOMESCREEN_PATH
+#define PHOTO_HOMESCREEN_PATH   "homescreen/bg.png"
+#endif
+
+#define PHOTO_PATH_MAX     256    // per-entry stored path cap (longer paths skipped)
+#define PHOTO_MAX_COUNT    1200   // list cap (lives in PSRAM: ~305KB at this cap)
+#define PHOTO_ROM_MAX      512    // real ROM basenames collected for name recovery
+#define PHOTO_ROM_NAME_MAX 96     // stored ROM basename cap (ext stripped)
+#define PHOTO_JUMP_STEP    5      // Up/Down skip distance
+#define PHOTO_DELETE_HOLD_MS 1000 // hold A this long to confirm a delete
+#define PHOTO_BAR_IDLE_MS  3000   // fade the bottom bar out after this idle time
+#define PHOTO_BAR_FADE_STEP  20   // per-loop opacity step for the bar fade
+
+typedef struct {
+    char     path[PHOTO_PATH_MAX];
+    uint32_t crt;   // packed (fcrdate<<16 | fcrtime); newest = largest
+} photo_entry_t;
+
+// Session state (heap/PSRAM, freed on exit).
+static photo_entry_t *g_photos     = NULL;   // PSRAM list
+static int            g_photo_count = 0;
+static int            g_photo_sel   = 0;
+
+// Real ROM basenames (extension stripped) found during the same card scan, used
+// to recover a screenshot's exact original game title from its sanitized folder.
+static char         (*g_roms)[PHOTO_ROM_NAME_MAX] = NULL;   // PSRAM list
+static int            g_pv_rom_count  = 0;
+
+// The decoded pixel buffer currently on screen (owned here; freed on swap/exit).
+static uint16_t      *g_photo_pix  = NULL;
+static lv_img_dsc_t  *g_photo_dsc  = NULL;
+
+// ---------------------------------------------------------------
+// FAT date/time formatting: "YYYY-MM-DD HH:MM" from the packed crt.
+// ---------------------------------------------------------------
+static void photo_format_date(uint32_t crt, char *out, size_t out_sz) {
+    if (crt == 0) { snprintf(out, out_sz, "----"); return; }
+    uint16_t fdate = (uint16_t)(crt >> 16);
+    uint16_t ftime = (uint16_t)(crt & 0xFFFF);
+    unsigned year  = 1980 + ((fdate >> 9) & 0x7F);
+    unsigned month = (fdate >> 5) & 0x0F;
+    unsigned day   =  fdate       & 0x1F;
+    unsigned hour  = (ftime >> 11) & 0x1F;
+    unsigned min   = (ftime >> 5)  & 0x3F;
+    snprintf(out, out_sz, "%04u-%02u-%02u %02u:%02u", year, month, day, hour, min);
+}
+
+// ---------------------------------------------------------------
+// If `path` is an in-game screenshot (GBC/Saves/<rom>/screenshot*.png), copy the
+// <rom> folder name into `out` and return true; otherwise false. Screenshots are
+// the only files build_save_path() names "screenshot*.png", and their parent
+// directory is the sanitized ROM name.
+// ---------------------------------------------------------------
+static bool photo_rom_name(const char *path, char *out, size_t out_sz) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return false;
+    if (!is_screenshot_png_name(slash + 1)) return false;   // "screenshot*.png"
+    const char *dir_end = slash;                 // the '/' right before the basename
+    const char *q = dir_end;
+    while (q > path && *(q - 1) != '/') q--;      // walk back to the parent-dir name
+    size_t len = (size_t)(dir_end - q);
+    if (len == 0 || len >= out_sz) return false;
+    memcpy(out, q, len);
+    out[len] = '\0';
+    return true;
+}
+
+// ---------------------------------------------------------------
+// Best-effort "un-sanitize" of a save-folder name back into a display title.
+// build_save_path() collapses spaces/apostrophes/punctuation in the ROM name to
+// '_', so we restore '_' -> space and squeeze repeated/edge spaces. The original
+// apostrophes/punctuation can't be perfectly recovered (all became '_'), but the
+// result reads cleanly, e.g. "Kirby_Tilt__n__Tumble" -> "Kirby Tilt n Tumble".
+// ---------------------------------------------------------------
+static void photo_prettify_rom(const char *in, char *out, size_t out_sz) {
+    size_t o = 0;
+    bool prev_space = true;   // start true so leading spaces are trimmed
+    for (const char *p = in; *p && o + 1 < out_sz; p++) {
+        char c = (*p == '_') ? ' ' : *p;
+        if (c == ' ') {
+            if (prev_space) continue;   // collapse runs + drop leading
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        out[o++] = c;
+    }
+    while (o > 0 && out[o - 1] == ' ') o--;   // trim trailing
+    out[o] = '\0';
+}
+
+// ---------------------------------------------------------------
+// Replicate build_save_path()'s folder sanitizer: keep [A-Za-z0-9_-], map every
+// other char to '_'. Used to match a real ROM basename back to its save folder.
+// ---------------------------------------------------------------
+static void photo_sanitize(const char *in, char *out, size_t out_sz) {
+    size_t o = 0;
+    for (const char *p = in; *p && o + 1 < out_sz; p++) {
+        char c = *p;
+        bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '-';
+        out[o++] = keep ? c : '_';
+    }
+    out[o] = '\0';
+}
+
+// ---------------------------------------------------------------
+// Resolve a screenshot's save-folder name to the EXACT original game title by
+// matching it against the real ROM filenames collected during the scan (each
+// sanitized the same way build_save_path() did). Returns true + the real name on
+// a hit; false if no ROM on the card maps to this folder.
+// ---------------------------------------------------------------
+static bool photo_rom_match_real(const char *folder, char *out, size_t out_sz) {
+    char sane[PHOTO_ROM_NAME_MAX];
+    for (int i = 0; i < g_pv_rom_count; i++) {
+        photo_sanitize(g_roms[i], sane, sizeof(sane));
+        if (strcmp(sane, folder) == 0) {
+            strncpy(out, g_roms[i], out_sz - 1);
+            out[out_sz - 1] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------
+// Full display title for an in-game screenshot: the exact ROM name if the game
+// is still on the card, otherwise a best-effort prettified folder name. Returns
+// false for non-screenshot pictures.
+// ---------------------------------------------------------------
+static bool photo_rom_title(const char *path, char *out, size_t out_sz) {
+    char folder[PHOTO_ROM_NAME_MAX];
+    if (!photo_rom_name(path, folder, sizeof(folder))) return false;
+    if (photo_rom_match_real(folder, out, out_sz)) return true;   // exact original name
+    photo_prettify_rom(folder, out, out_sz);                      // fallback approximation
+    return true;
+}
+
+// ---------------------------------------------------------------
+// Recursive scan: collect every *.png on the mounted card into g_photos.
+// Modeled on find_random_screenshot_recursive(); the caller has latched power
+// and armed the watchdog. Returns false if a switch-off / low-battery abort was
+// detected mid-scan (so the caller can power down cleanly).
+// ---------------------------------------------------------------
+static bool photo_scan_dir(const char *dir) {
+    DIR     *d   = (DIR *)malloc(sizeof(DIR));
+    FILINFO *fno = (FILINFO *)malloc(sizeof(FILINFO));
+    char    *child = (char *)malloc(PHOTO_PATH_MAX);   // off the stack (deep recursion)
+    if (!d || !fno || !child) { free(d); free(fno); free(child); return true; }
+
+    bool alive = true;
+    if (f_opendir(d, dir) != FR_OK) { free(d); free(fno); free(child); return true; }
+
+    for (;;) {
+        if (f_readdir(d, fno) != FR_OK || fno->fname[0] == 0) break;
+        watchdog_update();
+        // Bail the whole scan on a switch-off / low battery.
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) { alive = false; break; }
+        if (g_photo_count >= PHOTO_MAX_COUNT) break;
+
+        const char *name = (const char *)fno->fname;
+        if (name[0] == '.') continue;   // skip ".", "..", and hidden entries
+
+        int n;
+        if (dir[0]) n = snprintf(child, PHOTO_PATH_MAX, "%s/%s", dir, name);
+        else        n = snprintf(child, PHOTO_PATH_MAX, "%s", name);
+        if (n <= 0 || n >= PHOTO_PATH_MAX) continue;   // too long to store — skip
+
+        if (fno->fattrib & AM_DIR) {
+            if (!photo_scan_dir(child)) { alive = false; break; }
+        } else if (str_endswith_ci(name, ".png")) {
+            photo_entry_t *e = &g_photos[g_photo_count++];
+            memcpy(e->path, child, (size_t)n + 1);
+            e->crt = ((uint32_t)fno->fcrdate << 16) | fno->fcrtime;
+        } else if (g_roms && g_pv_rom_count < PHOTO_ROM_MAX && has_gb_extension(name)) {
+            // Real ROM: stash its basename (extension stripped) for name recovery.
+            char *slot = g_roms[g_pv_rom_count];
+            strncpy(slot, name, PHOTO_ROM_NAME_MAX - 1);
+            slot[PHOTO_ROM_NAME_MAX - 1] = '\0';
+            char *dot = strrchr(slot, '.');
+            if (dot) *dot = '\0';
+            g_pv_rom_count++;
+        }
+    }
+
+    f_closedir(d);
+    free(d); free(fno); free(child);
+    return alive;
+}
+
+// Newest-first: larger packed crt sorts earlier. Ties fall back to path so the
+// order is stable/deterministic.
+static int photo_cmp_newest(const void *a, const void *b) {
+    const photo_entry_t *x = (const photo_entry_t *)a;
+    const photo_entry_t *y = (const photo_entry_t *)b;
+    if (x->crt != y->crt) return (y->crt > x->crt) ? 1 : -1;
+    return strcmp(x->path, y->path);
+}
+
+// ---------------------------------------------------------------
+// Decode + display the picture at g_photo_sel. Frees the previous buffer first
+// to keep the SRAM peak to one image. `img` is the persistent full-screen
+// lv_img; on failure it's hidden and false is returned.
+// ---------------------------------------------------------------
+static bool photo_show_current(lv_obj_t *img) {
+    // Drop the old image first (one decode's worth of SRAM, not two).
+    if (g_photo_dsc) { free(g_photo_dsc); g_photo_dsc = NULL; }
+    if (g_photo_pix) { free(g_photo_pix); g_photo_pix = NULL; }
+
+    if (g_photo_count <= 0) { lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN); return false; }
+    if (g_photo_sel < 0) g_photo_sel = 0;
+    if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
+
+    uint16_t *pix = NULL; int w = 0, h = 0;
+    if (!png_load_rgb565_inflate(g_photos[g_photo_sel].path, &pix, &w, &h)) {
+        lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+        return false;
+    }
+    lv_img_dsc_t *dsc = launcher_wrap_img(pix, w, h);
+    if (!dsc) { free(pix); lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN); return false; }
+
+    g_photo_pix = pix;
+    g_photo_dsc = dsc;
+    lv_img_set_src(img, dsc);
+    lv_obj_center(img);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_background(img);   // stay behind the overlay labels
+    return true;
+}
+
+// Update the overlays: N/M hugs the left, date/time hugs the right, and the top
+// ROM-name banner (shown only for in-game screenshots, hidden otherwise).
+static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t *rom_lbl) {
+    char idx[16];
+    snprintf(idx, sizeof(idx), "%d/%d", g_photo_count ? g_photo_sel + 1 : 0, g_photo_count);
+    lv_label_set_text(idx_lbl, idx);
+
+    char date[24];
+    photo_format_date(g_photo_count ? g_photos[g_photo_sel].crt : 0, date, sizeof(date));
+    lv_label_set_text(date_lbl, date);
+    lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, -3, 0);   // re-hug right after text change
+
+    lv_obj_t *bar = lv_obj_get_parent(rom_lbl);   // the full-width top banner
+    char title[96];
+    if (g_photo_count && photo_rom_title(g_photos[g_photo_sel].path, title, sizeof(title))) {
+        lv_label_set_text(rom_lbl, title);         // truncates via LV_LABEL_LONG_DOT
+        lv_obj_clear_flag(bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(bar);
+    } else {
+        lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// ---------------------------------------------------------------
+// Small modal helpers. Each builds its own objects over the live photo, runs a
+// self-contained input loop (feeding the watchdog), then deletes them — the
+// photo + overlay underneath are untouched.
+// ---------------------------------------------------------------
+
+// A brief centered toast ("Homescreen Set!") shown for `ms` milliseconds.
+static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
+    lv_obj_t *box = lv_obj_create(cont);
+    lv_obj_set_size(box, 130, 26);
+    lv_obj_align(box, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(box, 6, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_80, 0);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_foreground(box);
+    lv_obj_t *l = lv_label_create(box);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_label_set_text(l, text);
+    lv_obj_center(l);
+
+    uint64_t t0 = time_us_64();
+    while ((time_us_64() - t0) / 1000 < ms) {
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) break;
+        lv_tick_inc(5); lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+    }
+    lv_obj_del(box);
+}
+
+// Overlay menu: returns the picked index (0..count-1) or -1 on cancel (B).
+static int photo_menu_modal(lv_obj_t *cont) {
+    static const char *opts[] = { "Set as Homescreen", "Delete", "Info", "Exit" };
+    const int count = 4;
+
+    lv_obj_t *panel = lv_obj_create(cont);
+    lv_obj_set_size(panel, 150, 84);
+    lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_pad_all(panel, 4, 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_90, 0);
+    lv_obj_set_scrollbar_mode(panel, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_foreground(panel);
+
+    lv_obj_t *rows[4];
+    for (int i = 0; i < count; i++) {
+        rows[i] = lv_label_create(panel);
+        lv_obj_set_style_text_font(rows[i], &lv_font_montserrat_10, 0);
+        lv_obj_align(rows[i], LV_ALIGN_TOP_LEFT, 6, 2 + i * 18);
+    }
+
+    int sel = 0;
+    bool up=1, down=1, a=1, b=1, pu=1, pd=1, pa=1, pb=1;
+    read_io_expander_states(0);
+    pa = gpio_read(IOX_B_A); pb = gpio_read(IOX_B_B);
+    pu = gpio_read(IOX_B_UP); pd = gpio_read(IOX_B_DOWN);
+
+    int result = -1;
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a  = gpio_read(IOX_B_A);  b  = gpio_read(IOX_B_B);
+            up = gpio_read(IOX_B_UP); down = gpio_read(IOX_B_DOWN);
+        }
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) { result = -1; break; }
+        if (pressed_edge(pb, b)) { result = -1; break; }
+        if (pressed_edge(pu, up))   sel = (sel == 0) ? count - 1 : sel - 1;
+        if (pressed_edge(pd, down)) sel = (sel + 1) % count;
+        if (pressed_edge(pa, a)) { result = sel; break; }
+
+        for (int i = 0; i < count; i++) {
+            lv_obj_set_style_text_color(rows[i],
+                (i == sel) ? lv_color_hex(0xFFD54A) : lv_color_white(), 0);
+            char t[28];
+            snprintf(t, sizeof(t), "%s %s", (i == sel) ? ">" : " ", opts[i]);
+            lv_label_set_text(rows[i], t);
+        }
+
+        pu = up; pd = down; pa = a; pb = b;
+        lv_tick_inc(5); lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+    }
+    lv_obj_del(panel);
+    return result;
+}
+
+// Hold-to-confirm delete: A must be held for PHOTO_DELETE_HOLD_MS. Returns true
+// to delete, false if released early or B/switch cancels.
+static bool photo_confirm_delete(lv_obj_t *cont) {
+    lv_obj_t *panel = lv_obj_create(cont);
+    lv_obj_set_size(panel, 150, 44);
+    lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_pad_all(panel, 4, 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x300808), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_90, 0);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_foreground(panel);
+
+    lv_obj_t *l = lv_label_create(panel);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 0);
+    lv_label_set_text(l, "Hold A to Delete");
+
+    lv_obj_t *bar = lv_obj_create(panel);
+    lv_obj_set_size(bar, 0, 8);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_style_radius(bar, 2, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_pad_all(bar, 0, 0);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0xE04040), 0);
+
+    bool a=1, b=1, pb=1;
+    read_io_expander_states(0);
+    pb = gpio_read(IOX_B_B);
+    uint64_t hold_start = 0;
+    bool result = false;
+
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a = gpio_read(IOX_B_A); b = gpio_read(IOX_B_B);
+        }
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) { result = false; break; }
+        if (pressed_edge(pb, b)) { result = false; break; }
+
+        if (!a) {   // A held (active-low)
+            if (hold_start == 0) hold_start = time_us_64();
+            uint64_t held = (time_us_64() - hold_start) / 1000;
+            if (held >= PHOTO_DELETE_HOLD_MS) { result = true; break; }
+            lv_obj_set_width(bar, (lv_coord_t)((142 * held) / PHOTO_DELETE_HOLD_MS));
+        } else {
+            hold_start = 0;
+            lv_obj_set_width(bar, 0);
+        }
+
+        pb = b;
+        lv_tick_inc(5); lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+    }
+    lv_obj_del(panel);
+    return result;
+}
+
+// Info modal: path (basename), dimensions, capture date. Dismiss with A or B.
+static void photo_info_modal(lv_obj_t *cont) {
+    const char *path = g_photos[g_photo_sel].path;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+
+    int w = g_photo_dsc ? (int)g_photo_dsc->header.w : 0;
+    int h = g_photo_dsc ? (int)g_photo_dsc->header.h : 0;
+    char date[24];
+    photo_format_date(g_photos[g_photo_sel].crt, date, sizeof(date));
+    char rom_title[96];
+    bool has_rom = photo_rom_title(path, rom_title, sizeof(rom_title));
+
+    lv_obj_t *panel = lv_obj_create(cont);
+    lv_obj_set_size(panel, 152, has_rom ? 80 : 66);
+    lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_pad_all(panel, 4, 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_90, 0);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_move_foreground(panel);
+
+    lv_obj_t *l = lv_label_create(panel);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(l, 142);
+    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 0, 0);
+    char buf[160];
+    if (has_rom)
+        snprintf(buf, sizeof(buf), "%s\nGame: %s\n%dx%d\n%s", base, rom_title, w, h, date);
+    else
+        snprintf(buf, sizeof(buf), "%s\n%dx%d\n%s", base, w, h, date);
+    lv_label_set_text(l, buf);
+
+    bool a=1, b=1, pa=1, pb=1;
+    read_io_expander_states(0);
+    pa = gpio_read(IOX_B_A); pb = gpio_read(IOX_B_B);
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            a = gpio_read(IOX_B_A); b = gpio_read(IOX_B_B);
+        }
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) break;
+        if (pressed_edge(pa, a) || pressed_edge(pb, b)) break;
+        pa = a; pb = b;
+        lv_tick_inc(5); lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+    }
+    lv_obj_del(panel);
+}
+
+// ---------------------------------------------------------------
+// Copy the current picture over the launcher's homescreen background. Both live
+// on the already-mounted card. Skips a no-op self-copy (the picture already IS
+// the homescreen). Returns true on success.
+// ---------------------------------------------------------------
+static bool photo_set_homescreen(void) {
+    const char *src = g_photos[g_photo_sel].path;
+    if (str_endswith_ci(src, PHOTO_HOMESCREEN_PATH)) return true;  // already home
+
+    f_mkdir("homescreen");   // FR_EXIST is fine
+
+    FIL *fin  = (FIL *)malloc(sizeof(FIL));
+    FIL *fout = (FIL *)malloc(sizeof(FIL));
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    bool ok = false;
+    if (!fin || !fout || !buf) goto done;
+
+    if (f_open(fin, src, FA_READ) != FR_OK) goto done;
+    if (f_open(fout, PHOTO_HOMESCREEN_PATH, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
+        f_close(fin); goto done;
+    }
+    ok = true;
+    for (;;) {
+        UINT br = 0, bw = 0;
+        if (f_read(fin, buf, 4096, &br) != FR_OK) { ok = false; break; }
+        if (br == 0) break;
+        if (f_write(fout, buf, br, &bw) != FR_OK || bw != br) { ok = false; break; }
+        watchdog_update();
+    }
+    f_close(fin);
+    if (f_close(fout) != FR_OK) ok = false;
+
+done:
+    free(fin); free(fout); free(buf);
+    return ok;
+}
+
+// Remove g_photos[g_photo_sel] from the list (after a successful f_unlink) and
+// keep the selection on the picture that shifts into its place.
+static void photo_drop_current(void) {
+    for (int i = g_photo_sel; i < g_photo_count - 1; i++)
+        g_photos[i] = g_photos[i + 1];
+    g_photo_count--;
+    if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
+    if (g_photo_sel < 0) g_photo_sel = 0;
+}
+
+// Free the PSRAM list + the on-screen decode. Called on every exit path.
+static void photo_free_all(void) {
+    if (g_photo_dsc) { free(g_photo_dsc); g_photo_dsc = NULL; }
+    if (g_photo_pix) { free(g_photo_pix); g_photo_pix = NULL; }
+    if (g_photos)    { psram_free(g_photos); g_photos = NULL; }
+    if (g_roms)      { psram_free(g_roms); g_roms = NULL; }
+    g_photo_count = 0;
+    g_photo_sel   = 0;
+    g_pv_rom_count   = 0;
+}
+
+// Clean teardown shared by the exit paths: unmount, drop power/watchdog, free.
+// A power-switch flip or low battery lands here before Vcc falls.
+static void photo_shutdown_and_reboot(void) {
+    sd_card_t *pSD = sd_get_by_num(0);
+    f_unmount(pSD->pcName);
+    photo_free_all();
+    release_power();
+    sleep_ms(50);
+    watchdog_disable();
+    watchdog_reboot(0, 0, 0);
+    while (1) tight_loop_contents();
+}
+
+// ================================================================
+// Photo Viewer entry point — dispatched from main.c (APP_PHOTOS). Never returns
+// (B / Exit reboots to the home screen; the power switch cuts Vcc).
+// ================================================================
+void run_photo_viewer(void) {
+    // --- SD protection for the whole session (like play_mp3_stream): latch
+    // power so a switch-off can't yank Vcc off the mounted card, and arm the
+    // watchdog so a hang in a decode reboots instead of bricking. The card stays
+    // mounted until an exit path unmounts it. ---
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    bool mounted = (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK);
+
+    // --- LVGL bring-up (same hand-off as G-Meter/Settings: the launcher tore
+    // LVGL down before dispatching us). ---
+    if (lvgl_fb) {
+        for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t*)lvgl_fb)[i] = 0x0000;
+    }
+    lv_init();
+
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res  = DISP_HOR_RES;
+    disp_drv.ver_res  = DISP_VER_RES;
+    disp_drv.flush_cb = lvgl_flush_cb;
+    disp_drv.draw_buf = &draw_buf;
+    lv_disp_drv_register(&disp_drv);
+
+    g_rom_selector_has_bg = false;   // plain bars/theme, no launcher background
+
+    lv_obj_t *cont = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_center(cont);
+    lv_obj_set_style_bg_color(cont, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_border_width(cont, 0, 0);
+    lv_obj_set_style_pad_all(cont, 0, 0);
+    lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
+
+    // Full-screen picture layer.
+    lv_obj_t *img = lv_img_create(cont);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(img);
+    lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+
+    // Bottom overlay: translucent bar with "N/M   date" (left) + "A:Menu" (right).
+    lv_obj_t *ov = lv_obj_create(cont);
+    lv_obj_set_size(ov, DISP_HOR_RES, 16);
+    lv_obj_align(ov, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_radius(ov, 0, 0);
+    lv_obj_set_style_border_width(ov, 0, 0);
+    lv_obj_set_style_pad_all(ov, 0, 0);
+    lv_obj_set_style_bg_color(ov, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(ov, LV_OPA_50, 0);
+    lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *idx_lbl = lv_label_create(ov);
+    lv_obj_set_style_text_font(idx_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(idx_lbl, lv_color_white(), 0);
+    lv_obj_align(idx_lbl, LV_ALIGN_LEFT_MID, 3, 0);
+
+    // Date/time hugs the right edge; the N/M index hugs the left (idx_lbl above).
+    lv_obj_t *date_lbl = lv_label_create(ov);
+    lv_obj_set_style_text_font(date_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(date_lbl, lv_color_white(), 0);
+    lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, -3, 0);
+    lv_label_set_text(date_lbl, "");
+
+    // Top banner: a full-width translucent bar (mirrors the bottom bar) showing
+    // the ROM name, only for in-game screenshots. The centered label truncates
+    // with an ellipsis when the name is too wide to fit.
+    lv_obj_t *tov = lv_obj_create(cont);
+    lv_obj_set_size(tov, DISP_HOR_RES, 16);
+    lv_obj_align(tov, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_style_radius(tov, 0, 0);
+    lv_obj_set_style_border_width(tov, 0, 0);
+    lv_obj_set_style_pad_all(tov, 0, 0);
+    lv_obj_set_style_bg_color(tov, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(tov, LV_OPA_50, 0);
+    lv_obj_clear_flag(tov, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(tov, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *rom_lbl = lv_label_create(tov);
+    lv_obj_set_style_text_font(rom_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(rom_lbl, lv_color_white(), 0);
+    lv_obj_set_style_text_align(rom_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(rom_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(rom_lbl, DISP_HOR_RES - 8);
+    lv_obj_align(rom_lbl, LV_ALIGN_CENTER, 0, 0);
+
+    // Status label for the "Scanning..." / empty states (reuses the overlay).
+    lv_label_set_text(idx_lbl, mounted ? "Scanning..." : "No SD card");
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    lv_tick_inc(1); lv_timer_handler();
+
+    // --- Scan the whole card: collect .png pictures (newest-first) and, in the
+    //     same pass, real ROM basenames for exact screenshot title recovery. ---
+    if (mounted) {
+        g_photos = (photo_entry_t *)psram_malloc(sizeof(photo_entry_t) * PHOTO_MAX_COUNT);
+        g_roms   = (char (*)[PHOTO_ROM_NAME_MAX])psram_malloc(PHOTO_ROM_MAX * PHOTO_ROM_NAME_MAX);
+        g_photo_count = 0;
+        g_pv_rom_count   = 0;
+        g_photo_sel   = 0;
+        if (g_photos) {
+            if (!photo_scan_dir("")) {   // aborted by switch-off / low battery
+                photo_shutdown_and_reboot();
+            }
+            qsort(g_photos, g_photo_count, sizeof(photo_entry_t), photo_cmp_newest);
+        }
+    }
+
+    // --- Empty / error state: show a message, wait for B, then reboot home. ---
+    if (g_photo_count <= 0) {
+        lv_label_set_text(date_lbl, "B:Home");
+        lv_label_set_text(idx_lbl, mounted ? "No photos found" : "No SD card");
+        bool b=1, pb=1;
+        read_io_expander_states(0); pb = gpio_read(IOX_B_B);
+        while (true) {
+            if (!gpio_read(GPIO_IOX_nINT)) { read_io_expander_states(0); b = gpio_read(IOX_B_B); }
+            if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown || pressed_edge(pb, b))
+                photo_shutdown_and_reboot();
+            pb = b;
+            lv_tick_inc(5); lv_timer_handler();
+            watchdog_update();
+            sleep_ms(5);
+        }
+    }
+
+    // --- Show the first (newest) picture. ---
+    photo_show_current(img);
+    photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
+    lv_obj_move_foreground(ov);   // keep the overlay above the picture
+
+    // --- Input loop. ---
+    bool up=1, down=1, left=1, right=1, a=1, b=1;
+    bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    read_io_expander_states(0);
+    pu = gpio_read(IOX_B_UP);   pd = gpio_read(IOX_B_DOWN);
+    pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
+    pa = gpio_read(IOX_B_A);    pb = gpio_read(IOX_B_B);
+    uint64_t last_tick = time_us_64();
+
+    // Bottom-bar auto-fade: fully visible while the user interacts, then fades
+    // out after PHOTO_BAR_IDLE_MS of no button activity; any press brings it back.
+    lv_opa_t  bar_opa      = LV_OPA_COVER;
+    uint64_t  last_activity = time_us_64();
+
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            up    = gpio_read(IOX_B_UP);    down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);  right = gpio_read(IOX_B_RIGHT);
+            a     = gpio_read(IOX_B_A);     b     = gpio_read(IOX_B_B);
+        }
+
+        // Power switch off / low battery: clean teardown before Vcc drops.
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) photo_shutdown_and_reboot();
+
+        // B → exit to the home screen (reboot, like Settings).
+        if (pressed_edge(pb, b)) photo_shutdown_and_reboot();
+
+        // Any button edge counts as activity (wakes the bottom bar).
+        bool activity = pressed_edge(pl, left) || pressed_edge(pr, right) ||
+                        pressed_edge(pu, up)   || pressed_edge(pd, down)  ||
+                        pressed_edge(pa, a);
+
+        int old_sel = g_photo_sel;
+        if (pressed_edge(pl, left))  g_photo_sel--;
+        if (pressed_edge(pr, right)) g_photo_sel++;
+        if (pressed_edge(pu, up))    g_photo_sel += PHOTO_JUMP_STEP;   // Up = forward
+        if (pressed_edge(pd, down))  g_photo_sel -= PHOTO_JUMP_STEP;   // Down = back
+        if (g_photo_sel < 0) g_photo_sel = 0;
+        if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
+        if (g_photo_sel != old_sel) {
+            photo_show_current(img);
+            photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
+            lv_obj_move_foreground(ov);
+        }
+
+        // A → overlay menu.
+        if (pressed_edge(pa, a)) {
+            int choice = photo_menu_modal(cont);
+            if (choice == 0) {                       // Set as Homescreen
+                bool ok = photo_set_homescreen();
+                photo_toast(cont, ok ? "Homescreen Set!" : "Set Failed", 900);
+            } else if (choice == 1) {                // Delete (hold-to-confirm)
+                if (photo_confirm_delete(cont)) {
+                    if (f_unlink(g_photos[g_photo_sel].path) == FR_OK) {
+                        photo_drop_current();
+                        if (g_photo_count <= 0) {
+                            lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+                            photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
+                            photo_toast(cont, "No photos left", 900);
+                            photo_shutdown_and_reboot();
+                        }
+                        photo_show_current(img);
+                    } else {
+                        photo_toast(cont, "Delete Failed", 900);
+                    }
+                }
+            } else if (choice == 2) {                // Info
+                photo_info_modal(cont);
+            } else if (choice == 3) {                // Exit
+                photo_shutdown_and_reboot();
+            }
+            photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
+            lv_obj_move_foreground(ov);
+            // The menu's A/B press is drained by its own edge loop; re-seed prev.
+            read_io_expander_states(0);
+            a = pa = gpio_read(IOX_B_A);
+            b = pb = gpio_read(IOX_B_B);
+        }
+
+        pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;
+
+        // Overlay auto-fade: bump the timer on activity, then ease bar_opa toward
+        // full (recent activity) or transparent (idle > PHOTO_BAR_IDLE_MS). Both
+        // the top ROM banner and the bottom info bar fade together.
+        if (activity) last_activity = time_us_64();
+        lv_opa_t target = ((time_us_64() - last_activity) >= PHOTO_BAR_IDLE_MS * 1000ULL)
+                              ? LV_OPA_TRANSP : LV_OPA_COVER;
+        if (bar_opa != target) {
+            if (bar_opa < target)
+                bar_opa = (bar_opa + PHOTO_BAR_FADE_STEP >= target) ? target : bar_opa + PHOTO_BAR_FADE_STEP;
+            else
+                bar_opa = (bar_opa - PHOTO_BAR_FADE_STEP <= target) ? target : bar_opa - PHOTO_BAR_FADE_STEP;
+            lv_obj_set_style_opa(ov,  bar_opa, 0);   // bottom bar + its labels
+            lv_obj_set_style_opa(tov, bar_opa, 0);   // top ROM banner + its label
+        }
+
+        uint64_t now = time_us_64();
+        lv_tick_inc((uint32_t)((now - last_tick) / 1000));
+        last_tick = now;
+        lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+        tight_loop_contents();
+    }
+}

@@ -29,7 +29,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    13
+#define SETTINGS_HUB_MAX    14
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
@@ -45,6 +45,24 @@ static void settings_disp_offset_inc(void) {
 static void settings_disp_offset_dec(void) {
     g_top_padding = (g_top_padding < DISP_OFFSET_STEP)
                   ? 0 : g_top_padding - DISP_OFFSET_STEP;
+}
+
+// --- Reset Homescreen: delete the user's homescreen picture (homescreen/bg.png,
+//     the one the Photo Viewer's "Set as Homescreen" writes) so the launcher
+//     falls back to the built-in default wallpaper on the next boot. SD-protected
+//     like every other card access here: the settings loop runs power-unlatched
+//     with the watchdog off, so we latch + arm around the mount/unlink ourselves. ---
+static void settings_reset_homescreen(void) {
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+        f_unlink(LAUNCHER_BG_PATH);   // FR_NO_FILE is fine (nothing to clear)
+        f_unmount(pSD->pcName);
+    }
+    watchdog_update();
+    release_power();
+    watchdog_disable();
 }
 
 // Bottom-bar left hint for the current row (right hint is set by the caller).
@@ -309,6 +327,8 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){
         "Display Offset ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
+    // Reset the Photo Viewer's homescreen picture (revert to the default wallpaper).
+    SET_PUT(((ig_menu_item_t){ "Reset Homescreen", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_homescreen, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){ "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
     SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
