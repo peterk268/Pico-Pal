@@ -2348,6 +2348,11 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
 
     // Save MP3 audio settings (gain, speaker gain, EQ, 3D, output mode) to SD
     save_mp3_audio_settings(true);  // hold_sd_busy=true (power-off sequence)
+
+    // Final pedometer read + persist so today's step total is exact at power-off
+    // (covers both the switch-off and battery-die routes into this function).
+    step_counter_sample();
+    step_counter_save();
 }
 // ===================================================================
 // Now-playing progress helpers (must precede mp3_play_single_track)

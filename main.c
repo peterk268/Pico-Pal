@@ -64,6 +64,7 @@
 #include "rtc.h"
 #include "night_profile.h"
 #include "imu.h"
+#include "step_counter.h"
 #include "battery.h"
 #include "mp3.h"
 #include "imu_dash.h"
@@ -201,6 +202,10 @@ int main(void)
 	// Pick the day/night brightness profile from the wall clock so the startup
 	// LED fade ramps straight to the correct profile (no double fade).
 	night_profile_init_from_clock();
+
+	// Start the hardware pedometer counting and resume today's step total from
+	// SD (RTC is set + SD is usable by here). Best-effort: no-op if IMU/SD absent.
+	step_counter_load();
 
 	watchdog_update();
 	// SD WILL HANDLE SPI INIT
@@ -508,6 +513,10 @@ while(true)
 			printf("Done");
 
 #if ENABLE_SDCARD
+			// Final pedometer read + persist so today's step total is exact at
+			// power-off (panel is already down, so the SD write is glitch-safe).
+			step_counter_sample();
+			step_counter_save();
 			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
 #endif
 			release_power(); // turn power off
@@ -560,6 +569,9 @@ while(true)
 			pwr_led_duty_cycle = temp_lcd_led;
 # endif
 			save_system_settings_if_changed(temp_lcd_led, temp_button_led, low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle, manual_palette_selected, wash_out_level, last_filename_raw, auto_load_state, crt_mode, battery_resume_pending, last_used_app, true);
+			// Persist today's step total on battery-die too (panel already down).
+			step_counter_sample();
+			step_counter_save();
 			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
 #endif
 			release_power(); // Cut power hold
