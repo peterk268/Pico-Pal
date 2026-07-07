@@ -79,12 +79,14 @@ DWORD get_fattime(void) {
 
     DWORD fattime = 0;
     // bit31:25
-    // Year origin from the 1980 (0..127, e.g. 37 for 2017)
-    uint8_t yr = t.tm_year - 1980;
+    // Year origin from 1980 (0..127, e.g. 37 for 2017). struct tm's tm_year is
+    // years-since-1900, so the FatFs origin is tm_year - 80 (NOT tm_year - 1980,
+    // which underflowed and reported 2046 for 2026).
+    uint8_t yr = t.tm_year - 80;
     fattime |= (0b01111111 & yr) << 25;
     // bit24:21
-    // Month (1..12)
-    uint8_t mo = t.tm_mon;
+    // Month (1..12). tm_mon is 0..11, so add 1.
+    uint8_t mo = t.tm_mon + 1;
     fattime |= (0b00001111 & mo) << 21;
     // bit20:16
     // Day of the month (1..31)

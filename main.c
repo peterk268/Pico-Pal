@@ -74,6 +74,9 @@
 // After sd.h (bars + settings screen), in_game_menu.h + mp3_menu.h (shared menu
 // builders) and mp3.h (audio-settings persistence): the home-screen Settings app.
 #include "settings_app.h"
+// After sd.h (PNG decoder, bars, launcher enum) + in_game_menu.h (pressed_edge):
+// the home-screen Photo Viewer app.
+#include "photo_viewer.h"
 // After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
 #include "sd_gate.h"
 
@@ -340,6 +343,8 @@ int main(void)
 			while (1) { tight_loop_contents(); }
 		}
 		if (chosen == APP_GMETER) { underclock_cpu(true); run_gmeter_dashboard(); while (1) { tight_loop_contents(); } }
+		// Photos: full-screen SD screenshot/picture browser (B/Exit reboots home).
+		if (chosen == APP_PHOTOS) { run_photo_viewer(); while (1) { tight_loop_contents(); } }
 		// Settings: edit prefs, then B saves (system.bin + mp3.bin) and reboots.
 		if (chosen == APP_SETTINGS) { run_settings_app(); while (1) { tight_loop_contents(); } }
 		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
