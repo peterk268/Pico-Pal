@@ -2080,18 +2080,34 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
 }
 
 void update_status_label(lv_obj_t *status_label) {
-    uint16_t bat_percent = get_bat_charge_percent_with_learning(read_voltage_mV(), get_bat_charge_percent());
-
-    struct tm now;
-    mcp7940n_get_tm(RTC_I2C_PORT, &now);
-
-    int hour12 = now.tm_hour % 12;
-    if (hour12 == 0) hour12 = 12;
-    const char *ampm = (now.tm_hour >= 12) ? "PM" : "AM";
+    // Keep the background step count fresh (throttled internally; one tiny I2C
+    // read at most every STEP_SAMPLE_MIN_US).
+    step_counter_tick();
 
     char status_text[32];
-    snprintf(status_text, sizeof(status_text), "%d:%02d%s  %d%%",
-             hour12, now.tm_min, ampm, bat_percent);
+
+    // Alternate the bar every STEP_BAR_ALTERNATE_US: odd window shows the step
+    // count (once the pedometer has produced a reading), even window shows the
+    // usual time + battery. Phase is wall-clock based so every screen agrees and
+    // the flip is independent of how often this is called.
+    bool show_steps = g_step_ready &&
+                      ((time_us_64() / STEP_BAR_ALTERNATE_US) & 1ULL);
+    if (show_steps) {
+        snprintf(status_text, sizeof(status_text), "%lu steps",
+                 (unsigned long)g_step_total_today);
+    } else {
+        uint16_t bat_percent = get_bat_charge_percent_with_learning(read_voltage_mV(), get_bat_charge_percent());
+
+        struct tm now;
+        mcp7940n_get_tm(RTC_I2C_PORT, &now);
+
+        int hour12 = now.tm_hour % 12;
+        if (hour12 == 0) hour12 = 12;
+        const char *ampm = (now.tm_hour >= 12) ? "PM" : "AM";
+
+        snprintf(status_text, sizeof(status_text), "%d:%02d%s  %d%%",
+                 hour12, now.tm_min, ampm, bat_percent);
+    }
 
     lv_label_set_text(status_label, status_text);
 }

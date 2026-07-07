@@ -38,6 +38,40 @@
 #define IMU_REG_CTRL9_XL          0x18
 #define IMU_REG_CTRL10_C          0x19
 
+/* ---------- Embedded-function bank (pedometer / step counter) ----------
+ * These registers only exist while the IMU is switched into its EMBEDDED-
+ * FUNCTION bank via the top bit of FUNC_CFG_ACCESS. The step counter runs
+ * entirely inside the sensor, so the MCU only pays a short bank-switched
+ * 2-byte read whenever it wants the total. Addresses/bits per the ST LSM6DSO/
+ * DSO32 driver (lsm6dso32_reg.h/.c). Always switch back to the user bank when
+ * done, or normal reads (accel/gyro/D6D) will hit the wrong register map. */
+#define IMU_FUNC_CFG_EMB_BANK       0x80   /* FUNC_CFG_ACCESS reg_access=embedded */
+#define IMU_FUNC_CFG_USER_BANK      0x00   /* FUNC_CFG_ACCESS reg_access=user */
+
+/* --- valid ONLY while in the embedded-function bank --- */
+#define IMU_EMB_REG_EMB_FUNC_EN_A   0x04
+#define IMU_EMB_REG_EMB_FUNC_EN_B   0x05
+#define IMU_EMB_REG_STEP_COUNTER_L  0x62
+#define IMU_EMB_REG_STEP_COUNTER_H  0x63
+#define IMU_EMB_REG_EMB_FUNC_SRC    0x64
+#define IMU_EMB_REG_EMB_FUNC_INIT_A 0x66
+
+#define IMU_EMB_PEDO_EN             (1u << 3)  /* EMB_FUNC_EN_A: basic step counter */
+#define IMU_EMB_PEDO_ADV_EN         (1u << 4)  /* EMB_FUNC_EN_B: advanced pedometer */
+#define IMU_EMB_STEP_DET_INIT       (1u << 3)  /* EMB_FUNC_INIT_A: (re)init step algo */
+#define IMU_EMB_PEDO_RST_STEP       (1u << 7)  /* EMB_FUNC_SRC: write 1 to zero count */
+
+/* --- embedded-bank paging registers (reach the ADVANCED-features page where the
+ *     pedometer tuning lives). Valid only while in the embedded-function bank. --- */
+#define IMU_EMB_REG_PAGE_SEL        0x02   /* [7:4]=page_sel, bit0 must be 1 */
+#define IMU_EMB_REG_PAGE_ADDRESS    0x08   /* low byte of the advanced-page address */
+#define IMU_EMB_REG_PAGE_VALUE      0x09   /* data written to the paged register */
+#define IMU_EMB_REG_PAGE_RW         0x17   /* [2:1] page_rw: bit2=write-en, bit1=read-en */
+
+/* Advanced-features page addresses (16-bit; msb selects page 1). */
+#define IMU_PEDO_CMD_REG            0x0183 /* ad_det_en / fp_rejection_en / carry_count_en */
+#define IMU_PEDO_DEB_STEPS_CONF     0x0184 /* debounce: consecutive steps before counting */
+
 #define IMU_REG_ALL_INT_SRC       0x1A
 #define IMU_REG_WAKE_UP_SRC       0x1B
 #define IMU_REG_TAP_SRC           0x1C
@@ -854,6 +888,164 @@ static inline bool imu_poll_menu_gesture(void) {
     }
 #endif
     return fire;
+}
+
+/* ============================================================
+ * Step counter (hardware pedometer), POLLED.
+ *
+ * The LSM6DSO counts steps itself in its embedded-function block; the MCU just
+ * reads the running 16-bit total over I2C on its own cadence (e.g. every few
+ * seconds when the top bar flips to "steps"), so we never slam the bus. Enable
+ * touches only the embedded bank and leaves accel/gyro config alone, so it
+ * coexists with pocket-detect, twist-to-menu and MBC7 tilt (all USER-bank
+ * reads). We use the ADVANCED pedometer (PEDO_ADV_EN) for better false-step
+ * rejection.
+ *
+ * The hardware count is VOLATILE: it zeroes on power-off (the IMU loses its 3V3
+ * rail) and on this enable. Callers keep the daily total in software, summing
+ * uint16 deltas and persisting to SD, so it survives a reboot within the day.
+ *
+ * Threading: every call bank-switches to embedded and back to user, so a
+ * concurrent USER-bank IMU read on the other core could land mid-switch. Poll
+ * from the same context as the other IMU polls (main loop), not a second core.
+ * ============================================================ */
+
+static bool s_imu_pedo_ready = false;
+
+/* Serial debug: prints the enable readbacks + per-sample raw count. Set to 1 to
+ * re-diagnose; off now that pocket-walking counting is confirmed on hardware. */
+#ifndef IMU_PEDO_DEBUG
+#define IMU_PEDO_DEBUG           0
+#endif
+
+/* Advanced-pedometer debounce: the number of consecutive detected steps before
+ * the counter starts incrementing. The reset default (~10) rejects a gentle
+ * in-pocket walking gait (only vigorous motion clears it); lower it so real
+ * walking counts. Too low invites false counts from single jolts. */
+#ifndef IMU_PEDO_DEBOUNCE
+#define IMU_PEDO_DEBOUNCE        4
+#endif
+
+/* Enter (true) or leave (false) the embedded-function register bank. RMW so we
+ * only touch reg_access (top 2 bits) and leave the reserved low bits intact. */
+static inline void imu_emb_bank(bool enter) {
+    uint8_t v = 0;
+    imu_read_reg(IMU_REG_FUNC_CFG_ACCESS, &v);
+    v = (uint8_t)((v & 0x3F) | (enter ? IMU_FUNC_CFG_EMB_BANK : IMU_FUNC_CFG_USER_BANK));
+    imu_write_reg(IMU_REG_FUNC_CFG_ACCESS, v);
+}
+
+/* Write one byte to an embedded ADVANCED-features page register (e.g. the
+ * pedometer tuning regs). Mirrors ST's lsm6dso_ln_pg_write: manages the bank
+ * itself (embedded -> paged write -> user). PAGE_RW bit2 = page-write enable. */
+static inline void imu_emb_pg_write_byte(uint16_t addr, uint8_t val) {
+    uint8_t msb = (uint8_t)((addr >> 8) & 0x0F);
+    uint8_t lsb = (uint8_t)(addr & 0xFF);
+    imu_emb_bank(true);
+    { uint8_t rw = 0; imu_read_reg(IMU_EMB_REG_PAGE_RW, &rw);          // page-write enable
+      imu_write_reg(IMU_EMB_REG_PAGE_RW, (uint8_t)((rw & ~0x06) | 0x04)); }
+    imu_write_reg(IMU_EMB_REG_PAGE_SEL, (uint8_t)((msb << 4) | 0x01)); // select page (bit0 must be 1)
+    imu_write_reg(IMU_EMB_REG_PAGE_ADDRESS, lsb);                      // paged register offset
+    imu_write_reg(IMU_EMB_REG_PAGE_VALUE, val);                        // the byte
+    imu_write_reg(IMU_EMB_REG_PAGE_SEL, 0x01);                         // page_sel back to 0
+    { uint8_t rw = 0; imu_read_reg(IMU_EMB_REG_PAGE_RW, &rw);          // page-write disable
+      imu_write_reg(IMU_EMB_REG_PAGE_RW, (uint8_t)(rw & ~0x06)); }
+    imu_emb_bank(false);
+}
+
+/* Lazy one-time enable of the ADVANCED pedometer. Safe to call every loop; only
+ * touches the IMU the first successful time. On LSM6DSO the base pedometer
+ * (PEDO_EN alone) does NOT count — the ST reference enables the advanced algo:
+ * BOTH pedo_en (EMB_FUNC_EN_A) and pedo_adv_en (EMB_FUNC_EN_B). Both are main
+ * embedded-bank bits (no advanced-page write); the advanced-pedometer tuning
+ * registers keep their functional reset defaults. Returns true once enabled. */
+static inline bool imu_pedo_ensure_ready(void) {
+    if (s_imu_pedo_ready) return true;
+    if (!imu_check_whoami()) {
+#if IMU_PEDO_DEBUG
+        printf("[PEDO] ensure: WHOAMI FAIL (IMU not on I2C)\n");
+#endif
+        return false;
+    }
+
+    // BDU + auto-increment so the 2-byte STEP_COUNTER read is coherent
+    // (idempotent with imu_basic_config / pocket setup).
+    { uint8_t c3 = 0; imu_read_reg(IMU_REG_CTRL3_C, &c3);
+      imu_write_reg(IMU_REG_CTRL3_C, (uint8_t)(c3 | 0b01000100)); }
+
+    // Accel: match the ST pedometer reference (26 Hz) if it's currently off.
+    // Never DOWNGRADE a running game's accel (MBC7 owns it at 104 Hz). FS stays
+    // ±4g — the DSO32 minimum (the reference's ±2g doesn't exist on DSO32).
+    { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
+      if ((xl >> 4) == 0)
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_26_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
+
+    imu_emb_bank(true);
+    // Advanced pedometer = pedo_en + pedo_adv_en both set.
+    { uint8_t a = 0; imu_read_reg(IMU_EMB_REG_EMB_FUNC_EN_A, &a);
+      imu_write_reg(IMU_EMB_REG_EMB_FUNC_EN_A, (uint8_t)(a | IMU_EMB_PEDO_EN)); }
+    { uint8_t b = 0; imu_read_reg(IMU_EMB_REG_EMB_FUNC_EN_B, &b);
+      imu_write_reg(IMU_EMB_REG_EMB_FUNC_EN_B, (uint8_t)(b | IMU_EMB_PEDO_ADV_EN)); }
+#if IMU_PEDO_DEBUG
+    uint8_t ra = 0xEE, rb = 0xEE;
+    imu_read_reg(IMU_EMB_REG_EMB_FUNC_EN_A, &ra);   // still in embedded bank
+    imu_read_reg(IMU_EMB_REG_EMB_FUNC_EN_B, &rb);
+#endif
+    imu_emb_bank(false);
+
+    // Lower the debounce so a gentle/short walking gait counts (advanced-features
+    // page write, self-contained bank management).
+    imu_emb_pg_write_byte(IMU_PEDO_DEB_STEPS_CONF, IMU_PEDO_DEBOUNCE);
+
+    // Re-init the step detector so the new debounce takes effect.
+    imu_emb_bank(true);
+    { uint8_t i = 0; imu_read_reg(IMU_EMB_REG_EMB_FUNC_INIT_A, &i);
+      imu_write_reg(IMU_EMB_REG_EMB_FUNC_INIT_A, (uint8_t)(i | IMU_EMB_STEP_DET_INIT)); }
+    imu_emb_bank(false);
+
+#if IMU_PEDO_DEBUG
+    uint8_t xl = 0, c3 = 0, fca = 0;
+    imu_read_reg(IMU_REG_CTRL1_XL, &xl);
+    imu_read_reg(IMU_REG_CTRL3_C, &c3);
+    imu_read_reg(IMU_REG_FUNC_CFG_ACCESS, &fca);   // should read back 0x00 (user bank)
+    // Read the accel to identify the chip's full scale. Hold the device STILL &
+    // FLAT: the magnitude ~= 1 g, and LSB/g tells us the FS -> which chip:
+    //   |mag| ~16384 -> +/-2g (plain LSM6DSO, we're already most-sensitive)
+    //   |mag|  ~8192 -> +/-4g (LSM6DSO32 minimum, +/-2g impossible)
+    int16_t ax = 0, ay = 0, az = 0;
+    imu_read_accel_raw(&ax, &ay, &az);
+    long mag = (long)(( (long)ax*ax + (long)ay*ay + (long)az*az ));
+    printf("[PEDO] enabled: EMB_FUNC_EN_A=0x%02X (want PEDO_EN bit3=0x08) EMB_FUNC_EN_B=0x%02X (want ADV bit4=0x10) "
+           "CTRL1_XL=0x%02X CTRL3_C=0x%02X FUNC_CFG=0x%02X debounce=%d | accel raw x=%d y=%d z=%d mag2=%ld\n",
+           ra, rb, xl, c3, fca, (int)IMU_PEDO_DEBOUNCE, ax, ay, az, mag);
+#endif
+
+    s_imu_pedo_ready = true;
+    return true;
+}
+
+/* Read the IMU's running 16-bit hardware step count. Returns false if the
+ * pedometer isn't up yet (treat as "no new data"). Value is free-running and
+ * wraps at 65535 — callers accumulate with uint16 delta math, so a wrap between
+ * two reads still yields the correct positive delta. */
+static inline bool imu_pedo_read_raw(uint16_t *steps_out) {
+    if (!imu_pedo_ensure_ready()) return false;
+    uint8_t buf[2] = { 0, 0 };
+    imu_emb_bank(true);
+    imu_read_regs(IMU_EMB_REG_STEP_COUNTER_L, buf, 2);
+    imu_emb_bank(false);
+    if (steps_out) *steps_out = (uint16_t)((buf[1] << 8) | buf[0]);
+    return true;
+}
+
+/* Zero the IMU's hardware step counter (used only if a caller wants the raw HW
+ * count reset; the software daily total handles the midnight rollover itself). */
+static inline void imu_pedo_reset_hw(void) {
+    if (!imu_pedo_ensure_ready()) return;
+    imu_emb_bank(true);
+    { uint8_t s = 0; imu_read_reg(IMU_EMB_REG_EMB_FUNC_SRC, &s);
+      imu_write_reg(IMU_EMB_REG_EMB_FUNC_SRC, (uint8_t)(s | IMU_EMB_PEDO_RST_STEP)); }
+    imu_emb_bank(false);
 }
 
 #endif /* IMU_H */

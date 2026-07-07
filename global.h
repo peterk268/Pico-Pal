@@ -222,6 +222,22 @@ bool g_imu_menu_gesture = false;
 // Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
 #define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
 
+// Step counter (IMU hardware pedometer). Always-on background daily step count,
+// shown in the top bar (alternates with time+battery). Logic lives in
+// step_counter.h; these two globals are declared here because update_status_label
+// (sd.h, included earlier) reads them. Total resets at local midnight and is
+// persisted to steps.bin so it survives power-off (the IMU loses its count when
+// the rail drops). See [[project_power_hold]].
+uint32_t g_step_total_today = 0;   // steps counted so far today
+bool     g_step_ready       = false;  // pedometer up + at least one sample taken
+void     step_counter_tick(void);  // fwd decl (defined in step_counter.h); called by update_status_label
+// Top bar swaps between time+battery and the step count every this many us.
+// Tied to the 10s status-bar refresh (BATTERY_TIMER_INTERVAL_MS): the bar only
+// re-renders on that tick, so the flip period must match it (each refresh lands
+// in the next phase) — a shorter period would be an even multiple of 10s and
+// never appear to alternate. Full cycle = 20s (10s time, 10s steps).
+#define STEP_BAR_ALTERNATE_US (10ULL * 1000000ULL)
+
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
 #define SAFE_OVERCLOCK 1
