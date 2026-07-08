@@ -2054,6 +2054,18 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     lv_obj_t *label = (lv_obj_t *)t->user_data;
     if (!label) return;
 
+    // Sample the pedometer HERE (throttled internally to STEP_SAMPLE_MIN_US) so
+    // the count advances on ANY screen that pumps LVGL — ROM selector, paused
+    // Now Playing, menus — not only when update_status_label() happens to run on
+    // the 10s battery tick. Rebuild the display string only when the total moves.
+    step_counter_tick();
+    { static uint32_t last_total = 0xFFFFFFFFu;
+      if (g_step_total_today != last_total) {
+          snprintf(g_status_steps_str, sizeof(g_status_steps_str), "%lu steps",
+                   (unsigned long)g_step_total_today);
+          last_total = g_step_total_today;
+      } }
+
     bool steps;      // which string to show
     uint32_t opa;    // 0..255
     if (!g_step_ready) {
