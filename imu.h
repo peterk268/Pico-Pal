@@ -918,12 +918,31 @@ static bool s_imu_pedo_ready = false;
 #define IMU_PEDO_DEBUG           0
 #endif
 
-/* Advanced-pedometer debounce: the number of consecutive detected steps before
- * the counter starts incrementing. The reset default (~10) rejects a gentle
- * in-pocket walking gait (only vigorous motion clears it); lower it so real
- * walking counts. Too low invites false counts from single jolts. */
+/* ---- Pedometer sensitivity knobs (experiment freely) --------------------- *
+ * 1) DEBOUNCE — consecutive detected steps before the counter starts moving.
+ *    MAIN lever. Reset default (~10) rejects gentle gaits; lower = counts sooner
+ *    but more false counts from jolts. Try 2, 1, 0. Range 0..255. */
 #ifndef IMU_PEDO_DEBOUNCE
-#define IMU_PEDO_DEBOUNCE        4
+#define IMU_PEDO_DEBOUNCE        2
+#endif
+/* 2) ACCEL ODR fed to the pedometer when WE power the accel up (must be >=26Hz).
+ *    Higher can catch quicker/lighter steps at slightly more power. ST reference
+ *    is 26Hz. Options: IMU_ODR_26_HZ / IMU_ODR_52_HZ / IMU_ODR_104_HZ. (Ignored
+ *    if another feature already has the accel on — we won't downgrade it.) */
+#ifndef IMU_PEDO_ACCEL_ODR
+#define IMU_PEDO_ACCEL_ODR       IMU_ODR_26_HZ
+#endif
+/* 3) PEDO_CMD_REG (advanced-features page 0x183) — the detection-algorithm mode.
+ *    Left at hardware default unless IMU_PEDO_WRITE_CMD_REG is 1. Bits of
+ *    IMU_PEDO_CMD_REG_VAL:  b0 ad_det_en (advanced detection),
+ *    b2 fp_rejection_en (false-positive rejection: 1=stricter/fewer counts,
+ *    0=count more liberally),  b3 carry_count_en (also count the debounce steps).
+ *    e.g. 0x08 = carry on + no rejection (most permissive); 0x0C adds detection. */
+#ifndef IMU_PEDO_WRITE_CMD_REG
+#define IMU_PEDO_WRITE_CMD_REG   0
+#endif
+#ifndef IMU_PEDO_CMD_REG_VAL
+#define IMU_PEDO_CMD_REG_VAL     0x08
 #endif
 
 /* Enter (true) or leave (false) the embedded-function register bank. RMW so we
@@ -978,7 +997,7 @@ static inline bool imu_pedo_ensure_ready(void) {
     // ±4g — the DSO32 minimum (the reference's ±2g doesn't exist on DSO32).
     { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
       if ((xl >> 4) == 0)
-          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_26_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_PEDO_ACCEL_ODR << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
 
     imu_emb_bank(true);
     // Advanced pedometer = pedo_en + pedo_adv_en both set.
@@ -996,6 +1015,10 @@ static inline bool imu_pedo_ensure_ready(void) {
     // Lower the debounce so a gentle/short walking gait counts (advanced-features
     // page write, self-contained bank management).
     imu_emb_pg_write_byte(IMU_PEDO_DEB_STEPS_CONF, IMU_PEDO_DEBOUNCE);
+#if IMU_PEDO_WRITE_CMD_REG
+    // Optional: override the detection-algorithm mode (fp-rejection / carry).
+    imu_emb_pg_write_byte(IMU_PEDO_CMD_REG, IMU_PEDO_CMD_REG_VAL);
+#endif
 
     // Re-init the step detector so the new debounce takes effect.
     imu_emb_bank(true);
