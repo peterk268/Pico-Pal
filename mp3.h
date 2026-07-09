@@ -2349,6 +2349,13 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     // (covers both the switch-off and battery-die routes into this function).
     step_counter_sample();
     step_counter_save();
+
+#if ENABLE_SDCARD
+    // Last write is done — let the card finish committing before Vcc drops.
+    // Lives here (not at the call sites) because this function only ever runs
+    // as the final save of a power-off sequence.
+    sd_settle_for_power_off();
+#endif
 }
 // ===================================================================
 // Now-playing progress helpers (must precede mp3_play_single_track)
@@ -3002,11 +3009,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
             watchdog_update();
 
             if (!gpio_read(GPIO_SW_OUT)) {
-                mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3);
+                mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3); // saves + settles the card
 
-#if ENABLE_SDCARD
-                sd_settle_for_power_off(); // let the card finish committing before Vcc drops
-#endif
                 release_power();
 
                 // if we reach here, something went wrong
@@ -3917,7 +3921,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
         if (low_power_shutdown) {
             shutdown_screen(1500);
-            mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3);
+            mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3); // saves + settles the card
 
             release_power(); // Cut power hold
             sleep_ms(1);
