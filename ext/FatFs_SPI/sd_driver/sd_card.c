@@ -448,7 +448,15 @@ static const char *cmd2str(const cmdSupported cmd) {
 }
 #endif
 
-#define SD_COMMAND_TIMEOUT 2000 /*!< Timeout in ms for response */
+// LOCAL CHANGE RP2350-GBC: was a single 2000ms timeout. A healthy card
+// responds in us..ms (spec read timeout Nac max = 100ms) while the system
+// watchdog is 2000ms and is NOT fed inside the driver, so a single wedged
+// transaction could stall past the watchdog and reboot the device. Keep every
+// in-driver wait well under 2s so a bad transaction fails fast and gets
+// retried (see sd_read_blocks) instead of rebooting or livelocking playback.
+#define SD_COMMAND_TIMEOUT 250 /*!< ms: read start-token wait (spec max 100ms) */
+#define SD_BUSY_TIMEOUT 500    /*!< ms: ready-before-command, R1b busy, post-write programming (spec write max 250ms) */
+#define SD_INIT_TIMEOUT 2000   /*!< ms: ACMD41 init polling only (cards may take ~1s; watchdog is fed in that loop) */
 
 static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
                   bool isAcmd, uint32_t *resp) {
@@ -459,7 +467,7 @@ static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
 
     // No need to wait for card to be ready when sending the stop command
     if (CMD12_STOP_TRANSMISSION != cmd) {
-        if (false == sd_wait_ready(pSD, SD_COMMAND_TIMEOUT)) {
+        if (false == sd_wait_ready(pSD, SD_BUSY_TIMEOUT)) {
             DBG_PRINTF("%s:%d: Card not ready yet\r\n", __FILE__, __LINE__);
         }
     }
@@ -469,7 +477,7 @@ static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
         if (isAcmd) {
             response = sd_cmd_spi(pSD, CMD55_APP_CMD, 0x0);
             // Wait for card to be ready after CMD55
-            if (false == sd_wait_ready(pSD, SD_COMMAND_TIMEOUT)) {
+            if (false == sd_wait_ready(pSD, SD_BUSY_TIMEOUT)) {
                 DBG_PRINTF("%s:%d: Card not ready yet\r\n", __FILE__, __LINE__);
             }
         }
@@ -532,7 +540,7 @@ static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
             break;
         case CMD12_STOP_TRANSMISSION:  // Response R1b
         case CMD38_ERASE:
-            sd_wait_ready(pSD, SD_COMMAND_TIMEOUT);
+            sd_wait_ready(pSD, SD_BUSY_TIMEOUT);
             break;
         case CMD13_SEND_STATUS:  // Response R2
             response <<= 8;
@@ -894,12 +902,36 @@ static int in_sd_read_blocks(sd_card_t *pSD, uint8_t *buffer,
     return rd_status ? rd_status : status;
 }
 
+// LOCAL CHANGE RP2350-GBC: at 24MHz a rare bus bit error surfaces as a
+// CRC/token failure (CRC is on, so it's detected, not silent) — but a single
+// transient error used to fail the whole f_read, which the audio decoders
+// treat as EOF (track silently ends). Retry the transfer before reporting up.
+// Deselect between attempts to resync the card, and pet the watchdog so
+// stacked driver timeouts across attempts can't outrun the 2s system watchdog.
+#define SD_READ_ATTEMPTS 3
+
 int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
                    uint32_t ulSectorCount) {
     sd_acquire(pSD);
     TRACE_PRINTF("sd_read_blocks(0x%p, 0x%llx, 0x%lx)\r\n", buffer,
                  ulSectorNumber, ulSectorCount);
-    int status = in_sd_read_blocks(pSD, buffer, ulSectorNumber, ulSectorCount);
+    int status;
+    for (int attempt = 1;; ++attempt) {
+        status = in_sd_read_blocks(pSD, buffer, ulSectorNumber, ulSectorCount);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status || SD_READ_ATTEMPTS <= attempt)
+            break;
+        // Only bus-level failures are worth retrying; parameter/state errors
+        // are deterministic.
+        if (SD_BLOCK_DEVICE_ERROR_NO_RESPONSE != status &&
+            SD_BLOCK_DEVICE_ERROR_CRC != status &&
+            SD_BLOCK_DEVICE_ERROR_NO_DEVICE != status)
+            break;
+        DBG_PRINTF("sd_read_blocks: error %d (sector %llu x%lu), attempt %d/%d\r\n",
+                   status, ulSectorNumber, (unsigned long)ulSectorCount, attempt,
+                   SD_READ_ATTEMPTS);
+        watchdog_update();
+        sd_spi_deselect_pulse(pSD);
+    }
     sd_release(pSD);
     return status;
 }
@@ -931,7 +963,7 @@ static uint8_t sd_write_block(sd_card_t *pSD, const uint8_t *buffer,
     response = sd_spi_write(pSD, SPI_FILL_CHAR);
 
     // Wait for last block to be written
-    if (false == sd_wait_ready(pSD, SD_COMMAND_TIMEOUT)) {
+    if (false == sd_wait_ready(pSD, SD_BUSY_TIMEOUT)) {
         DBG_PRINTF("%s:%d: Card not ready yet\r\n", __FILE__, __LINE__);
     }
     return (response & SPI_DATA_RESPONSE_MASK);
@@ -1092,10 +1124,10 @@ static int sd_init_medium(sd_card_t *pSD) {
      * card is still initializing. "0" indicates completion of initialization.
      * The host repeatedly issues ACMD41 until this bit is set to "0".
      */
-    absolute_time_t timeout_time = make_timeout_time_ms(SD_COMMAND_TIMEOUT);
+    absolute_time_t timeout_time = make_timeout_time_ms(SD_INIT_TIMEOUT);
     do {
         status = sd_cmd(pSD, ACMD41_SD_SEND_OP_COND, arg, true, &response);
-        watchdog_update();  // bounded by SD_COMMAND_TIMEOUT; keep the boot dog fed
+        watchdog_update();  // bounded by SD_INIT_TIMEOUT; keep the boot dog fed
     } while (response & R1_IDLE_STATE &&
              0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
 

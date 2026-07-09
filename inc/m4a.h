@@ -51,6 +51,9 @@
 #define M4A_ANCHOR_STEP  512         // record a seek anchor every N packets
 #endif
 
+// Packet reads go through fatfs_read_retry() (sd.h, included before this
+// header in main.c) so a transient SPI error doesn't end the track early.
+
 typedef enum { M4A_CODEC_ALAC = 0, M4A_CODEC_AAC = 1 } m4a_codec_t;
 
 typedef struct {
@@ -616,8 +619,7 @@ static uint64_t m4a_read_internal(m4a_t *m, uint32_t req, void *dst, bool out_s3
             uint32_t off = m->cur_offset;
             if (sz == 0 || sz > m->pkt_cap) { m4a_cursor_advance(m, sz); continue; }
             if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) break;
-            UINT br = 0;
-            if (f_read(m->file, m->pkt_buf, sz, &br) != FR_OK || br < sz) break;
+            if (fatfs_read_retry(m->file, m->pkt_buf, sz) < sz) break;
             uint32_t frames = m4a_decode_one(m, m->pkt_buf, sz);
             m4a_cursor_advance(m, sz);
             if (frames == 0) continue;
@@ -691,8 +693,7 @@ static bool m4a_seek_to_pcm_frame(m4a_t *m, uint64_t frame) {
     uint32_t off = m->cur_offset;
     if (sz == 0 || sz > m->pkt_cap) return true;
     if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) return false;
-    UINT br = 0;
-    if (f_read(m->file, m->pkt_buf, sz, &br) != FR_OK || br < sz) return false;
+    if (fatfs_read_retry(m->file, m->pkt_buf, sz) < sz) return false;
     uint32_t frames = m4a_decode_one(m, m->pkt_buf, sz);
     m4a_cursor_advance(m, sz);
     m->scratch_frames = frames;
