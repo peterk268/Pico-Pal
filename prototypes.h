@@ -43,6 +43,13 @@ bool rom_prefetch_done(void);
 void rom_prefetch_discard(void);
 void rom_prefetch_finalize_for_games(void);
 
+// Step counter (defined in step_counter.h, included late). The menu power-off
+// paths (launcher / ROM picker in sd.h) latch power for their whole session and
+// persist ONLY the step total at switch-off ("light" power-off — menus change
+// no system settings).
+void step_counter_sample(void);
+void step_counter_save(void);
+
 size_t sfe_mem_size(void);
 size_t sfe_mem_max_free_size(void);
 size_t sfe_mem_used(void);

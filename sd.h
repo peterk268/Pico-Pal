@@ -1326,12 +1326,16 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
         total_bytes += br;
 
         watchdog_update();
-        // Power-off outlet mid-load: switch is off, so drop the latch (Vcc falls)
-        // and reboot as a fallback if it somehow doesn't. Read-only so far (no
-        // ROM write happened), so nothing to commit/settle.
+        // Power-off outlet mid-load: switch is off, so close the read-only ROM
+        // handle, persist the step total (light power-off — the only thing worth
+        // writing here), settle, then drop the latch (Vcc falls) and reboot as a
+        // fallback if it somehow doesn't.
         if (!gpio_read(GPIO_SW_OUT)) {
             f_close(&fil);
             f_unmount(pSD->pcName);
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off();
             release_power();
             sleep_ms(100);
             watchdog_reboot(0, 0, 0);
@@ -1646,18 +1650,16 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
     // while idle this is instant; otherwise — boot shortcut straight to the picker
     // (hold-A), or returning from a game (main.c loops back here after
     // load_cart_rom_file freed the old list) — build it now, ONCE, synchronously.
-    // That one-time build is a readdir+sort (no file opens), wrapped in the same
-    // power-latch + watchdog the old per-page live scan used; subsequent
-    // page-turns just slice from PSRAM. This replaces the old streamed
-    // findfirst/findnext walk, which couldn't sort (it only ever saw one page's
-    // worth of the directory at a time, in raw FatFs order).
+    // That one-time build is a readdir+sort (no file opens); subsequent
+    // page-turns just slice from PSRAM. rom_file_selector latches power + arms
+    // the watchdog for its whole session now, so the build no longer scopes its
+    // own hold/release — it just runs (finalize pets the dog per step). This
+    // replaces the old streamed findfirst/findnext walk, which couldn't sort
+    // (it only ever saw one page's worth of the directory at a time, in raw
+    // FatFs order).
     if (!g_rom_list_prefetched || !g_rom_list) {
-        hold_power();
-        watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
         rom_prefetch_finalize_for_games();   // builds from IDLE; mounts + scans + sorts
         watchdog_update();
-        release_power();
-        watchdog_disable();
     }
 
     // Empty card or build failure: no ROMs to show (caller routes to the
@@ -3186,8 +3188,11 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
 // un-selectable picker (selecting an empty slot used to underflow/crash). The
 // boot gate already guaranteed a usable FAT32 card, so this only fires when the
 // card is fine but has no games yet. Reuses the LVGL display rom_file_selector
-// has already brought up. Never returns — the user adds ROMs on a PC and reboots;
-// the power switch still cuts power normally (the picker latches no power here).
+// has already brought up. Never returns — the user adds ROMs on a PC and reboots.
+// rom_file_selector latches power (+ arms the watchdog) for its whole session
+// now, so switch-off lands in the software handler below (which persists the
+// step total) instead of cutting Vcc directly; the dog must be fed here since
+// a hang with the latch held would leave the device stuck ON.
 static void rom_selector_no_games_idle(void) {
     lv_obj_t *cont = lv_obj_create(lv_scr_act());
     lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
@@ -3218,12 +3223,16 @@ static void rom_selector_no_games_idle(void) {
     lv_refr_now(NULL);
 
     while (1) {
+        watchdog_update();   // latch is held for the whole picker session
 #if ENABLE_BAT_MONITORING
         if (battery_task_flag) {
             battery_task_flag = false;
             process_bat_percent();
         }
         if (low_power_shutdown) {
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off();
             release_power();
             sleep_ms(1);
             watchdog_disable();
@@ -3237,16 +3246,34 @@ static void rom_selector_no_games_idle(void) {
         }
 #endif
         if (!gpio_read(GPIO_SW_OUT)) {
+            // Light power-off: persist ONLY the step total (no settings change
+            // is possible on this screen), settle, drop the latch.
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off();
             release_power();
-            sleep_ms(50);
+            sleep_ms(100);
             watchdog_reboot(0, 0, 0);
         }
-        __wfi();
-        tight_loop_contents();
+        // sleep_ms (timer-IRQ wake) instead of the old __wfi: the only frequent
+        // core0 interrupt is the 10s battery timer, and the armed watchdog needs
+        // feeding well inside its 2s window.
+        sleep_ms(50);
     }
 }
 
 void rom_file_selector() {
+    // Latch power + arm the watchdog for the WHOLE picker session (like gameplay
+    // and music do). With the latch held, flipping the switch can't cut Vcc on
+    // its own — the loop below gets a software window to persist the step total
+    // before dropping the latch ("light" power-off: menus change no system
+    // settings, so ONLY steps.bin is written). The watchdog must stay armed the
+    // entire time power is latched: a hang while latched would otherwise leave
+    // the device stuck ON with no way to cut power (see [[project_power_hold]]).
+    // On game launch we break out with the latch/dog intentionally left armed —
+    // load_cart_rom_file and gameplay (main.c) re-hold + re-arm anyway.
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
     if (!sd_filename_init()) return;
     char (*names)[256] = filename;
     // Create list
@@ -3386,6 +3413,22 @@ void rom_file_selector() {
     lv_opa_t chrome_opa    = LV_OPA_COVER;
 
 	while (true) {
+		watchdog_update();   // power is latched for the whole picker session
+
+		// Switch flipped off: power is latched, so this is our software window.
+		// Light power-off — the picker changes no system settings; persist ONLY
+		// the step total, settle the card, drop the latch. Mirrors the music
+		// switch-off (mp3.h main loop).
+		if (!gpio_read(GPIO_SW_OUT)) {
+			step_counter_sample();
+			step_counter_save();
+			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
+			release_power();
+			// if we reach here, something went wrong
+			sleep_ms(100);
+			watchdog_reboot(0, 0, 0); // Force reboot
+		}
+
 		// The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
 		// always consume it to tick the top-bar clock (RTC read), and only run
 		// the battery sampling when monitoring is enabled.
@@ -3398,6 +3441,10 @@ void rom_file_selector() {
         }
 #if ENABLE_BAT_MONITORING
 		if (low_power_shutdown) {
+			// Persist today's step total on battery-die too (matches gameplay).
+			step_counter_sample();
+			step_counter_save();
+			sd_settle_for_power_off();
 			release_power(); // Cut power hold
 			sleep_ms(1);
 			watchdog_disable();
@@ -4241,6 +4288,18 @@ static void launcher_show(launcher_state_t *st, int sel, lv_obj_t *icon_img, lv_
 
 // Returns the chosen launcher_app_t. Blocks until the user picks an app.
 launcher_app_t run_launcher(void) {
+    // Latch power + arm the watchdog for the WHOLE launcher session (like
+    // gameplay/music/alarm). The latch gives switch-off a software window so the
+    // loop below can persist the step total before cutting power ("light"
+    // power-off — the launcher changes no system settings, so ONLY steps.bin is
+    // written). The watchdog must stay armed the whole time power is latched: a
+    // hang while latched would otherwise leave the device stuck ON with no way
+    // to cut power (see [[project_power_hold]]). This also subsumes the
+    // per-scan/per-bg-load protection windows this function used to open and
+    // close around each SD-mounted stretch. Released at the handoff below.
+    hold_power();
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+
     // Standard 160x144 LVGL screen (hardware-upscaled like every other UI).
     lv_init();
     memset(lvgl_fb, 0, lvgl_fb_bytes);
@@ -4403,16 +4462,12 @@ launcher_app_t run_launcher(void) {
 #if LAUNCHER_ENABLE_BG
     bool want_white_theme = false;
     if (!want_white_theme) {
-        // 1. User background on the SD card. Protect this read the same as the
-        //    music scan: latch power so flipping the switch can't cut Vcc on the
-        //    mounted card, and arm the watchdog so a hang in the PNG decode (with
-        //    power latched) reboots instead of bricking. Released right after the
-        //    unmount — release_power() also powers off cleanly if the switch was
-        //    flipped off during the load. (Read-only, like the scan, so no
-        //    sd_settle needed.) The flash-default decode below touches no SD.
+        // 1. User background on the SD card. The session-wide power latch +
+        //    watchdog (armed at run_launcher entry) already protect this
+        //    SD-mounted read; a switch-off during it is caught by the main
+        //    loop's handler a few ms later. Just pet the dog around the decode.
+        //    The flash-default decode below touches no SD.
         sd_card_t *pSD = sd_get_by_num(0);
-        hold_power();
-        watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
         if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
             uint16_t *pix = NULL; int w = 0, h = 0;
             char path[PATH_MAX_LEN];
@@ -4423,8 +4478,6 @@ launcher_app_t run_launcher(void) {
             f_unmount(pSD->pcName);
         }
         watchdog_update();
-        release_power();
-        watchdog_disable();
         // 2. Built-in default wallpaper (decoded from flash, no SD needed).
 #ifdef HAVE_launcher_bg_default_png
         if (!have_bg) {
@@ -4474,19 +4527,16 @@ launcher_app_t run_launcher(void) {
     // the short bg fade so its initial SD mount doesn't hitch the fade-in. The
     // result is kept for Music or freed for any other app in the cleanup below.
     //
-    // While the scan owns the SD card we PROTECT it like every other SD-mounted
-    // path: latch power on with hold_power() so flipping the switch can't yank
-    // Vcc out from under a mounted card, and arm the watchdog so a crash while
-    // power is latched resets-and-reboots instead of bricking the device (with
-    // power latched, nothing else would ever cut Vcc). An intentional switch-off
-    // during the window is handled in software below. The protection is dropped
-    // the instant the scan finishes (card unmounted), restoring the launcher's
-    // normal transient state where switch-off is just an immediate power cut.
+    // The scan needs no protection window of its own anymore: the session-wide
+    // power latch + watchdog (armed at run_launcher entry) already guarantee the
+    // switch can't yank Vcc out from under the mounted card, and an intentional
+    // switch-off is handled in software below (which also persists the steps).
     const uint64_t prefetch_start_us = launcher_entry_us + (LAUNCHER_BG_FADE_MS + 60) * 1000ULL;
-    bool scan_protected = false;
 
     launcher_app_t result = APP_GAMES;
     while (true) {
+        watchdog_update();   // power is latched for the whole launcher session
+
         // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
         // always consume it to tick the top-bar clock (RTC read), and only run
         // the battery sampling when monitoring is enabled.
@@ -4501,7 +4551,10 @@ launcher_app_t run_launcher(void) {
         if (low_power_shutdown) {
             mp3_prefetch_discard();   // unmount the card if a scan was in flight
             rom_prefetch_discard();
-            scan_protected = false;
+            // Persist today's step total on battery-die too (matches gameplay).
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off();
             release_power();
             sleep_ms(1);
             watchdog_disable();
@@ -4514,16 +4567,18 @@ launcher_app_t run_launcher(void) {
             sleep_ms(BATTERY_TIMER_INTERVAL_MS);
         }
 #endif
-        // Switch flipped off while a protected scan holds the card: power is
-        // latched, so tear the scan down and cut power cleanly rather than
-        // letting Vcc drop on a mounted card. (Outside the scan window power
-        // isn't latched, so switch-off is the usual instant cut handled by HW.)
-        // Mirrors the gameplay switch-off (main.c): release, then watchdog_reboot
-        // as a fallback so a spurious read can't wedge us with power latched.
-        if (scan_protected && !gpio_read(GPIO_SW_OUT)) {
-            mp3_prefetch_discard();   // close dir + unmount (read-only; no settle)
+        // Switch flipped off: power is latched for the whole session, so this is
+        // our software window. Tear down any in-flight scan first (releases the
+        // SD mount), then do the light power-off: the launcher changes no system
+        // settings, so persist ONLY the step total, settle the card, drop the
+        // latch. watchdog_reboot as a fallback so a spurious read can't wedge us
+        // with power latched.
+        if (!gpio_read(GPIO_SW_OUT)) {
+            mp3_prefetch_discard();   // close dir + unmount so steps.bin can mount
             rom_prefetch_discard();
-            scan_protected = false;
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off(); // let the card finish committing before Vcc drops
             release_power();          // switch already off + hold dropped -> Vcc falls
             sleep_ms(100);
             watchdog_reboot(0, 0, 0); // fallback if Vcc didn't actually drop
@@ -4578,9 +4633,9 @@ launcher_app_t run_launcher(void) {
         prev_a = a; prev_start = start;
         prev_up = up; prev_down = down; prev_b = b;
 
-        // Chew through a small slice of the background scans on idle frames,
-        // holding power + petting the watchdog for as long as a scan owns the
-        // card. TWO lists are prefetched now — the music playlist AND the sorted
+        // Chew through a small slice of the background scans on idle frames
+        // (the session-wide latch + watchdog already cover the SD mount).
+        // TWO lists are prefetched now — the music playlist AND the sorted
         // ROM list — so picking either Music or Games is instant. They run
         // SEQUENTIALLY (each owns the single SD mount only while active), in
         // PRIORITY ORDER: whichever app was used last is built first, so the most
@@ -4590,24 +4645,12 @@ launcher_app_t run_launcher(void) {
         // and launches immediately (see the result handling).
         bool both_done = mp3_prefetch_done() && rom_prefetch_done();
         if (time_us_64() >= prefetch_start_us && !both_done) {
-            if (!scan_protected) {
-                hold_power();
-                watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
-                scan_protected = true;
-            }
-            watchdog_update();
             if (last_used_app == APP_MUSIC) {
                 if (!mp3_prefetch_done())       mp3_prefetch_step(32);
                 else if (!rom_prefetch_done())  rom_prefetch_step(32);
             } else {
                 if (!rom_prefetch_done())       rom_prefetch_step(32);
                 else if (!mp3_prefetch_done())  mp3_prefetch_step(32);
-            }
-            if (mp3_prefetch_done() && rom_prefetch_done()) {
-                // Both scans finished + card unmounted: drop the protection.
-                release_power();
-                watchdog_disable();
-                scan_protected = false;
             }
         }
 
@@ -4623,39 +4666,27 @@ launcher_app_t run_launcher(void) {
     // launches instantly and an unfinished one for the OTHER app is just dropped.
     // Discard the abandoned scan FIRST: if it was the one holding the SD mount,
     // that releases the card so the picked app's finalize can mount and finish.
-    // Re-establish SD protection if the picked app's list isn't done yet (its
-    // finalize will mount to finish synchronously — relevant wait only).
+    // The session-wide latch + watchdog cover the synchronous finish (finalize
+    // pets the dog per step).
     if (result == APP_MUSIC) {
-        if (!scan_protected && !mp3_prefetch_done()) {
-            hold_power();
-            watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
-            scan_protected = true;
-        }
         rom_prefetch_discard();              // abandon the irrelevant ROM scan
         mp3_prefetch_finalize_for_music();   // finish the playlist synchronously if needed
-        if (scan_protected) watchdog_update();
+        watchdog_update();
     } else if (result == APP_GAMES) {
-        if (!scan_protected && !rom_prefetch_done()) {
-            hold_power();
-            watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
-            scan_protected = true;
-        }
         mp3_prefetch_discard();              // abandon the irrelevant music scan
         rom_prefetch_finalize_for_games();   // finish the ROM list synchronously if needed
-        if (scan_protected) watchdog_update();
+        watchdog_update();
     } else {
         mp3_prefetch_discard();
         rom_prefetch_discard();
     }
-    // Drop our scan protection before handing off; the chosen app re-establishes
-    // power-hold + watchdog as it needs (gameplay @ main.c, music in
-    // play_mp3_stream, alarm in run_alarm_clock; gmeter runs unlatched). This
-    // restores the launcher's original no-hold / no-watchdog handoff state.
-    if (scan_protected) {
-        release_power();
-        watchdog_disable();
-        scan_protected = false;
-    }
+    // Drop the session latch + watchdog before handing off; the chosen app
+    // re-establishes power-hold + watchdog as it needs (gameplay @ main.c, music
+    // in play_mp3_stream, alarm in run_alarm_clock, the ROM picker at its own
+    // entry; gmeter runs unlatched). This restores the launcher's original
+    // no-hold / no-watchdog handoff state.
+    release_power();
+    watchdog_disable();
 
     // So essential you don't even know...
     lv_deinit();
