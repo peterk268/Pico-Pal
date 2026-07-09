@@ -1192,6 +1192,8 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 // ===================================================================
 // MP3 direct FatFS read callback (no ring buffer — dr_mp3 buffers
 // internally in 64 KB chunks, same shape as the WAV/FLAC/M4A paths).
+// Reads go through fatfs_read_retry() (sd.h) so a transient SPI
+// error doesn't masquerade as EOF.
 // pUserData is the mp3_stream_t* so drmp3_on_meta receives it too.
 //
 // onSeek/onTell are intentionally NOT provided (passed NULL at init).
@@ -1204,9 +1206,7 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 // ===================================================================
 static size_t mp3_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     mp3_stream_t *s = (mp3_stream_t *)pUserData;
-    UINT br = 0;
-    f_read(&s->file, pBufferOut, (UINT)bytesToRead, &br);
-    return (size_t)br;
+    return (size_t)fatfs_read_retry(&s->file, pBufferOut, (UINT)bytesToRead);
 }
 
 // ===================================================================
@@ -1214,9 +1214,7 @@ static size_t mp3_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRe
 // ===================================================================
 static size_t wav_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     FIL *f = (FIL *)pUserData;
-    UINT br = 0;
-    f_read(f, pBufferOut, (UINT)bytesToRead, &br);
-    return (size_t)br;
+    return (size_t)fatfs_read_retry(f, pBufferOut, (UINT)bytesToRead);
 }
 
 static drwav_bool32 wav_fatfs_seek(void *pUserData, int offset, drwav_seek_origin origin) {
@@ -1251,9 +1249,7 @@ static void wav_estimate_track_duration(drwav *wav) {
 // ===================================================================
 static size_t flac_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     FIL *f = (FIL *)pUserData;
-    UINT br = 0;
-    f_read(f, pBufferOut, (UINT)bytesToRead, &br);
-    return (size_t)br;
+    return (size_t)fatfs_read_retry(f, pBufferOut, (UINT)bytesToRead);
 }
 
 static drflac_bool32 flac_fatfs_seek(void *pUserData, int offset, drflac_seek_origin origin) {

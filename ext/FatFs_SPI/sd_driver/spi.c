@@ -101,8 +101,11 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     // the FIFO could overflow)
     dma_start_channel_mask((1u << pSPI->tx_dma) | (1u << pSPI->rx_dma));
 
-    /* Timeout 1 sec */
-    uint32_t timeOut = 1000;
+    // LOCAL CHANGE RP2350-GBC: was 1000ms. A 512-byte block takes ~170us at
+    // 24MHz (~10ms at the 400kHz init clock); if DMA hasn't finished in 100ms
+    // the bus is wedged. Failing fast keeps a stuck transfer + retries under
+    // the 2s system watchdog.
+    uint32_t timeOut = 100;
     bool rc = true;
     if (pSPI->dma_use_irq) {
         // Wait for notification from DMA ISR.
@@ -177,6 +180,9 @@ bool my_spi_init(spi_t *pSPI) {
         if (pSPI->set_drive_strength) {
             gpio_set_drive_strength(pSPI->mosi_gpio, pSPI->mosi_gpio_drive_strength);
             gpio_set_drive_strength(pSPI->sck_gpio, pSPI->sck_gpio_drive_strength);
+            // LOCAL CHANGE RP2350-GBC: default slew is SLOW, too soft at 24MHz
+            gpio_set_slew_rate(pSPI->mosi_gpio, GPIO_SLEW_RATE_FAST);
+            gpio_set_slew_rate(pSPI->sck_gpio, GPIO_SLEW_RATE_FAST);
         }
 
         // SD cards' DO MUST be pulled up.

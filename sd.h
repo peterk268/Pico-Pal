@@ -1,3 +1,27 @@
+// ===================================================================
+// Bus-tolerant f_read, shared by every decoder read path (the dr_mp3/
+// dr_wav/dr_flac callbacks in mp3.h and the m4a.h packet reads). A
+// transient SPI error (rare CRC hiccup at 24MHz) used to return br=0
+// with the FRESULT ignored, and the decoders treat 0 bytes as EOF —
+// the track silently ended. The SD driver already retries at block
+// level; this adds one seek-back retry across the full read. A
+// repeated hard failure still returns 0 so the playback loop advances
+// instead of hanging. Outside the ENABLE_SDCARD gate: mp3.h/m4a.h are
+// included unconditionally and only need ff.h (via sdcard.h).
+// ===================================================================
+static UINT fatfs_read_retry(FIL *f, void *dst, UINT len) {
+    UINT br = 0;
+    FSIZE_t pos = f_tell(f);
+    FRESULT fr = f_read(f, dst, len, &br);
+    if (fr == FR_OK) return br;
+    printf("E f_read err %d @%lu len %u -> seek-back retry\n",
+           fr, (unsigned long)pos, (unsigned)len);
+    br = 0;
+    if (f_lseek(f, pos) != FR_OK) return 0;
+    if (f_read(f, dst, len, &br) != FR_OK) return 0;
+    return br;
+}
+
 #if ENABLE_SDCARD
 #include <ctype.h>
 #include <stddef.h>   // offsetof (tolerant system-settings read)
