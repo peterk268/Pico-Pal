@@ -6,7 +6,8 @@
  *
  * The LSM6DSO counts steps itself; we just sample its running 16-bit counter,
  * accumulate deltas into a software daily total, roll the total over at local
- * midnight (RTC date change), and persist to a tiny steps.bin so it survives a
+ * midnight (date change via the on-chip AON timer, which main.c seeds from the
+ * MCP7940N RTC at boot), and persist to a tiny steps.bin so it survives a
  * power-off — the IMU zeroes its count when the 3V3 rail drops (see
  * [[project_power_hold]]).
  *
@@ -16,12 +17,13 @@
  * selector, in-game menu, and Music now-playing without any per-screen work.
  *
  * I2C is barely touched: sampling is throttled to STEP_SAMPLE_MIN_US, and each
- * sample is a single bank-switched 2-byte read. SD is written ONLY at the
- * shutdown paths (panel already torn down) so we never trigger the SD-op
+ * sample is a single bank-switched 2-byte IMU read — the date check is a free
+ * on-chip AON register read, never an RTC bus transaction. SD is written ONLY
+ * at the shutdown paths (panel already torn down) so we never trigger the SD-op
  * display glitch ([[project_shutdown_lcd_sd_xip]]) mid-gameplay.
  *
  * Requires (include AFTER these): settings.h (SETTINGS_DIR), sd.h (sd_card_t,
- * ensure_settings_dir), rtc.h (mcp7940n_get_tm), imu.h (imu_pedo_read_raw).
+ * ensure_settings_dir), rtc.h (pico/aon_timer.h), imu.h (imu_pedo_read_raw).
  * g_step_total_today / g_step_ready live in global.h (needed before sd.h).
  * ============================================================ */
 
@@ -51,12 +53,15 @@ static uint8_t  s_step_cur_mon        = 0xFF;
 static uint8_t  s_step_cur_mday       = 0xFF;
 static uint64_t s_step_next_sample_us = 0;
 
-/* Read today's date from the RTC. Returns false if the RTC read fails (the
- * caller then leaves the day identity untouched). Keyed on Y/M/D — the RTC
- * fills those reliably (tm_yday is not guaranteed populated). */
+/* Read today's date from the on-chip AON timer — a register read, no I2C. The
+ * AON timer is seeded from the MCP7940N at boot (sync_aon_from_mcp7940n in
+ * main.c) and re-synced whenever the user edits the time, so it carries the
+ * same wall-clock FatFs uses for SD file timestamps. Returns false if the AON
+ * timer isn't running (RTC was unreadable at boot); the caller then leaves the
+ * day identity untouched. Keyed on Y/M/D (tm_yday is not guaranteed populated). */
 static inline bool step_get_today(uint16_t *year, uint8_t *mon, uint8_t *mday) {
     struct tm t;
-    if (!mcp7940n_get_tm(RTC_I2C_PORT, &t)) return false;
+    if (!aon_timer_get_time_calendar(&t)) return false;
     *year = (uint16_t)t.tm_year;
     *mon  = (uint8_t)t.tm_mon;
     *mday = (uint8_t)t.tm_mday;
@@ -77,8 +82,9 @@ void step_counter_sample(void) {
     uint16_t delta = (uint16_t)(hw - s_step_last_hw);   /* wrap-safe (uint16 math) */
     s_step_last_hw = hw;
 
-    /* Midnight rollover: a new RTC date starts a fresh daily total. The delta
-     * straddling midnight is tiny; fold it into the new day. */
+    /* Midnight rollover: a new date starts a fresh daily total. The delta
+     * straddling midnight is tiny; fold it into the new day. AON read = cheap
+     * on-chip registers, so no throttling needed beyond the sample throttle. */
     uint16_t y; uint8_t mo, d;
     if (step_get_today(&y, &mo, &d)) {
         if (y != s_step_cur_year || mo != s_step_cur_mon || d != s_step_cur_mday) {

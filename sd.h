@@ -1705,6 +1705,7 @@ bool show_settings = false;
 
 bool mcp7940n_get_tm(i2c_inst_t *i2c, struct tm *out_tm);
 bool mcp7940n_set_tm(i2c_inst_t *i2c, struct tm *in_tm);
+bool sync_aon_from_mcp7940n(void);  // rtc.h (included after sd.h)
 uint8_t selected_date_value = 1;  // 0=weekday, 1=month, 2=day, 3=year, 4=hour, 5=minute, 6=second
 struct tm draft_tm; // current editable time
 
@@ -1988,6 +1989,7 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
         // START → save and exit
         if (prev_start && !start) {
             mcp7940n_set_tm(RTC_I2C_PORT, &draft_tm);
+            sync_aon_from_mcp7940n();   // keep SD file timestamps on the new time
             break;
         }
         // B → exit without saving. Drain the release first so the caller's menu
@@ -2181,7 +2183,7 @@ void update_status_label(lv_obj_t *status_label) {
     step_counter_tick();
 
     uint16_t bat_percent = get_bat_charge_percent_with_learning(read_voltage_mV(), get_bat_charge_percent());
-    struct tm now;
+    struct tm now = {0};
     mcp7940n_get_tm(RTC_I2C_PORT, &now);
     int hour12 = now.tm_hour % 12;
     if (hour12 == 0) hour12 = 12;
@@ -3455,6 +3457,7 @@ void rom_file_selector() {
 		if (!start && prev_start) {   // just pressed
             if (show_settings) {
                 mcp7940n_set_tm(RTC_I2C_PORT, &draft_tm);
+                sync_aon_from_mcp7940n();   // keep SD file timestamps on the new time
                 show_settings = false;
                 draw_rom_list(list, filename, num_file, selected, page_start);
                 update_status_label(status_label);
