@@ -253,14 +253,17 @@ char g_status_steps_str[24] = "";   // "1234 steps"
 #define SYS_CLOCK_NORMAL_KHZ 340000u
 // 378MHz = 15×25.2MHz: use this instead of 340MHz when HDMI output is enabled (HSTX hstx_csr_clkdiv=15).
 #define SYS_CLOCK_HDMI_KHZ 378000u
-// 320MHz = 16×20MHz: use this when playing 48kHz audio for the closest integer I2S clock divider.
-// The MCLK SM needs 2×256×Fs = 24.576MHz. At 340MHz the divider is 13.84→14 (-1.18% pitch);
-// at 320MHz it is 13.02→13 (+0.16%, ~0.4s per 4min — inaudible). Exact 48kHz needs a multiple of
-// 24.576MHz (294.912, 319.488, ...), which is never a multiple of the 20MHz DPI pclk, so +0.16%
-// is the best available. NOTE: 300MHz was used before on the belief that 300e6/48000 = 6250 being
-// an integer made it exact — but the divider granularity is the SM clock (512 SM cycles/sample),
-// and 6250/512 = 12.21→12 actually gave +1.73% (worse than not switching at all).
-#define SYS_CLOCK_48KHZ_KHZ 320000u
+// 300MHz = 15×20MHz: use this when playing 48kHz audio for the closest integer I2S clock divider.
+// With full DSP audio (PRB 25) the MCLK is 384×Fs, so the MCLK SM needs 2×384×Fs = 36.864MHz.
+// At 340MHz the divider is 9.22→9 (+2.48% pitch); at 300MHz it is 8.14→8 (+1.73% — best of the
+// practical 20MHz multiples; 320 rounds UP to 9 and lands −3.55%, hardware-confirmed 2026-07-10).
+// Exact 48kHz needs a multiple of 36.864MHz, which is never a multiple of the 20MHz DPI pclk, so
+// +1.73% is the integer-locked floor here. 220MHz (−0.53%) / 260MHz (+0.76%) are closer but cut
+// decode headroom. The real fix would be the fractional divider path (see i2s.c) — near-exact at
+// any clock, deliberately unused because MCLK jitter feeds the DAC modulator.
+// NOTE: this is NOT "perfect pitch" (300e6/48000 = 6250 integer cycles/sample is irrelevant —
+// divider granularity is the SM clock at 768 SM cycles/sample, 6250/768 = 8.14).
+#define SYS_CLOCK_48KHZ_KHZ 300000u
 // Underclock speed for battery-saving mode.
 // With extreme battery save (audio disabled), we can go lower since audio quality is no longer a constraint.
 // No we cannot go lower.. Some GBC games will run slow so lets keep 180MHz.
@@ -274,7 +277,7 @@ char g_status_steps_str[24] = "";   // "1234 steps"
 // (300/340/180MHz). The divider is derived from the live clk_sys, so this is correct after any
 // set_sys_clock_khz() — callers MUST invoke it *after* the clock has changed.
 //
-// The MP3 app's per-track 340<->320MHz switch shifted the backlight because the carrier *changed*
+// The MP3 app's per-track 340<->300MHz switch shifted the backlight because the carrier *changed*
 // across the switch: the old hardcoded ratio wanted div 1.0 vs 1.133, but the 4-bit fractional
 // divider can only do 1.0 vs 1.125, so the carrier moved ~0.7% — and at those sub-pulse operating
 // points that moves brightness a lot. The fix is an EXACT match, NOT a lower carrier.
@@ -283,9 +286,9 @@ char g_status_steps_str[24] = "";   // "1234 steps"
 // the SPI/I2S/scanvideo edges, so it doesn't couple into the other board interfaces the way the old
 // 625kHz carrier could. Crucially it stays exactly representable (a multiple of 1/16) at every
 // operating clock, because they're all multiples of 20MHz: div = clk/(256*25k) = clk/6.4MHz gives
-// 320->50.0, 340->53.125 (850/16), 180->28.125 (450/16), and even 378->59.0625 (945/16) —
+// 300->46.875 (750/16), 340->53.125 (850/16), 180->28.125 (450/16), and even 378->59.0625 (945/16) —
 // all exact (better than 625kHz, which landed ~0.6% off at 378MHz). So the carrier is bit-identical
-// in every state and the brightness cannot shift across a 340<->320MHz switch.
+// in every state and the brightness cannot shift across a 340<->300MHz switch.
 //
 // Trade-off vs the old high carrier: at 625kHz the dimmest levels were sub-driver-response pulses, so
 // the LED compressed the low end for free. At 25kHz the period is ~25x longer, so those same duty
@@ -295,7 +298,7 @@ char g_status_steps_str[24] = "";   // "1234 steps"
 #define LED_PWM_TARGET_HZ 25000u
 // PWM period = LED_PWM_WRAP+1 = 6400 counts, giving 16-bit-ish duty resolution (floor 1/6400).
 // 6400 still keeps the 25kHz divider exact at every 20MHz-multiple clock: div = clk/(6400*25k) =
-// clk/160MHz -> 320->2.0, 340->2.125, 180->1.125, even 378->2.3625 (only the docked HDMI clock is
+// clk/160MHz -> 300->1.875, 340->2.125, 180->1.125, even 378->2.3625 (only the docked HDMI clock is
 // off, same as before). NOTE 6400*25000 = 160MHz, i.e. the period reuses the proven 625kHz divider.
 #define LED_PWM_WRAP 6399u
 void reconfigure_led_pwm_for_underclock(bool underclocked) {
@@ -332,10 +335,11 @@ void switch_to_hdmi_clock(bool hdmi) {
 #define ALLOW_48KHz_PERFECT_PITCH 1
 #if ALLOW_48KHz_PERFECT_PITCH
 bool enabled_48khz = false;
-// Switch to 320MHz when playing 48kHz audio (+0.16% pitch vs -1.18% at 340MHz), back to 340MHz otherwise.
+// Switch to 300MHz when playing 48kHz audio (+1.73% pitch vs +2.48% at 340MHz with 384×Fs MCLK),
+// back to 340MHz otherwise.
 // Voltage stays at 1.25V — no change needed. Both clocks are integer multiples of DPI_PCLK (20MHz).
 // The LED PWM is re-divided to a fixed carrier (see reconfigure_led_pwm_for_underclock) so the
-// backlight holds the same brightness across the 340<->320MHz per-track switch.
+// backlight holds the same brightness across the 340<->300MHz per-track switch.
 void switch_to_48khz_clock(bool enable_48khz, uint32_t sample_freq, bool muted) {
     if (enable_48khz == enabled_48khz) return; // no change — skip the whole stop/restart dance
     enabled_48khz = enable_48khz;
@@ -346,7 +350,7 @@ void switch_to_48khz_clock(bool enable_48khz, uint32_t sample_freq, bool muted) 
     // this needs 10ms. source: trust me bro
 
     if (enable_48khz) {
-        set_sys_clock_khz(SYS_CLOCK_48KHZ_KHZ, true);   // 320 MHz
+        set_sys_clock_khz(SYS_CLOCK_48KHZ_KHZ, true);   // 300 MHz
     } else {
         set_sys_clock_khz(SYS_CLOCK_NORMAL_KHZ, true);   // 340 MHz
     }

@@ -91,16 +91,24 @@ static inline void i2s_dma_set_incr_read(i2s_config_t *cfg, bool incr) {
 // Fractional DIV - "It acts as a sigma-delta modulator, switching between two integer divisors to achieve a desired, non-integer average frequency"
 // Won't be super accurate but it is best to not have the jitter and get artefacts in audio. Integer-locked clocks will at least be stable, even if they are not the exact target frequency.
 //
-// Integer-locked accuracy (MCLK=256x, sys_clock must be integer multiple of DPI_PCLK=20MHz):
-//   sys_clock | 44.1kHz div | 44.1kHz error | 48kHz div | 48kHz error
-//   320 MHz   |      14     |    +1.23%      |     13    |   +0.16%
-//   340 MHz   |      15     |    +0.39%      |     14    |   -1.18%   <- best balanced
-//   360 MHz   |      16     |    -0.35%      |     15    |   -2.34%
-//   380 MHz   |      17     |    -1.00%      |     15    |   +3.08%
-//   400 MHz   |      18     |    -1.58%      |     16    |   +1.72%
+// Integer-locked accuracy. mclk_mult comes from DAC_MCLK_FS_RATIO: 384 with full DSP audio
+// (PRB 25 / ENABLE_DRC — the shipping config), 256 only with VANILLA_AUDIO. The MCLK SM runs
+// 2×mclk_mult×Fs, so with 384×Fs it needs 33.8688MHz (44.1k) / 36.864MHz (48k).
+// (sys_clock must stay an integer multiple of DPI_PCLK=20MHz):
 //
-// 340MHz is currently used (17x20MHz, DPI-compatible); the music app per-track switches to
-// 320MHz for 48kHz content (switch_to_48khz_clock), landing +0.39%/+0.16% per the table above.
+//   MCLK=384×Fs | 44.1kHz div | 44.1k error | 48kHz div | 48k error
+//   300 MHz     |      9      |   -1.58%    |     8     |   +1.73%   <- 48k per-track clock
+//   320 MHz     |      9      |   +4.98%    |     9     |   -3.55%   (48k HW-confirmed 2026-07-10)
+//   340 MHz     |     10      |   +0.39%    |     9     |   +2.48%   <- normal clock, 44.1k
+//   360 MHz     |     11      |   -3.37%    |    10     |   -2.34%
+//   400 MHz     |     12      |   -1.58%    |    11     |   -1.36%
+//
+//   (Historical MCLK=256×Fs numbers: 340MHz → 44.1k +0.39% div 15 / 48k -1.18% div 14;
+//    320MHz → 48k +0.16% div 13. Only valid for VANILLA_AUDIO.)
+//
+// 340MHz is used normally (17x20MHz, DPI-compatible); the music app per-track switches to
+// 300MHz for 48kHz content (switch_to_48khz_clock): +0.39% @44.1k / +1.73% @48k is the best
+// this integer-locked scheme can do at practical clocks with the 384×Fs MCLK.
 //
 // NOTE: integer-locking MUST round to nearest integer, not floor. See integer-locked code path.
 #define I2S_INTEGER_LOCKED_CLOCKS 1
