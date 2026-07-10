@@ -99,7 +99,8 @@ static inline void i2s_dma_set_incr_read(i2s_config_t *cfg, bool incr) {
 //   380 MHz   |      17     |    -1.00%      |     15    |   +3.08%
 //   400 MHz   |      18     |    -1.58%      |     16    |   +1.72%
 //
-// 340MHz is currently used (17x20MHz, DPI-compatible). Best balanced option across both rates.
+// 340MHz is currently used (17x20MHz, DPI-compatible); the music app per-track switches to
+// 320MHz for 48kHz content (switch_to_48khz_clock), landing +0.39%/+0.16% per the table above.
 //
 // NOTE: integer-locking MUST round to nearest integer, not floor. See integer-locked code path.
 #define I2S_INTEGER_LOCKED_CLOCKS 1
