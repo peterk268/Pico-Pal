@@ -58,12 +58,23 @@ typedef enum { SPK_GAIN_6DB=0, SPK_GAIN_12DB, SPK_GAIN_18DB, SPK_GAIN_24DB } spk
 eq_preset_t g_eq_preset = EQ_FLAT;
 spk_gain_t  g_spk_gain  = SPK_GAIN_12DB;
 
+// PRB 25 signal chain (datasheet Figure 6-11): biquad A of BOTH channels is the
+// 3D difference-path filter ((L-R) -> BQA_L -> BQA_R -> 3D PGA -> mixed back),
+// NOT the main signal path. The main path per channel is BQB->BQC->BQD->BQE->BQF,
+// so EQ must start at BQB — writing BQA only colors the stereo side signal (and
+// does nothing at all when 3D is off), which made shelf presets inaudible.
+// PRB 11 (no 3D) keeps all six biquads in the main path, so BQA is correct there.
+#if ENABLE_DRC
+#define DAC_L_EQ_BASE     0x0C   // L channel, main-path BQB starts at Page 8 reg 0x0C
+#define DAC_R_EQ_BASE     0x4C   // R channel, main-path BQB starts at Page 8 reg 0x4C
+#else
 #define DAC_L_EQ_BASE     0x02   // L channel, BQA starts at Page 8 reg 0x02
 #define DAC_R_EQ_BASE     0x42   // R channel, BQA starts at Page 8 reg 0x42
-// PRB 13 uses 2 biquads (BQA+BQB). 3D regs are at 0x40-0x41 on Page 8 — don't overwrite them.
+#endif
+// 3D PGA gain regs are at 0x40-0x41 on Page 8 — don't overwrite them.
 
 #if ENABLE_EQ
-#define EQ_CHAN_BYTES     20   // 2 stages × 5 coefficients × 2 bytes (BQA+BQB for EQ presets)
+#define EQ_CHAN_BYTES     20   // 2 stages × 5 coefficients × 2 bytes (first two main-path biquads)
 
 // [preset][fs_idx 0=44100 1=48000][20 bytes: 2 stages × 10 bytes]
 // Format: Q1.15 fixed-point (value = int16/32767, range [-1.0, +1.0])
@@ -79,16 +90,16 @@ spk_gain_t  g_spk_gain  = SPK_GAIN_12DB;
 static const uint8_t eq_coeffs[EQ_PRESET_COUNT][2][EQ_CHAN_BYTES] = {
   // EQ_FLAT
   {{ AP, AP }, { AP, AP }},
-  // EQ_BASS_PLUS: high-shelf CUT -10dB @ 2kHz Q=0.707  (BQB = all-pass)
+  // EQ_BASS_PLUS: high-shelf CUT -10dB @ 2kHz Q=0.707  (2nd stage = all-pass)
   { { 0x2D,0x77, 0xDE,0x7E, 0x1A,0xA5, 0x6C,0xB8, 0xA1,0x79, AP },
     { 0x2D,0x0C, 0xDD,0xDE, 0x1B,0x8F, 0x6E,0x47, 0x9F,0x1A, AP } },
-  // EQ_TREBLE_PLUS: low-shelf CUT -10dB @ 800Hz Q=0.707  (BQB = all-pass)
+  // EQ_TREBLE_PLUS: low-shelf CUT -10dB @ 800Hz Q=0.707  (2nd stage = all-pass)
   { { 0x7A,0x21, 0x8D,0x3F, 0x6C,0x38, 0x72,0x4C, 0x98,0xBE, AP },
     { 0x7A,0x98, 0x8C,0x36, 0x6D,0xB4, 0x73,0x67, 0x96,0xED, AP } },
-  // EQ_V_CURVE: BQA = peaking CUT -8dB @ 800Hz Q=1.0, BQB = peaking CUT -8dB @ 3kHz Q=1.0
+  // EQ_V_CURVE: stage 1 = peaking CUT -8dB @ 800Hz Q=1.0, stage 2 = peaking CUT -8dB @ 3kHz Q=1.0
   { { 0x79,0xA1, 0x8B,0x58, 0x71,0x34, 0x74,0xA8, 0x95,0x2A, 0x6C,0xF3, 0xA8,0x52, 0x53,0xC0, 0x57,0xAE, 0xBF,0x4D },
     { 0x7A,0x1B, 0x8A,0x70, 0x72,0x4F, 0x75,0x90, 0x93,0x95, 0x6E,0x13, 0xA5,0x43, 0x56,0x5C, 0x5A,0xBD, 0xBB,0x92 } },
-  // EQ_VOCAL: BQA = low-shelf CUT -8dB @ 300Hz, BQB = high-shelf CUT -6dB @ 5kHz
+  // EQ_VOCAL: stage 1 = low-shelf CUT -8dB @ 300Hz, stage 2 = high-shelf CUT -6dB @ 5kHz
   { { 0x7E,0x37, 0x84,0xD1, 0x78,0x4C, 0x7B,0x22, 0x89,0x61, 0x4B,0xD2, 0xDE,0x81, 0x17,0xBC, 0x4A,0xEF, 0xC9,0x91 },
     { 0x7E,0x5C, 0x84,0x6D, 0x78,0xE8, 0x7B,0x87, 0x88,0xA5, 0x4A,0xDB, 0xDB,0xD8, 0x19,0x92, 0x4F,0x22, 0xC5,0x9E } },
 };
@@ -107,11 +118,28 @@ void apply_eq_preset(eq_preset_t preset) {
     // Adaptive/double-buffer mode (enabled in setup_dac) fixes it:
     // per datasheet Table 6-12, writes to the page-8 (buffer-A) addresses are
     // auto-routed to whichever buffer is NOT currently in use, regardless of D1.
-    // So: write both biquad stages (BQA+BQB, 20 bytes) to the inactive buffer...
+    // So: write both filter stages (20 bytes, starting at the first MAIN-PATH
+    // biquad — BQB under PRB 25, see DAC_L_EQ_BASE note) to the inactive buffer...
     for (int b = 0; b < EQ_CHAN_BYTES; b++) dac_i2c_write(8, DAC_L_EQ_BASE + b, c[b]);
     for (int b = 0; b < EQ_CHAN_BYTES; b++) dac_i2c_write(8, DAC_R_EQ_BASE + b, c[b]);
+#if EQ_DEBUG_READBACK
+    // While running in adaptive mode, host reads hit the same not-in-use buffer
+    // the writes above went to, so this readback verifies the writes landed.
+    // Must happen BEFORE the switch below (after it, reads hit the other buffer).
+    uint8_t dbg_r1_pre = 0xEE, dbg_rb[4] = {0xEE, 0xEE, 0xEE, 0xEE};
+    dac_i2c_read(8, 0x01, &dbg_r1_pre, 1);
+    dac_i2c_read(8, DAC_L_EQ_BASE, dbg_rb, 4);
+#endif
     // ...then switch buffers at the next sample boundary (glitch-free; D0 self-clears).
     dac_i2c_write(8, 0x01, 0x05);  // page 8 reg 1: D2=1 adaptive | D0=1 buffer switch
+#if EQ_DEBUG_READBACK
+    sleep_ms(2);  // > 1 sample frame, switch should have occurred and D0 self-cleared
+    uint8_t dbg_r1_post = 0xEE;
+    dac_i2c_read(8, 0x01, &dbg_r1_post, 1);
+    printf("[EQ] preset=%d fs=%d reg1 pre=0x%02X post=0x%02X wrote=%02X%02X%02X%02X read=%02X%02X%02X%02X\n",
+           preset, eq_fs_idx(), dbg_r1_pre, dbg_r1_post,
+           c[0], c[1], c[2], c[3], dbg_rb[0], dbg_rb[1], dbg_rb[2], dbg_rb[3]);
+#endif
 }
 #else
 static inline void apply_eq_preset(eq_preset_t preset) { g_eq_preset = preset; }
@@ -443,8 +471,9 @@ void setup_dac() {
     set_3d(0x15, 0x00); // 3D on by default; disabled below if headphones detected
 
 #if ENABLE_DRC
-    // PRB 25: init BQA-BQE (5 biquads × 10 bytes = 50 bytes) as all-pass before DAC powers on.
-    // L: regs 2-51, R: regs 66-115. Well clear of 3D regs at 0x40-0x41.
+    // PRB 25: init the 5 main-path biquads BQB-BQF (5 × 10 bytes) as all-pass before
+    // DAC powers on. L: regs 12-61, R: regs 76-125 — clear of the 3D PGA gain regs at
+    // 0x40-0x41. BQA (the 3D difference-path filter) keeps its reset all-pass values.
     static const uint8_t flat_5bq[50] = {
         0x7F,0xFF, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00,  // BQA
         0x7F,0xFF, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00,  // BQB

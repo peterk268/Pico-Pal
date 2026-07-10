@@ -72,6 +72,15 @@
 #define ENABLE_DRC 1
 #endif
 
+// Set to 1 to printf a readback of the DAC coefficient RAM state after every
+// apply_eq_preset(): page 8 reg 1 (adaptive D2 / in-use buffer D1 / switch D0)
+// plus the first coeff bytes written vs read back. Diagnoses why an EQ preset
+// is inaudible: adaptive mode not enabled, writes not landing, or the buffer
+// switch never occurring (D1 should alternate on successive EQ changes).
+// (The 2026-07-10 "Bass+/Treble+ = flat" bug turned out to be none of these:
+// PRB 25 routes biquad A to the 3D difference path, see DAC_L_EQ_BASE in audio.h.)
+#define EQ_DEBUG_READBACK 0
+
 // Set to 1 to enable the music SELECT+A hotkey that swaps the DAC processing
 // block (PRB 25/11 <-> PRB 1) for a live EQ-on/off A/B comparison. When 0 the
 // combo does nothing and the row is hidden from the Settings app hotkeys list.
