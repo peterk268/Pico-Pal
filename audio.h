@@ -81,29 +81,47 @@ spk_gain_t  g_spk_gain  = SPK_GAIN_12DB;
 // Per stage: N0H,N0L, N1H,N1L, N2H,N2L, D1H,D1L, D2H,D2L (MSB first)
 // Chip implicit scaling: N1 = b1/2, D1 = -a1/2, D2 = -a2  (chip multiplies back)
 // All-pass stage: N0=0x7FFF, rest=0x0000
-// Boost filters overflow Q1.15 (b0n > 1.0), so all presets use CUT-based designs:
-//   Bass+   = high-shelf CUT -10dB @ 2kHz   Q=0.707  → strong treble cut, bass stands out
-//   Treble+ = low-shelf  CUT -10dB @ 800Hz  Q=0.707  → strong bass cut, treble stands out
-//   V-Curve = peaking CUT -8dB @ 800Hz Q=1 + peaking CUT -8dB @ 3kHz Q=1  → wide mid scoop
-//   Vocal   = low-shelf CUT -8dB @ 300Hz + high-shelf CUT -6dB @ 5kHz  → vocal range prominent
+// Boost filters overflow Q1.15 (b0n > 1.0), so all presets use CUT-based designs,
+// and eq_makeup_half_db[] below adds loudness-matching digital gain so a preset
+// "boosts its focus" instead of just sounding quieter:
+//   Bass+   = high-shelf CUT -6dB @ 2kHz   Q=0.707  → treble cut, bass stands out
+//   Treble+ = low-shelf  CUT -6dB @ 800Hz  Q=0.707  → bass cut, treble stands out
+//   V-Curve = peaking CUT -5dB @ 800Hz Q=1 + peaking CUT -5dB @ 3kHz Q=1  → wide mid scoop
+//   Vocal   = low-shelf CUT -5dB @ 300Hz + high-shelf CUT -4dB @ 5kHz  → vocal range prominent
+// (Regenerate with RBJ cookbook formulas; verify DC/Nyquist gains by hand.)
 #define AP 0x7F,0xFF, 0x00,0x00, 0x00,0x00, 0x00,0x00, 0x00,0x00  // all-pass stage
 static const uint8_t eq_coeffs[EQ_PRESET_COUNT][2][EQ_CHAN_BYTES] = {
   // EQ_FLAT
   {{ AP, AP }, { AP, AP }},
-  // EQ_BASS_PLUS: high-shelf CUT -10dB @ 2kHz Q=0.707  (2nd stage = all-pass)
-  { { 0x2D,0x77, 0xDE,0x7E, 0x1A,0xA5, 0x6C,0xB8, 0xA1,0x79, AP },
-    { 0x2D,0x0C, 0xDD,0xDE, 0x1B,0x8F, 0x6E,0x47, 0x9F,0x1A, AP } },
-  // EQ_TREBLE_PLUS: low-shelf CUT -10dB @ 800Hz Q=0.707  (2nd stage = all-pass)
-  { { 0x7A,0x21, 0x8D,0x3F, 0x6C,0x38, 0x72,0x4C, 0x98,0xBE, AP },
-    { 0x7A,0x98, 0x8C,0x36, 0x6D,0xB4, 0x73,0x67, 0x96,0xED, AP } },
-  // EQ_V_CURVE: stage 1 = peaking CUT -8dB @ 800Hz Q=1.0, stage 2 = peaking CUT -8dB @ 3kHz Q=1.0
-  { { 0x79,0xA1, 0x8B,0x58, 0x71,0x34, 0x74,0xA8, 0x95,0x2A, 0x6C,0xF3, 0xA8,0x52, 0x53,0xC0, 0x57,0xAE, 0xBF,0x4D },
-    { 0x7A,0x1B, 0x8A,0x70, 0x72,0x4F, 0x75,0x90, 0x93,0x95, 0x6E,0x13, 0xA5,0x43, 0x56,0x5C, 0x5A,0xBD, 0xBB,0x92 } },
-  // EQ_VOCAL: stage 1 = low-shelf CUT -8dB @ 300Hz, stage 2 = high-shelf CUT -6dB @ 5kHz
-  { { 0x7E,0x37, 0x84,0xD1, 0x78,0x4C, 0x7B,0x22, 0x89,0x61, 0x4B,0xD2, 0xDE,0x81, 0x17,0xBC, 0x4A,0xEF, 0xC9,0x91 },
-    { 0x7E,0x5C, 0x84,0x6D, 0x78,0xE8, 0x7B,0x87, 0x88,0xA5, 0x4A,0xDB, 0xDB,0xD8, 0x19,0x92, 0x4F,0x22, 0xC5,0x9E } },
+  // EQ_BASS_PLUS: high-shelf CUT -6dB @ 2kHz Q=0.707  (2nd stage = all-pass)
+  { { 0x44,0xC0, 0xCB,0x73, 0x2A,0xA5, 0x6A,0x6B, 0xA4,0xDF, AP },
+    { 0x44,0x5F, 0xCA,0x77, 0x2C,0x14, 0x6C,0x28, 0xA2,0x50, AP } },
+  // EQ_TREBLE_PLUS: low-shelf CUT -6dB @ 800Hz Q=0.707  (2nd stage = all-pass)
+  { { 0x7C,0x7A, 0x8B,0xF5, 0x6C,0xAE, 0x73,0xC7, 0x96,0x4F, AP },
+    { 0x7C,0xC2, 0x8B,0x02, 0x6E,0x23, 0x74,0xC3, 0x94,0xA7, AP } },
+  // EQ_V_CURVE: stage 1 = peaking CUT -5dB @ 800Hz Q=1.0, stage 2 = peaking CUT -5dB @ 3kHz Q=1.0
+  { { 0x7C,0x0D, 0x89,0xCB, 0x71,0xE7, 0x76,0x35, 0x92,0x0C, 0x73,0xDF, 0xA4,0xBD, 0x54,0xB2, 0x5B,0x43, 0xB7,0x6F },
+    { 0x7C,0x5A, 0x88,0xFF, 0x72,0xF8, 0x77,0x01, 0x90,0xAE, 0x74,0x9D, 0xA1,0xC9, 0x57,0x59, 0x5E,0x37, 0xB4,0x0B } },
+  // EQ_VOCAL: stage 1 = low-shelf CUT -5dB @ 300Hz, stage 2 = high-shelf CUT -4dB @ 5kHz
+  { { 0x7E,0xE3, 0x84,0x6F, 0x78,0x6A, 0x7B,0x89, 0x88,0xA2, 0x5A,0x43, 0xD5,0xC4, 0x1D,0xDC, 0x48,0x27, 0xCC,0x0B },
+    { 0x7E,0xFA, 0x84,0x13, 0x79,0x04, 0x7B,0xE6, 0x87,0xF4, 0x59,0x7F, 0xD2,0x8F, 0x20,0x3B, 0x4C,0x88, 0xC8,0x19 } },
 };
 #undef AP
+
+// Loudness-match makeup gain per preset, in 0.5dB DAC digital-volume steps.
+// Computed as the preset's broadband loudness loss under an A-weighted pink
+// program spectrum (fs=44100), so each preset keeps the perceived volume of
+// Flat: the focus band ends up louder instead of everything else just quieter.
+// Only takes effect once apply_eq_preset() has written the preset to the DAC;
+// set_volume() clamps the post-makeup total at 0dB so it can't digitally clip.
+static const uint8_t eq_makeup_half_db[EQ_PRESET_COUNT] = {
+    0,  // Flat
+    2,  // Bass+   +1.0dB
+    5,  // Treble+ +2.5dB
+    5,  // V-Curve +2.5dB
+    2,  // Vocal   +1.0dB
+};
+static uint8_t g_eq_makeup_active = 0;  // 0.5dB units, set by apply_eq_preset()
 
 static inline int eq_fs_idx(void) { return enabled_48khz ? 1 : 0; }
 
@@ -140,6 +158,10 @@ void apply_eq_preset(eq_preset_t preset) {
            preset, eq_fs_idx(), dbg_r1_pre, dbg_r1_post,
            c[0], c[1], c[2], c[3], dbg_rb[0], dbg_rb[1], dbg_rb[2], dbg_rb[3]);
 #endif
+    // Re-apply the current volume so this preset's loudness-match makeup gain
+    // takes effect (or is removed when switching back to Flat).
+    g_eq_makeup_active = eq_makeup_half_db[preset];
+    set_volume(current_volume_level, current_volume_level);
 }
 #else
 static inline void apply_eq_preset(eq_preset_t preset) { g_eq_preset = preset; }
@@ -360,6 +382,19 @@ void set_gain(uint8_t gain) {
 void set_volume(uint8_t l_volume, uint8_t r_volume) {
     float lRange = -63.5f + ((l_volume / 127.0f) * 87.5f); // scale 0-127 to -63.5..24 dB
     float rRange = -63.5f + ((r_volume / 127.0f) * 87.5f);
+
+#if ENABLE_EQ
+    // EQ loudness-match makeup: lift by the active preset's broadband cut so
+    // presets don't read as "just quieter". Clamped so makeup alone can never
+    // push the digital volume above 0dB (no clipping headroom is stolen); it
+    // simply tapers away over the last few clicks of the wheel. Level 0 stays
+    // untouched — it's used as the "minimum before mute" state.
+    if (g_eq_makeup_active) {
+        float mk = g_eq_makeup_active * 0.5f;
+        if (l_volume > 0) lRange = fminf(lRange + mk, fmaxf(lRange, 0.0f));
+        if (r_volume > 0) rRange = fminf(rRange + mk, fmaxf(rRange, 0.0f));
+    }
+#endif
 
     int lInt = (int)floorf(lRange);
     int rInt = (int)floorf(rRange);
