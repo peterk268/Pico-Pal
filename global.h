@@ -332,7 +332,14 @@ void switch_to_hdmi_clock(bool hdmi) {
 #endif
 }
 
+// The per-track 300MHz switch only helps under integer-locked I2S dividers. With the fractional
+// divider experiment (I2S_INTEGER_LOCKED_CLOCKS=0 in CMakeLists) both rates land ~exact at 340MHz,
+// so the whole switch is compiled out and eq_fs_idx() falls back to i2s_config.sample_freq.
+#if I2S_INTEGER_LOCKED_CLOCKS
 #define ALLOW_48KHz_PERFECT_PITCH 1
+#else
+#define ALLOW_48KHz_PERFECT_PITCH 0
+#endif
 #if ALLOW_48KHz_PERFECT_PITCH
 bool enabled_48khz = false;
 // Switch to 300MHz when playing 48kHz audio (+1.73% pitch vs +2.48% at 340MHz with 384×Fs MCLK),
