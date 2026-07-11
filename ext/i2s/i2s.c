@@ -1,5 +1,6 @@
 #include "i2s.h"
 #include "pico/platform.h"  // __not_in_flash_func
+#include <stdio.h>          // printf (i2s_debug_print_clocks)
 
 // ---------------------------------------------------------------------------
 // 32-bit-audio feed tuning (gated behind USE_I2S_32BIT).
@@ -111,7 +112,17 @@ static inline void i2s_dma_set_incr_read(i2s_config_t *cfg, bool incr) {
 // this integer-locked scheme can do at practical clocks with the 384×Fs MCLK.
 //
 // NOTE: integer-locking MUST round to nearest integer, not floor. See integer-locked code path.
+//
+// FRACTIONAL EXPERIMENT: setting this to 0 (via CMakeLists compile definition) uses the Q8
+// fractional divider instead: at 340MHz that lands ±0.005% at BOTH 44.1k and 48k — true perfect
+// pitch, no per-track clock switch needed (ALLOW_48KHz_PERFECT_PITCH gates itself off in global.h).
+// The open question is whether the sigma-delta divider jitter (±1 sys cycle, ~3ns, on every MCLK
+// edge feeding the DAC's NDAC/MDAC modulator clocks) audibly raises the noise floor — listen for
+// hiss/idle tones. If it does, the TLV320DAC3101's PLL (MCLK→PLL, P=1 R=1 J=5 → CODEC_CLKIN=1920Fs,
+// NDAC=5 MDAC=3 DOSR=128, keeps RC12 for PRB 25) could be added as a jitter filter.
+#ifndef I2S_INTEGER_LOCKED_CLOCKS
 #define I2S_INTEGER_LOCKED_CLOCKS 1
+#endif
 
 static inline uint32_t i2s_get_divider_x256_for_hz(uint32_t target_sm_hz) {
     if (target_sm_hz == 0) return 256u;
@@ -468,6 +479,40 @@ void i2s_restart(i2s_config_t *i2s_config) {
         pio_enable_sm_mask_in_sync(i2s_config->pio, sm_mask);
     } else {
         pio_sm_set_enabled(i2s_config->pio, i2s_config->sm, true);
+    }
+}
+
+void i2s_debug_print_clocks(i2s_config_t *i2s_config) {
+    uint32_t sys_hz = clock_get_hz(clk_sys);
+
+    // PIO SM CLKDIV register layout: bits 31:16 = INT, bits 15:8 = FRAC (÷256), 7:0 reserved.
+    if (i2s_config->mclk_enabled && i2s_config->mclk_mult != 0) {
+        uint32_t reg  = i2s_config->pio->sm[i2s_config->sm_mclk].clkdiv;
+        uint32_t iprt = (reg >> 16) & 0xFFFFu;
+        uint32_t frac = (reg >> 8)  & 0xFFu;
+        // Fs = (sys / div) / (mclk_mult * MCLK_SM_CYCLES_PER_CLOCK). The DAC slaves Fs to MCLK,
+        // so this achieved-MCLK number IS the played-back pitch.
+        double div = (double)iprt + (double)frac / 256.0;
+        double fs  = ((double)sys_hz / div) / ((double)i2s_config->mclk_mult * (double)MCLK_SM_CYCLES_PER_CLOCK);
+        double err = (fs - (double)i2s_config->sample_freq) / (double)i2s_config->sample_freq * 100.0;
+        printf("[I2S] sys=%lu Hz | MCLK div=%lu+%lu/256 (%s) | Fs actual=%.3f Hz target=%lu err=%+.4f%% | mult=%lu\n",
+               (unsigned long)sys_hz,
+               (unsigned long)iprt, (unsigned long)frac,
+               frac ? "FRACTIONAL" : "integer",
+               fs, (unsigned long)i2s_config->sample_freq, err,
+               (unsigned long)i2s_config->mclk_mult);
+    } else {
+        uint32_t reg  = i2s_config->pio->sm[i2s_config->sm].clkdiv;
+        uint32_t iprt = (reg >> 16) & 0xFFFFu;
+        uint32_t frac = (reg >> 8)  & 0xFFu;
+        double div = (double)iprt + (double)frac / 256.0;
+        double fs  = ((double)sys_hz / div) / (double)I2S_SM_CYCLES_PER_FRAME;
+        double err = (fs - (double)i2s_config->sample_freq) / (double)i2s_config->sample_freq * 100.0;
+        printf("[I2S] sys=%lu Hz | BCLK div=%lu+%lu/256 (%s, no MCLK) | Fs actual=%.3f Hz target=%lu err=%+.4f%%\n",
+               (unsigned long)sys_hz,
+               (unsigned long)iprt, (unsigned long)frac,
+               frac ? "FRACTIONAL" : "integer",
+               fs, (unsigned long)i2s_config->sample_freq, err);
     }
 }
 

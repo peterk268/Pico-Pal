@@ -162,6 +162,13 @@ add_dependencies(RP2350_GBC launcher_assets)
 # function definitions). Keep these in sync if changing the default.
 target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=1)
 
+# I2S clock divider mode. 1 = integer-locked (jitter-free MCLK, pitch error +0.39% @44.1k /
+# +1.73% @48k with the per-track 300MHz switch). 0 = fractional-divider experiment: ~exact
+# pitch (±0.005%) at both rates at a fixed 340MHz, no clock switch, but the sigma-delta
+# divider puts ~3ns of jitter on MCLK — listen for a raised noise floor before adopting.
+# See the table + notes above I2S_INTEGER_LOCKED_CLOCKS in ext/i2s/i2s.c.
+target_compile_definitions(RP2350_GBC PRIVATE I2S_INTEGER_LOCKED_CLOCKS=0)
+
 
 # Add the standard library to the build
 target_link_libraries(RP2350_GBC

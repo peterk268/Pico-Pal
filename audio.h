@@ -123,7 +123,12 @@ static const uint8_t eq_makeup_half_db[EQ_PRESET_COUNT] = {
 };
 static uint8_t g_eq_makeup_active = 0;  // 0.5dB units, set by apply_eq_preset()
 
+#if ALLOW_48KHz_PERFECT_PITCH
 static inline int eq_fs_idx(void) { return enabled_48khz ? 1 : 0; }
+#else
+// No clock switch (fractional dividers): pick the EQ coefficient set from the live I2S rate.
+static inline int eq_fs_idx(void) { return (i2s_config.sample_freq >= 48000) ? 1 : 0; }
+#endif
 
 void apply_eq_preset(eq_preset_t preset) {
     if (preset >= EQ_PRESET_COUNT) preset = EQ_FLAT;
