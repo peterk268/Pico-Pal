@@ -204,6 +204,11 @@ static bool photo_scan_dir(const char *dir) {
         if (fno->fattrib & AM_DIR) {
             if (!photo_scan_dir(child)) { alive = false; break; }
         } else if (str_endswith_ci(name, ".png")) {
+            // Skip the launcher's homescreen picture: it's a byte copy made by
+            // "Set as Homescreen", not a real photo, so listing it would just
+            // duplicate the original the user copied from.
+            if (str_endswith_ci(child, PHOTO_HOMESCREEN_PATH) &&
+                strlen(child) == strlen(PHOTO_HOMESCREEN_PATH)) continue;
             photo_entry_t *e = &g_photos[g_photo_count++];
             memcpy(e->path, child, (size_t)n + 1);
             e->crt = ((uint32_t)fno->fcrdate << 16) | fno->fcrtime;
