@@ -81,6 +81,13 @@
 // PRB 25 routes biquad A to the 3D difference path, see DAC_L_EQ_BASE in audio.h.)
 #define EQ_DEBUG_READBACK 0
 
+// Set to 1 to printf the achieved I2S sample rate at the start of every song
+// (i2s_debug_print_clocks): reads the LIVE PIO divider register and prints sys clock,
+// int+frac divisor, whether it's FRACTIONAL, and the pitch error vs the target rate.
+// Use it to verify a clock/divider change on real hardware. See I2S_INTEGER_LOCKED_CLOCKS
+// in ext/i2s/i2s.c (fractional@340MHz gives ±0.005% at both rates, HW-validated 2026-07-11).
+#define I2S_PRINT_CLOCK_ON_PLAY 0
+
 // Set to 1 to enable the music SELECT+A hotkey that swaps the DAC processing
 // block (PRB 25/11 <-> PRB 1) for a live EQ-on/off A/B comparison. When 0 the
 // combo does nothing and the row is hidden from the Settings app hotkeys list.
