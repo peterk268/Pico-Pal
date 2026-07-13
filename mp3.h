@@ -2137,6 +2137,100 @@ static const drflac_allocation_callbacks s_drflac_alloc = {
 #endif // DRFLAC_PERSISTENT_SRAM
 
 // ===================================================================
+// FLAC seeking for a NO-SEEKTABLE file — byte-oriented, like the MP3 path.
+//
+// Why not drflac_seek_to_pcm_frame(): with no seektable it runs a byte-range
+// binary search = 10-40 RANDOM f_lseek()s. On a PC each is free; on the device
+// every FatFS f_lseek walks the file's cluster chain on the SD card, so a seek
+// far into the track runs long enough to trip the 4 s watchdog (boot loop). It's
+// worst right after a resume-jump: rewinding into the un-played 0..resume gap
+// makes the search scan that whole byte range. Measured on the real file: plain
+// PCM seek = 11-47 reads / 3-39 seeks; the resync below = 1-6 reads, 1 seek.
+//
+// Instead we seek to a byte offset (known exactly for resume, estimated from the
+// dynamic cache + ratio for FF/RW) and resync forward to the next CRC-valid
+// frame. drflac__seek_to_approximate_flac_frame_to_byte is a dr_flac internal —
+// safe to call because mp3.h only ever compiles inside main.c's translation
+// unit, after dr_flac.h's implementation.
+// ===================================================================
+
+// Core: ONE f_lseek to target_byte + a short forward resync. Returns the PCM
+// frame landed on, or UINT64_MAX if no valid frame could be found.
+static uint64_t flac_resync_at_byte(drflac *flac, uint64_t target_byte, uint64_t file_size) {
+    uint64_t first = flac->firstFLACFramePosInBytes;
+    if (target_byte < first)     target_byte = first;
+    if (target_byte > file_size) target_byte = file_size;
+    watchdog_update();
+    uint64_t last = 0;
+    bool ok = drflac__seek_to_approximate_flac_frame_to_byte(flac, target_byte, first, file_size, &last);
+    watchdog_update();
+    return ok ? flac->currentPCMFrame : UINT64_MAX;
+}
+
+// Resume: seek to the exact persisted byte offset. Backs off the read-ahead so
+// the resync lands at/before the resume frame (persisted offset is a FatFS
+// f_tell, up to FLAC_READ_AHEAD_BYTES past the true decode byte). Records where
+// it lands as seekpoint[1] so later in-track seeks near here stay cheap. Returns
+// the landed frame, or 0 (start over) if the data is too corrupt to resync.
+static uint64_t flac_resume_seek(drflac *flac, uint64_t byte_offset, uint64_t file_size,
+                                 drflac_seekpoint *seekcache, uint32_t *seekcache_count) {
+    uint64_t first = flac->firstFLACFramePosInBytes;
+    uint64_t off = (byte_offset > first + FLAC_READ_AHEAD_BYTES)
+                 ? byte_offset - first - FLAC_READ_AHEAD_BYTES : 0;
+
+    uint64_t landed = flac_resync_at_byte(flac, first + off, file_size);
+    if (landed == UINT64_MAX) {                 // corrupt/truncated — resume from the top
+        drflac_seek_to_pcm_frame(flac, 0);
+        return 0;
+    }
+    if (seekcache && *seekcache_count >= 1 && *seekcache_count < FLAC_SEEK_CACHE_ENTRIES) {
+        seekcache[1].firstPCMFrame   = landed;
+        seekcache[1].flacFrameOffset = off;
+        seekcache[1].pcmFrameCount   = flac->maxBlockSizeInPCMFrames ? flac->maxBlockSizeInPCMFrames : 4096;
+        if (*seekcache_count < 2) *seekcache_count = 2;
+        flac->seekpointCount = *seekcache_count;
+    }
+    return landed;
+}
+
+// FF/RW: estimate the target byte by interpolating the two dynamic-cache
+// seekpoints that bracket target_frame (the cache is a "cursored seektable" that
+// fills in as you play), whole-file ratio in the gaps. Returns the frame landed
+// on, which drives the displayed time, so the readout is truthful even when the
+// estimate is loose on VBR.
+static uint64_t flac_seek_to_frame_by_byte(drflac *flac, uint64_t target_frame, uint64_t file_size,
+                                           drflac_seekpoint *seekcache, uint32_t seekcache_count) {
+    uint64_t first = flac->firstFLACFramePosInBytes;
+    uint64_t total = flac->totalPCMFrameCount ? flac->totalPCMFrameCount : (target_frame + 1);
+    if (target_frame >= total) target_frame = total - 1;
+
+    // Bracket target_frame with the nearest cache points below/above; default to
+    // the whole span [frame 0 .. total] mapped to [first .. file_size].
+    uint64_t lo_f = 0,     lo_b = first;
+    uint64_t hi_f = total, hi_b = file_size;
+    if (seekcache) {
+        for (uint32_t i = 0; i < seekcache_count; i++) {
+            uint64_t f = seekcache[i].firstPCMFrame;
+            uint64_t b = first + seekcache[i].flacFrameOffset;
+            if (f <= target_frame && f >= lo_f) { lo_f = f; lo_b = b; }
+            if (f >  target_frame && f <  hi_f) { hi_f = f; hi_b = b; }
+        }
+    }
+    // Linear byte estimate within the bracket (product fits in u64: <=~1e7 * ~2e7).
+    uint64_t est = (hi_f > lo_f && hi_b > lo_b)
+                 ? lo_b + (target_frame - lo_f) * (hi_b - lo_b) / (hi_f - lo_f)
+                 : lo_b;
+    uint64_t target_byte = (est > first + FLAC_READ_AHEAD_BYTES) ? est - FLAC_READ_AHEAD_BYTES : first;
+
+    uint64_t landed = flac_resync_at_byte(flac, target_byte, file_size);
+    if (landed == UINT64_MAX) {                 // rare — fall back to a plain frame seek
+        drflac_seek_to_pcm_frame(flac, target_frame);
+        return flac->currentPCMFrame;
+    }
+    return landed;
+}
+
+// ===================================================================
 // Seek helper: approximate seek by jumping compressed bytes
 // ===================================================================
 static bool seek_relative_seconds(
@@ -2653,13 +2747,32 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
         }
 
-        // Resume: seek to approximate frame offset if requested
+        // Resume: seek to the saved position.
         if (g_byte_offset > 0 && track_sample_rate > 0 && g_total_duration_ms > 0 && flac->totalPCMFrameCount > 0) {
             uint64_t target_frame = (uint64_t)flac->totalPCMFrameCount * g_byte_offset / file_size;
-            if (drflac_seek_to_pcm_frame(flac, target_frame)) {
-                played_frames = target_frame;
+            uint64_t reached;
+
+            bool have_real_seektable = (flac_seekcache == NULL &&
+                                        flac->pSeekpoints != NULL &&
+                                        flac->seekpointCount > 0);
+            if (have_real_seektable) {
+                // Embedded seektable: dr_flac's own seek is already bounded + fast.
+                reached = drflac_seek_to_pcm_frame(flac, target_frame) ? flac->currentPCMFrame : 0;
+            } else {
+                // No seektable: seed a seekpoint AT the saved byte offset so the
+                // seek starts right at the resume point instead of scanning /
+                // decoding from frame 0 (see flac_resume_seek).
+                printf("FLAC resume: seeking to ~frame %llu via saved byte offset %lu...\n",
+                       (unsigned long long)target_frame, (unsigned long)g_byte_offset);
+                reached = flac_resume_seek(flac, g_byte_offset, (uint64_t)file_size,
+                                           flac_seekcache, &flac_seekcache_count);
+                printf("FLAC resume: landed at frame %llu\n", (unsigned long long)reached);
+            }
+
+            if (reached > 0) {
+                played_frames = reached;
                 g_time_display_base_frames = played_frames;
-                g_time_display_offset_ms   = (int64_t)(target_frame * 1000 / track_sample_rate);
+                g_time_display_offset_ms   = (int64_t)(reached * 1000 / track_sample_rate);
             }
         }
 
@@ -3633,15 +3746,28 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 int64_t target_ms = cur_ms - (int64_t)step * 1000;
                                 if (target_ms < 0) target_ms = 0;
                                 uint64_t target_frame = (uint64_t)target_ms * track_sample_rate / 1000;
-                                bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
-                                            : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
-                                                      : m4a_seek_to_pcm_frame(m4a, target_frame);
-                                if (seeked) {
+                                if (is_flac && flac_seekcache) {
+                                    // No embedded seektable: byte-oriented seek (1 SD
+                                    // seek, safe for hold-to-FF/RW even into an un-played
+                                    // gap). Lands on a real frame near target; use it.
+                                    uint64_t landed = flac_seek_to_frame_by_byte(flac,
+                                        target_frame, (uint64_t)file_size, flac_seekcache, flac_seekcache_count);
                                     fill_ready = false;
-                                    played_frames              = target_frame;
-                                    g_time_display_base_frames = target_frame;
-                                    g_time_display_offset_ms   = target_ms;
+                                    played_frames              = landed;
+                                    g_time_display_base_frames = landed;
+                                    g_time_display_offset_ms   = (int64_t)(landed * 1000 / track_sample_rate);
                                     seek_ok = true;
+                                } else {
+                                    bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
+                                                : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
+                                                          : m4a_seek_to_pcm_frame(m4a, target_frame);
+                                    if (seeked) {
+                                        fill_ready = false;
+                                        played_frames              = target_frame;
+                                        g_time_display_base_frames = target_frame;
+                                        g_time_display_offset_ms   = target_ms;
+                                        seek_ok = true;
+                                    }
                                 }
                             } else {
                                 uint32_t seeked_pos = 0;
@@ -3700,15 +3826,28 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 if (target_ms < 0) target_ms = 0;
                                 if (g_total_duration_ms > 0 && target_ms > (int64_t)g_total_duration_ms) target_ms = (int64_t)g_total_duration_ms;
                                 uint64_t target_frame = (uint64_t)target_ms * track_sample_rate / 1000;
-                                bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
-                                            : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
-                                                      : m4a_seek_to_pcm_frame(m4a, target_frame);
-                                if (seeked) {
+                                if (is_flac && flac_seekcache) {
+                                    // No embedded seektable: byte-oriented seek (1 SD
+                                    // seek, safe for hold-to-FF/RW even into an un-played
+                                    // gap). Lands on a real frame near target; use it.
+                                    uint64_t landed = flac_seek_to_frame_by_byte(flac,
+                                        target_frame, (uint64_t)file_size, flac_seekcache, flac_seekcache_count);
                                     fill_ready = false;
-                                    played_frames              = target_frame;
-                                    g_time_display_base_frames = target_frame;
-                                    g_time_display_offset_ms   = target_ms;
+                                    played_frames              = landed;
+                                    g_time_display_base_frames = landed;
+                                    g_time_display_offset_ms   = (int64_t)(landed * 1000 / track_sample_rate);
                                     seek_ok = true;
+                                } else {
+                                    bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
+                                                : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
+                                                          : m4a_seek_to_pcm_frame(m4a, target_frame);
+                                    if (seeked) {
+                                        fill_ready = false;
+                                        played_frames              = target_frame;
+                                        g_time_display_base_frames = target_frame;
+                                        g_time_display_offset_ms   = target_ms;
+                                        seek_ok = true;
+                                    }
                                 }
                             } else {
                                 uint32_t seeked_pos = 0;
