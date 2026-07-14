@@ -449,7 +449,7 @@ static void extreme_powersave_exit(void) {
     // fires and the speaker plays alongside the headphones. Force a fresh
     // re-evaluation like a cold boot: detect now, then invert prev so the next
     // read_volume re-applies the correct routing. (Mirrors the same fix in
-    // wakeup_and_start_peripherals(); no-op in SPK+HP mode.)
+    // wakeup_and_start_peripherals(false); no-op in SPK+HP mode.)
     detect_headphones();
     prev_headphones_present = !headphones_present;
 
@@ -1138,7 +1138,7 @@ static void ig_enter_sleep_impl(bool pocket) {
 #endif
 
         // start back up everything
-        wakeup_and_start_peripherals();
+        wakeup_and_start_peripherals(false);
 
 #if ENABLE_EXTREME_BATTERY_SAVE
         if (run_mode == MODE_POWERSAVE) {
