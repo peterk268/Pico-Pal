@@ -140,7 +140,11 @@ static void step_app_sleep(void) {
         watchdog_update();             // power stays held, so keep petting the dog
 
         // Switch flipped off mid-sleep: persist steps, settle the card, drop power.
+        // Restore the full clock FIRST: clk_peri follows clk_sys, so the 20 MHz
+        // sleep clock leaves the SD SPI baud (set for the normal clock) too slow and
+        // step_counter_save()'s write fails — the steps wouldn't persist otherwise.
         if (!gpio_read(GPIO_SW_OUT)) {
+            underclock_cpu(false);     // back to full clock/voltage -> correct SPI/I2C
             step_counter_sample();
             step_counter_save();
             sd_settle_for_power_off();
@@ -150,8 +154,9 @@ static void step_app_sleep(void) {
         }
 
 #if ENABLE_BAT_MONITORING
-        // Battery died while asleep: same clean save + power off.
+        // Battery died while asleep: same clean save + power off (full clock first).
         if (low_power_shutdown) {
+            underclock_cpu(false);     // back to full clock/voltage -> correct SPI/I2C
             step_counter_sample();
             step_counter_save();
             sd_settle_for_power_off();
