@@ -1201,7 +1201,9 @@ void sleep_and_shutdown_peripherals_pocket() {
     light_sleep_loop_pocket();
 }
 
-void wakeup_and_start_peripherals() {
+// force_audio_off: caller guarantees audio is meant to stay down across the wake
+// (e.g. the Steps app never uses audio) — skip the DAC/amp bring-up entirely.
+void wakeup_and_start_peripherals(bool force_audio_off) {
     // clear iox int
     read_io_expander_states(0);
 
@@ -1214,9 +1216,9 @@ void wakeup_and_start_peripherals() {
     // power state; leave it untouched here. (Alarm wakes run MODE_NORMAL, so they
     // still bring audio up normally.)
 #if ENABLE_EXTREME_BATTERY_SAVE
-    bool keep_audio_off = (run_mode == MODE_POWERSAVE);
+    bool keep_audio_off = force_audio_off || (run_mode == MODE_POWERSAVE);
 #else
-    bool keep_audio_off = false;
+    bool keep_audio_off = force_audio_off;
 #endif
 
     // DAC powered back on (needs time since LDO starts up too)

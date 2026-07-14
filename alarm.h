@@ -1643,7 +1643,7 @@ void run_alarm_clock(void) {
             // by a switch-off (sunrise teardown) or the boot stale-gate.
 
             // ── Wake ─────────────────────────────────────────────
-            wakeup_and_start_peripherals();
+            wakeup_and_start_peripherals(false);
             set_volume(0, 0);
 
             // LVGL state and buffers are intact from before sleep — just resume
@@ -1814,7 +1814,7 @@ void alarm_resume_if_pending(void) {
         // alarm_sleep_loop arms the watchdog + holds power itself.
         alarm_sleep_loop(s.hour, s.minute, mins_until, armed_at);
 
-        wakeup_and_start_peripherals();
+        wakeup_and_start_peripherals(false);
         set_volume(0, 0);
         __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
     }
