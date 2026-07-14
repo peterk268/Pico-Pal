@@ -53,6 +53,9 @@
 /* Main Modularization */
 #include "prototypes.h"
 #include "global.h"
+// Reusable stack high-water probe (no-op unless built with STACK_PROBE_DEBUG=1).
+// stack_probe_paint() once early, stack_probe_report("tag") anywhere.
+#include "stack_probe.h"
 #include "leds.h"
 #include "gpu.h"
 #include "gb.h"

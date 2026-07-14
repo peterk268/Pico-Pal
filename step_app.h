@@ -21,20 +21,22 @@
 // pedometer keeps counting regardless of what app is open. Here we sample it a
 // bit faster (~1 s) so the number feels live.
 //
-// Auto-sleep: after STEP_APP_IDLE_SLEEP_US of no button input the panel tears
-// down and core0 light-sleeps until any button is pressed (the normal button-wake
-// sleep, NOT the pocket variant — this app always auto-sleeps, independent of the
-// g_pocket_detect setting). The HW pedometer keeps counting while the screen is
-// dark (the rail stays up on the physical switch, [[project_power_hold]]), so a
-// pocketed walk is still tallied.
+// Auto-sleep: after STEP_APP_IDLE_SLEEP_US of no button input the screen goes dark
+// (shutdown_lcd) and core0 runs a POWER-HELD poll loop until any button wakes it —
+// deliberately NOT sleep_and_shutdown_peripherals()/light_sleep_loop(), which
+// release_power() (a switch-off there drops Vcc before the step total can be saved).
+// Holding power + the watchdog through sleep lets a switch-off be caught in software
+// and saved first. Audio stays off the whole app, so wake skips the DAC bring-up. The
+// HW pedometer keeps counting while dark ([[project_power_hold]]), so a pocketed walk
+// is still tallied.
 //
 // There is deliberately NO button exit (a stray press while walking must not drop
 // you out) — the power switch is the only way out; it persists the total first.
 //
 // Header-only; run_step_app() is dispatched from main.c (APP_STEPS) and never
 // returns. Requires (include AFTER these): sd.h (bars, launcher enum, DISP_* +
-// LVGL glue), step_counter.h, imu.h, battery.h (sleep_and_shutdown_peripherals,
-// wakeup_and_start_peripherals, shutdown_screen), in_game_menu.h (pressed_edge).
+// LVGL glue), step_counter.h, imu.h, battery.h (shutdown_lcd, start_lcd,
+// shutdown_peripherals), night_profile.h (night_profile_tick), in_game_menu.h.
 // ============================================================================
 
 // Pedometer re-sample cadence in the app (faster than the global 5 s throttle so
@@ -108,21 +110,81 @@ static lv_obj_t *step_app_top_bar(lv_obj_t *parent, lv_obj_t **right_out) {
     return top_bar;
 }
 
-// Panel/core1 torn down; core0 light-sleeps until any button is pressed, then
-// everything comes back. No manual repaint needed — the framebuffer content
-// survives sleep, so core1 re-scans the preserved image on wake.
+// Power-held sleep (mirrors the alarm sleep loop; NOT sleep_and_shutdown_peripherals).
 //
-// CRITICAL: wakeup_and_start_peripherals() relaunches core1, which asynchronously
-// brings the scanvideo PIO/DMA/IRQ engine back up. lvgl_flush_cb() opens with
-// scanvideo_wait_for_vblank(), so the FIRST LVGL flush after wake (issued by the
-// main loop's lv_timer_handler, not here) must NOT land while that engine is still
-// reinitializing — core0 touching scanvideo internals mid-reinit is an intermittent
-// race that hard-faults/hangs. The settle below lets core1 finish + vblanks start
-// flowing before control returns to the loop and it flushes.
+// Why not sleep_and_shutdown_peripherals()/light_sleep_loop(): those release_power()
+// for the duration, so the rail is held ONLY by the physical switch while asleep —
+// flip it off and Vcc drops instantly, before we can persist the day's steps. Here we
+// keep power HELD and the watchdog armed the whole time, so a switch-off during sleep
+// is caught in software and saves first (the reported bug).
+//
+// CORE1 STAYS ALIVE: we use shutdown_lcd(true, FALSE) / start_lcd(true, FALSE) —
+// the SAME pattern mp3 inactivity uses — so core1 is only PARKED (via sd_busy), never
+// multicore_reset_core1()'d + multicore_launch_core1()'d. That core1 teardown is a
+// known-flaky path (see the note on shutdown_lcd in battery.h): resetting + relaunching
+// core1 every sleep/wake re-claims the doorbell/scanvideo/DMA resources and corrupted
+// on ~the 3rd wake. Parking avoids all of it, and because the engine restart is
+// synchronous (no async core1 bring-up), the loop's next flush can't race it either.
+//
+// The screen goes dark (set_sd_busy kills the LCD backlight; button_leds_off cuts the
+// button LEDs) and we underclock, then core0 spins a light poll loop until a button
+// wakes us (resume) or the switch is flipped off (save + power off). Audio is already
+// off for the whole app (IOX_AUDIO_EN cut at entry).
 static void step_app_sleep(void) {
-    sleep_and_shutdown_peripherals();   // wakes on any button (normal sleep)
-    wakeup_and_start_peripherals();     // relaunches core1 (scanvideo comes up async)
-    sleep_ms(40);                       // let the engine settle before the loop flushes
+    shutdown_lcd(true, false);         // LCD backlight + button LEDs off; core1 alive+parked
+    hyper_underclock_cpu(true);        // 20 MHz while idle
+    sleep_ms(50);
+
+    bool resume = false;
+    while (!resume) {
+        watchdog_update();             // power stays held, so keep petting the dog
+
+        // Switch flipped off mid-sleep: persist steps, settle the card, drop power.
+        if (!gpio_read(GPIO_SW_OUT)) {
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off();
+            release_power();
+            sleep_ms(100);
+            watchdog_reboot(0, 0, 0);  // fallback if Vcc didn't actually drop
+        }
+
+#if ENABLE_BAT_MONITORING
+        // Battery died while asleep: same clean save + power off.
+        if (low_power_shutdown) {
+            step_counter_sample();
+            step_counter_save();
+            sd_settle_for_power_off();
+            release_power();
+            sleep_ms(1);
+            watchdog_disable();
+            shutdown_peripherals(true);
+            while (1) tight_loop_contents();
+        }
+#endif
+
+        // Any button press wakes us. nINT asserts on an IOX change; reading the
+        // states ACKs it. (Direct-GPIO nINT poll first keeps the I2C bus quiet.)
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            if (!gpio_read(IOX_B_UP) || !gpio_read(IOX_B_DOWN) ||
+                !gpio_read(IOX_B_LEFT) || !gpio_read(IOX_B_RIGHT) ||
+                !gpio_read(IOX_B_A) || !gpio_read(IOX_B_B) ||
+                !gpio_read(IOX_B_START))
+                resume = true;
+        }
+
+        if (!resume) sleep_ms(20);     // light poll; core0 stays alive
+    }
+
+    // Resume: restore clock, then start_lcd(true, FALSE) reconfigures the panel,
+    // restarts the video engine and unparks core1 WITHOUT relaunching it (core1 was
+    // alive the whole time). Button LEDs/backlight come back via set_sd_busy(false).
+    // No audio (start_lcd doesn't touch the DAC). Re-apply the day/night profile in
+    // case the clock crossed the boundary while asleep.
+    underclock_cpu(false);
+    start_lcd(true, false);
+    night_profile_tick(false);
 }
 
 // ================================================================
@@ -134,6 +196,7 @@ void run_step_app(void) {
     // the step total before Vcc drops, and a hang reboots instead of bricking.
     hold_power();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    gpio_write(IOX_AUDIO_EN, 0);
 
     // --- LVGL bring-up (same hand-off as the ROM selector: the launcher tore
     // LVGL down before dispatching us). ---
@@ -146,6 +209,7 @@ void run_step_app(void) {
     // while rendering a GB frame (never in show_gui mode), so this aliasing is safe
     // for the whole session including auto-sleep. Frees ~46 KB (lvgl_fb) + lv_buf1.
     lvgl_free_buffers();
+    if (free_fb) { free(free_fb); free_fb = NULL; }
     lvgl_fb = front_fb->data;
     lv_buf1 = (lv_color_t *)write_fb->data;
 
