@@ -223,6 +223,12 @@ static const ig_menu_item_t hk_items[] = {
     HK_ROW("Up/Down: Display +/-"),
     HK_ROW("Left/Right: Buttons -/+"),
     HK_ROW("Sel/A/B/Start: Calibrate"),
+    HK_HEADER("Alarm"),
+    HK_ROW("L/R: Select field"),
+    HK_ROW("U/D: Change value"),
+    HK_ROW("Sel: Sound-file help"),
+    HK_ROW("Start: Set alarm & sleep"),
+    HK_ROW("Sounds go in /alarm on SD"),
 };
 
 #undef HK_HEADER

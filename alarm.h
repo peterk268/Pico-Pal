@@ -37,6 +37,32 @@
 #define ALARM_MAGIC          0xA1A4C10Du
 #define ALARM_AUDIO_DIR      "/alarm"
 #define ALARM_AUDIO_FILE     "/alarm/dawn.mp3"
+#define ALARM_README_PATH    "/alarm/README.txt"
+
+// Dropped into /alarm (at card format + lazily when the folder has no sounds)
+// so users discover where the alarm's audio files go without needing screen
+// space to explain it. CRLF for Windows Notepad. Mirrors the on-device help
+// overlay (SELECT on the alarm screen).
+static const char ALARM_README_TEXT[] =
+    "PICO-PAL SUNRISE ALARM - SOUND FILES\r\n"
+    "====================================\r\n"
+    "\r\n"
+    "Drop your own audio into this /alarm folder.\r\n"
+    "Supported formats: .mp3, .wav, .flac\r\n"
+    "\r\n"
+    "1) SUNRISE SOUND - plays as the screen brightens\r\n"
+    "   near your wake time:\r\n"
+    "       /alarm/dawn.mp3\r\n"
+    "   If dawn.mp3 is missing, the FIRST audio file\r\n"
+    "   found in this folder is used instead.\r\n"
+    "\r\n"
+    "2) SLEEP SOUND - optional white noise that plays\r\n"
+    "   as you fall asleep, for the minutes set on the\r\n"
+    "   alarm screen:\r\n"
+    "       /alarm/whitenoise.mp3   (or .wav / .flac)\r\n"
+    "\r\n"
+    "Tip: gentle, seamless-looping tracks work best.\r\n"
+    "On the alarm screen: SELECT = help, START = set.\r\n";
 
 #define ALARM_DEBUG 0
 #if ALARM_DEBUG
@@ -108,6 +134,12 @@ static volatile bool g_alarm_tick = false;
 static volatile bool g_alarm_sw_off = false;   // set by the switch-off IRQ during sleep
 static alarm_brightness_preset_t g_alarm_brightness_preset = ALARM_BRIGHTNESS_PRESET_MEDIUM;
 
+// Sound-file presence, scanned once at alarm-screen entry (alarm_prepare_sd).
+// Drive the inline "(no file)" status + the SELECT help overlay so the user
+// knows whether their /alarm audio was actually found.
+static bool g_alarm_has_sunrise = false;   // dawn.mp3 (or any audio in /alarm)
+static bool g_alarm_has_sleep   = false;   // whitenoise.{mp3,wav,flac}
+
 // ── Settings persistence ─────────────────────────────────────────
 
 static bool alarm_load(alarm_settings_t *out) {
@@ -144,6 +176,76 @@ done:
     if (f) free(f);
     if (fs) free(fs);
     return ok;
+}
+
+static bool alarm_find_audio_file(char *out_path, size_t max_len);  // defined below
+
+// Write /alarm/README.txt if it's not already there. Assumes the SD card is
+// already mounted; best-effort, failures are non-fatal. FA_CREATE_NEW means an
+// existing (possibly user-edited) README is never clobbered. Also used by the
+// card-format path in sd_gate.h.
+static void alarm_write_readme_mounted(void) {
+    f_mkdir(ALARM_AUDIO_DIR);   // FR_EXIST is fine
+    FILINFO *fno = (FILINFO *)calloc(1, sizeof(FILINFO));
+    if (fno && f_stat(ALARM_README_PATH, fno) == FR_OK) { free(fno); return; }
+    if (fno) free(fno);
+
+    FIL *f = (FIL *)calloc(1, sizeof(FIL));
+    if (!f) return;
+    if (f_open(f, ALARM_README_PATH, FA_WRITE | FA_CREATE_NEW) == FR_OK) {
+        UINT bw;
+        f_write(f, ALARM_README_TEXT, sizeof(ALARM_README_TEXT) - 1, &bw);
+        f_close(f);
+    }
+    free(f);
+}
+
+// One-shot SD pass at alarm-screen entry: detect the sunrise + sleep sound
+// files (for the inline status + help overlay) and, if the folder has no
+// sounds at all yet, drop the README so an empty /alarm gets explained. Never
+// re-creates the README once the user has added audio (don't fight a delete).
+static void alarm_prepare_sd(void) {
+    g_alarm_has_sunrise = false;
+    g_alarm_has_sleep   = false;
+
+    FATFS *fs = (FATFS *)calloc(1, sizeof(FATFS));
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (!fs || !pSD) { if (fs) free(fs); return; }
+    if (f_mount(fs, pSD->pcName, 1) != FR_OK) { free(fs); return; }
+
+    // Sunrise: dawn.mp3, else first audio file in /alarm.
+    {
+        char path[64];
+        g_alarm_has_sunrise = alarm_find_audio_file(path, sizeof(path));
+    }
+
+    // Sleep sound: whitenoise.{mp3,wav,flac}, same priority as playback.
+    {
+        FIL *f = (FIL *)calloc(1, sizeof(FIL));
+        if (f) {
+            static const char *cands[] = {
+                "/alarm/whitenoise.mp3",
+                "/alarm/whitenoise.wav",
+                "/alarm/whitenoise.flac",
+            };
+            for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+                if (f_open(f, cands[i], FA_READ) == FR_OK) {
+                    f_close(f);
+                    g_alarm_has_sleep = true;
+                    break;
+                }
+            }
+            free(f);
+        }
+    }
+
+    // Only seed the README into a folder the user hasn't set up yet.
+    if (!g_alarm_has_sunrise && !g_alarm_has_sleep) {
+        alarm_write_readme_mounted();
+    }
+
+    f_mount(NULL, pSD->pcName, 0);
+    free(fs);
 }
 
 static bool alarm_save(const alarm_settings_t *s) {
@@ -265,6 +367,19 @@ typedef struct {
     lv_obj_t *cur_time_lbl;
 } alarm_ui_t;
 
+// Sleep Sound label text. When a duration is set but no whitenoise.* file was
+// found, flag "(no file)" so the user learns nothing will play (shortened
+// "Sleep:" prefix keeps it within the 160px screen width). SELECT opens the
+// help overlay that explains where the file goes.
+static void alarm_set_sleep_sound_label(lv_obj_t *lbl, uint8_t minutes) {
+    if (minutes == 0)
+        lv_label_set_text(lbl, "Sleep Sound: Off");
+    else if (!g_alarm_has_sleep)
+        lv_label_set_text_fmt(lbl, "Sleep: %u min (no file)", minutes);
+    else
+        lv_label_set_text_fmt(lbl, "Sleep Sound: %u min", minutes);
+}
+
 static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
                                    alarm_field_t field,
                                    const rtc_time_t *now)
@@ -332,10 +447,7 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
 
     // Sleep sound duration field
     ui.sleep_sound_lbl = lv_label_create(scr);
-    if (s->sleep_sound_minutes == 0)
-        lv_label_set_text(ui.sleep_sound_lbl, "Sleep Sound: Off");
-    else
-        lv_label_set_text_fmt(ui.sleep_sound_lbl, "Sleep Sound: %u min", s->sleep_sound_minutes);
+    alarm_set_sleep_sound_label(ui.sleep_sound_lbl, s->sleep_sound_minutes);
     lv_obj_set_style_text_color(ui.sleep_sound_lbl,
         lv_color_hex(field == ALARM_FIELD_SLEEP_SOUND ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_align(ui.sleep_sound_lbl, LV_ALIGN_CENTER, 0, 22);
@@ -346,12 +458,17 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
         brightness_preset_name(g_alarm_brightness_preset));
     lv_obj_set_style_text_color(ui.brightness_lbl,
         lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.brightness_lbl, LV_ALIGN_CENTER, 0, 40);
+    lv_obj_align(ui.brightness_lbl, LV_ALIGN_CENTER, 0, 36);
 
     lv_obj_t *hint2 = lv_label_create(scr);
     lv_label_set_text(hint2, "START: set alarm & sleep");
     lv_obj_set_style_text_color(hint2, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(hint2, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_align(hint2, LV_ALIGN_BOTTOM_MID, 0, -15);
+
+    lv_obj_t *hint3 = lv_label_create(scr);
+    lv_label_set_text(hint3, "SELECT: sound help");
+    lv_obj_set_style_text_color(hint3, lv_color_hex(ALARM_COLOR_DIM), 0);
+    lv_obj_align(hint3, LV_ALIGN_BOTTOM_MID, 0, -3);
 
     lv_tick_inc(1);
     lv_timer_handler();
@@ -378,10 +495,7 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
     lv_label_set_text_fmt(ui->brightness_lbl, "Brightness: %s",
         brightness_preset_name(g_alarm_brightness_preset));
 
-    if (s->sleep_sound_minutes == 0)
-        lv_label_set_text(ui->sleep_sound_lbl, "Sleep Sound: Off");
-    else
-        lv_label_set_text_fmt(ui->sleep_sound_lbl, "Sleep Sound: %u min", s->sleep_sound_minutes);
+    alarm_set_sleep_sound_label(ui->sleep_sound_lbl, s->sleep_sound_minutes);
 
     lv_obj_set_style_text_color(ui->hour_lbl,
         lv_color_hex(field == ALARM_FIELD_HOUR   ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
@@ -1389,6 +1503,67 @@ unmount_and_return:
     }
 }
 
+// ── Help Overlay ──────────────────────────────────────────────────
+// SELECT from the alarm screen shows this read-only sound-file reference
+// with live Loaded/Missing status (the main screen has no room for it).
+// Rebuilds the whole screen; SELECT or B returns. The caller must rebuild
+// the main UI afterwards (alarm_create_ui) — the labels here replace it.
+static void alarm_show_help_overlay(void) {
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_clean(scr);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+    lv_obj_t *lbl = lv_label_create(scr);
+    lv_label_set_recolor(lbl, true);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lbl, LCD_WIDTH - 8);
+    lv_label_set_text_fmt(lbl,
+        "#FFB020 SOUND FILES#\n"
+        "Put audio in /alarm\n"
+        "\n"
+        "Sunrise: dawn.mp3\n"
+        "  %s\n"
+        "Sleep: whitenoise\n"
+        "  %s\n"
+        "Types: mp3 wav flac\n"
+        "SELECT/B: Back",
+        g_alarm_has_sunrise ? "#40C040 Loaded#" : "#E85050 Missing#",
+        g_alarm_has_sleep   ? "#40C040 Loaded#" : "#E85050 Missing#");
+    lv_obj_set_style_text_color(lbl, lv_color_hex(ALARM_COLOR_AMBER), 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 6, 6);
+
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+
+    // Seed prev-state from the live buttons so the SELECT that opened this
+    // overlay (still held) can't immediately dismiss it — we exit on the next
+    // fresh falling edge of SELECT or B.
+    if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+    bool prev_sel = gpio_read(GPIO_B_SELECT);
+    bool prev_b   = gpio_read(IOX_B_B);
+
+    uint64_t last_tick = time_us_64();
+    while (true) {
+        watchdog_update();
+
+        bool sel = prev_sel, b = prev_b;
+        sel = gpio_read(GPIO_B_SELECT);           // direct GPIO, not on the IOX
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            b = gpio_read(IOX_B_B);
+        }
+        if ((!sel && prev_sel) || (!b && prev_b)) break;   // falling edge = pressed
+        prev_sel = sel;
+        prev_b   = b;
+
+        uint64_t now_us = time_us_64();
+        lv_tick_inc((uint32_t)((now_us - last_tick) / 1000u));
+        last_tick = now_us;
+        lv_timer_handler();
+        sleep_ms(16);
+    }
+}
+
 // ── Entry Point ───────────────────────────────────────────────────
 
 void run_alarm_clock(void) {
@@ -1418,6 +1593,11 @@ void run_alarm_clock(void) {
         alarm.sleep_sound_minutes = 30;
     }
 
+    // Scan /alarm for the sunrise + sleep sounds (drives the inline "(no file)"
+    // status and the SELECT help overlay) and seed the README into an empty
+    // folder. Own mount, before LVGL takes the framebuffer.
+    alarm_prepare_sd();
+
     // Init LVGL for UI
     alarm_lvgl_init();
 
@@ -1442,10 +1622,10 @@ void run_alarm_clock(void) {
 
     // Edge-detection state — initialise to released (active-low, so true = released)
     bool prev_left = true, prev_right = true;
-    bool prev_up   = true, prev_down  = true, prev_start = true;
+    bool prev_up   = true, prev_down  = true, prev_start = true, prev_sel = true;
     // Current button state (active-low: false = pressed)
     bool btn_left = true, btn_right = true;
-    bool btn_up   = true, btn_down  = true, btn_start = true;
+    bool btn_up   = true, btn_down  = true, btn_start = true, btn_sel = true;
 
     alarm_field_t prev_field = field;
 
@@ -1468,6 +1648,26 @@ void run_alarm_clock(void) {
             btn_up    = gpio_read(IOX_B_UP);
             btn_down  = gpio_read(IOX_B_DOWN);
             btn_start = gpio_read(IOX_B_START);
+        }
+        btn_sel = gpio_read(GPIO_B_SELECT);   // direct GPIO, not on the IOX
+
+        // SELECT → sound-file help overlay. It owns the screen until dismissed;
+        // rebuild the main UI and re-seed edge state afterwards so the button(s)
+        // that closed it (possibly still held) don't leak a spurious press.
+        if (!btn_sel && prev_sel) {
+            alarm_show_help_overlay();
+            ui = alarm_create_ui(&alarm, field, rtc_ok ? &rtc_now : NULL);
+            last_rtc_refresh = to_ms_since_boot(get_absolute_time());
+            if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+            btn_left  = prev_left  = gpio_read(IOX_B_LEFT);
+            btn_right = prev_right = gpio_read(IOX_B_RIGHT);
+            btn_up    = prev_up    = gpio_read(IOX_B_UP);
+            btn_down  = prev_down  = gpio_read(IOX_B_DOWN);
+            btn_start = prev_start = gpio_read(IOX_B_START);
+            btn_sel   = prev_sel   = gpio_read(GPIO_B_SELECT);
+            prev_field = field;
+            last_lvgl_tick = time_us_64();
+            continue;
         }
 
         bool changed = false;
@@ -1662,6 +1862,7 @@ void run_alarm_clock(void) {
         prev_up    = btn_up;
         prev_down  = btn_down;
         prev_start = btn_start;
+        prev_sel   = btn_sel;
         prev_field = field;
 
         // Drive LVGL with actual elapsed time — every iteration, regardless of input
