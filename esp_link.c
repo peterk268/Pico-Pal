@@ -29,6 +29,9 @@
  * unit). Drives IO-expander pins over I2C. */
 extern void gpio_write(uint8_t gpio_num, bool value);
 
+/* Pack major.minor into one comparable 16-bit value (major is more significant). */
+#define ESP_FW_VER(maj, min) (((uint16_t)(uint8_t)(maj) << 8) | (uint8_t)(min))
+
 /* ---------------------------------------------------------------- helpers */
 
 static uint32_t now_ms(void)
@@ -374,12 +377,72 @@ void esp_link_bringup_test(void)
         }
     }
     if (!linked) {
+#if ESP_LINK_HAVE_IOX_GPIO0 || ESP_LINK_HAVE_GPIO0
+        /* No PING (expected if the ESP flash is blank). Use the GPIO0 strap to
+         * drop the ESP into ROM UART download mode - the mask ROM ALWAYS answers
+         * esptool SYNC, so this proves the ESP is alive AND the strap works even
+         * with zero firmware, no jumper. */
+        printf("[esp_link] no PING - using the GPIO0 strap to reach ROM download\n"
+               "  mode (works on a blank ESP)...\n");
+
+        esp_loader_connect_args_t cfg = ESP_LOADER_CONNECT_DEFAULT();
+        esp_loader_error_t cerr = esp_loader_connect(&cfg);  /* -> strap + SYNC */
+        if (cerr != ESP_LOADER_SUCCESS) {
+            printf("[esp_link] ROM CONNECT FAILED (%d): ESP did not enter download\n"
+                   "  mode. Check IOX_ESP_EN power, uart1 TX/RX wiring, and that the\n"
+                   "  IOX P16 -> ESP GPIO0 strap is actually connected on this board.\n",
+                   cerr);
+            return;
+        }
+        printf("[esp_link] ROM DOWNLOAD REACHED via strap - ESP IS ALIVE! (target=%d)\n",
+               (int)esp_loader_get_target());
+        uint8_t rom_mac[6];
+        if (esp_loader_read_mac(rom_mac) == ESP_LOADER_SUCCESS) {
+            printf("[esp_link] ESP MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+                   rom_mac[0], rom_mac[1], rom_mac[2],
+                   rom_mac[3], rom_mac[4], rom_mac[5]);
+        }
+
+        if (esp_link_testapp_bin_size == 0) {
+            printf("[esp_link] strap + ESP verified. No embedded firmware to flash yet\n"
+                   "  (build esp32/esp-link, then re-run cmake). Rebooting ESP to run.\n");
+            esp_loader_reset_target();
+            uart_set_baudrate(ESP_LINK_UART, ESP_LINK_BAUD);
+            printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+            return;
+        }
+
+        /* We DO have an image: first-install flash over the strap - no jumper. */
+        printf("[esp_link] flashing embedded image (%lu bytes) @ 0x%lx over strap ...\n",
+               (unsigned long)esp_link_testapp_bin_size,
+               (unsigned long)ESP_LINK_TESTAPP_FLASH_OFFSET);
+        esp_loader_error_t ferr = esp_link_flash_image(esp_link_testapp_bin,
+                                                       esp_link_testapp_bin_size,
+                                                       ESP_LINK_TESTAPP_FLASH_OFFSET);
+        if (ferr != ESP_LOADER_SUCCESS) {
+            printf("[esp_link] strap first-install flash FAILED (%d)\n", ferr);
+            return;
+        }
+        fed_sleep_ms(800);
+        uart_set_baudrate(ESP_LINK_UART, ESP_LINK_BAUD);
+        uart_drain_rx();
+        bool back = false;
+        for (int i = 0; i < 12 && !back; ++i) {
+            back = esp_link_ping();
+            if (!back) fed_sleep_ms(250);
+        }
+        printf(back ? "[esp_link] FIRST-INSTALL OK via strap - link is up after flash!\n"
+                    : "[esp_link] flashed but no PING back - check firmware/wiring\n");
+        printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+        return;
+#else
         printf("[esp_link] NO RESPONSE from ESP.\n"
                "  The resident esp-link firmware is not answering. For the very\n"
                "  first install, jumper ESP GPIO0->GND during an EN power-cycle\n"
                "  and flash esp32/esp-link once (see esp32/README.md), or wire\n"
                "  the planned GPIO0 line (docs/esp-gpio0-hw-note.md).\n");
         return;
+#endif
     }
     printf("[esp_link] PING OK - link is up\n");
 
@@ -400,6 +463,32 @@ void esp_link_bringup_test(void)
         printf("[esp_link] no embedded image (build esp32/esp-link then re-run\n"
                "  cmake). Link verified; skipping the reflash test.\n");
         return;
+    }
+
+    /* Version gate: the ESP is up and answering, so only reflash if it is OLDER
+     * than the image this Pico build carries (or GET_INFO failed, i.e. version
+     * unknown / possibly corrupt firmware). Prevents a reflash on every boot. */
+    {
+        const uint16_t have_ver = ESP_FW_VER(pre_major, pre_minor);
+        const uint16_t want_ver = ESP_FW_VER(ESP_LINK_FW_EXPECTED_MAJOR,
+                                             ESP_LINK_FW_EXPECTED_MINOR);
+        if (have_pre && have_ver >= want_ver) {
+            printf("[esp_link] ESP firmware up to date (running %u.%u >= embedded "
+                   "%u.%u) - no reflash needed.\n",
+                   pre_major, pre_minor,
+                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
+            printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+            return;
+        }
+        if (!have_pre) {
+            printf("[esp_link] GET_INFO failed - version unknown, treating ESP as "
+                   "needs-update.\n");
+        } else {
+            printf("[esp_link] ESP firmware OUTDATED (running %u.%u < embedded "
+                   "%u.%u) - updating.\n",
+                   pre_major, pre_minor,
+                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
+        }
     }
 
     printf("[esp_link] flashing image (%lu bytes) to offset 0x%lx ...\n",

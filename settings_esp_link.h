@@ -42,6 +42,19 @@
 #define ESP_LINK_GPIO0_PIN 0xFF   /* unused while ESP_LINK_HAVE_GPIO0 == 0 */
 #endif
 
+/* Version of the esp-link firmware embedded in THIS Pico build. Must match the
+ * esp32/esp-link build compiled into esp_link_testapp_image.h (the ESP sets its
+ * own version with idf.py -DESP_LINK_FW_MAJOR=/-DESP_LINK_FW_MINOR= and reports
+ * it over GET_INFO). At boot the link reads the running ESP version and reflashes
+ * ONLY when the ESP is older than this - so bump these in lockstep whenever you
+ * embed a newer esp-link.bin. Also overridable via CMake -D. */
+#ifndef ESP_LINK_FW_EXPECTED_MAJOR
+#define ESP_LINK_FW_EXPECTED_MAJOR 1
+#endif
+#ifndef ESP_LINK_FW_EXPECTED_MINOR
+#define ESP_LINK_FW_EXPECTED_MINOR 0
+#endif
+
 /* Flash offset the bring-up test writes the new image to.
  * Single-slot design: this is the standard ESP-IDF single-app `factory`
  * offset (0x10000). The bootloader @0x1000 and partition table @0x8000 are
