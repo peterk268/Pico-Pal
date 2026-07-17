@@ -19,13 +19,22 @@
 #define ESP_LINK_BRINGUP_TEST 1
 #endif
 
-/* ---- Brick-proof recovery path (future board rev) ----
- * Today GPIO0 is not wired (IO-expander Port 1 is full). When a future
- * board revision routes ESP GPIO0 to a spare *direct* RP2350 GPIO, set
- * ESP_LINK_HAVE_GPIO0 to 1 and ESP_LINK_GPIO0_PIN to that GPIO number.
- * esp_link.c then uses the firmware-INDEPENDENT classic esptool sequence
- * (works even if ESP flash is empty/corrupt). See
- * docs/esp-gpio0-hw-note.md. */
+/* ---- Brick-proof recovery path: ESP GPIO0 boot strap ----
+ * The ENABLE_ESP board frees IOX P16 (was SD_nEN, SD is now hardwired-enabled)
+ * and routes it to ESP GPIO0. esp_link.c drives it over the I2C IO-expander via
+ * gpio_write() to run the firmware-INDEPENDENT classic esptool EN/GPIO0 download
+ * sequence - it works even if the ESP flash is empty/corrupt. Mirrors gpio.h
+ * IOX_ESP_BOOT (16 + 48); kept here so esp_link.c needn't include gpio.h. */
+#ifndef ESP_LINK_HAVE_IOX_GPIO0
+#define ESP_LINK_HAVE_IOX_GPIO0 1
+#endif
+#ifndef ESP_LINK_IOX_GPIO0_PIN
+#define ESP_LINK_IOX_GPIO0_PIN (16 + 48)   /* 64 - IOX P16, == gpio.h IOX_ESP_BOOT */
+#endif
+
+/* Alternative: ESP GPIO0 on a spare *direct* RP2350 GPIO (no IO-expander).
+ * Unused on the ENABLE_ESP board (strap is on the IOX, above); left for a
+ * hypothetical future rev that wires GPIO0 straight to the RP2350. */
 #ifndef ESP_LINK_HAVE_GPIO0
 #define ESP_LINK_HAVE_GPIO0 0
 #endif
