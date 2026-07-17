@@ -11,6 +11,14 @@
 // SD card is hardwired-enabled; 0 = legacy HW where IOX P16 is the SD_nEN
 // (active-low SD enable). Kept 0 for backwards compatibility with older boards.
 #define ENABLE_ESP 0
+
+// ENABLE_ESP is the single master for the ESP32 co-processor: the link feature
+// (esp_link.c) only exists on this board, so turn it on with the board. Must be
+// set BEFORE settings_esp_link.h so its #ifndef default (0) doesn't win.
+#if ENABLE_ESP
+#define ESP_LINK_ENABLE 1
+#endif
+#include "settings_esp_link.h"
 #define WALNUT_GB_HIGH_LCD_ACCURACY 0
 #define WALNUT_FULL_GBC_SUPPORT 1
 // Place hot emulation functions in SRAM to avoid XIP flash cache misses

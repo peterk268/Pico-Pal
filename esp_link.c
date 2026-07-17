@@ -174,6 +174,11 @@ static bool esp_link_xfer(uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
 
 void esp_link_init(void)
 {
+#if ESP_LINK_HAVE_IOX_GPIO0
+    /* Hold the GPIO0 strap high (normal boot) before EN rises, so a cold ESP
+     * boots its app rather than the ROM UART loader. */
+    gpio_write(ESP_LINK_IOX_GPIO0_PIN, 1);
+#endif
     /* Power / enable the ESP (IOX_ESP_EN is active-high; boots low). */
     gpio_write(ESP_LINK_IOX_ESP_EN, 1);
 
@@ -248,7 +253,18 @@ void esp_link_port_reset_target(void)
 
 void esp_link_port_enter_bootloader(void)
 {
-#if ESP_LINK_HAVE_GPIO0
+#if ESP_LINK_HAVE_IOX_GPIO0
+    /* ENABLE_ESP board: ESP GPIO0 is on IO-expander P16 (IOX_ESP_BOOT). Classic
+     * esptool strap sequence driven over the I2C IO-expander - firmware-
+     * INDEPENDENT, works even if the ESP flash is empty/corrupt. The IOX pin is
+     * a push-pull output (no tri-state), so "release" = drive high (normal boot)
+     * rather than float. */
+    gpio_write(ESP_LINK_IOX_GPIO0_PIN, 0);    /* strap = download */
+    esp_link_port_reset_target();             /* EN pulse while GPIO0 low */
+    fed_sleep_ms(50);
+    gpio_write(ESP_LINK_IOX_GPIO0_PIN, 1);    /* release strap -> normal boot */
+    fed_sleep_ms(100);
+#elif ESP_LINK_HAVE_GPIO0
     /* Future board rev: a direct RP2350 GPIO drives ESP GPIO0. This is the
      * firmware-INDEPENDENT classic esptool sequence and the true brick-proof
      * recovery path - it works even if ESP flash is empty/corrupt. */
