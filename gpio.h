@@ -101,6 +101,15 @@
 #define IOX_SD_nEN           (16 + 48)
 #define IOX_CAMERA_nCS       (17 + 48)
 
+#if ENABLE_ESP
+// New HW variant: IOX P16 is repurposed as the ESP32 boot-mode strap (GPIO0).
+// Same physical bit as the legacy SD_nEN, but the SD card is hardwired-enabled
+// on this board so SD code never drives it — only the ESP link does. The alias
+// lets the port1 state machine (sd_nen_state, IOX_SD_nEN switch cases) stay
+// unchanged while ESP code addresses the pin by its real name.
+#define IOX_ESP_BOOT         IOX_SD_nEN
+#endif
+
 
 void set_up_select() {
     gpio_set_function(GPIO_B_SELECT, GPIO_FUNC_SIO);

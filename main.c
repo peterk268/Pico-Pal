@@ -186,7 +186,13 @@ int main(void)
 	// Enable Audio and SD Card
 #if ENABLE_SDCARD || ENABLE_SOUND
 	printf("Enabling Audio and SD Card\n");
+#if ENABLE_ESP
+	// New HW: SD is hardwired-enabled and IOX P16 is the ESP32 boot strap, so
+	// leave that bit alone (NO_UPDATE) — driving it low would force ESP download.
+	write_iox_port1(NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, 1, NO_UPDATE, NO_UPDATE);
+#else
 	write_iox_port1(NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, 1, 0, NO_UPDATE);
+#endif
 	sleep_ms(10);
 	gpio_write(IOX_AUDIO_EN, 0);
 # if ENABLE_SOUND

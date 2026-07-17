@@ -7,6 +7,10 @@
 #define ENABLE_SAVE_ON_POWER_OFF 1
 #define ENABLE_AUTO_SAVE 0
 #define ENABLE_BOOTROM 0
+// Board variant: 1 = new HW where IOX P16 is the ESP32 boot-mode strap and the
+// SD card is hardwired-enabled; 0 = legacy HW where IOX P16 is the SD_nEN
+// (active-low SD enable). Kept 0 for backwards compatibility with older boards.
+#define ENABLE_ESP 0
 #define WALNUT_GB_HIGH_LCD_ACCURACY 0
 #define WALNUT_FULL_GBC_SUPPORT 1
 // Place hot emulation functions in SRAM to avoid XIP flash cache misses
