@@ -52,7 +52,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 0
+#define ESP_LINK_FW_EXPECTED_MINOR 2
 #endif
 
 /* Flash offset the bring-up test writes the new image to.
