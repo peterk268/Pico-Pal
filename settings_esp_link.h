@@ -55,6 +55,16 @@
 #define ESP_LINK_FW_EXPECTED_MINOR 2
 #endif
 
+/* 0 (production) = only reflash when the ESP is OLDER than the embedded image
+ *   (>= is "up to date"); never downgrades, never re-flashes the same version.
+ * 1 (dev/reset) = reflash on ANY version mismatch, including a DOWNGRADE. This is
+ *   self-terminating (after the flash the versions match), so it does NOT loop -
+ *   set it, drop ESP_LINK_FW_EXPECTED_* (and the ESP build) to the version you
+ *   want, boot once to reset the ESP to it (e.g. back to 1.0), then set back to 0. */
+#ifndef ESP_LINK_ALLOW_DOWNGRADE
+#define ESP_LINK_ALLOW_DOWNGRADE 0
+#endif
+
 /* Flash offset the bring-up test writes the new image to.
  * Single-slot design: this is the standard ESP-IDF single-app `factory`
  * offset (0x10000). The bootloader @0x1000 and partition table @0x8000 are
