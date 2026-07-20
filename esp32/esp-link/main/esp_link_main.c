@@ -9,6 +9,8 @@
  * make a successful reflash visible:  idf.py -DESP_LINK_FW_MINOR=2 build
  */
 
+#include <stddef.h>   /* NULL */
+
 #include "esp_link_device.h"
 
 #ifndef ESP_LINK_FW_MAJOR

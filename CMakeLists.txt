@@ -102,25 +102,35 @@ set(SERIAL_FLASHER_INTERFACE_UART true)
 set(MD5_ENABLED 1)
 add_subdirectory(ext/esp-serial-flasher)
 
-# Embed the ESP-IDF test app binary as a C array. Regenerated at configure
-# time: re-run cmake after building esp32/esp-link-testapp. Writes a 0-size
-# stub when the .bin is absent so the firmware still builds (the bring-up
-# test then just skips the reflash step).
-set(ESP_TESTAPP_BIN ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build/esp-link.bin)
+# Embed the ESP-IDF images (bootloader + partition-table + app) as C arrays so
+# the RP2350 can BOTH first-install a blank ESP and update the app over the
+# GPIO0 strap. Regenerated at configure time: re-run cmake after building
+# esp32/esp-link. Any missing .bin emits a 0-size stub so the RP2350 still
+# builds (the bring-up test then skips whatever it can't flash).
+set(ESP_IMG_DIR ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build)
 set(ESP_TESTAPP_HDR ${CMAKE_BINARY_DIR}/esp_link_testapp_image.h)
-if(EXISTS ${ESP_TESTAPP_BIN})
-    file(READ ${ESP_TESTAPP_BIN} _esp_hex HEX)
-    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _esp_arr ${_esp_hex})
-    file(WRITE  ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
-    file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  esp_link_testapp_bin[] = {${_esp_arr}};\n")
-    file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t esp_link_testapp_bin_size = sizeof(esp_link_testapp_bin);\n")
-    message(STATUS "esp_link: embedded test app ${ESP_TESTAPP_BIN}")
-else()
-    file(WRITE  ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
-    file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  esp_link_testapp_bin[1] = {0};\n")
-    file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t esp_link_testapp_bin_size = 0;\n")
-    message(STATUS "esp_link: no ESP image yet (build esp32/esp-link, then re-run cmake)")
-endif()
+file(WRITE ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
+# name / path pairs, flashed at their standard single-app offsets.
+set(_esp_imgs
+    "esp_link_bootloader=${ESP_IMG_DIR}/bootloader/bootloader.bin"
+    "esp_link_parttable=${ESP_IMG_DIR}/partition_table/partition-table.bin"
+    "esp_link_testapp=${ESP_IMG_DIR}/esp-link.bin")
+foreach(_pair IN LISTS _esp_imgs)
+    string(REPLACE "=" ";" _kv ${_pair})
+    list(GET _kv 0 _name)
+    list(GET _kv 1 _file)
+    if(EXISTS ${_file})
+        file(READ ${_file} _hex HEX)
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _arr ${_hex})
+        file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  ${_name}_bin[] = {${_arr}};\n")
+        file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t ${_name}_bin_size = sizeof(${_name}_bin);\n")
+        message(STATUS "esp_link: embedded ${_file}")
+    else()
+        file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  ${_name}_bin[1] = {0};\n")
+        file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t ${_name}_bin_size = 0;\n")
+        message(STATUS "esp_link: MISSING ${_file} (0-size stub; build esp32/esp-link)")
+    endif()
+endforeach()
 
 pico_set_program_name(RP2350_GBC "RP2350_GBC")
 pico_set_program_version(RP2350_GBC "0.1")

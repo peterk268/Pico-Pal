@@ -10,7 +10,9 @@
 // Board variant: 1 = new HW where IOX P16 is the ESP32 boot-mode strap and the
 // SD card is hardwired-enabled; 0 = legacy HW where IOX P16 is the SD_nEN
 // (active-low SD enable). Kept 0 for backwards compatibility with older boards.
+#ifndef ENABLE_ESP
 #define ENABLE_ESP 0
+#endif
 
 // ENABLE_ESP is the single master for the ESP32 co-processor: the link feature
 // (esp_link.c) only exists on this board, so turn it on with the board. Must be

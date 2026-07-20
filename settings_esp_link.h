@@ -65,4 +65,14 @@
 #define ESP_LINK_TESTAPP_FLASH_OFFSET 0x10000u
 #endif
 
+/* Bootloader + partition-table offsets (standard ESP-IDF single-app layout).
+ * Used only for a FULL first-install over the strap when the ESP flash is blank
+ * (app-only won't boot without these). Match esp32/esp-link/build/flash_args. */
+#ifndef ESP_LINK_BOOTLOADER_FLASH_OFFSET
+#define ESP_LINK_BOOTLOADER_FLASH_OFFSET 0x1000u
+#endif
+#ifndef ESP_LINK_PARTTABLE_FLASH_OFFSET
+#define ESP_LINK_PARTTABLE_FLASH_OFFSET  0x8000u
+#endif
+
 #endif /* SETTINGS_ESP_LINK_H */

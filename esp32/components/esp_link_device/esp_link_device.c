@@ -26,6 +26,18 @@
 #define LINK_RX_BUFSZ   512
 #define LINK_TX_BUFSZ   512
 
+/* Classic ESP32: FORCE_DOWNLOAD_BOOT is bit 0 of RTC_CNTL_OPTION1_REG
+ * (RTC_CNTL base 0x3ff48000 + 0x0128, per the ESP32 TRM). Recent IDF (v5.4)
+ * dropped these two macros from the esp32 soc headers, so define them if the
+ * header didn't. This is the software (no-GPIO0-strap) download-mode entry;
+ * the RP2350's IOX P16 -> GPIO0 strap is the primary path and doesn't need it. */
+#ifndef RTC_CNTL_OPTION1_REG
+#define RTC_CNTL_OPTION1_REG          (DR_REG_RTCCNTL_BASE + 0x0128)
+#endif
+#ifndef RTC_CNTL_FORCE_DOWNLOAD_BOOT
+#define RTC_CNTL_FORCE_DOWNLOAD_BOOT  BIT(0)
+#endif
+
 static const esp_link_device_cfg_t *s_cfg;
 
 /* ------------------------------------------------------------- framing */
