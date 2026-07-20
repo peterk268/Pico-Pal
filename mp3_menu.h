@@ -223,8 +223,8 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-// FULL scope: 5 top + Always-On + Idle Check-In + Pocket + Twist-to-Menu + EQ +
-// 3D + Gain + SpkGain + Output + Reset + Background + 3 Night + Time&Battery +
+// FULL scope: 5 top + EQ + 3D + Gain + SpkGain + Output + Reset + Always-On +
+// Idle Check-In + Pocket + Twist-to-Menu + Background + 3 Night + Time&Battery +
 // Clear Queue.
 #define MP3_MENU_MAX 22
 
@@ -270,22 +270,8 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
         mp3_menu_clear_queue, NULL, mp3_menu_clear_queue, IG_ACT_NONE }));
 
     // --- Persistent prefs (FULL + PREFS) ---
-    // Always-On Display: dim + keep the panel lit on idle instead of sleeping.
-    MP3_PUT(((ig_menu_item_t){
-        "Always-On      ", IG_ITEM_TOGGLE, mp3_get_always_on_text,
-        mp3_toggle_always_on, mp3_toggle_always_on, mp3_toggle_always_on, IG_ACT_NONE }));
-    // Idle Check-In: "Still listening?" prompt after MUSIC_CHECKIN_TIMEOUT_US of looping on repeat.
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Idle Check-In ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
-        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
-    // Pocket Detect (universal): turn the always-on display off when pocketed (pointing down).
-    MP3_PUT(((ig_menu_item_t){
-        "Pocket Detect", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
-        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
-    // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
-    MP3_PUT(((ig_menu_item_t){
-        "Twist to Menu", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
-        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
+    // Audio settings first — these are the ones "Reset Audio" restores, so keep
+    // them grouped together ahead of the display/behavior toggles below.
 #if ENABLE_EQ
     MP3_PUT(((ig_menu_item_t){
         "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,
@@ -306,6 +292,24 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));
+
+    // --- Display / behavior toggles (FULL + PREFS) ---
+    // Always-On Display: dim + keep the panel lit on idle instead of sleeping.
+    MP3_PUT(((ig_menu_item_t){
+        "Always-On      ", IG_ITEM_TOGGLE, mp3_get_always_on_text,
+        mp3_toggle_always_on, mp3_toggle_always_on, mp3_toggle_always_on, IG_ACT_NONE }));
+    // Idle Check-In: "Still listening?" prompt after MUSIC_CHECKIN_TIMEOUT_US of looping on repeat.
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Idle Check-In ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+    // Pocket Detect (universal): turn the always-on display off when pocketed (pointing down).
+    MP3_PUT(((ig_menu_item_t){
+        "Pocket Detect", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
+    // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
+    MP3_PUT(((ig_menu_item_t){
+        "Twist to Menu", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
 #ifdef MP3_BG_RUNTIME_SELECT
     MP3_PUT(((ig_menu_item_t){
         "Background ->", IG_ITEM_ACTION, NULL,
