@@ -292,32 +292,19 @@ void esp_link_port_enter_bootloader(void)
 
 /* ----------------------------------------------------------- reflashing */
 
-esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32_t offset)
+/* Flash a single region. Assumes esp_loader_connect() already succeeded and
+ * does NOT connect or reset - the caller sequences those so several regions can
+ * share one strap-entered download session (needed for a full install). */
+static esp_loader_error_t esp_link_flash_region(const uint8_t *img, uint32_t len,
+                                                uint32_t offset)
 {
-    if (img == NULL || len == 0) {
-        return ESP_LOADER_ERROR_INVALID_PARAM;
-    }
-
-    esp_loader_connect_args_t cfg = ESP_LOADER_CONNECT_DEFAULT();
-    esp_loader_error_t err = esp_loader_connect(&cfg);  /* -> enter_bootloader */
-    if (err != ESP_LOADER_SUCCESS) {
-        printf("[esp_link] connect failed (%d) - ESP did not enter download mode\n", err);
-        return err;
-    }
-    printf("[esp_link] connected, target chip enum = %d\n", (int)esp_loader_get_target());
-
-    uint8_t mac[6];
-    if (esp_loader_read_mac(mac) == ESP_LOADER_SUCCESS) {
-        printf("[esp_link] ROM download confirmed - MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    }
-
     static uint8_t blk[1024];
     const uint32_t total = (len + 3u) & ~3u;   /* esp_loader needs 4-byte align */
 
-    err = esp_loader_flash_start(offset, total, sizeof(blk));
+    esp_loader_error_t err = esp_loader_flash_start(offset, total, sizeof(blk));
     if (err != ESP_LOADER_SUCCESS) {
-        printf("[esp_link] flash_start failed (%d)\n", err);
+        printf("[esp_link] flash_start @0x%lx failed (%d)\n",
+               (unsigned long)offset, err);
         return err;
     }
 
@@ -354,6 +341,33 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
     }
     printf("[esp_link] MD5 verify OK\n");
 #endif
+    return ESP_LOADER_SUCCESS;
+}
+
+esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32_t offset)
+{
+    if (img == NULL || len == 0) {
+        return ESP_LOADER_ERROR_INVALID_PARAM;
+    }
+
+    esp_loader_connect_args_t cfg = ESP_LOADER_CONNECT_DEFAULT();
+    esp_loader_error_t err = esp_loader_connect(&cfg);  /* -> enter_bootloader */
+    if (err != ESP_LOADER_SUCCESS) {
+        printf("[esp_link] connect failed (%d) - ESP did not enter download mode\n", err);
+        return err;
+    }
+    printf("[esp_link] connected, target chip enum = %d\n", (int)esp_loader_get_target());
+
+    uint8_t mac[6];
+    if (esp_loader_read_mac(mac) == ESP_LOADER_SUCCESS) {
+        printf("[esp_link] ROM download confirmed - MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+
+    err = esp_link_flash_region(img, len, offset);
+    if (err != ESP_LOADER_SUCCESS) {
+        return err;
+    }
 
     (void)esp_loader_flash_finish(false);  /* we reset via IOX, not ROM reboot */
     esp_loader_reset_target();             /* run the freshly flashed firmware */
@@ -361,6 +375,55 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
 }
 
 /* --------------------------------------------------------- bring-up test */
+
+#if ESP_LINK_BRINGUP_TEST
+/* Full first-install for a blank ESP: bootloader + partition-table + app in one
+ * strap-entered download session, then reset to run. Needs all three embedded
+ * images (CMake). App-only would not boot on a truly blank chip. */
+static esp_loader_error_t esp_link_first_install(void)
+{
+    if (esp_link_bootloader_bin_size == 0 ||
+        esp_link_parttable_bin_size  == 0 ||
+        esp_link_testapp_bin_size    == 0) {
+        printf("[esp_link] first-install needs all 3 images embedded (bootloader/\n"
+               "  parttable/app) - build esp32/esp-link then re-run cmake.\n");
+        return ESP_LOADER_ERROR_INVALID_PARAM;
+    }
+
+    esp_loader_connect_args_t cfg = ESP_LOADER_CONNECT_DEFAULT();
+    esp_loader_error_t err = esp_loader_connect(&cfg);   /* -> strap */
+    if (err != ESP_LOADER_SUCCESS) {
+        printf("[esp_link] connect failed (%d)\n", err);
+        return err;
+    }
+    printf("[esp_link] connected (target=%d) - full install ...\n",
+           (int)esp_loader_get_target());
+
+    const struct {
+        const uint8_t *img; uint32_t len; uint32_t off; const char *name;
+    } regs[] = {
+        { esp_link_bootloader_bin, esp_link_bootloader_bin_size,
+          ESP_LINK_BOOTLOADER_FLASH_OFFSET, "bootloader"      },
+        { esp_link_parttable_bin,  esp_link_parttable_bin_size,
+          ESP_LINK_PARTTABLE_FLASH_OFFSET,  "partition-table" },
+        { esp_link_testapp_bin,    esp_link_testapp_bin_size,
+          ESP_LINK_TESTAPP_FLASH_OFFSET,    "app"             },
+    };
+    for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+        printf("[esp_link] flashing %s (%lu bytes) @ 0x%lx ...\n",
+               regs[i].name, (unsigned long)regs[i].len,
+               (unsigned long)regs[i].off);
+        err = esp_link_flash_region(regs[i].img, regs[i].len, regs[i].off);
+        if (err != ESP_LOADER_SUCCESS) {
+            return err;
+        }
+    }
+
+    (void)esp_loader_flash_finish(false);
+    esp_loader_reset_target();   /* boot the freshly installed firmware */
+    return ESP_LOADER_SUCCESS;
+}
+#endif /* ESP_LINK_BRINGUP_TEST */
 
 void esp_link_bringup_test(void)
 {
@@ -412,15 +475,12 @@ void esp_link_bringup_test(void)
             return;
         }
 
-        /* We DO have an image: first-install flash over the strap - no jumper. */
-        printf("[esp_link] flashing embedded image (%lu bytes) @ 0x%lx over strap ...\n",
-               (unsigned long)esp_link_testapp_bin_size,
-               (unsigned long)ESP_LINK_TESTAPP_FLASH_OFFSET);
-        esp_loader_error_t ferr = esp_link_flash_image(esp_link_testapp_bin,
-                                                       esp_link_testapp_bin_size,
-                                                       ESP_LINK_TESTAPP_FLASH_OFFSET);
+        /* Blank/unresponsive ESP + embedded images: FULL first-install over the
+         * strap (bootloader + partition-table + app), no jumper, no bench rig. */
+        printf("[esp_link] first-installing esp-link over the strap ...\n");
+        esp_loader_error_t ferr = esp_link_first_install();
         if (ferr != ESP_LOADER_SUCCESS) {
-            printf("[esp_link] strap first-install flash FAILED (%d)\n", ferr);
+            printf("[esp_link] strap first-install FAILED (%d)\n", ferr);
             return;
         }
         fed_sleep_ms(800);
