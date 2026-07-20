@@ -32,6 +32,11 @@ extern void gpio_write(uint8_t gpio_num, bool value);
 /* Pack major.minor into one comparable 16-bit value (major is more significant). */
 #define ESP_FW_VER(maj, min) (((uint16_t)(uint8_t)(maj) << 8) | (uint8_t)(min))
 
+/* Optional "Updating Co-Processor" screen hook (see esp_link.h). */
+static esp_link_ui_cb_t s_ui_cb = NULL;
+void esp_link_set_ui_cb(esp_link_ui_cb_t cb) { s_ui_cb = cb; }
+static void esp_link_ui(esp_link_ui_evt_t evt) { if (s_ui_cb) s_ui_cb(evt); }
+
 /* ---------------------------------------------------------------- helpers */
 
 static uint32_t now_ms(void)
@@ -426,6 +431,16 @@ static esp_loader_error_t esp_link_first_install(void)
     esp_loader_reset_target();
     return ESP_LOADER_SUCCESS;
 }
+
+/* Reboot the whole RP2350 after a successful ESP flash so the link is re-verified
+ * from a clean state (mirrors the SD gate's insert-then-restart). The post-reboot
+ * bring-up pings the freshly flashed ESP and takes the silent up-to-date path. */
+static void esp_link_reboot_device(void)
+{
+    fed_sleep_ms(1200);       /* let the "Restarting" screen show + ESP settle */
+    watchdog_reboot(0, 0, 50);
+    for (;;) { tight_loop_contents(); }
+}
 #endif /* ESP_LINK_BRINGUP_TEST */
 
 void esp_link_bringup_test(void)
@@ -481,22 +496,16 @@ void esp_link_bringup_test(void)
         /* Blank/unresponsive ESP + embedded images: FULL first-install over the
          * strap (bootloader + partition-table + app), no jumper, no bench rig. */
         printf("[esp_link] first-installing esp-link over the strap ...\n");
+        esp_link_ui(ESP_LINK_UI_BEGIN);
         esp_loader_error_t ferr = esp_link_first_install();
         if (ferr != ESP_LOADER_SUCCESS) {
             printf("[esp_link] strap first-install FAILED (%d)\n", ferr);
+            esp_link_ui(ESP_LINK_UI_FAIL);
             return;
         }
-        fed_sleep_ms(800);
-        uart_set_baudrate(ESP_LINK_UART, ESP_LINK_BAUD);
-        uart_drain_rx();
-        bool back = false;
-        for (int i = 0; i < 12 && !back; ++i) {
-            back = esp_link_ping();
-            if (!back) fed_sleep_ms(250);
-        }
-        printf(back ? "[esp_link] FIRST-INSTALL OK via strap - link is up after flash!\n"
-                    : "[esp_link] flashed but no PING back - check firmware/wiring\n");
-        printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+        printf("[esp_link] FIRST-INSTALL OK - rebooting to verify the link ...\n");
+        esp_link_ui(ESP_LINK_UI_DONE);
+        esp_link_reboot_device();   /* does not return */
         return;
 #else
         printf("[esp_link] NO RESPONSE from ESP.\n"
@@ -558,39 +567,18 @@ void esp_link_bringup_test(void)
            (unsigned long)esp_link_testapp_bin_size,
            (unsigned long)ESP_LINK_TESTAPP_FLASH_OFFSET);
 
+    esp_link_ui(ESP_LINK_UI_BEGIN);
     esp_loader_error_t err = esp_link_flash_image(esp_link_testapp_bin,
                                                   esp_link_testapp_bin_size,
                                                   ESP_LINK_TESTAPP_FLASH_OFFSET);
     if (err != ESP_LOADER_SUCCESS) {
-        printf("[esp_link] reflash FAILED (%d) - software ROM-download entry "
-               "or flashing did not complete\n", err);
+        printf("[esp_link] reflash FAILED (%d) - flashing did not complete\n", err);
+        esp_link_ui(ESP_LINK_UI_FAIL);
         return;
     }
 
-    /* esp_link_flash_image already reset the target; let it boot. */
-    fed_sleep_ms(800);
-    /* esp-serial-flasher may have raised the uart1 rate; restore it. */
-    uart_set_baudrate(ESP_LINK_UART, ESP_LINK_BAUD);
-    uart_drain_rx();
-
-    bool back = false;
-    for (int i = 0; i < 12 && !back; ++i) {
-        back = esp_link_ping();
-        if (!back) fed_sleep_ms(250);
-    }
-    if (back && esp_link_get_info(&info)) {
-        bool changed = have_pre && (info.fw_major != pre_major ||
-                                    info.fw_minor != pre_minor);
-        printf("[esp_link] POST-FLASH INFO: fw=%u.%u (was %u.%u)\n",
-               info.fw_major, info.fw_minor, pre_major, pre_minor);
-        printf("[esp_link] REFLASH PROVEN: ESP re-entered the link after a "
-               "software-only ROM-download flash%s.\n",
-               changed ? " (version changed)"
-                       : " (build a bumped image to also see the version move)");
-    } else {
-        printf("[esp_link] no response after reflash - re-flash esp32/esp-link "
-               "via the GPIO0 bootstrap to recover\n");
-    }
-    printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+    printf("[esp_link] UPDATE OK - rebooting to verify the link ...\n");
+    esp_link_ui(ESP_LINK_UI_DONE);
+    esp_link_reboot_device();   /* does not return */
 #endif /* ESP_LINK_BRINGUP_TEST */
 }

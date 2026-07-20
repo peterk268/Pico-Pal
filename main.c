@@ -85,6 +85,8 @@
 #include "step_app.h"
 // After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
 #include "sd_gate.h"
+// After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
+#include "esp_link_ui.h"
 
 int main(void)
 {	
@@ -142,14 +144,6 @@ int main(void)
 
 	watchdog_update();
 
-#if ESP_LINK_ENABLE
-	// ESP32 co-processor link bring-up test. No-op unless ESP_LINK_BRINGUP_TEST.
-	// Runs here (after I2C/IOX init, before SPI/SD/LCD) so it touches only
-	// uart1 + the I2C IO-expander and cannot disturb the SPI0 bus.
-	esp_link_bringup_test();
-	watchdog_update();
-#endif
-
 #if ENABLE_BAT_MONITORING && BAT_IMMEDIATE_CHECK
 	// Trigger the battery check immediately
     process_bat_percent();
@@ -162,7 +156,12 @@ int main(void)
     init_adc(GPIO_AUD_POT_ADC);
 
 	watchdog_update();
+
 #if ENABLE_LCD && USE_IPS_LCD
+	// Bring the LCD + core1/DPI up BEFORE the ESP link so the co-processor flash
+	// can show an "Updating Co-Processor" screen. LCD config uses SPI0 then frees
+	// it (setup_dpi deinits the SPI0 pins); the ESP link only uses uart1 + the
+	// I2C IO-expander, so there is no bus conflict.
 	lcd_power_on_reset();
 	init_spi_lcd();
 	gpio_write(IOX_LCD_nCS, 0);
@@ -179,10 +178,32 @@ int main(void)
 	putstdio("CORE1 ");
 	multicore_launch_core1(main_core1);
 	putstdio("LCD ");
-
 #endif
 
 	watchdog_update();
+
+#if ESP_LINK_ENABLE
+	// ESP32 co-processor link bring-up. Runs after LCD/core1 so a flash can draw
+	// the "Updating Co-Processor" screen, and after the battery monitor (armed
+	// above, priority) so a low-power board never begins a long flash.
+	//
+	// hold_power() latches PWR_HOLD high — it is OR'd with the physical power
+	// switch into the 3V3 source-enable, so WHILE FLASHING the user CANNOT cut
+	// power by flipping the switch off. That matters: a mid-write power loss could
+	// brick the ESP (half-written bootloader). The only thing that can reset us
+	// here is the startup watchdog (kept fed by the esp-serial-flasher port), and
+	// only if we actually crash. On a successful flash esp_link reboots to verify
+	// (power stays held across the reboot); release_power() below drops the latch
+	// on the no-flash / up-to-date / fail paths so a switched-off board can still
+	// shut down. The battery timer callback only sets a flag (its I2C read runs
+	// later in the main loop), so it can't contend with the ESP's IOX strap writes.
+	hold_power();
+	esp_link_set_ui_cb(esp_link_ui_event);
+	esp_link_bringup_test();
+	watchdog_update();
+	release_power();
+#endif
+
 	// Enable Audio and SD Card
 #if ENABLE_SDCARD || ENABLE_SOUND
 	printf("Enabling Audio and SD Card\n");

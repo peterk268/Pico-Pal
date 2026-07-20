@@ -64,6 +64,20 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
 /* Guarded end-to-end bring-up test (see ESP_LINK_BRINGUP_TEST in settings.h). */
 void esp_link_bringup_test(void);
 
+/* Optional on-screen progress hook. When a flash (first-install or update) is
+ * about to run, esp_link fires BEGIN; on success it fires DONE just before it
+ * reboots the whole device to verify; on failure it fires FAIL. Register a
+ * callback (from the main.c translation unit, where the display lives) to draw
+ * an "Updating Co-Processor" screen. NULL (default) = serial-log only. The
+ * up-to-date path fires nothing, so normal boots stay silent. */
+typedef enum {
+    ESP_LINK_UI_BEGIN,   /* flash starting - show "Updating Co-Processor" */
+    ESP_LINK_UI_DONE,    /* flash OK - show "Restarting"; a reboot follows */
+    ESP_LINK_UI_FAIL,    /* flash failed - show an error; no reboot        */
+} esp_link_ui_evt_t;
+typedef void (*esp_link_ui_cb_t)(esp_link_ui_evt_t evt);
+void esp_link_set_ui_cb(esp_link_ui_cb_t cb);
+
 /* ---- Hooks called by esp_serial_flasher_port.c (the esp-serial-flasher
  *      USER_DEFINED port). Not intended for general use. ---- */
 void esp_link_port_enter_bootloader(void);  /* -> loader_port_enter_bootloader */
