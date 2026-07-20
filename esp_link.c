@@ -369,8 +369,10 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
         return err;
     }
 
-    (void)esp_loader_flash_finish(false);  /* we reset via IOX, not ROM reboot */
-    esp_loader_reset_target();             /* run the freshly flashed firmware */
+    /* Data is written + MD5-verified; skip FLASH_END (the ESP32 ROM returns a
+     * harmless COMMAND_FAILED for its stay-in-loader variant) and just reset the
+     * ESP via the IOX strap to run the freshly flashed firmware. */
+    esp_loader_reset_target();
     return ESP_LOADER_SUCCESS;
 }
 
@@ -419,8 +421,9 @@ static esp_loader_error_t esp_link_first_install(void)
         }
     }
 
-    (void)esp_loader_flash_finish(false);
-    esp_loader_reset_target();   /* boot the freshly installed firmware */
+    /* Data written + MD5-verified across all regions; skip FLASH_END and reset
+     * via the IOX strap to boot the freshly installed firmware. */
+    esp_loader_reset_target();
     return ESP_LOADER_SUCCESS;
 }
 #endif /* ESP_LINK_BRINGUP_TEST */
