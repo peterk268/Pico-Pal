@@ -537,15 +537,25 @@ void esp_link_bringup_test(void)
         return;
     }
 
-    /* Version gate: the ESP is up and answering, so only reflash if it is OLDER
-     * than the image this Pico build carries (or GET_INFO failed, i.e. version
-     * unknown / possibly corrupt firmware). Prevents a reflash on every boot. */
+    /* Version gate: the ESP is up and answering. Reflash decision depends on
+     * ESP_LINK_ALLOW_DOWNGRADE (or GET_INFO failing = version unknown/corrupt). */
     {
         const uint16_t have_ver = ESP_FW_VER(pre_major, pre_minor);
         const uint16_t want_ver = ESP_FW_VER(ESP_LINK_FW_EXPECTED_MAJOR,
                                              ESP_LINK_FW_EXPECTED_MINOR);
-        if (have_pre && have_ver >= want_ver) {
-            printf("[esp_link] ESP firmware up to date (running %u.%u >= embedded "
+#if ESP_LINK_ALLOW_DOWNGRADE
+        /* Exact-match: reflash whenever the ESP differs from the embedded image,
+         * including a DOWNGRADE. Self-terminating - after the flash the versions
+         * match, so the next boot is up to date (no reflash loop). Use this to
+         * reset the ESP to any version, e.g. back to 1.0 after test bumps. */
+        const bool up_to_date = have_pre && (have_ver == want_ver);
+#else
+        /* Production default: only reflash when the ESP is OLDER - never downgrade,
+         * never re-flash the same version. Prevents a reflash on every boot. */
+        const bool up_to_date = have_pre && (have_ver >= want_ver);
+#endif
+        if (up_to_date) {
+            printf("[esp_link] ESP firmware up to date (running %u.%u, embedded "
                    "%u.%u) - no reflash needed.\n",
                    pre_major, pre_minor,
                    ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
@@ -556,8 +566,9 @@ void esp_link_bringup_test(void)
             printf("[esp_link] GET_INFO failed - version unknown, treating ESP as "
                    "needs-update.\n");
         } else {
-            printf("[esp_link] ESP firmware OUTDATED (running %u.%u < embedded "
-                   "%u.%u) - updating.\n",
+            printf("[esp_link] ESP firmware %s (running %u.%u -> embedded %u.%u) - "
+                   "updating.\n",
+                   (have_ver < want_ver) ? "OUTDATED" : "MISMATCH",
                    pre_major, pre_minor,
                    ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
         }
