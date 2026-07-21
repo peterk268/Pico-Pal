@@ -19,6 +19,16 @@
 #define ESP_LINK_BRINGUP_TEST 1
 #endif
 
+/* ---- High-speed SPI link (the FAT PIPE: audio/IR/cart data) ----
+ * Second channel to the ESP32: RP2350 = master, ESP32 = slave, ~10 MHz on the
+ * shared SPI0 bus. Framing lives in esp_link_spi_proto.h; RP2350 side in
+ * esp_link_spi.c, ESP side in esp32/components/esp_link_device/esp_link_spi.c.
+ * Run the framed ECHO loopback self-test from main() once at boot. Set to 0
+ * once the SPI link is trusted. */
+#ifndef ESP_SPI_BRINGUP_TEST
+#define ESP_SPI_BRINGUP_TEST 1
+#endif
+
 /* ---- Brick-proof recovery path: ESP GPIO0 boot strap ----
  * The ENABLE_ESP board frees IOX P16 (was SD_nEN, SD is now hardwired-enabled)
  * and routes it to ESP GPIO0. esp_link.c drives it over the I2C IO-expander via
@@ -52,7 +62,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 2
+#define ESP_LINK_FW_EXPECTED_MINOR 10
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

@@ -239,6 +239,38 @@ bool esp_link_get_info(esp_link_info_t *out)
     return true;
 }
 
+void esp_link_dump_spi_stats(void)
+{
+    uint8_t resp[sizeof(esp_link_spi_stats_payload_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_GET_SPI_STATS, NULL, 0,
+                       ESP_LINK_RESP_SPI_STATS, resp, sizeof(resp), &rlen, 300)) {
+        printf("[esp_link] SPI stats query FAILED (no response)\n");
+        return;
+    }
+    if (rlen < sizeof(esp_link_spi_stats_payload_t)) {
+        printf("[esp_link] SPI stats short (%u bytes)\n", (unsigned)rlen);
+        return;
+    }
+    const esp_link_spi_stats_payload_t *p =
+        (const esp_link_spi_stats_payload_t *)resp;
+    printf("[esp_link] SPI STATS: flags=0x%02X init_err=%ld xfers=%lu raw=%lu "
+           "cs_falls=%lu cs_rises=%lu last_len_bits=%u last_cmd=0x%02X last_len=%u "
+           "last_rx=%02X %02X %02X %02X %02X %02X\n",
+           p->flags, (long)p->init_err, (unsigned long)p->xfers,
+           (unsigned long)p->raw_xfers,
+           (unsigned long)p->cs_falls, (unsigned long)p->cs_rises,
+           p->last_trans_len, p->last_rx_cmd, p->last_rx_len,
+           p->last_rx[0], p->last_rx[1], p->last_rx[2],
+           p->last_rx[3], p->last_rx[4], p->last_rx[5]);
+    printf("[esp_link]   flags: START=%d INIT_OK=%d ISR_OK=%d TASK=%d "
+           "(init_err 0=OK, 258=INVALID_ARG, 259=INVALID_STATE, 257=NO_MEM)\n",
+           !!(p->flags & ESP_LINK_SPI_F_START_REACHED),
+           !!(p->flags & ESP_LINK_SPI_F_INIT_OK),
+           !!(p->flags & ESP_LINK_SPI_F_ISR_OK),
+           !!(p->flags & ESP_LINK_SPI_F_TASK_LOOPED));
+}
+
 bool esp_link_request_download(void)
 {
     /* The stub sends RESP_ACK *before* writing the RTC force-download bit

@@ -41,13 +41,39 @@
 #define ESP_LINK_CMD_PING               0x01u
 #define ESP_LINK_CMD_GET_INFO           0x02u
 #define ESP_LINK_CMD_REBOOT_TO_DOWNLOAD 0x03u
+#define ESP_LINK_CMD_GET_SPI_STATS      0x04u  /* debug: high-speed SPI counters */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
 #define ESP_LINK_RESP_PONG   (ESP_LINK_CMD_PING               | ESP_LINK_RESP_FLAG) /* 0x81 */
 #define ESP_LINK_RESP_INFO   (ESP_LINK_CMD_GET_INFO           | ESP_LINK_RESP_FLAG) /* 0x82 */
 #define ESP_LINK_RESP_ACK    (ESP_LINK_CMD_REBOOT_TO_DOWNLOAD | ESP_LINK_RESP_FLAG) /* 0x83 */
+#define ESP_LINK_RESP_SPI_STATS (ESP_LINK_CMD_GET_SPI_STATS   | ESP_LINK_RESP_FLAG) /* 0x84 */
 #define ESP_LINK_RESP_NACK   0xFFu
+
+/* GET_SPI_STATS response payload (fixed 20 bytes, little-endian). Lets the
+ * RP2350 see what the ESP's high-speed SPI slave actually observed, since the
+ * ESP console (UART0) is the protocol link and cannot print. */
+/* Stage flags in .flags, so a zero-traffic result still tells us how far the
+ * slave bring-up got (init failure vs no signal on the wire). */
+#define ESP_LINK_SPI_F_START_REACHED 0x01u  /* esp_link_spi_start() entered      */
+#define ESP_LINK_SPI_F_INIT_OK       0x02u  /* spi_slave_initialize() == ESP_OK  */
+#define ESP_LINK_SPI_F_ISR_OK        0x04u  /* CS interrupt handler installed    */
+#define ESP_LINK_SPI_F_TASK_LOOPED   0x08u  /* slave task reached its wait loop  */
+
+typedef struct {
+    uint32_t xfers;        /* FULL-length transactions accepted as real       */
+    uint32_t cs_falls;     /* CS falling edges seen by the CS ISR (selects)   */
+    uint32_t cs_rises;     /* CS rising  edges seen by the CS ISR (deselects) */
+    int32_t  init_err;     /* esp_err_t from spi_slave_initialize (0 = ESP_OK)*/
+    uint8_t  flags;        /* ESP_LINK_SPI_F_* bring-up stage bitmask         */
+    uint8_t  last_rx_cmd;  /* cmd byte of last RX'd frame, 0xFE if frame bad  */
+    uint8_t  last_rx_len;  /* len byte of last RX'd frame                     */
+    uint8_t  last_rx[6];   /* first 6 raw MOSI bytes of the last transaction  */
+    uint32_t raw_xfers;    /* ALL spi_slave_transmit completions (incl. junk) */
+    uint16_t last_trans_len; /* bits actually clocked in the last transaction */
+    uint16_t reserved;
+} esp_link_spi_stats_payload_t;
 
 /* PING/PONG payload: 4-byte magic + proto version */
 #define ESP_LINK_MAGIC0 'E'

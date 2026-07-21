@@ -64,6 +64,10 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
 /* Guarded end-to-end bring-up test (see ESP_LINK_BRINGUP_TEST in settings.h). */
 void esp_link_bringup_test(void);
 
+/* Debug: query the ESP's high-speed SPI slave counters over the UART link and
+ * print them. Used to diagnose the SPI echo path since the ESP console is off. */
+void esp_link_dump_spi_stats(void);
+
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it
  * reboots the whole device to verify; on failure it fires FAIL. Register a

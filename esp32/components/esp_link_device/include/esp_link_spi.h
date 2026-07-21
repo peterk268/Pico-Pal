@@ -1,0 +1,66 @@
+/*
+ * esp_link_spi.h - ESP32 (slave) side of the high-speed RP2350 SPI link.
+ *
+ * Second link to the RP2350, alongside the UART control channel
+ * (esp_link_device.h). The RP2350 is SPI master; the ESP32 is the slave on the
+ * shared SPI0 bus at ~10 MHz. Framing is the shared esp_link_spi_proto.h.
+ *
+ * Shell scope: a background task that arms fixed-length slave transactions and
+ * ECHOes any ECHO request back to the master (loopback bring-up test). Real
+ * data handlers (audio -> BT, IR, cart dump) hang off the same task later.
+ *
+ * ===========================================================================
+ *  ESP-side pin map (confirmed against the board 2026-07-21)
+ * ===========================================================================
+ * These are the ACTUAL ESP32 GPIOs wired to the RP2350's SPI0 bus
+ * (RP2350 SCK=GPIO2, MOSI=GPIO3, MISO=GPIO4) and the ESP CS (IOX_ESP_nCS).
+ * SCK=14 is on SPI2/HSPI; MOSI/MISO/CS are routed via the GPIO matrix.
+ * Override from the build if a rev changes wiring:
+ *   idf.py -DESP_SPI_SLAVE_SCK_GPIO=14 build
+ */
+
+#pragma once
+
+#include <stdint.h>
+
+#include "esp_link_proto.h"   /* esp_link_spi_stats_payload_t */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Fill *out with the SPI slave's debug counters (for the UART GET_SPI_STATS
+ * command). Safe to call from the UART task while the slave task runs. */
+void esp_link_spi_get_stats(esp_link_spi_stats_payload_t *out);
+
+#ifndef ESP_SPI_SLAVE_HOST
+#define ESP_SPI_SLAVE_HOST  SPI2_HOST   /* HSPI on classic ESP32 */
+#endif
+
+#ifndef ESP_SPI_SLAVE_SCK_GPIO
+#define ESP_SPI_SLAVE_SCK_GPIO  14      /* RP2350 GPIO2 (SCK)  */
+#endif
+#ifndef ESP_SPI_SLAVE_MOSI_GPIO
+#define ESP_SPI_SLAVE_MOSI_GPIO 25      /* RP2350 GPIO3 (MOSI) */
+#endif
+#ifndef ESP_SPI_SLAVE_MISO_GPIO
+#define ESP_SPI_SLAVE_MISO_GPIO 26      /* RP2350 GPIO4 (MISO) */
+#endif
+#ifndef ESP_SPI_SLAVE_CS_GPIO
+#define ESP_SPI_SLAVE_CS_GPIO   27      /* RP2350 IOX_ESP_nCS  */
+#endif
+
+/* Which core to pin the SPI slave task to. UART link loop runs on core 0
+ * (app_main), so the fat pipe gets core 1 to itself. */
+#ifndef ESP_SPI_SLAVE_TASK_CORE
+#define ESP_SPI_SLAVE_TASK_CORE 1
+#endif
+
+/* Bring up the SPI slave and start the background service task. Non-blocking;
+ * returns after the task is created. Call once from app_main BEFORE entering
+ * the UART link loop. */
+void esp_link_spi_start(void);
+
+#ifdef __cplusplus
+}
+#endif

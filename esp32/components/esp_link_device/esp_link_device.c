@@ -21,6 +21,7 @@
 
 #include "esp_link_device.h"
 #include "esp_link_proto.h"
+#include "esp_link_spi.h"   /* esp_link_spi_get_stats() */
 
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
@@ -120,6 +121,13 @@ static void handle_get_info(void)
     send_frame(ESP_LINK_RESP_INFO, (const uint8_t *)&info, sizeof(info));
 }
 
+static void handle_get_spi_stats(void)
+{
+    esp_link_spi_stats_payload_t st = {0};
+    esp_link_spi_get_stats(&st);   /* returns zeros if the slave never ran */
+    send_frame(ESP_LINK_RESP_SPI_STATS, (const uint8_t *)&st, sizeof(st));
+}
+
 static void handle_ping(void)
 {
     const uint8_t pong[5] = {
@@ -183,6 +191,9 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_REBOOT_TO_DOWNLOAD:
             handle_reboot_to_download();
+            break;
+        case ESP_LINK_CMD_GET_SPI_STATS:
+            handle_get_spi_stats();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

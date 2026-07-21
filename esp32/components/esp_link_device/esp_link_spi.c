@@ -1,0 +1,290 @@
+/*
+ * esp_link_spi.c - ESP32 (slave) side of the high-speed RP2350 SPI link.
+ *
+ * Runs a dedicated task that arms fixed-length (ESP_SPI_XFER_LEN) slave
+ * transactions on the shared SPI0 bus and services them with the shared
+ * esp_link_spi_proto.h framing. Shell milestone: ECHO loopback.
+ *
+ * Handshake-less protocol (no data-ready GPIO): the response to transaction N
+ * is presented on MISO during transaction N+1. So the loop is simply
+ *   present <pending response> | capture <request> | build <next response>.
+ * The pending response starts as a NOP frame.
+ *
+ * DMA note: the classic-ESP32 SPI-slave DMA engine needs word-aligned buffers
+ * in internal (DMA-capable) RAM. The static WORD_ALIGNED_ATTR buffers below
+ * satisfy that. ESP_SPI_XFER_LEN is a multiple of 4 by contract.
+ */
+
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/spi_slave.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "soc/gpio_reg.h"        /* GPIO_ENABLE_W1TS/W1TC/IN, FUNC_OUT_SEL */
+#include "soc/gpio_sig_map.h"    /* SIG_GPIO_OUT_IDX */
+#include "esp_rom_gpio.h"        /* esp_rom_gpio_connect_out_signal (ROM/IRAM-safe) */
+
+#include "esp_link_spi.h"
+#include "esp_link_spi_proto.h"
+
+static const char *TAG = "esp_link_spi";
+
+/* ---- Debug counters, reported to the RP2350 over the UART link (the ESP
+ * console is disabled, so this is our only window). Updated from the slave
+ * task (core 1) and the CS ISR; plain volatile is fine for coarse debug. */
+static volatile uint32_t s_dbg_xfers;      /* real (full-length) transactions */
+static volatile uint32_t s_dbg_raw_xfers;  /* every spi_slave_transmit return  */
+static volatile uint32_t s_dbg_cs_falls;
+static volatile uint32_t s_dbg_cs_rises;
+static volatile int32_t  s_dbg_init_err = -9999;  /* until start() runs */
+static volatile uint16_t s_dbg_last_trans_len;
+static volatile uint8_t  s_dbg_flags;
+static volatile uint8_t  s_dbg_last_cmd;
+static volatile uint8_t  s_dbg_last_len;
+static volatile uint8_t  s_dbg_last_rx[6];
+
+void esp_link_spi_get_stats(esp_link_spi_stats_payload_t *out)
+{
+    out->xfers          = s_dbg_xfers;
+    out->raw_xfers      = s_dbg_raw_xfers;
+    out->cs_falls       = s_dbg_cs_falls;
+    out->cs_rises       = s_dbg_cs_rises;
+    out->init_err       = s_dbg_init_err;
+    out->last_trans_len = s_dbg_last_trans_len;
+    out->flags          = s_dbg_flags;
+    out->last_rx_cmd    = s_dbg_last_cmd;
+    out->last_rx_len    = s_dbg_last_len;
+    out->reserved       = 0;
+    for (int i = 0; i < 6; ++i) out->last_rx[i] = s_dbg_last_rx[i];
+}
+
+/* ---- Shared-bus MISO tri-state (CS-gated) --------------------------------
+ * spi0 is SHARED with the RP2350's SD card. The ESP32 SPI slave drives its
+ * MISO pad continuously (even when CS is de-asserted), so it fights the SD
+ * card's MISO and corrupts SD traffic (confirmed on hardware: slave ON -> SD
+ * init fails; slave OFF -> SD works).
+ *
+ * Fix: gate MISO on the CS pin ourselves. NOTE (learned the hard way): merely
+ * clearing the pad's GPIO_ENABLE bit does NOT Hi-Z a pad whose output is routed
+ * to a peripheral through the GPIO matrix -- the pad OE follows the SPI
+ * peripheral's OEN, not GPIO_ENABLE (v1.8 tried OE-only gating; SD still broke).
+ * So we RE-ROUTE the pad's output signal instead:
+ *   deselect: point the pad at plain GPIO out (SIG_GPIO_OUT_IDX) and clear OE
+ *             -> now GPIO_ENABLE governs it, and it is 0 -> true Hi-Z.
+ *   select:   reconnect the captured SPI Q-out signal and set OE
+ *             -> the SPI peripheral drives MISO for the transaction.
+ * esp_rom_gpio_connect_out_signal() is a ROM function (safe from an IRAM ISR).
+ *
+ * Race-free ONLY because the RP2350 asserts CS over the slow I2C IO-expander:
+ * CS is low ~100us before the first SCK edge, far longer than ISR latency, so
+ * MISO is reconnected before the first bit ships. A future direct/fast CS line
+ * would need HW CS-gating or a master setup delay. */
+#if ESP_SPI_SLAVE_MISO_GPIO >= 32 || ESP_SPI_SLAVE_CS_GPIO >= 32
+#error "esp_link_spi MISO/CS tri-state gating assumes GPIO < 32 (low W1TS/IN reg)"
+#endif
+#define ESP_SPI_MISO_BIT (1u << ESP_SPI_SLAVE_MISO_GPIO)
+#define ESP_SPI_CS_BIT   (1u << ESP_SPI_SLAVE_CS_GPIO)
+
+/* The SPI-slave Q (MISO) output signal index the driver routed to the MISO pad,
+ * captured once at init so we can reconnect it on every select. */
+static uint32_t s_miso_out_sig = SIG_GPIO_OUT_IDX;
+
+static inline void IRAM_ATTR miso_release(void)
+{
+    esp_rom_gpio_connect_out_signal(ESP_SPI_SLAVE_MISO_GPIO, SIG_GPIO_OUT_IDX, false, false);
+    REG_WRITE(GPIO_ENABLE_W1TC_REG, ESP_SPI_MISO_BIT);   /* OE off -> Hi-Z */
+}
+static inline void IRAM_ATTR miso_drive(void)
+{
+    esp_rom_gpio_connect_out_signal(ESP_SPI_SLAVE_MISO_GPIO, s_miso_out_sig, false, false);
+    REG_WRITE(GPIO_ENABLE_W1TS_REG, ESP_SPI_MISO_BIT);   /* OE on  -> SPI drives */
+}
+
+/* Slave task handle: the CS ISR wakes it on select so the SPI engine is armed
+ * ONLY while we're actually selected (no free-running, no CPU burned and no
+ * spurious transactions from SD/LCD clocking the shared bus while deselected). */
+static TaskHandle_t s_task;
+
+/* CS-edge ISR: MISO follows CS, and a CS-assert wakes the slave task.
+ * IRAM-safe (raw register ops + a FreeRTOS FromISR notify). */
+static void IRAM_ATTR cs_edge_isr(void *arg)
+{
+    (void)arg;
+    if (REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT) {
+        miso_release();   /* CS high -> deselected -> let SD own MISO */
+        s_dbg_cs_rises++;
+    } else {
+        miso_drive();     /* CS low  -> selected   -> drive our response */
+        s_dbg_cs_falls++;
+        if (s_task) {
+            BaseType_t hpw = pdFALSE;
+            vTaskNotifyGiveFromISR(s_task, &hpw);   /* wake the slave task */
+            if (hpw) portYIELD_FROM_ISR();
+        }
+    }
+}
+
+static WORD_ALIGNED_ATTR uint8_t s_rxbuf[ESP_SPI_XFER_LEN];
+static WORD_ALIGNED_ATTR uint8_t s_txbuf[ESP_SPI_XFER_LEN];
+
+/* Build the response for a recognized request. Returns true if it wrote `resp`.
+ * Returns FALSE for NOP / unrecognized / corrupt input WITHOUT touching `resp`,
+ * so a prepared response is never clobbered by junk on the shared bus. */
+static bool build_response(const uint8_t *req, uint8_t *resp)
+{
+    uint8_t cmd, len;
+    const uint8_t *pay;
+
+    if (esp_spi_frame_check(req, &cmd, &pay, &len) != 0) {
+        return false;   /* not a valid frame (all-zero readback, SD junk, ...) */
+    }
+
+    switch (cmd) {
+    case ESP_SPI_CMD_ECHO:
+        esp_spi_frame_pack(resp, ESP_SPI_RESP_ECHO, pay, len);
+        return true;
+    case ESP_SPI_CMD_NOP:
+        return false;   /* NOP = master's read-back filler; keep our response */
+    default:
+        esp_spi_frame_pack(resp, ESP_SPI_RESP_NACK, NULL, 0);
+        return true;
+    }
+}
+
+/* Service one SPI transaction that just completed into s_rxbuf. */
+static void handle_transaction(uint32_t trans_len)
+{
+    s_dbg_raw_xfers++;
+    s_dbg_last_trans_len = (uint16_t)trans_len;
+    for (int i = 0; i < 6; ++i) s_dbg_last_rx[i] = s_rxbuf[i];
+
+    if (trans_len == ESP_SPI_XFER_LEN * 8) {
+        s_dbg_xfers++;   /* a fully-clocked transaction */
+    }
+
+    /* Only a valid, recognized, non-NOP command replaces the response. Junk
+     * (partial clocking, all-zero read-backs) leaves the prepared response
+     * intact, so the request->response handshake can't be desynced. */
+    uint8_t c, l; const uint8_t *p;
+    bool valid = (esp_spi_frame_check(s_rxbuf, &c, &p, &l) == 0);
+    s_dbg_last_cmd = valid ? c : 0xFE;
+    s_dbg_last_len = valid ? l : 0;
+
+    build_response(s_rxbuf, s_txbuf);
+}
+
+static void spi_slave_task(void *arg)
+{
+    (void)arg;
+
+    /* Start idle: present a NOP frame until the first request arrives. */
+    esp_spi_frame_pack(s_txbuf, ESP_SPI_CMD_NOP, NULL, 0);
+    s_dbg_flags |= ESP_LINK_SPI_F_TASK_LOOPED;
+
+    for (;;) {
+        /* Sleep with ZERO CPU until the CS ISR signals a select. While
+         * deselected the SPI engine is NOT armed, so shared-bus traffic from
+         * the SD card / LCD cannot clock a spurious transaction into us. */
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        /* Arm + service transactions for as long as we stay selected (CS low).
+         * A single command is one 256-byte transaction that ends when the
+         * master deasserts CS; a future streamed transfer that holds CS low
+         * keeps looping here, one 256-byte chunk per iteration. */
+        while (!(REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT)) {
+            spi_slave_transaction_t t = {0};
+            t.length    = ESP_SPI_XFER_LEN * 8;   /* in bits */
+            t.tx_buffer = s_txbuf;
+            t.rx_buffer = s_rxbuf;
+
+            /* CS is asserted (and stays low ~100us via slow-I2C), so this arms
+             * the DMA well before the first SCK edge. Completes on full length
+             * or CS deassert. */
+            esp_err_t err = spi_slave_transmit(ESP_SPI_SLAVE_HOST, &t, portMAX_DELAY);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "spi_slave_transmit: %s", esp_err_to_name(err));
+                break;
+            }
+            handle_transaction(t.trans_len);
+        }
+    }
+}
+
+void esp_link_spi_start(void)
+{
+    s_dbg_flags |= ESP_LINK_SPI_F_START_REACHED;
+
+    spi_bus_config_t bus = {
+        .mosi_io_num     = ESP_SPI_SLAVE_MOSI_GPIO,
+        .miso_io_num     = ESP_SPI_SLAVE_MISO_GPIO,
+        .sclk_io_num     = ESP_SPI_SLAVE_SCK_GPIO,
+        .quadwp_io_num   = -1,
+        .quadhd_io_num   = -1,
+        .max_transfer_sz = ESP_SPI_XFER_LEN,
+    };
+
+    spi_slave_interface_config_t slv = {
+        .mode          = ESP_SPI_MODE,
+        .spics_io_num  = ESP_SPI_SLAVE_CS_GPIO,
+        .queue_size    = 2,
+        .flags         = 0,
+        .post_setup_cb = NULL,
+        .post_trans_cb = NULL,
+    };
+
+    /* NOTE: no pull-ups on the shared SCK/MOSI/CS lines -- they are driven by
+     * the RP2350 master (CS via the IO-expander), and extra pulls on a shared
+     * bus only fight the other devices (SD/LCD). */
+
+    esp_err_t err = spi_slave_initialize(ESP_SPI_SLAVE_HOST, &bus, &slv,
+                                         SPI_DMA_CH_AUTO);
+    s_dbg_init_err = (int32_t)err;
+    if (err == ESP_OK) {
+        s_dbg_flags |= ESP_LINK_SPI_F_INIT_OK;
+    } else {
+        ESP_LOGE(TAG, "spi_slave_initialize failed: %s", esp_err_to_name(err));
+    }
+
+    /* Capture whatever output signal the SPI driver routed to the MISO pad,
+     * BEFORE we ever re-route it, so miso_drive() can restore it exactly. Read
+     * from the pad's GPIO_FUNCn_OUT_SEL_CFG register (contiguous, one per GPIO;
+     * signal index is the low 9 bits). Only meaningful if init succeeded. */
+    if (err == ESP_OK) {
+        s_miso_out_sig = REG_READ(GPIO_FUNC0_OUT_SEL_CFG_REG +
+                                  ESP_SPI_SLAVE_MISO_GPIO * 4) & 0x1FFu;
+    }
+
+    /* Create the slave task (and publish s_task) BEFORE enabling the CS
+     * interrupt, so the ISR's wake-notify always has a valid target. Only
+     * meaningful if the peripheral came up. */
+    if (err == ESP_OK) {
+        xTaskCreatePinnedToCore(spi_slave_task, "esp_link_spi", 4096, NULL,
+                                configMAX_PRIORITIES - 2, &s_task,
+                                ESP_SPI_SLAVE_TASK_CORE);
+    }
+
+    /* CS-gate the MISO pad (never fight the SD card) AND wake the slave task on
+     * select. Start released (CS idles high), then follow CS on every edge.
+     * Install the ISR EVEN IF init failed, so the stats can still show whether
+     * CS edges reach the ESP at all (isolates init-failure from a dead CS wire;
+     * the ISR's notify is guarded by s_task, which stays NULL on failure). */
+    miso_release();
+    esp_err_t ie = gpio_install_isr_service(0);
+    if (ie != ESP_OK && ie != ESP_ERR_INVALID_STATE) {   /* may be pre-installed */
+        ESP_LOGW(TAG, "gpio_install_isr_service: %s", esp_err_to_name(ie));
+    }
+    if (gpio_set_intr_type(ESP_SPI_SLAVE_CS_GPIO, GPIO_INTR_ANYEDGE) == ESP_OK &&
+        gpio_isr_handler_add(ESP_SPI_SLAVE_CS_GPIO, cs_edge_isr, NULL) == ESP_OK) {
+        gpio_intr_enable(ESP_SPI_SLAVE_CS_GPIO);
+        s_dbg_flags |= ESP_LINK_SPI_F_ISR_OK;
+    }
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "SPI slave up: host=%d sck=%d mosi=%d miso=%d cs=%d xfer=%u (CS-woken, CS-gated MISO)",
+                 (int)ESP_SPI_SLAVE_HOST, ESP_SPI_SLAVE_SCK_GPIO,
+                 ESP_SPI_SLAVE_MOSI_GPIO, ESP_SPI_SLAVE_MISO_GPIO,
+                 ESP_SPI_SLAVE_CS_GPIO, (unsigned)ESP_SPI_XFER_LEN);
+    }
+}
