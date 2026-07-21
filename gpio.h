@@ -252,7 +252,17 @@ bool esp_ncs_state = 1;
 bool lcd_rst_state = 0;
 bool esp_en_state = 0;
 bool audio_en_state = 0;
+#if ENABLE_ESP
+// New HW: IOX P16 is the ESP boot/event-line pin (see IOX_ESP_BOOT), so make the
+// ESP-role name the REAL storage. sd_nen_state is kept as a fallback alias so the
+// shared Port1 state machine (get_iox_port_states(1), the `case IOX_SD_nEN:`
+// switches) and any older-HW paths keep compiling verbatim. Older non-ESP HW,
+// where P16 really is SD_nEN, uses sd_nen_state as the real variable (#else).
+bool esp_boot_state = 1;
+#define sd_nen_state esp_boot_state
+#else
 bool sd_nen_state = 1;
+#endif
 bool camera_ncs_state = 0;
 
 // MARK: - IOX REGS
@@ -327,16 +337,59 @@ void read_io_expander_states(int8_t port) {
         b_start_state    = read_buffer & (1 << (IOX_B_START - 48));
         dvi_detect_state = read_buffer & (1 << (IOX_DVI_DETECT - 48));
     } else {
-        sd_cs_state   = read_buffer & (1 << (IOX_SD_CS - 48));
-        lcd_ncs_state  = read_buffer & (1 << (IOX_LCD_nCS - 48));
-        esp_ncs_state  = read_buffer & (1 << (IOX_ESP_nCS - 48));
-        lcd_rst_state  = read_buffer & (1 << (IOX_LCD_nRST - 48));
-        esp_en_state   = read_buffer & (1 << (IOX_ESP_EN - 48));
-        audio_en_state = read_buffer & (1 << (IOX_AUDIO_EN - 48));
-        sd_nen_state   = read_buffer & (1 << (IOX_SD_nEN - 48));
-        camera_ncs_state = read_buffer & (1 << (IOX_CAMERA_nCS - 48));
+        // Port1 register bit = pin offset above Port1's lowest pin (IOX_SD_CS),
+        // matching get_iox_port_states(1)'s packing. (Using `IOX_x - 48` here is
+        // wrong: those are 10..17, and read_buffer is a uint8_t, so `1<<10`+ is
+        // always masked to 0 — every Port1 read silently returned 0.)
+        sd_cs_state      = read_buffer & (1 << (IOX_SD_CS      - IOX_SD_CS));
+        lcd_ncs_state    = read_buffer & (1 << (IOX_LCD_nCS    - IOX_SD_CS));
+        esp_ncs_state    = read_buffer & (1 << (IOX_ESP_nCS    - IOX_SD_CS));
+        lcd_rst_state    = read_buffer & (1 << (IOX_LCD_nRST   - IOX_SD_CS));
+        esp_en_state     = read_buffer & (1 << (IOX_ESP_EN     - IOX_SD_CS));
+        audio_en_state   = read_buffer & (1 << (IOX_AUDIO_EN   - IOX_SD_CS));
+        sd_nen_state     = read_buffer & (1 << (IOX_SD_nEN     - IOX_SD_CS));
+        camera_ncs_state = read_buffer & (1 << (IOX_CAMERA_nCS - IOX_SD_CS));
     }
 }
+
+#if ENABLE_ESP
+// MARK: - ESP event line (Phase A doorbell)
+// The ESP drives its GPIO0 (wired to IOX P16 == IOX_ESP_BOOT, Port1 bit6). After
+// ESP bring-up/flashing is done we flip that pin from OUTPUT (its boot strap) to
+// INPUT so the ESP can use it as an ESP->RP2350 event line. A toggle on the pin
+// trips the IOX nINT; servicing it requires READING the IOX (the only thing that
+// clears nINT), specifically Port1 for this pin. We edge-detect P16 as "the ESP
+// wants attention" and (later) query the detail over the UART link.
+bool          g_esp_event_line_enabled = false;
+bool          g_esp_event_last         = true;   // last-seen P16 level (idle high)
+volatile bool g_esp_event_pending      = false;  // set on an edge; consumer clears
+
+// Flip IOX P16 to INPUT so the ESP can drive it as the event line. Call ONCE,
+// only after all ESP strap/flashing use of P16 is finished.
+void esp_event_line_enable(void) {
+    // Port1: bit6 (P16) input, all other bits stay outputs.
+    config_iox_port(1, 0b01000000);
+    read_io_expander_states(1);               // baseline read + clear Port1 nINT
+    g_esp_event_last = esp_boot_state;         // P16 level (== sd_nen_state alias)
+    g_esp_event_line_enabled = true;
+}
+
+// Service the ESP event line: read Port1 (clears a Port1-sourced nINT, since the
+// nINT only clears by reading the IOX) and edge-detect P16. Returns true (and
+// sets g_esp_event_pending) on a NEW edge. Cheap (one I2C read); safe to call
+// from any app loop, ideally only when nINT is asserted.
+bool esp_event_poll(void) {
+    if (!g_esp_event_line_enabled) return false;
+    read_io_expander_states(1);               // updates the Port1 shadows
+    bool now = esp_boot_state;                 // P16 level (== sd_nen_state alias)
+    if (now != g_esp_event_last) {
+        g_esp_event_last    = now;
+        g_esp_event_pending = true;
+        return true;
+    }
+    return false;
+}
+#endif // ENABLE_ESP
 
 void write_io_polarity(bool port, uint8_t polarity_data) {
     uint8_t reg = (port == 0) ? IOX_POLARITY_0_REG : IOX_POLARITY_1_REG;

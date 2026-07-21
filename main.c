@@ -330,6 +330,27 @@ int main(void)
 	// ESP console is disabled, so this is our only window into the slave side.
 	esp_link_dump_spi_stats();
 	watchdog_update();
+
+	// Phase A: ESP->RP2350 event line (nINT doorbell) closed-loop test. ESP
+	// bring-up/flashing is done by now, so P16 (the ESP GPIO0 boot strap) is
+	// free to become a runtime event line. Flip it to INPUT, then ask the ESP
+	// to pulse GPIO0 and confirm the edge arrives as an IOX nINT we can clear by
+	// reading the IOX. Proves the doorbell before any BT feature depends on it.
+	esp_event_line_enable();
+	read_io_expander_states(0);          // drain any pending Port0 nINT source
+	bool esp_evt_ok = false;
+	if (esp_link_test_event()) {         // ESP toggles GPIO0, then ACKs
+		for (int i = 0; i < 100; ++i) {  // up to ~100ms for the edge
+			if (!gpio_read(GPIO_IOX_nINT)) {   // doorbell rang
+				esp_evt_ok = esp_event_poll(); // read IOX Port1, confirm P16 edge, clear nINT
+				break;
+			}
+			sleep_ms(1);
+		}
+	}
+	printf("[esp_link] ESP event line %s\n", esp_evt_ok ? "OK" : "FAIL");
+	g_esp_event_pending = false;         // consume the test edge
+	watchdog_update();
 #endif
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
@@ -726,6 +747,13 @@ while(true)
 			gb.direct.joypad_bits.a       = gpio_read(IOX_B_A);
 			gb.direct.joypad_bits.b       = gpio_read(IOX_B_B);
 			gb.direct.joypad_bits.start   = gpio_read(IOX_B_START);
+
+#if ENABLE_ESP
+			// nINT is shared across both IOX ports: a Port1-sourced ESP event
+			// won't be cleared by the Port0 button read above, so also service
+			// the ESP event line here (reads Port1, edge-detects P16, clears it).
+			esp_event_poll();
+#endif
 		}
 
 		// MARK: - Idle check-in ("Still playing?")

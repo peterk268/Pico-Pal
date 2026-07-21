@@ -239,6 +239,15 @@ bool esp_link_get_info(esp_link_info_t *out)
     return true;
 }
 
+bool esp_link_test_event(void)
+{
+    /* No payload either way: the doorbell is the point, the ACK just confirms
+     * the ESP handled it. The ESP toggles GPIO0 BEFORE it ACKs, so the nINT
+     * edge has already landed by the time this returns. */
+    return esp_link_xfer(ESP_LINK_CMD_TEST_EVENT, NULL, 0,
+                         ESP_LINK_RESP_TEST_EVENT, NULL, 0, NULL, 300);
+}
+
 void esp_link_dump_spi_stats(void)
 {
     uint8_t resp[sizeof(esp_link_spi_stats_payload_t)];

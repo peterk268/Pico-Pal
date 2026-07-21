@@ -29,6 +29,12 @@ typedef struct {
  * reset so the mask ROM enters UART download mode (no GPIO0 needed). */
 void esp_link_device_run(const esp_link_device_cfg_t *cfg);
 
+/* Ring the ESP->RP2350 event line (toggle GPIO0, wired to the RP2350's IOX P16
+ * doorbell). One call == one edge == one nINT on the RP2350. GPIO0 is lazily
+ * configured as an output on the first call (see esp_link_device.c). Later BT
+ * phases call this to nudge the RP2350 to poll status over UART. */
+void esp_link_event_signal(void);
+
 #ifdef __cplusplus
 }
 #endif

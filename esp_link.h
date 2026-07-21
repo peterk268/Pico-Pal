@@ -68,6 +68,12 @@ void esp_link_bringup_test(void);
  * print them. Used to diagnose the SPI echo path since the ESP console is off. */
 void esp_link_dump_spi_stats(void);
 
+/* Phase A: ask the ESP to pulse its GPIO0 event line (the ESP->RP2350 doorbell,
+ * wired to IOX P16). The ESP toggles the pin then ACKs. The RP2350 detects the
+ * edge via the IOX nINT + an IOX read (see esp_event_poll() in gpio.h). Returns
+ * true if the ESP ACK'd the request. */
+bool esp_link_test_event(void);
+
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it
  * reboots the whole device to verify; on failure it fires FAIL. Register a
