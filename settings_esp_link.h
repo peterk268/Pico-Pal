@@ -19,6 +19,16 @@
 #define ESP_LINK_BRINGUP_TEST 1
 #endif
 
+/* Baud for the ESP FIRMWARE-FLASH download session ONLY (the runtime protocol
+ * link stays at ESP_LINK_BAUD_HINT = 115200). The classic-ESP32 ROM loader
+ * connects at 115200 then renegotiates: over the short on-PCB RP2350<->ESP link
+ * 921600 is comfortable, ~8x faster reflash (923 KB app: ~80 s -> ~10 s). If a
+ * board proves flaky, drop to 460800. Set == 115200 to disable the speed-up.
+ * On any renegotiation failure the code falls back to the connect baud. */
+#ifndef ESP_LINK_FLASH_BAUD
+#define ESP_LINK_FLASH_BAUD 921600u
+#endif
+
 /* ---- High-speed SPI link (the FAT PIPE: audio/IR/cart data) ----
  * Second channel to the ESP32: RP2350 = master, ESP32 = slave, ~10 MHz on the
  * shared SPI0 bus. Framing lives in esp_link_spi_proto.h; RP2350 side in
@@ -62,7 +72,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 13   /* 1.13: BT A2DP source + SSP "Just Works" pairing */
+#define ESP_LINK_FW_EXPECTED_MINOR 14   /* 1.14: (unchanged ESP) forces a reflash to exercise the faster download baud */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image
