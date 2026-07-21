@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "esp_mac.h"
 #include "esp_rom_sys.h"
 #include "soc/rtc_cntl_reg.h"
@@ -26,6 +27,45 @@
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
 #define LINK_TX_BUFSZ   512
+
+/* ------------------------------------------------------- event line (doorbell)
+ * GPIO0 is the ESP boot strap, wired to the RP2350's IOX P16. After boot the
+ * strap is don't-care (the RP2350 owns ESP reset, so it only matters at the next
+ * reset which the RP2350 orchestrates), so we reuse GPIO0 as a runtime OUTPUT:
+ * an ESP->RP2350 "doorbell". Toggling it trips the RP2350's IOX nINT, which the
+ * RP2350 services by reading the IOX (the only way that clears nINT) and edge-
+ * detecting P16, then polls us over UART for the detail.
+ *
+ * LAZY init on first signal is DELIBERATE: while the RP2350 still drives IOX P16
+ * as an output (its strap), the ESP must NOT drive GPIO0 or the two fight on the
+ * wire. The RP2350 flips P16 to INPUT and only THEN sends the first TEST_EVENT,
+ * so initialising GPIO0 as an output on first signal guarantees no contention. */
+#define ESP_LINK_EVENT_GPIO 0
+static bool s_event_ready;
+static int  s_event_level = 1;   /* idle high (matches the strap pull-up) */
+
+static void event_line_init(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << ESP_LINK_EVENT_GPIO,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    gpio_set_level(ESP_LINK_EVENT_GPIO, s_event_level);
+    s_event_ready = true;
+}
+
+/* Signal the RP2350: toggle GPIO0 (one edge == one doorbell). Edge-based, so
+ * the level itself carries no meaning -- "something changed, go poll". */
+void esp_link_event_signal(void)
+{
+    if (!s_event_ready) event_line_init();
+    s_event_level ^= 1;
+    gpio_set_level(ESP_LINK_EVENT_GPIO, s_event_level);
+}
 
 /* Classic ESP32: FORCE_DOWNLOAD_BOOT is bit 0 of RTC_CNTL_OPTION1_REG
  * (RTC_CNTL base 0x3ff48000 + 0x0128, per the ESP32 TRM). Recent IDF (v5.4)
@@ -128,6 +168,15 @@ static void handle_get_spi_stats(void)
     send_frame(ESP_LINK_RESP_SPI_STATS, (const uint8_t *)&st, sizeof(st));
 }
 
+static void handle_test_event(void)
+{
+    /* Ring the doorbell first, then ACK. The RP2350's UART round-trip is
+     * blocking, so by the time it reads our ACK the edge has already reached
+     * its IOX nINT and it can service the event right after. */
+    esp_link_event_signal();
+    send_frame(ESP_LINK_RESP_TEST_EVENT, NULL, 0);
+}
+
 static void handle_ping(void)
 {
     const uint8_t pong[5] = {
@@ -194,6 +243,9 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_GET_SPI_STATS:
             handle_get_spi_stats();
+            break;
+        case ESP_LINK_CMD_TEST_EVENT:
+            handle_test_event();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);
