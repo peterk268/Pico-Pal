@@ -248,6 +248,30 @@ bool esp_link_test_event(void)
                          ESP_LINK_RESP_TEST_EVENT, NULL, 0, NULL, 300);
 }
 
+uint8_t esp_link_dump_heap(void)
+{
+    static const char *bt_names[] = {
+        "off", "init", "discovering", "connecting", "connected", "streaming"
+    };
+    uint8_t resp[sizeof(esp_link_heap_payload_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_GET_HEAP, NULL, 0,
+                       ESP_LINK_RESP_HEAP, resp, sizeof(resp), &rlen, 300)) {
+        printf("[esp_link] heap query FAILED (no response)\n");
+        return 0xFF;
+    }
+    if (rlen < sizeof(esp_link_heap_payload_t)) {
+        printf("[esp_link] heap resp short (%u bytes)\n", (unsigned)rlen);
+        return 0xFF;
+    }
+    const esp_link_heap_payload_t *h = (const esp_link_heap_payload_t *)resp;
+    const char *bt = (h->bt_state < 6) ? bt_names[h->bt_state] : "?";
+    printf("[esp_link] ESP HEAP: free=%lu min=%lu largest=%lu internal bytes; BT=%s(%u)\n",
+           (unsigned long)h->free_internal, (unsigned long)h->min_free_internal,
+           (unsigned long)h->largest_block, bt, h->bt_state);
+    return h->bt_state;
+}
+
 void esp_link_dump_spi_stats(void)
 {
     uint8_t resp[sizeof(esp_link_spi_stats_payload_t)];

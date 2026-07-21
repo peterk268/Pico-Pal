@@ -62,7 +62,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 11   /* 1.11: + TEST_EVENT / GPIO0 doorbell (Phase A) */
+#define ESP_LINK_FW_EXPECTED_MINOR 13   /* 1.13: BT A2DP source + SSP "Just Works" pairing */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

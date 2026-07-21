@@ -14,3 +14,9 @@ endif()
 if(DEFINED ESP_LINK_SPI_SLAVE_ENABLE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_SPI_SLAVE_ENABLE=${ESP_LINK_SPI_SLAVE_ENABLE})
 endif()
+
+# Phase 0: start the BT A2DP source at boot with
+#   idf.py -DESP_LINK_BT_ENABLE=1 build
+if(DEFINED ESP_LINK_BT_ENABLE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_BT_ENABLE=${ESP_LINK_BT_ENABLE})
+endif()

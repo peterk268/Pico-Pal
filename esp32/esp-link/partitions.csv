@@ -1,0 +1,11 @@
+# Custom single-app (no OTA) partition table for esp-link.
+#
+# The default single-app table only gives the app 1 MB, but enabling the
+# Bluetooth Classic + Bluedroid + A2DP stack (Phase 0) ~5x's the image well
+# past that. We have no OTA (the RP2350 reflashes the app in place at 0x10000),
+# so hand the app a generous 3 MB slot on the 4 MB module.
+#
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x300000,

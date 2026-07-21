@@ -351,6 +351,23 @@ int main(void)
 	printf("[esp_link] ESP event line %s\n", esp_evt_ok ? "OK" : "FAIL");
 	g_esp_event_pending = false;         // consume the test edge
 	watchdog_update();
+
+	// Phase 0 RAM feasibility gate: how much ESP internal heap survives the BT
+	// A2DP source running alongside the SPI slave? One query always (cheap). If
+	// the ESP reports BT actually running (state != off), watch it progress
+	// (discovering -> connecting -> connected -> streaming) for a bounded window
+	// so the heap low-water mark and the "streaming" state are visible in the log
+	// — put your headphones/speaker in pairing mode to see it connect.
+	uint8_t bt = esp_link_dump_heap();
+	if (bt != 0x00 && bt != 0xFF) {       // BT compiled-in and running
+		for (int i = 0; i < 12; ++i) {    // up to ~36s, fed watchdog
+			sleep_ms(3000);
+			watchdog_update();
+			bt = esp_link_dump_heap();
+			if (bt == 5 /*streaming*/) break;
+		}
+	}
+	watchdog_update();
 #endif
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY

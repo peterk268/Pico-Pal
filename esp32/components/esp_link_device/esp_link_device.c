@@ -18,11 +18,13 @@
 #include "driver/gpio.h"
 #include "esp_mac.h"
 #include "esp_rom_sys.h"
+#include "esp_heap_caps.h"
 #include "soc/rtc_cntl_reg.h"
 
 #include "esp_link_device.h"
 #include "esp_link_proto.h"
 #include "esp_link_spi.h"   /* esp_link_spi_get_stats() */
+#include "esp_link_bt.h"    /* esp_link_bt_state() */
 
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
@@ -168,6 +170,16 @@ static void handle_get_spi_stats(void)
     send_frame(ESP_LINK_RESP_SPI_STATS, (const uint8_t *)&st, sizeof(st));
 }
 
+static void handle_get_heap(void)
+{
+    esp_link_heap_payload_t h = {0};
+    h.free_internal     = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    h.min_free_internal = (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    h.largest_block     = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    h.bt_state          = esp_link_bt_state();
+    send_frame(ESP_LINK_RESP_HEAP, (const uint8_t *)&h, sizeof(h));
+}
+
 static void handle_test_event(void)
 {
     /* Ring the doorbell first, then ACK. The RP2350's UART round-trip is
@@ -246,6 +258,9 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_TEST_EVENT:
             handle_test_event();
+            break;
+        case ESP_LINK_CMD_GET_HEAP:
+            handle_get_heap();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

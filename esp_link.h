@@ -74,6 +74,12 @@ void esp_link_dump_spi_stats(void);
  * true if the ESP ACK'd the request. */
 bool esp_link_test_event(void);
 
+/* Phase 0: query the ESP's free internal heap + BT state and print them. This is
+ * the RAM feasibility gate — how much heap survives the A2DP source running
+ * alongside the SPI slave. Returns the BT state (0=off..5=streaming, 0xFF if the
+ * query failed) so the caller can watch the connection progress. */
+uint8_t esp_link_dump_heap(void);
+
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it
  * reboots the whole device to verify; on failure it fires FAIL. Register a

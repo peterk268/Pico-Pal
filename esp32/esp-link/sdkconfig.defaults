@@ -10,7 +10,10 @@ CONFIG_ESP_CONSOLE_UART_NONE=y
 # Single application slot (app @ 0x10000). No OTA: the dev loop reflashes the
 # app in place; brick-proofing is the planned GPIO0 hardware line + the
 # one-time bench bootstrap (see esp32/README.md, docs/esp-gpio0-hw-note.md).
-CONFIG_PARTITION_TABLE_SINGLE_APP=y
+# Custom table (partitions.csv) — the default single-app slot is only 1 MB, too
+# small once the BT stack is linked in (Phase 0); ours gives the app 3 MB.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 # Adjust if the module's flash differs.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
@@ -21,3 +24,17 @@ CONFIG_FREERTOS_HZ=1000
 # Brown-out can false-trip during the RP2350-driven EN power cycle; keep it
 # but at the lowest threshold so a normal reset isn't misread.
 CONFIG_ESP_BROWNOUT_DET_LVL_SEL_0=y
+
+# ---- Bluetooth (Phase 0: A2DP source feasibility gate) ----
+# Classic BT (BR/EDR) ONLY — release the BLE controller memory to save RAM.
+# Bluedroid host + A2DP profile (SBC source). SPP stays off. Runtime BT init is
+# still gated in code by ESP_LINK_BT_ENABLE, so a flag-off build links the stack
+# but never starts it (behaves like before, just a bigger binary).
+CONFIG_BT_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+CONFIG_BTDM_CTRL_MODE_BLE_ONLY=n
+CONFIG_BTDM_CTRL_MODE_BTDM=n
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CLASSIC_ENABLED=y
+CONFIG_BT_A2DP_ENABLE=y
+CONFIG_BT_SPP_ENABLED=n
