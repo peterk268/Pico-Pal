@@ -99,7 +99,7 @@
 #define IOX_ESP_EN           (14 + 48)
 #define IOX_AUDIO_EN         (15 + 48)
 #define IOX_SD_nEN           (16 + 48)
-#define IOX_CAMERA_nCS       (17 + 48)
+#define IOX_ACCESSORY_nCS       (17 + 48)
 
 #if ENABLE_ESP
 // New HW variant: IOX P16 is repurposed as the ESP32 boot-mode strap (GPIO0).
@@ -263,7 +263,7 @@ bool esp_boot_state = 1;
 #else
 bool sd_nen_state = 1;
 #endif
-bool camera_ncs_state = 0;
+bool accessory_ncs_state = 0;
 
 // MARK: - IOX REGS
 #define IOX_I2C_ADDR 0x20
@@ -282,7 +282,7 @@ void config_iox_ports();
 void read_io_expander_states(int8_t port);
 void write_io_polarity(bool port, uint8_t polarity_data);
 void write_io_expander_states(bool port, uint8_t data);
-void write_iox_port1(int8_t new_sd_cs_state, int8_t new_lcd_ncs_state, int8_t new_esp_ncs_state, int8_t new_lcd_rst_state, int8_t new_esp_en_state, int8_t new_audio_en_state, int8_t new_sd_nen_state, int8_t new_camera_ncs_state);
+void write_iox_port1(int8_t new_sd_cs_state, int8_t new_lcd_ncs_state, int8_t new_esp_ncs_state, int8_t new_lcd_rst_state, int8_t new_esp_en_state, int8_t new_audio_en_state, int8_t new_sd_nen_state, int8_t new_accessory_ncs_state);
 bool gpio_read(uint8_t gpio_num);
 bool iox_state_lookup(uint8_t gpio_num);
 void iox_state_set(uint8_t gpio_num, bool value);
@@ -348,7 +348,7 @@ void read_io_expander_states(int8_t port) {
         esp_en_state     = read_buffer & (1 << (IOX_ESP_EN     - IOX_SD_CS));
         audio_en_state   = read_buffer & (1 << (IOX_AUDIO_EN   - IOX_SD_CS));
         sd_nen_state     = read_buffer & (1 << (IOX_SD_nEN     - IOX_SD_CS));
-        camera_ncs_state = read_buffer & (1 << (IOX_CAMERA_nCS - IOX_SD_CS));
+        accessory_ncs_state = read_buffer & (1 << (IOX_ACCESSORY_nCS - IOX_SD_CS));
     }
 }
 
@@ -418,7 +418,7 @@ void write_iox_port0(int8_t new_dvi_detect_state, int8_t new_b_start_state, int8
     write_io_expander_states(0, states);
 }
 
-void write_iox_port1(int8_t new_sd_cs_state, int8_t new_lcd_ncs_state, int8_t new_esp_ncs_state, int8_t new_lcd_rst_state, int8_t new_esp_en_state, int8_t new_audio_en_state, int8_t new_sd_nen_state, int8_t new_camera_ncs_state) {
+void write_iox_port1(int8_t new_sd_cs_state, int8_t new_lcd_ncs_state, int8_t new_esp_ncs_state, int8_t new_lcd_rst_state, int8_t new_esp_en_state, int8_t new_audio_en_state, int8_t new_sd_nen_state, int8_t new_accessory_ncs_state) {
     if (new_sd_cs_state != NO_UPDATE) sd_cs_state = new_sd_cs_state;
     if (new_lcd_ncs_state != NO_UPDATE) lcd_ncs_state = new_lcd_ncs_state;
     if (new_esp_ncs_state != NO_UPDATE) esp_ncs_state = new_esp_ncs_state;
@@ -426,7 +426,7 @@ void write_iox_port1(int8_t new_sd_cs_state, int8_t new_lcd_ncs_state, int8_t ne
     if (new_esp_en_state != NO_UPDATE) esp_en_state = new_esp_en_state;
     if (new_audio_en_state != NO_UPDATE) audio_en_state = new_audio_en_state;
     if (new_sd_nen_state != NO_UPDATE) sd_nen_state = new_sd_nen_state;
-    if (new_camera_ncs_state != NO_UPDATE) camera_ncs_state = new_camera_ncs_state;
+    if (new_accessory_ncs_state != NO_UPDATE) accessory_ncs_state = new_accessory_ncs_state;
 
     uint8_t states = get_iox_port_states(1);
     write_io_expander_states(1, states);
@@ -470,7 +470,7 @@ bool iox_state_lookup(uint8_t gpio_num) {
         case IOX_ESP_EN:     return esp_en_state;
         case IOX_AUDIO_EN:   return audio_en_state;
         case IOX_SD_nEN:     return sd_nen_state;
-        case IOX_CAMERA_nCS: return camera_ncs_state;
+        case IOX_ACCESSORY_nCS: return accessory_ncs_state;
 
         default:
             printf("Invalid GPIO pin\n");
@@ -496,7 +496,7 @@ void iox_state_set(uint8_t gpio_num, bool value) {
         case IOX_ESP_EN:     esp_en_state = value; break;
         case IOX_AUDIO_EN:   audio_en_state = value; break;
         case IOX_SD_nEN:     sd_nen_state = value; break;
-        case IOX_CAMERA_nCS: camera_ncs_state = value; break;
+        case IOX_ACCESSORY_nCS: accessory_ncs_state = value; break;
 
         default:
             printf("Invalid GPIO pin\n");
@@ -515,7 +515,7 @@ uint8_t get_iox_port_states(bool port) {
                (b_b_state << 1) |
                (b_a_state << 0);
     } else {
-        return (camera_ncs_state << 7) |
+        return (accessory_ncs_state << 7) |
                (sd_nen_state << 6) |
                (audio_en_state << 5) |
                (esp_en_state << 4) |
