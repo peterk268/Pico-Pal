@@ -18,6 +18,7 @@
 
 #include "esp_link.h"
 #include "esp_loader.h"
+#include "esp_loader_io.h"       /* loader_port_change_transmission_rate() */
 
 #include "settings_esp_link.h"   /* ESP_LINK_* tunables (see settings.h) */
 
@@ -434,7 +435,41 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 
+#if ESP_LINK_FLASH_BAUD != ESP_LINK_BAUD_HINT
+    /* Speed up the download session. To avoid ANY chance of a host<->ROM baud
+     * desync mid-flash, PROBE the host first: loader_port_change_transmission_rate
+     * sets the rate and returns FAIL if the RP2350 UART can't hit it within
+     * tolerance. Only if the host can reach the target do we ask the ROM to
+     * switch (its ack is read at the connect baud), then follow it with the
+     * now-proven host rate. On any failure both sides stay at the connect baud.
+     * The runtime link baud is restored after flashing, below. */
+    if (loader_port_change_transmission_rate(ESP_LINK_FLASH_BAUD) == ESP_LOADER_SUCCESS) {
+        loader_port_change_transmission_rate(ESP_LINK_BAUD_HINT);   /* back to talk to ROM */
+        if (esp_loader_change_transmission_rate(ESP_LINK_FLASH_BAUD) == ESP_LOADER_SUCCESS) {
+            loader_port_change_transmission_rate(ESP_LINK_FLASH_BAUD);  /* known-reachable */
+            fed_sleep_ms(5);
+            uart_drain_rx();
+            printf("[esp_link] flash baud raised to %u\n", (unsigned)ESP_LINK_FLASH_BAUD);
+        } else {
+            printf("[esp_link] ROM declined baud change - flashing at %u\n",
+                   (unsigned)ESP_LINK_BAUD_HINT);
+        }
+    } else {
+        loader_port_change_transmission_rate(ESP_LINK_BAUD_HINT);   /* host can't reach it */
+        printf("[esp_link] host can't hit %u within tol - flashing at %u\n",
+               (unsigned)ESP_LINK_FLASH_BAUD, (unsigned)ESP_LINK_BAUD_HINT);
+    }
+#endif
+
     err = esp_link_flash_region(img, len, offset);
+
+#if ESP_LINK_FLASH_BAUD != ESP_LINK_BAUD_HINT
+    /* Restore the runtime-link baud regardless of outcome. Post-flash we only
+     * strap-reset the ESP (IOX/EN, no UART), so this is safe to do now and leaves
+     * the link exactly as we found it for the caller / next boot. */
+    loader_port_change_transmission_rate(ESP_LINK_BAUD_HINT);
+#endif
+
     if (err != ESP_LOADER_SUCCESS) {
         return err;
     }
