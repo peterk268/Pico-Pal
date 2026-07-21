@@ -34,6 +34,7 @@
 #include "settings.h"
 #include "gpio.h"
 #include "esp_link.h"
+#include "esp_link_spi.h"
 
 /* Project headers */
 #include "hedley.h"
@@ -315,6 +316,20 @@ int main(void)
 	// is usable. Runs before alarm-resume and the held-button shortcuts so every
 	// path is gated. (LCD, core1 and the LVGL buffers are all up by now.)
 	sd_boot_gate();
+#endif
+
+#if ESP_LINK_ENABLE && ESP_SPI_BRINGUP_TEST
+	// High-speed SPI link shell test. Runs AFTER sd_boot_gate() so the shared
+	// spi0 peripheral is already spi_init()'d by the SD driver (we only re-set
+	// baud/format + toggle IOX_ESP_nCS per transaction). The ESP stays powered
+	// from the UART bring-up above, and its SPI slave task is already armed.
+	// Proves the framed ECHO loopback round-trips over the ~10MHz bus.
+	esp_link_spi_init();
+	esp_link_spi_bringup_test();
+	// Ask the ESP (over the UART link) what its SPI slave actually saw — the
+	// ESP console is disabled, so this is our only window into the slave side.
+	esp_link_dump_spi_stats();
+	watchdog_update();
 #endif
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY

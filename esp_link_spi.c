@@ -1,0 +1,171 @@
+/*
+ * esp_link_spi.c - RP2350 (master) side of the high-speed ESP32 SPI link.
+ *
+ * See esp_link_spi.h for scope. Shell milestone: framed loopback ECHO.
+ *
+ * The SPI0 pins (SCK/MOSI/MISO) are already put into GPIO_FUNC_SPI and the
+ * spi0 peripheral is already spi_init()'d by the SD driver's my_spi_init(), so
+ * we only ever (re)set the baud/format and toggle CS per transaction -- the
+ * same lightweight bus-claim the SD path uses. CS (IOX_ESP_nCS) is driven
+ * through the externally-linked gpio_write() helper (I2C IO-expander), so it is
+ * asserted ONCE around a whole fixed-length burst, never per byte.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include "pico/stdlib.h"
+#include "pico/time.h"
+#include "hardware/spi.h"
+
+#include "esp_link.h"          /* ESP_LINK_IOX_ESP_nCS */
+#include "esp_link_spi.h"
+#include "settings_esp_link.h" /* ESP_SPI_* tunables */
+
+/* Provided by gpio.h (external linkage, defined in the main.c translation unit)
+ * -- writes native GPIOs and IO-expander pins (>=48) alike. Same extern the
+ * UART link (esp_link.c) uses so we needn't pull in the non-guarded gpio.h. */
+extern void gpio_write(uint8_t gpio_num, bool value);
+
+/* spi0 is the shared SD/LCD/ESP bus (== gpio.h ESP_SPI). Named locally so this
+ * TU stays independent of gpio.h. */
+#define ESP_SPI_HW spi0
+
+/* IOX_ESP_nCS is active-low. */
+static inline void esp_cs_assert(void)   { gpio_write(ESP_LINK_IOX_ESP_nCS, 0); }
+static inline void esp_cs_deassert(void) { gpio_write(ESP_LINK_IOX_ESP_nCS, 1); }
+
+/* Reconfigure the shared bus to the ESP's baud + SPI mode 0. Cheap; the SD
+ * driver likewise re-sets baud on every op, so no state needs restoring. */
+static void esp_spi_claim_format(void)
+{
+    spi_set_baudrate(ESP_SPI_HW, ESP_SPI_BAUD_HINT);
+    spi_set_format(ESP_SPI_HW, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+}
+
+void esp_link_spi_init(void)
+{
+    /* Leave the ESP deselected. The pins/peripheral are owned by the SD
+     * driver's init; we don't re-init spi0 here to avoid disturbing it. */
+    esp_cs_deassert();
+    printf("esp_link_spi: init (spi0 shared, CS=IOX_ESP_nCS, %u Hz, %u-byte xfers)\n",
+           (unsigned)ESP_SPI_BAUD_HINT, (unsigned)ESP_SPI_XFER_LEN);
+}
+
+void esp_link_spi_xfer(const uint8_t *tx, uint8_t *rx)
+{
+    static uint8_t zeros[ESP_SPI_XFER_LEN];
+    static uint8_t sink[ESP_SPI_XFER_LEN];
+
+    esp_spi_claim_format();
+    esp_cs_assert();
+    /* Let the CS-woken ESP slave wake its task and arm the DMA before we clock,
+     * otherwise the first bytes ship into an unarmed slave and are lost. */
+    sleep_us(ESP_SPI_CS_SETUP_US);
+    spi_write_read_blocking(ESP_SPI_HW,
+                            tx ? tx : zeros,
+                            rx ? rx : sink,
+                            ESP_SPI_XFER_LEN);
+    esp_cs_deassert();
+}
+
+bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
+                          uint8_t expect_resp, uint8_t *resp, uint8_t *resp_len)
+{
+    uint8_t txbuf[ESP_SPI_XFER_LEN];
+    uint8_t rxbuf[ESP_SPI_XFER_LEN];
+
+    if (esp_spi_frame_pack(txbuf, cmd, payload, len) != 0) {
+        return false;
+    }
+
+    /* txn A: push the request (slave arms its response afterwards). */
+    esp_link_spi_xfer(txbuf, NULL);
+
+    /* Give the slave time to build its response (no data-ready line). */
+    sleep_us(ESP_SPI_TURNAROUND_US);
+
+    /* txn B: clock NOPs, read the response back. */
+    esp_link_spi_xfer(NULL, rxbuf);
+
+    uint8_t rcmd, rlen;
+    const uint8_t *rpay;
+    if (esp_spi_frame_check(rxbuf, &rcmd, &rpay, &rlen) != 0) {
+        return false;
+    }
+    if (rcmd != expect_resp) {
+        return false;
+    }
+    if (resp) {
+        memcpy(resp, rxbuf, ESP_SPI_XFER_LEN);
+    }
+    if (resp_len) {
+        *resp_len = rlen;
+    }
+    return true;
+}
+
+static void hexdump(const char *tag, const uint8_t *b, unsigned n)
+{
+    printf("esp_link_spi: %s[0..%u]:", tag, n - 1);
+    for (unsigned i = 0; i < n; ++i) printf(" %02X", b[i]);
+    printf("\n");
+}
+
+bool esp_link_spi_bringup_test(void)
+{
+    static const uint8_t pattern[] = {
+        0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33,
+        0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB,
+    };
+
+    printf("esp_link_spi: ECHO loopback test @ %u Hz...\n",
+           (unsigned)ESP_SPI_BAUD_HINT);
+
+    uint8_t txbuf[ESP_SPI_XFER_LEN];
+    uint8_t rxbuf[ESP_SPI_XFER_LEN];
+
+    /* txn A: push the ECHO request. */
+    esp_spi_frame_pack(txbuf, ESP_SPI_CMD_ECHO, pattern, sizeof(pattern));
+    esp_link_spi_xfer(txbuf, NULL);
+
+    sleep_us(ESP_SPI_TURNAROUND_US);
+
+    /* txn B: clock NOPs, read what the slave presents on MISO. */
+    esp_link_spi_xfer(NULL, rxbuf);
+
+    /* Always dump so we can see the failure MODE from the master (the ESP's
+     * own console is disabled -- UART0 is the protocol link). */
+    hexdump("resp", rxbuf, 24);
+
+    /* Decode the raw bytes into a precise reason. */
+    if (rxbuf[0] != ESP_LINK_SYNC0 || rxbuf[1] != ESP_LINK_SYNC1) {
+        /* All 0xFF => MISO never driven (CS-gate/timing). All 0x00 => driven
+         * but silent. Anything else => garbled bits (mode/clock). */
+        printf("esp_link_spi: ECHO FAIL - bad sync (got %02X %02X, want %02X %02X)\n",
+               rxbuf[0], rxbuf[1], ESP_LINK_SYNC0, ESP_LINK_SYNC1);
+        return false;
+    }
+
+    uint8_t rcmd, rlen;
+    const uint8_t *rpay;
+    if (esp_spi_frame_check(rxbuf, &rcmd, &rpay, &rlen) != 0) {
+        printf("esp_link_spi: ECHO FAIL - sync OK but CRC bad (cmd=%02X len=%u)\n",
+               rxbuf[2], rxbuf[3]);
+        return false;
+    }
+    if (rcmd != ESP_SPI_RESP_ECHO) {
+        printf("esp_link_spi: ECHO FAIL - valid frame but cmd=%02X (want %02X); "
+               "slave likely mis-RX'd the request in txn A\n",
+               rcmd, ESP_SPI_RESP_ECHO);
+        return false;
+    }
+    if (rlen != sizeof(pattern) || memcmp(rpay, pattern, sizeof(pattern)) != 0) {
+        printf("esp_link_spi: ECHO FAIL - payload mismatch (got %u bytes)\n",
+               (unsigned)rlen);
+        return false;
+    }
+
+    printf("esp_link_spi: ECHO PASS (%u bytes round-tripped)\n", (unsigned)rlen);
+    return true;
+}

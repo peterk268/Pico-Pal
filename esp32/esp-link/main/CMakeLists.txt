@@ -8,3 +8,9 @@ endif()
 if(DEFINED ESP_LINK_FW_MINOR)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_FW_MINOR=${ESP_LINK_FW_MINOR})
 endif()
+
+# Isolate SD-bus contention: build a slave-OFF image with
+#   idf.py -DESP_LINK_SPI_SLAVE_ENABLE=0 build
+if(DEFINED ESP_LINK_SPI_SLAVE_ENABLE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_SPI_SLAVE_ENABLE=${ESP_LINK_SPI_SLAVE_ENABLE})
+endif()

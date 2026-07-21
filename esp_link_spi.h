@@ -1,0 +1,59 @@
+/*
+ * esp_link_spi.h - RP2350 (master) side of the high-speed ESP32 SPI link.
+ *
+ * The SECOND link to the ESP32 co-processor, alongside the low-speed UART
+ * control channel (esp_link.h). This is the bulk data pipe -- audio out to
+ * Bluetooth, IR blobs, cart dumps -- at ~10 MHz over the SHARED SPI0 bus
+ * (SD + LCD + ESP all live on spi0; CS is IOX_ESP_nCS over the I2C expander).
+ *
+ * Shell scope (step 1 of the SPI bring-up): claim the bus, run a framed
+ * loopback ECHO against the ESP slave, verify the round-trip. Streaming APIs
+ * (audio, etc.) build on esp_link_spi_xfer() later.
+ *
+ * BUS SHARING: spi0 is shared. Every ESP transaction reconfigures spi0's
+ * baud/format and toggles IOX_ESP_nCS, exactly like the SD driver does per-op.
+ * The caller is responsible for not overlapping ESP transactions with SD/LCD
+ * traffic (the bring-up test runs early in boot, before heavy SD/LCD use).
+ * A proper bus mutex is a TODO once streaming lands.
+ */
+
+#ifndef ESP_LINK_SPI_H
+#define ESP_LINK_SPI_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "esp_link_spi_proto.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* One-time master-side setup. spi0 itself is already inited by the SD driver;
+ * this just records config and makes sure IOX_ESP_nCS idles high (deasserted).
+ * Safe to call after the ESP is powered/enabled (esp_link_init()). */
+void esp_link_spi_init(void);
+
+/* Full-duplex fixed-length transaction: assert CS, clock exactly
+ * ESP_SPI_XFER_LEN bytes (tx out / rx in), deassert CS. Either buffer may be
+ * NULL (NULL tx clocks zeros; NULL rx discards). Reconfigures spi0 to the ESP
+ * baud/mode for the duration. */
+void esp_link_spi_xfer(const uint8_t *tx, uint8_t *rx);
+
+/* Send one framed request, wait the turnaround, then read back one framed
+ * response (the two-transaction dance, see esp_link_spi_proto.h). Returns true
+ * and fills the caller's response buffer only if the readback frame is valid
+ * (good sync + CRC) and its command == expect_resp. `resp` must be at least
+ * ESP_SPI_XFER_LEN bytes; on success *resp_len is the response payload length. */
+bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
+                          uint8_t expect_resp, uint8_t *resp, uint8_t *resp_len);
+
+/* Guarded loopback ECHO self-test: sends a known pattern, verifies the ESP
+ * echoed it back byte-for-byte. Logs PASS/FAIL. Returns true on pass.
+ * (Gated by ESP_SPI_BRINGUP_TEST in settings_esp_link.h.) */
+bool esp_link_spi_bringup_test(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ESP_LINK_SPI_H */
