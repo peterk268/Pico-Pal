@@ -13,6 +13,7 @@
 
 #include "esp_link_device.h"
 #include "esp_link_spi.h"
+#include "esp_link_bt.h"
 
 #ifndef ESP_LINK_FW_MAJOR
 #define ESP_LINK_FW_MAJOR 1
@@ -28,6 +29,14 @@
 #define ESP_LINK_SPI_SLAVE_ENABLE 1
 #endif
 
+/* Phase 0 feasibility gate: bring up the BT Classic A2DP source. Default OFF so
+ * normal images link the stack (bigger binary) but never start it — identical
+ * runtime behaviour to before. Build the BT test image with:
+ *   idf.py -DESP_LINK_BT_ENABLE=1 -DESP_LINK_FW_MINOR=12 build   */
+#ifndef ESP_LINK_BT_ENABLE
+#define ESP_LINK_BT_ENABLE 0
+#endif
+
 void app_main(void)
 {
     static const esp_link_device_cfg_t cfg = {
@@ -40,6 +49,10 @@ void app_main(void)
      * enter the blocking UART link loop on core 0. */
 #if ESP_LINK_SPI_SLAVE_ENABLE
     esp_link_spi_start();
+#endif
+
+#if ESP_LINK_BT_ENABLE
+    esp_link_bt_start();
 #endif
 
     esp_link_device_run(&cfg);   /* never returns */
