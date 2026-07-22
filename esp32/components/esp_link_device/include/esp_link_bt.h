@@ -1,42 +1,61 @@
 /*
  * esp_link_bt.h - Bluetooth Classic A2DP *source* for the ESP32 co-processor.
  *
- * PHASE 0 (feasibility gate): prove the classic-ESP32 can run an A2DP source
- * (BR/EDR + Bluedroid + SBC) alongside our SPI slave + UART link, RAM-wise, and
- * actually stream audio to real headphones. This first cut auto-discovers the
- * first Bluetooth device advertising the "rendering" service (put your
- * headphones/speaker in pairing mode) and streams a generated sine tone.
+ * PHASE 1 (RP2350-driven control): the BT stack comes up idle at boot; the
+ * RP2350 drives everything over the UART link — scan for sinks, pick one,
+ * connect, disconnect, forget, and poll status. (Phase 0's auto-connect-first-
+ * rendering-device scaffolding is gone.) The streamed audio is still the Phase 0
+ * sine tone; Phase 2 replaces it with PCM over the SPI fat pipe.
  *
- * Later phases replace the tone with PCM fed over the SPI fat pipe and add
- * pair/connect/forget control over the UART link. Kept behind ESP_LINK_BT_ENABLE
- * so a flag-off build links the stack but never starts it.
+ * Kept behind ESP_LINK_BT_ENABLE: a flag-off build links the stack but never
+ * calls esp_link_bt_start(), so the radio stays down.
+ *
+ * Threading: the control entry points below are called from the UART link task;
+ * they issue Bluedroid calls (which marshal internally) and touch shared state
+ * under a short critical section. Safe to call from that single task.
  */
 
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
+
+#include "esp_link_proto.h"   /* ESP_LINK_BT_* states, esp_link_bt_dev_t/status_t */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Coarse BT state, reported to the RP2350 via the GET_HEAP UART command so the
- * host can show progress without the (disabled) ESP console. */
-enum {
-    ESP_LINK_BT_OFF        = 0,  /* not started (ESP_LINK_BT_ENABLE==0)     */
-    ESP_LINK_BT_INIT       = 1,  /* controller/bluedroid coming up          */
-    ESP_LINK_BT_DISCOVERING= 2,  /* scanning for a rendering device         */
-    ESP_LINK_BT_CONNECTING = 3,  /* found a sink, connecting                */
-    ESP_LINK_BT_CONNECTED  = 4,  /* A2DP connected, media idle              */
-    ESP_LINK_BT_STREAMING  = 5,  /* media started (audio flowing)           */
-};
-
-/* Bring up the BT controller + Bluedroid + A2DP source and start discovery.
- * Non-blocking (spins up its own task). Call once from app_main. */
+/* Bring up controller + Bluedroid + A2DP source and sit idle (no discovery, no
+ * connect). Non-blocking. Call once from app_main. */
 void esp_link_bt_start(void);
 
-/* Current coarse state (one of ESP_LINK_BT_*). ESP_LINK_BT_OFF until start(). */
+/* Current coarse state (ESP_LINK_BT_*). ESP_LINK_BT_OFF until start(). */
 uint8_t esp_link_bt_state(void);
+
+/* Start (start=true) or stop (false) an inquiry scan for A2DP sinks. Starting
+ * clears the found list and accumulates rendering-class devices into it. */
+void esp_link_bt_inquiry(bool start);
+
+/* Number of devices in the found list, and copy one out by index (0-based).
+ * copy_found returns false if idx is out of range. */
+uint8_t esp_link_bt_found_count(void);
+bool    esp_link_bt_copy_found(uint8_t idx, esp_link_bt_dev_t *out);
+
+/* Connect the A2DP source to `mac` (cancels any scan first). Returns false only
+ * if a connect couldn't be issued; the real result arrives asynchronously and
+ * is observed via esp_link_bt_state()/status (CONNECTING -> CONNECTED/READY). */
+bool esp_link_bt_connect(const uint8_t mac[6]);
+
+/* Disconnect the current A2DP link (if any). */
+void esp_link_bt_disconnect(void);
+
+/* Remove the stored bond for `mac` (NVS). Returns true on success. */
+bool esp_link_bt_forget(const uint8_t mac[6]);
+
+/* Fill *out with the current state + connected/target peer (mac all-zero if
+ * none). */
+void esp_link_bt_copy_status(esp_link_bt_status_t *out);
 
 #ifdef __cplusplus
 }

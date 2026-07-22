@@ -80,6 +80,19 @@ bool esp_link_test_event(void);
  * query failed) so the caller can watch the connection progress. */
 uint8_t esp_link_dump_heap(void);
 
+/* ---- Phase 1: Bluetooth control over the UART link ----
+ * All are simple request/response round-trips. Connect/disconnect are
+ * fire-and-forget: the ACK means the ESP accepted the command; the real result
+ * is observed by polling esp_link_bt_get_status() (state -> CONNECTED/STREAMING
+ * or back to READY). States are ESP_LINK_BT_* (esp_link_proto.h). */
+bool    esp_link_bt_inquiry(bool start);                       /* start/stop scan */
+uint8_t esp_link_bt_found_count(void);                         /* sinks found     */
+bool    esp_link_bt_get_found(uint8_t idx, esp_link_bt_dev_t *out);
+bool    esp_link_bt_connect(const uint8_t mac[6]);
+bool    esp_link_bt_disconnect(void);
+bool    esp_link_bt_forget(const uint8_t mac[6]);
+bool    esp_link_bt_get_status(esp_link_bt_status_t *out);
+
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it
  * reboots the whole device to verify; on failure it fires FAIL. Register a

@@ -44,6 +44,14 @@
 #define ESP_LINK_CMD_GET_SPI_STATS      0x04u  /* debug: high-speed SPI counters */
 #define ESP_LINK_CMD_TEST_EVENT         0x05u  /* pulse the ESP->RP2350 event line (GPIO0 doorbell) */
 #define ESP_LINK_CMD_GET_HEAP           0x06u  /* free heap + BT state (Phase 0 RAM gate) */
+/* ---- Phase 1: Bluetooth control (all low-rate, over this UART link) ---- */
+#define ESP_LINK_CMD_BT_INQUIRY         0x08u  /* payload[0]: 1=start scan, 0=stop */
+#define ESP_LINK_CMD_BT_LIST_FOUND      0x09u  /* -> 1 byte: count of rendering devices found */
+#define ESP_LINK_CMD_BT_GET_FOUND       0x0Au  /* payload[0]=index -> esp_link_bt_dev_t   */
+#define ESP_LINK_CMD_BT_CONNECT         0x0Bu  /* payload: mac[6] -> ACK (async result via STATUS) */
+#define ESP_LINK_CMD_BT_DISCONNECT      0x0Cu  /* -> ACK */
+#define ESP_LINK_CMD_BT_FORGET          0x0Du  /* payload: mac[6] (remove bond) -> ACK/NACK */
+#define ESP_LINK_CMD_BT_GET_STATUS      0x0Eu  /* -> esp_link_bt_status_t */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
@@ -53,7 +61,47 @@
 #define ESP_LINK_RESP_SPI_STATS (ESP_LINK_CMD_GET_SPI_STATS   | ESP_LINK_RESP_FLAG) /* 0x84 */
 #define ESP_LINK_RESP_TEST_EVENT (ESP_LINK_CMD_TEST_EVENT     | ESP_LINK_RESP_FLAG) /* 0x85 */
 #define ESP_LINK_RESP_HEAP   (ESP_LINK_CMD_GET_HEAP           | ESP_LINK_RESP_FLAG) /* 0x86 */
+#define ESP_LINK_RESP_BT_INQUIRY    (ESP_LINK_CMD_BT_INQUIRY    | ESP_LINK_RESP_FLAG) /* 0x88 */
+#define ESP_LINK_RESP_BT_LIST_FOUND (ESP_LINK_CMD_BT_LIST_FOUND | ESP_LINK_RESP_FLAG) /* 0x89 */
+#define ESP_LINK_RESP_BT_GET_FOUND  (ESP_LINK_CMD_BT_GET_FOUND  | ESP_LINK_RESP_FLAG) /* 0x8A */
+#define ESP_LINK_RESP_BT_CONNECT    (ESP_LINK_CMD_BT_CONNECT    | ESP_LINK_RESP_FLAG) /* 0x8B */
+#define ESP_LINK_RESP_BT_DISCONNECT (ESP_LINK_CMD_BT_DISCONNECT | ESP_LINK_RESP_FLAG) /* 0x8C */
+#define ESP_LINK_RESP_BT_FORGET     (ESP_LINK_CMD_BT_FORGET     | ESP_LINK_RESP_FLAG) /* 0x8D */
+#define ESP_LINK_RESP_BT_GET_STATUS (ESP_LINK_CMD_BT_GET_STATUS | ESP_LINK_RESP_FLAG) /* 0x8E */
 #define ESP_LINK_RESP_NACK   0xFFu
+
+/* ---- Bluetooth link types (Phase 1) ---------------------------------------
+ * Coarse BT state, shared by both chips (GET_HEAP.bt_state and BT_GET_STATUS).
+ * Kept small + ordered so the RP2350 can gate UI on `>= CONNECTED` etc. */
+enum {
+    ESP_LINK_BT_OFF         = 0,  /* not compiled in / not started            */
+    ESP_LINK_BT_READY       = 1,  /* controller+bluedroid up, idle            */
+    ESP_LINK_BT_DISCOVERING = 2,  /* inquiry scan running                     */
+    ESP_LINK_BT_CONNECTING  = 3,  /* A2DP connect in progress                 */
+    ESP_LINK_BT_CONNECTED   = 4,  /* A2DP link up, media not started          */
+    ESP_LINK_BT_STREAMING   = 5,  /* media started (audio flowing)            */
+};
+
+/* Truncated device name carried in link payloads (full BT names can be 248B;
+ * we only need enough to show the user). Names are NOT null-terminated on the
+ * wire — use name_len. */
+#define ESP_LINK_BT_NAME_MAX 24u
+
+/* One discovered / connected device. 32 bytes, fits one UART frame payload. */
+typedef struct {
+    uint8_t mac[6];
+    int8_t  rssi;                          /* signed dBm, 0 if unknown         */
+    uint8_t name_len;                      /* 0..ESP_LINK_BT_NAME_MAX          */
+    char    name[ESP_LINK_BT_NAME_MAX];
+} esp_link_bt_dev_t;
+
+/* BT_GET_STATUS payload: current state + the connected/target peer. 32 bytes. */
+typedef struct {
+    uint8_t state;                         /* ESP_LINK_BT_*                    */
+    uint8_t mac[6];                        /* peer, all-zero if none           */
+    uint8_t name_len;
+    char    name[ESP_LINK_BT_NAME_MAX];
+} esp_link_bt_status_t;
 
 /* GET_HEAP response payload (16 bytes, little-endian). The RAM feasibility gate:
  * the RP2350 reads this after asking the ESP to bring up the BT stack, to see

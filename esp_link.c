@@ -249,10 +249,75 @@ bool esp_link_test_event(void)
                          ESP_LINK_RESP_TEST_EVENT, NULL, 0, NULL, 300);
 }
 
+/* ---------------------------------------------------- Phase 1: BT control */
+
+bool esp_link_bt_inquiry(bool start)
+{
+    uint8_t p = start ? 1u : 0u;
+    return esp_link_xfer(ESP_LINK_CMD_BT_INQUIRY, &p, 1,
+                         ESP_LINK_RESP_BT_INQUIRY, NULL, 0, NULL, 300);
+}
+
+uint8_t esp_link_bt_found_count(void)
+{
+    uint8_t resp[4], rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_BT_LIST_FOUND, NULL, 0,
+                       ESP_LINK_RESP_BT_LIST_FOUND, resp, sizeof(resp), &rlen, 300)) {
+        return 0;
+    }
+    return (rlen >= 1) ? resp[0] : 0;
+}
+
+bool esp_link_bt_get_found(uint8_t idx, esp_link_bt_dev_t *out)
+{
+    uint8_t resp[sizeof(esp_link_bt_dev_t)], rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_BT_GET_FOUND, &idx, 1,
+                       ESP_LINK_RESP_BT_GET_FOUND, resp, sizeof(resp), &rlen, 300)) {
+        return false;
+    }
+    if (rlen < sizeof(esp_link_bt_dev_t)) {
+        return false;
+    }
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+bool esp_link_bt_connect(const uint8_t mac[6])
+{
+    return esp_link_xfer(ESP_LINK_CMD_BT_CONNECT, mac, 6,
+                         ESP_LINK_RESP_BT_CONNECT, NULL, 0, NULL, 500);
+}
+
+bool esp_link_bt_disconnect(void)
+{
+    return esp_link_xfer(ESP_LINK_CMD_BT_DISCONNECT, NULL, 0,
+                         ESP_LINK_RESP_BT_DISCONNECT, NULL, 0, NULL, 300);
+}
+
+bool esp_link_bt_forget(const uint8_t mac[6])
+{
+    return esp_link_xfer(ESP_LINK_CMD_BT_FORGET, mac, 6,
+                         ESP_LINK_RESP_BT_FORGET, NULL, 0, NULL, 300);
+}
+
+bool esp_link_bt_get_status(esp_link_bt_status_t *out)
+{
+    uint8_t resp[sizeof(esp_link_bt_status_t)], rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_BT_GET_STATUS, NULL, 0,
+                       ESP_LINK_RESP_BT_GET_STATUS, resp, sizeof(resp), &rlen, 300)) {
+        return false;
+    }
+    if (rlen < sizeof(esp_link_bt_status_t)) {
+        return false;
+    }
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
 uint8_t esp_link_dump_heap(void)
 {
     static const char *bt_names[] = {
-        "off", "init", "discovering", "connecting", "connected", "streaming"
+        "off", "ready", "discovering", "connecting", "connected", "streaming"
     };
     uint8_t resp[sizeof(esp_link_heap_payload_t)];
     uint8_t rlen = 0;
