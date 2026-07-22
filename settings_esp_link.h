@@ -39,6 +39,15 @@
 #define ESP_SPI_BRINGUP_TEST 1
 #endif
 
+/* Phase 1 Bluetooth self-test from main(): scan -> list -> connect first sink ->
+ * poll to streaming, all driven by the RP2350 over the UART link. Needs the ESP
+ * built with -DESP_LINK_BT_ENABLE=1 (else BT is OFF and this is skipped). Blocks
+ * boot for up to ~25s while it scans/connects; set 0 for normal firmware (the BT
+ * stack still comes up idle, just no auto self-test). */
+#ifndef ESP_BT_BRINGUP_TEST
+#define ESP_BT_BRINGUP_TEST 1
+#endif
+
 /* ---- Brick-proof recovery path: ESP GPIO0 boot strap ----
  * The ENABLE_ESP board frees IOX P16 (was SD_nEN, SD is now hardwired-enabled)
  * and routes it to ESP GPIO0. esp_link.c drives it over the I2C IO-expander via
@@ -72,7 +81,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 14   /* 1.14: (unchanged ESP) forces a reflash to exercise the faster download baud */
+#define ESP_LINK_FW_EXPECTED_MINOR 15   /* 1.15: RP2350-driven BT control (Phase 1) */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

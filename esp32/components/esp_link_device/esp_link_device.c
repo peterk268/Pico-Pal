@@ -180,6 +180,62 @@ static void handle_get_heap(void)
     send_frame(ESP_LINK_RESP_HEAP, (const uint8_t *)&h, sizeof(h));
 }
 
+/* ---- Phase 1: Bluetooth control ---- */
+
+static void handle_bt_inquiry(const uint8_t *payload, uint8_t len)
+{
+    esp_link_bt_inquiry(len >= 1 && payload[0] != 0);
+    send_frame(ESP_LINK_RESP_BT_INQUIRY, NULL, 0);
+}
+
+static void handle_bt_list_found(void)
+{
+    uint8_t n = esp_link_bt_found_count();
+    send_frame(ESP_LINK_RESP_BT_LIST_FOUND, &n, 1);
+}
+
+static void handle_bt_get_found(const uint8_t *payload, uint8_t len)
+{
+    esp_link_bt_dev_t d;
+    uint8_t idx = (len >= 1) ? payload[0] : 0;
+    if (esp_link_bt_copy_found(idx, &d)) {
+        send_frame(ESP_LINK_RESP_BT_GET_FOUND, (const uint8_t *)&d, sizeof(d));
+    } else {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+    }
+}
+
+static void handle_bt_connect(const uint8_t *payload, uint8_t len)
+{
+    if (len >= 6 && esp_link_bt_connect(payload)) {
+        send_frame(ESP_LINK_RESP_BT_CONNECT, NULL, 0);
+    } else {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+    }
+}
+
+static void handle_bt_disconnect(void)
+{
+    esp_link_bt_disconnect();
+    send_frame(ESP_LINK_RESP_BT_DISCONNECT, NULL, 0);
+}
+
+static void handle_bt_forget(const uint8_t *payload, uint8_t len)
+{
+    if (len >= 6 && esp_link_bt_forget(payload)) {
+        send_frame(ESP_LINK_RESP_BT_FORGET, NULL, 0);
+    } else {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+    }
+}
+
+static void handle_bt_get_status(void)
+{
+    esp_link_bt_status_t st;
+    esp_link_bt_copy_status(&st);
+    send_frame(ESP_LINK_RESP_BT_GET_STATUS, (const uint8_t *)&st, sizeof(st));
+}
+
 static void handle_test_event(void)
 {
     /* Ring the doorbell first, then ACK. The RP2350's UART round-trip is
@@ -261,6 +317,27 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_GET_HEAP:
             handle_get_heap();
+            break;
+        case ESP_LINK_CMD_BT_INQUIRY:
+            handle_bt_inquiry(payload, len);
+            break;
+        case ESP_LINK_CMD_BT_LIST_FOUND:
+            handle_bt_list_found();
+            break;
+        case ESP_LINK_CMD_BT_GET_FOUND:
+            handle_bt_get_found(payload, len);
+            break;
+        case ESP_LINK_CMD_BT_CONNECT:
+            handle_bt_connect(payload, len);
+            break;
+        case ESP_LINK_CMD_BT_DISCONNECT:
+            handle_bt_disconnect();
+            break;
+        case ESP_LINK_CMD_BT_FORGET:
+            handle_bt_forget(payload, len);
+            break;
+        case ESP_LINK_CMD_BT_GET_STATUS:
+            handle_bt_get_status();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

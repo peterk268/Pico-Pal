@@ -352,21 +352,55 @@ int main(void)
 	g_esp_event_pending = false;         // consume the test edge
 	watchdog_update();
 
-	// Phase 0 RAM feasibility gate: how much ESP internal heap survives the BT
-	// A2DP source running alongside the SPI slave? One query always (cheap). If
-	// the ESP reports BT actually running (state != off), watch it progress
-	// (discovering -> connecting -> connected -> streaming) for a bounded window
-	// so the heap low-water mark and the "streaming" state are visible in the log
-	// — put your headphones/speaker in pairing mode to see it connect.
+	// Phase 0 RAM gate readout: how much ESP internal heap survives the BT stack
+	// running alongside the SPI slave (one cheap query).
 	uint8_t bt = esp_link_dump_heap();
-	if (bt != 0x00 && bt != 0xFF) {       // BT compiled-in and running
-		for (int i = 0; i < 12; ++i) {    // up to ~36s, fed watchdog
-			sleep_ms(3000);
+
+#if ESP_BT_BRINGUP_TEST
+	// Phase 1 self-test: drive the whole BT flow from the RP2350 over UART —
+	// scan for sinks, list them, connect the first, then poll status until it is
+	// streaming. Put a BT speaker/headphone in pairing mode to see it connect.
+	// (Set ESP_BT_BRINGUP_TEST=0 to skip; the stack still comes up idle.)
+	if (bt != ESP_LINK_BT_OFF && bt != 0xFF) {
+		printf("[esp_link] BT: scanning for sinks...\n");
+		esp_link_bt_inquiry(true);
+		uint8_t nfound = 0;
+		for (int i = 0; i < 12; ++i) {           // ~4-12s scan window
+			sleep_ms(1000);
 			watchdog_update();
-			bt = esp_link_dump_heap();
-			if (bt == 5 /*streaming*/) break;
+			nfound = esp_link_bt_found_count();
+			if (nfound && i >= 3) break;         // give it a few s to gather
+		}
+		esp_link_bt_inquiry(false);
+		nfound = esp_link_bt_found_count();
+		printf("[esp_link] BT: %u sink(s) found\n", nfound);
+
+		esp_link_bt_dev_t d;
+		for (uint8_t i = 0; i < nfound; ++i) {
+			if (!esp_link_bt_get_found(i, &d)) continue;
+			char nm[ESP_LINK_BT_NAME_MAX + 1];
+			uint8_t nl = d.name_len > ESP_LINK_BT_NAME_MAX ? ESP_LINK_BT_NAME_MAX : d.name_len;
+			memcpy(nm, d.name, nl); nm[nl] = '\0';
+			printf("[esp_link]   [%u] %02x:%02x:%02x:%02x:%02x:%02x rssi=%d '%s'\n",
+			       i, d.mac[0], d.mac[1], d.mac[2], d.mac[3], d.mac[4], d.mac[5],
+			       d.rssi, nm);
+		}
+
+		if (nfound && esp_link_bt_get_found(0, &d)) {
+			printf("[esp_link] BT: connecting to [0]...\n");
+			esp_link_bt_connect(d.mac);
+			esp_link_bt_status_t st;
+			for (int i = 0; i < 15; ++i) {       // up to ~15s to reach streaming
+				sleep_ms(1000);
+				watchdog_update();
+				if (esp_link_bt_get_status(&st)) {
+					printf("[esp_link] BT: status=%u\n", st.state);
+					if (st.state == ESP_LINK_BT_STREAMING) break;
+				}
+			}
 		}
 	}
+#endif
 	watchdog_update();
 #endif
 
