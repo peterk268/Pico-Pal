@@ -617,3 +617,47 @@ static inline void alternate_eq(void)
     dac_select_processing_block(dac_advanced_block ? 0x0B : 0x01); // PRB 11 ↔ PRB 1
 #endif
 }
+
+#if ENABLE_ESP
+// MARK: - Bluetooth audio DAC hand-off (Phase 2)
+// True while BT audio is streaming: the GBC audio site tees its 16-bit PCM to
+// the ESP over the SPI fat pipe (BT out) and skips the local DAC path.
+volatile bool g_bt_streaming = false;
+
+// Service a BT state-change EVENT, then flip DAC power on the streaming edge.
+//
+// EVENT-DRIVEN, not polled: the ESP toggles its GPIO0 (wired to IOX P16 ->
+// trips the IOX nINT) whenever its BT state changes. esp_event_poll() (called
+// from the loop's nINT-service block) edge-detects that and sets
+// g_esp_event_pending. We do the one UART status round-trip ONLY when that flag
+// is set, so there is no ~1 Hz timer poll on the wire. See gpio.h esp_event_*.
+//
+// IOX_AUDIO_EN fully POWERS the DAC chip (not just a mute), so on the edge:
+//   BT takes over -> cut IOX_AUDIO_EN (DAC off = real power saving; the I2S
+//                    PIO/DMA keep clocking, so the GBC loop stays paced).
+//   BT drops      -> power the DAC back on and RE-INIT it (setup_dac) + re-run
+//                    headphone routing, exactly like extreme_powersave_exit().
+static inline void bt_audio_service(void)
+{
+    if (!g_esp_event_pending) return;   // event-driven: no doorbell => nothing to do
+    g_esp_event_pending = false;        // consume the edge
+
+    esp_link_bt_status_t st;
+    if (!esp_link_bt_get_status(&st)) return;
+    bool streaming = (st.state == ESP_LINK_BT_STREAMING);
+    if (streaming == g_bt_streaming) return;   // event, but not a streaming edge
+
+    if (streaming) {
+        gpio_write(IOX_AUDIO_EN, 0);            // DAC off, BT owns audio
+        printf("[bt] streaming -> DAC powered down, audio to BT\n");
+    } else {
+        gpio_write(IOX_AUDIO_EN, 1);            // power DAC back on
+        sleep_ms(10);                           // LDO settle before DAC I2C
+        setup_dac();                            // re-init (was power-cycled)
+        detect_headphones();
+        prev_headphones_present = !headphones_present;  // force routing re-eval
+        printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
+    }
+    g_bt_streaming = streaming;
+}
+#endif // ENABLE_ESP

@@ -89,44 +89,6 @@
 // After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
 #include "esp_link_ui.h"
 
-#if ENABLE_ESP
-// Phase 2: is BT audio currently streaming? When true, the GBC audio site tees
-// its 16-bit PCM to the ESP over the SPI fat pipe (BT out) instead of the DAC.
-volatile bool g_bt_streaming = false;
-
-// Poll the ESP's BT state (~1 Hz; a cheap UART round-trip) and act on the
-// streaming edge. IOX_AUDIO_EN fully POWERS the DAC chip (not just a mute), so:
-//   BT takes over  -> cut IOX_AUDIO_EN (DAC off = real power saving; the I2S
-//                     PIO/DMA keep clocking, so the GBC loop stays paced).
-//   BT drops       -> power the DAC back on and RE-INIT it (setup_dac) + re-run
-//                     headphone routing, exactly like extreme_powersave_exit().
-static void bt_audio_service(void)
-{
-    static uint32_t last_poll_us = 0;
-    uint32_t now = time_us_32();
-    if (last_poll_us && (now - last_poll_us) < 1000000u) return;  // ~1 Hz
-    last_poll_us = now ? now : 1;
-
-    esp_link_bt_status_t st;
-    if (!esp_link_bt_get_status(&st)) return;
-    bool streaming = (st.state == ESP_LINK_BT_STREAMING);
-    if (streaming == g_bt_streaming) return;                      // no edge
-
-    if (streaming) {
-        gpio_write(IOX_AUDIO_EN, 0);                              // DAC off, BT owns audio
-        printf("[bt] streaming -> DAC powered down, audio to BT\n");
-    } else {
-        gpio_write(IOX_AUDIO_EN, 1);                              // power DAC back on
-        sleep_ms(10);                                            // LDO settle before DAC I2C
-        setup_dac();                                            // re-init (was power-cycled)
-        detect_headphones();
-        prev_headphones_present = !headphones_present;           // force routing re-eval
-        printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
-    }
-    g_bt_streaming = streaming;
-}
-#endif
-
 int main(void)
 {
 	set_up_select();
@@ -765,7 +727,8 @@ while(true)
 		gb_run_frame_dualfetch(&gb);
 
 #if ENABLE_ESP
-		// ~1 Hz BT-state poll + DAC power edge (drives g_bt_streaming for the tee).
+		// Event-driven (ESP doorbell): on a BT streaming edge, flip the DAC power
+		// and drive g_bt_streaming for the tee. Cheap no-op unless the doorbell fired.
 		bt_audio_service();
 #endif
 
