@@ -81,7 +81,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 15   /* 1.15: RP2350-driven BT control (Phase 1) */
+#define ESP_LINK_FW_EXPECTED_MINOR 17   /* 1.17: audio burst = one big SPI txn/CS (fix re-arm race) */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

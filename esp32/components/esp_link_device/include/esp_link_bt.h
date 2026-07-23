@@ -57,6 +57,12 @@ bool esp_link_bt_forget(const uint8_t mac[6]);
  * none). */
 void esp_link_bt_copy_status(esp_link_bt_status_t *out);
 
+/* ---- Phase 2: PCM ring (fed by the SPI slave, drained by the A2DP source) ----
+ * push: enqueue nframes of 16-bit stereo (L,R) PCM (drops tail if full).
+ * free: ring free space in frames, for the SPI MISO flow-control status. */
+void     esp_link_bt_audio_push(const int16_t *pcm, uint16_t nframes);
+uint16_t esp_link_bt_audio_free(void);
+
 #ifdef __cplusplus
 }
 #endif

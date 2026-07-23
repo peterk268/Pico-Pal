@@ -89,8 +89,46 @@
 // After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
 #include "esp_link_ui.h"
 
+#if ENABLE_ESP
+// Phase 2: is BT audio currently streaming? When true, the GBC audio site tees
+// its 16-bit PCM to the ESP over the SPI fat pipe (BT out) instead of the DAC.
+volatile bool g_bt_streaming = false;
+
+// Poll the ESP's BT state (~1 Hz; a cheap UART round-trip) and act on the
+// streaming edge. IOX_AUDIO_EN fully POWERS the DAC chip (not just a mute), so:
+//   BT takes over  -> cut IOX_AUDIO_EN (DAC off = real power saving; the I2S
+//                     PIO/DMA keep clocking, so the GBC loop stays paced).
+//   BT drops       -> power the DAC back on and RE-INIT it (setup_dac) + re-run
+//                     headphone routing, exactly like extreme_powersave_exit().
+static void bt_audio_service(void)
+{
+    static uint32_t last_poll_us = 0;
+    uint32_t now = time_us_32();
+    if (last_poll_us && (now - last_poll_us) < 1000000u) return;  // ~1 Hz
+    last_poll_us = now ? now : 1;
+
+    esp_link_bt_status_t st;
+    if (!esp_link_bt_get_status(&st)) return;
+    bool streaming = (st.state == ESP_LINK_BT_STREAMING);
+    if (streaming == g_bt_streaming) return;                      // no edge
+
+    if (streaming) {
+        gpio_write(IOX_AUDIO_EN, 0);                              // DAC off, BT owns audio
+        printf("[bt] streaming -> DAC powered down, audio to BT\n");
+    } else {
+        gpio_write(IOX_AUDIO_EN, 1);                              // power DAC back on
+        sleep_ms(10);                                            // LDO settle before DAC I2C
+        setup_dac();                                            // re-init (was power-cycled)
+        detect_headphones();
+        prev_headphones_present = !headphones_present;           // force routing re-eval
+        printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
+    }
+    g_bt_streaming = streaming;
+}
+#endif
+
 int main(void)
-{	
+{
 	set_up_select();
 	overclock_cpu(UNDERCLOCK_CPU_IN_NORMAL_EMULATION);
 
@@ -726,6 +764,11 @@ while(true)
 		// PGB-HOT to the functions as we removed them to save SRAM since unused.
 		gb_run_frame_dualfetch(&gb);
 
+#if ENABLE_ESP
+		// ~1 Hz BT-state poll + DAC power edge (drives g_bt_streaming for the tee).
+		bt_audio_service();
+#endif
+
 #if ENABLE_SOUND
 #if ENABLE_EXTREME_BATTERY_SAVE
 		if (run_mode != MODE_POWERSAVE)
@@ -735,6 +778,17 @@ while(true)
 			if (!should_skip_audio_frame || !gb.direct.frame_skip || !SKIP_AUDIO_FRAMES_IN_FRAME_SKIP) {
 				read_volume(&i2s_config);
 				audio_callback(NULL, (int16_t *)stream, AUDIO_BUFFER_SIZE_BYTES);
+#if ENABLE_ESP
+				if (g_bt_streaming) {
+					// BT owns the audio: tee this frame's 16-bit PCM to the ESP and
+					// SKIP the DAC path entirely (DAC is powered down, so the 32-bit
+					// widen + i2s DMA would just burn cycles). The loop is kept
+					// paced to real-time by the FPS-limiter metronome at the bottom
+					// of the loop (which i2s_dma_write's drain-wait used to do).
+					esp_link_spi_audio_stream((const int16_t *)stream, AUDIO_SAMPLES);
+				} else
+#endif
+				{
 #if USE_I2S_32BIT
 				static int32_t *gb_stream_int32 = NULL;
 				// GB_AUDIO_FORCE_PSRAM=0 (default): SRAM via plain malloc (SRAM-first).
@@ -758,6 +812,7 @@ while(true)
 #else
 				i2s_dma_write(&i2s_config, (const int16_t *)stream);
 #endif
+				}
 			} else if (run_mode == MODE_TURBO) {
 				// Turbo skips audio output on alternate frames to keep the
 				// 44.1kHz rate. Instead of dropping the skipped frame's APU
@@ -1011,36 +1066,55 @@ while(true)
 			fps_last_time = now;
 		}
 
+#if FPS_LIMITER_ENABLED || ENABLE_ESP
+		// --- Dynamic FPS control / loop metronome ---
+		// Paces the loop when nothing else does:
+		//   - POWERSAVE mode (the original FPS limiter), and
+		//   - BT audio streaming, where the DAC/I2S is powered off so i2s_dma_write
+		//     no longer provides the real-time pacing. (Same job the audio DMA
+		//     drain-wait used to do — one metronome, not two.)
+		bool bt_pacing = false;
+		bool ps_pacing = false;
+#if ENABLE_ESP
+		bt_pacing = g_bt_streaming;
+#endif
 #if FPS_LIMITER_ENABLED
-		// --- Dynamic FPS control ---
-		// Only needed for power save mode
-		if (run_mode == MODE_POWERSAVE) {
-			static uint32_t frame_start = 0;
+		ps_pacing = (run_mode == MODE_POWERSAVE);
+#endif
+		if (ps_pacing || bt_pacing) {
+			static uint32_t next_us = 0;
 			uint32_t now = time_us_32();
 
-			if (frame_start == 0) frame_start = now;
-
-			uint32_t elapsed = now - frame_start;
-
 			uint32_t target_us;
-
-			switch (run_mode) {
-				case MODE_NORMAL:
-					target_us = 16666;   // ~60 FPS
-					break;
-
-				case MODE_TURBO:
-					target_us = 16666/2; // 120 FPS
-					break;
-
-				case MODE_POWERSAVE:
-					target_us = 16666;   // 60 emulation FPS, this matches 2x frameskip * half clock speed.. 30fps effective
-					break;
+			if (bt_pacing) {
+				// Exact real-time audio period so the BT ring never drifts. Turbo
+				// emits audio every OTHER frame, so halve the per-frame target to
+				// keep turbo fast while the audio outputs still land at 44.1 kHz.
+				uint32_t frame_us =
+					(uint32_t)(1000000ULL * AUDIO_SAMPLES / AUDIO_SAMPLE_RATE);
+				target_us = (run_mode == MODE_TURBO) ? frame_us / 2 : frame_us;
+			} else {
+				target_us = (run_mode == MODE_TURBO) ? 16666 / 2 : 16666;
 			}
 
-			if (elapsed < target_us)
-				sleep_us(target_us - elapsed);
-			frame_start = time_us_32();
+			// Monotonic deadline (advance by target_us each frame), NOT reset-to-now.
+			// In turbo the two frames per audio buffer are lopsided: the audio-output
+			// frame also carries the ~3ms SPI send while the skip frame is cheap. A
+			// reset-to-now limiter can't push the heavy frame below its work time, so
+			// its overshoot is lost and drags the pair slow (~119 -> ~100 fps). With a
+			// running deadline the heavy frame simply doesn't sleep, then the next
+			// light frame sleeps less, so the AVERAGE holds at target_us.
+			if (next_us == 0) next_us = now;
+			next_us += target_us;
+
+			int32_t delta = (int32_t)(next_us - now);
+			if (delta > 0) {
+				sleep_us((uint32_t)delta);
+			} else if (delta < -(int32_t)(target_us * 4u)) {
+				// Fell far behind (pause / SD stall) — resync so we don't then burn
+				// a burst of un-paced catch-up frames.
+				next_us = now;
+			}
 		}
 #endif
 

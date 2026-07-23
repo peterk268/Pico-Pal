@@ -96,11 +96,43 @@
 /* ---- Commands (master -> slave) ---- */
 #define ESP_SPI_CMD_NOP     0x00u  /* idle / zero-padding; slave ignores      */
 #define ESP_SPI_CMD_ECHO    0x10u  /* slave must echo PAYLOAD back verbatim   */
+#define ESP_SPI_CMD_AUDIO   0x20u  /* PCM chunk for BT (Phase 2), see below   */
 
 /* ---- Responses (slave -> master): request cmd OR'd with 0x80 ---- */
 #define ESP_SPI_RESP_FLAG   0x80u
-#define ESP_SPI_RESP_ECHO   (ESP_SPI_CMD_ECHO | ESP_SPI_RESP_FLAG) /* 0x90 */
+#define ESP_SPI_RESP_ECHO   (ESP_SPI_CMD_ECHO  | ESP_SPI_RESP_FLAG) /* 0x90 */
+#define ESP_SPI_RESP_AUDIO  (ESP_SPI_CMD_AUDIO | ESP_SPI_RESP_FLAG) /* 0xA0 */
 #define ESP_SPI_RESP_NACK   0xFFu
+
+/* ---------------------------------------------------------------------------
+ * Audio streaming (Phase 2): PCM -> ESP ring -> A2DP source
+ * ---------------------------------------------------------------------------
+ * An audio burst is ONE variable-length transaction per CS assertion (ended by
+ * the master deasserting CS), NOT many small back-to-back transactions. The
+ * CS-woken slave arms a SINGLE big DMA buffer per wake, so chaining many 256-byte
+ * chunks under one CS would race the slave's between-transaction re-arm and
+ * corrupt the stream. One big transaction per CS sidesteps that entirely.
+ *
+ * NO CRC: audio tolerates a rare click and the link is a short clean PCB trace.
+ *
+ *   MOSI burst:  [A5][5A][CMD_AUDIO][0][n_lo][n_hi][0][0][ L0 R0 L1 R1 ... ]
+ *                8-byte header (4-aligned); nframes = uint16 LE at [4..5];
+ *                then nframes*4 bytes of 16-bit stereo PCM. Up to
+ *                ESP_SPI_AUDIO_MAX_FRAMES per burst (split into more CS bursts
+ *                above that).
+ *
+ * Full-duplex, the slave presents a status frame on MISO (prepared during the
+ * PREVIOUS burst, so it lags one — fine for a slowly-changing fill level):
+ *
+ *   MISO status: [A5][5A][RESP_AUDIO][free_lo][free_hi][bt_state][ ... ]
+ *                free = ring free space in FRAMES (uint16 LE); bt_state = ESP_LINK_BT_*
+ *
+ * The master uses `free` to skip a burst when the ESP ring is nearly full
+ * (overflow guard + slow-drift latency release). The ESP data callback drains
+ * the ring at the A2DP/SBC rate and pads silence on underflow. */
+#define ESP_SPI_AUDIO_HDR        8u      /* sync sync cmd rsv n_lo n_hi rsv rsv   */
+#define ESP_SPI_SLAVE_BUF        4096u   /* ESP slave RX/TX DMA buffer, per burst */
+#define ESP_SPI_AUDIO_MAX_FRAMES ((ESP_SPI_SLAVE_BUF - ESP_SPI_AUDIO_HDR) / 4u)  /* 1022 */
 
 /* Pack a frame into a fixed ESP_SPI_XFER_LEN buffer, zero-padding the tail.
  * `buf` MUST be at least ESP_SPI_XFER_LEN bytes. Returns 0 on success, -1 if

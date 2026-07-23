@@ -21,6 +21,7 @@
 #define ESP_LINK_SPI_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include "esp_link_spi_proto.h"
 
@@ -51,6 +52,14 @@ bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
  * echoed it back byte-for-byte. Logs PASS/FAIL. Returns true on pass.
  * (Gated by ESP_SPI_BRINGUP_TEST in settings_esp_link.h.) */
 bool esp_link_spi_bringup_test(void);
+
+/* Phase 2: stream one burst of 16-bit stereo (interleaved L,R) PCM to the ESP's
+ * BT audio ring over the fat pipe. Holds CS low for the whole burst (amortising
+ * the slow I2C CS cost) and clocks back-to-back 63-frame AUDIO chunks. Reads the
+ * ring's free-space off MISO and stops early if it's nearly full (intentional
+ * drop = slow-drift/overflow guard). Returns the number of frames actually sent.
+ * Programmed-I/O (no DMA), so it adds no bus read-master vs. the scanline DMA. */
+size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes);
 
 #ifdef __cplusplus
 }
