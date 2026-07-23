@@ -105,6 +105,60 @@ bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
     return true;
 }
 
+size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes)
+{
+    static uint8_t tx[ESP_SPI_SLAVE_BUF];
+    static uint8_t rx[ESP_SPI_SLAVE_BUF];
+
+    if (!pcm || nframes == 0) {
+        return 0;
+    }
+
+    size_t sent = 0;
+    while (sent < nframes) {
+        size_t burst = nframes - sent;
+        if (burst > ESP_SPI_AUDIO_MAX_FRAMES) {
+            burst = ESP_SPI_AUDIO_MAX_FRAMES;
+        }
+
+        /* One burst = one CS assertion = one slave DMA transaction. Clock the
+         * 8-byte header + burst*4 PCM bytes contiguously, then deassert CS to end
+         * the slave's transaction. No mid-burst re-arm, so nothing to race. */
+        tx[0] = ESP_LINK_SYNC0;
+        tx[1] = ESP_LINK_SYNC1;
+        tx[2] = ESP_SPI_CMD_AUDIO;
+        tx[3] = 0;
+        tx[4] = (uint8_t)(burst & 0xFFu);
+        tx[5] = (uint8_t)(burst >> 8);
+        tx[6] = 0;
+        tx[7] = 0;
+        memcpy(&tx[ESP_SPI_AUDIO_HDR], &pcm[sent * 2], burst * 4u);
+        size_t nbytes = ESP_SPI_AUDIO_HDR + burst * 4u;   /* always 4-aligned */
+
+        esp_spi_claim_format();
+        esp_cs_assert();
+        sleep_us(ESP_SPI_CS_SETUP_US);
+        spi_write_read_blocking(ESP_SPI_HW, tx, rx, nbytes);
+        esp_cs_deassert();
+
+        sent += burst;
+
+        /* MISO carries the status the slave prepared during the PREVIOUS burst
+         * (lags one frame — fine for a slowly-changing fill level). If the ring
+         * can't even hold another full frame, stop: drop the rest so the ring
+         * drains back down (bounds latency + is the slow clock-drift release). */
+        if (rx[0] == ESP_LINK_SYNC0 && rx[1] == ESP_LINK_SYNC1 &&
+            rx[2] == ESP_SPI_RESP_AUDIO) {
+            uint16_t freef = (uint16_t)(rx[3] | (rx[4] << 8));
+            if (freef < burst) {
+                break;
+            }
+        }
+    }
+
+    return sent;
+}
+
 static void hexdump(const char *tag, const uint8_t *b, unsigned n)
 {
     printf("esp_link_spi: %s[0..%u]:", tag, n - 1);

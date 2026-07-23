@@ -18,7 +18,6 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -38,12 +37,17 @@ static const char *TAG = "esp_link_bt";
 
 #define LOCAL_DEVICE_NAME  "PicoPal"
 
-/* generated tone (Phase 1 placeholder audio) */
-#define TONE_HZ            440.0f
-#define TONE_SR            44100.0f
-#define TONE_AMPL          8000     /* ~ -12 dBFS */
-
 #define BT_FOUND_MAX       8
+
+/* ---- PCM ring for BT audio (Phase 2) --------------------------------------
+ * SPSC lock-free ring: producer = the SPI slave task (pushes AUDIO chunks the
+ * RP2350 streams over the fat pipe), consumer = the A2DP data callback (drains
+ * at the SBC rate). 16-bit stereo, interleaved L,R. Monotonic frame counters:
+ * count = w - r, free = CAP - count (uint32 wrap is fine for the difference).
+ * ~278 ms deep to cover BT buffering latency + producer jitter + SD-save gaps. */
+#define BT_RING_FRAMES     12288u                 /* 48 KB; ~278 ms @ 44.1 kHz  */
+static int16_t s_ring[BT_RING_FRAMES * 2];
+static volatile uint32_t s_ring_w, s_ring_r;      /* frame indices, free-running */
 
 /* A2DP callback events are dispatched to BtAppTask through this signal. */
 enum { BT_SM_A2D_EVT = 0x01 };
@@ -238,27 +242,57 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     bt_app_work_dispatch(bt_a2d_sm, event, param, sizeof(esp_a2d_cb_param_t), NULL);
 }
 
-/* 44.1 kHz stereo 16-bit continuous sine; phase persists across calls. */
+/* Producer: push nframes of 16-bit stereo PCM into the ring (called from the SPI
+ * slave task as AUDIO chunks arrive). Drops the tail if the ring is full. */
+void esp_link_bt_audio_push(const int16_t *pcm, uint16_t nframes)
+{
+    uint32_t w = s_ring_w;
+    uint32_t freef = BT_RING_FRAMES - (w - s_ring_r);
+    if (nframes > freef) {
+        nframes = (uint16_t)freef;          /* overflow -> drop */
+    }
+    for (uint16_t i = 0; i < nframes; i++) {
+        uint32_t idx = (w % BT_RING_FRAMES) * 2;
+        s_ring[idx]     = pcm[i * 2];
+        s_ring[idx + 1] = pcm[i * 2 + 1];
+        w++;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE); /* data lands before w is published */
+    s_ring_w = w;
+}
+
+/* Ring free space in frames (for the MISO flow-control status). */
+uint16_t esp_link_bt_audio_free(void)
+{
+    uint32_t f = BT_RING_FRAMES - (s_ring_w - s_ring_r);
+    return f > 0xFFFFu ? 0xFFFFu : (uint16_t)f;
+}
+
+/* Consumer: A2DP source pulls `len` bytes of 16-bit stereo PCM. Drain the ring;
+ * pad silence on underflow so the encoder never starves. */
 static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
 {
-    static float phase = 0.0f;
-    const float step = 2.0f * (float)M_PI * TONE_HZ / TONE_SR;
-
     if (data == NULL || len < 0) {
         return 0;
     }
-    int frames = len / 4;
-    int16_t *p = (int16_t *)data;
-    for (int i = 0; i < frames; i++) {
-        int16_t s = (int16_t)(sinf(phase) * TONE_AMPL);
-        phase += step;
-        if (phase >= 2.0f * (float)M_PI) {
-            phase -= 2.0f * (float)M_PI;
+    int need = len / 4;
+    int16_t *out = (int16_t *)data;
+    uint32_t w = s_ring_w;                   /* snapshot producer index once     */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE); /* ...before reading the ring data  */
+    uint32_t r = s_ring_r;
+    for (int i = 0; i < need; i++) {
+        if (w != r) {                        /* data available */
+            uint32_t idx = (r % BT_RING_FRAMES) * 2;
+            *out++ = s_ring[idx];
+            *out++ = s_ring[idx + 1];
+            r++;
+        } else {                            /* underflow -> silence */
+            *out++ = 0;
+            *out++ = 0;
         }
-        *p++ = s;
-        *p++ = s;
     }
-    return frames * 4;
+    s_ring_r = r;
+    return need * 4;
 }
 
 /* A2DP event state machine (runs on BtAppTask). Media start is event-driven:

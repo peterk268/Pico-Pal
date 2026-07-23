@@ -28,6 +28,7 @@
 
 #include "esp_link_spi.h"
 #include "esp_link_spi_proto.h"
+#include "esp_link_bt.h"        /* esp_link_bt_audio_push/free/state (Phase 2) */
 
 static const char *TAG = "esp_link_spi";
 
@@ -126,8 +127,11 @@ static void IRAM_ATTR cs_edge_isr(void *arg)
     }
 }
 
-static WORD_ALIGNED_ATTR uint8_t s_rxbuf[ESP_SPI_XFER_LEN];
-static WORD_ALIGNED_ATTR uint8_t s_txbuf[ESP_SPI_XFER_LEN];
+/* Big enough for one audio burst (Phase 2). Command frames use only the first
+ * ESP_SPI_XFER_LEN bytes; the slave always arms the full buffer and a short
+ * command transaction just completes early on CS deassert. */
+static WORD_ALIGNED_ATTR uint8_t s_rxbuf[ESP_SPI_SLAVE_BUF];
+static WORD_ALIGNED_ATTR uint8_t s_txbuf[ESP_SPI_SLAVE_BUF];
 
 /* Build the response for a recognized request. Returns true if it wrote `resp`.
  * Returns FALSE for NOP / unrecognized / corrupt input WITHOUT touching `resp`,
@@ -164,6 +168,31 @@ static void handle_transaction(uint32_t trans_len)
         s_dbg_xfers++;   /* a fully-clocked transaction */
     }
 
+    /* Audio fast-path (Phase 2, no CRC): [sync][sync][CMD_AUDIO][nframes][PCM..].
+     * Push the 16-bit stereo PCM into the BT ring and prepare a flow-control
+     * status on MISO (ring free space + BT state) for the NEXT transaction. Kept
+     * ahead of the CRC'd command path since this is the hot streaming loop. */
+    if (s_rxbuf[0] == ESP_LINK_SYNC0 && s_rxbuf[1] == ESP_LINK_SYNC1 &&
+        s_rxbuf[2] == ESP_SPI_CMD_AUDIO) {
+        uint32_t nframes = (uint32_t)s_rxbuf[4] | ((uint32_t)s_rxbuf[5] << 8);
+        /* Never read past what was actually clocked in (CS may have ended the
+         * burst early) or past the buffer. */
+        uint32_t bytes = trans_len / 8u;
+        uint32_t avail = (bytes > ESP_SPI_AUDIO_HDR) ? (bytes - ESP_SPI_AUDIO_HDR) / 4u : 0u;
+        if (nframes > avail) nframes = avail;
+        if (nframes > ESP_SPI_AUDIO_MAX_FRAMES) nframes = ESP_SPI_AUDIO_MAX_FRAMES;
+        esp_link_bt_audio_push((const int16_t *)&s_rxbuf[ESP_SPI_AUDIO_HDR], (uint16_t)nframes);
+        uint16_t freef = esp_link_bt_audio_free();
+        s_txbuf[0] = ESP_LINK_SYNC0;
+        s_txbuf[1] = ESP_LINK_SYNC1;
+        s_txbuf[2] = ESP_SPI_RESP_AUDIO;
+        s_txbuf[3] = (uint8_t)(freef & 0xFFu);
+        s_txbuf[4] = (uint8_t)(freef >> 8);
+        s_txbuf[5] = esp_link_bt_state();
+        s_dbg_last_cmd = ESP_SPI_CMD_AUDIO;
+        return;
+    }
+
     /* Only a valid, recognized, non-NOP command replaces the response. Junk
      * (partial clocking, all-zero read-backs) leaves the prepared response
      * intact, so the request->response handshake can't be desynced. */
@@ -189,13 +218,13 @@ static void spi_slave_task(void *arg)
          * the SD card / LCD cannot clock a spurious transaction into us. */
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-        /* Arm + service transactions for as long as we stay selected (CS low).
-         * A single command is one 256-byte transaction that ends when the
-         * master deasserts CS; a future streamed transfer that holds CS low
-         * keeps looping here, one 256-byte chunk per iteration. */
+        /* Arm ONE big transaction per selection (CS low). A short command (256B)
+         * or a whole audio burst (up to ESP_SPI_SLAVE_BUF) both complete when the
+         * master deasserts CS; trans_len tells us how many bits actually arrived.
+         * One arm per CS = no between-transaction re-arm for the master to race. */
         while (!(REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT)) {
             spi_slave_transaction_t t = {0};
-            t.length    = ESP_SPI_XFER_LEN * 8;   /* in bits */
+            t.length    = ESP_SPI_SLAVE_BUF * 8;  /* in bits (max; CS ends early) */
             t.tx_buffer = s_txbuf;
             t.rx_buffer = s_rxbuf;
 
@@ -222,7 +251,7 @@ void esp_link_spi_start(void)
         .sclk_io_num     = ESP_SPI_SLAVE_SCK_GPIO,
         .quadwp_io_num   = -1,
         .quadhd_io_num   = -1,
-        .max_transfer_sz = ESP_SPI_XFER_LEN,
+        .max_transfer_sz = ESP_SPI_SLAVE_BUF,
     };
 
     spi_slave_interface_config_t slv = {
