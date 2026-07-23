@@ -31,6 +31,7 @@
 #include "esp_a2dp_api.h"
 
 #include "esp_link_bt.h"
+#include "esp_link_device.h"   /* esp_link_event_signal() - the RP2350 doorbell */
 #include "bt_app_core.h"
 
 static const char *TAG = "esp_link_bt";
@@ -74,6 +75,17 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len);
 static void bt_a2d_sm(uint16_t event, void *param);
 
 uint8_t esp_link_bt_state(void) { return s_bt_state; }
+
+/* Assign the coarse BT state and, on a CHANGE, ring the RP2350 doorbell (toggle
+ * GPIO0 -> IOX P16 -> IOX nINT). This makes the host react to connect / stream /
+ * disconnect EVENT-DRIVEN (it does one UART GET_STATUS on the edge) instead of
+ * polling status on a timer. All state writes go through here. */
+static inline void bt_set_state(uint8_t s)
+{
+    if (s == s_bt_state) return;
+    s_bt_state = s;
+    esp_link_event_signal();
+}
 
 /* ------------------------------------------------------------- found list */
 
@@ -192,7 +204,7 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
                 /* window ended but the RP2350 hasn't stopped us: keep scanning */
                 esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0);
             } else {
-                s_bt_state = ESP_LINK_BT_READY;
+                bt_set_state(ESP_LINK_BT_READY);
             }
         }
         break;
@@ -305,11 +317,11 @@ static void bt_a2d_sm(uint16_t event, void *param)
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             ESP_LOGI(TAG, "a2dp connected");
-            s_bt_state = ESP_LINK_BT_CONNECTED;
+            bt_set_state(ESP_LINK_BT_CONNECTED);
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             ESP_LOGI(TAG, "a2dp disconnected");
-            s_bt_state = ESP_LINK_BT_READY;
+            bt_set_state(ESP_LINK_BT_READY);
             portENTER_CRITICAL(&s_lock);
             memset(s_cur_bda, 0, sizeof(s_cur_bda));
             s_cur_name_len = 0;
@@ -322,7 +334,7 @@ static void bt_a2d_sm(uint16_t event, void *param)
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
             } else if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START) {
                 ESP_LOGI(TAG, "a2dp streaming");
-                s_bt_state = ESP_LINK_BT_STREAMING;
+                bt_set_state(ESP_LINK_BT_STREAMING);
             }
         }
         break;
@@ -344,7 +356,7 @@ void esp_link_bt_inquiry(bool start)
         portEXIT_CRITICAL(&s_lock);
         s_scan_active = true;
         if (s_bt_state == ESP_LINK_BT_READY) {
-            s_bt_state = ESP_LINK_BT_DISCOVERING;
+            bt_set_state(ESP_LINK_BT_DISCOVERING);
             esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0);
         }
     } else {
@@ -373,7 +385,7 @@ bool esp_link_bt_connect(const uint8_t mac[6])
     }
     portEXIT_CRITICAL(&s_lock);
 
-    s_bt_state = ESP_LINK_BT_CONNECTING;
+    bt_set_state(ESP_LINK_BT_CONNECTING);
     return esp_a2d_source_connect((uint8_t *)mac) == ESP_OK;
 }
 

@@ -81,7 +81,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 17   /* 1.17: audio burst = one big SPI txn/CS (fix re-arm race) */
+#define ESP_LINK_FW_EXPECTED_MINOR 18   /* 1.18: BT state changes ring the doorbell (event-driven, no host poll) */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image
