@@ -748,7 +748,7 @@ while(true)
 					// widen + i2s DMA would just burn cycles). The loop is kept
 					// paced to real-time by the FPS-limiter metronome at the bottom
 					// of the loop (which i2s_dma_write's drain-wait used to do).
-					esp_link_spi_audio_stream((const int16_t *)stream, AUDIO_SAMPLES);
+					esp_link_spi_audio_stream((const int16_t *)stream, AUDIO_SAMPLES, g_bt_gain_q8);
 				} else
 #endif
 				{

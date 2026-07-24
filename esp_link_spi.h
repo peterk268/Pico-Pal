@@ -12,9 +12,10 @@
  *
  * BUS SHARING: spi0 is shared. Every ESP transaction reconfigures spi0's
  * baud/format and toggles IOX_ESP_nCS, exactly like the SD driver does per-op.
- * The caller is responsible for not overlapping ESP transactions with SD/LCD
- * traffic (the bring-up test runs early in boot, before heavy SD/LCD use).
- * A proper bus mutex is a TODO once streaming lands.
+ * No bus mutex is needed: SD, LCD commands and ESP transactions all run on
+ * core0 (core1 only drives the parallel DPI bus), so they serialize naturally --
+ * an SD-read and the following ESP audio send never overlap on the wire. See
+ * docs/esp-spi-link.md "Bus arbitration".
  */
 
 #ifndef ESP_LINK_SPI_H
@@ -53,13 +54,24 @@ bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
  * (Gated by ESP_SPI_BRINGUP_TEST in settings_esp_link.h.) */
 bool esp_link_spi_bringup_test(void);
 
-/* Phase 2: stream one burst of 16-bit stereo (interleaved L,R) PCM to the ESP's
- * BT audio ring over the fat pipe. Holds CS low for the whole burst (amortising
- * the slow I2C CS cost) and clocks back-to-back 63-frame AUDIO chunks. Reads the
- * ring's free-space off MISO and stops early if it's nearly full (intentional
- * drop = slow-drift/overflow guard). Returns the number of frames actually sent.
- * Programmed-I/O (no DMA), so it adds no bus read-master vs. the scanline DMA. */
-size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes);
+/* Phase 2/3: stream one burst of PCM to the ESP's BT audio ring over the fat
+ * pipe. Holds CS low for each transaction (amortising the slow I2C CS cost) and
+ * clocks back-to-back AUDIO chunks. Reads the ring's free-space off MISO and
+ * stops early if it's nearly full (intentional drop = slow-drift/overflow guard).
+ * Returns the number of frames actually sent. Programmed-I/O (no DMA), so it adds
+ * no bus read-master vs. the scanline DMA.
+ *
+ * `gain_q8` is a Q8 amplitude scale (256 == unity, 0 == silence) applied on the
+ * RP side: over BT the DAC that normally handles volume is powered off, so the
+ * volume pot is folded into the PCM here instead.
+ *
+ *   esp_link_spi_audio_stream     - int16 stereo, interleaved L,R  (GBC).
+ *   esp_link_spi_audio_stream_s32 - int32 (int16<<16), `channels`-packed; mono
+ *                                   (channels==1) is duplicated to L,R  (Music). */
+size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes,
+                                 uint16_t gain_q8);
+size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
+                                     uint8_t channels, uint16_t gain_q8);
 
 #ifdef __cplusplus
 }
