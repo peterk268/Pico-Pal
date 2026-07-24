@@ -48,6 +48,18 @@
 #define ESP_BT_BRINGUP_TEST 1
 #endif
 
+/* DEV convenience: auto-connect a known, ALREADY-BONDED BT sink at boot, skipping
+ * discovery entirely so you don't re-pair every flash. Set to the 6-byte MAC of
+ * the device (found in the scan log, e.g. "9c:28:b3:af:47:76 'Peter's AirPods'").
+ * Leave it commented out to fall back to the scan-based ESP_BT_BRINGUP_TEST.
+ *
+ * Prereqs: the device must already be bonded in the ESP's NVS (pair it ONCE via
+ * the normal scan/connect flow -- the SSP "Just Works" bond persists across
+ * reboots) and be available/awake to accept the reconnect. If it's not around
+ * the connect just times out and boot continues. When defined this takes
+ * precedence over ESP_BT_BRINGUP_TEST. */
+#define ESP_BT_AUTO_CONNECT_MAC { 0x9c, 0x28, 0xb3, 0xaf, 0x47, 0x76 }  /* Peter's AirPods */
+
 /* ---- Brick-proof recovery path: ESP GPIO0 boot strap ----
  * The ENABLE_ESP board frees IOX P16 (was SD_nEN, SD is now hardwired-enabled)
  * and routes it to ESP GPIO0. esp_link.c drives it over the I2C IO-expander via

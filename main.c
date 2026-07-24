@@ -356,7 +356,27 @@ int main(void)
 	// running alongside the SPI slave (one cheap query).
 	uint8_t bt = esp_link_dump_heap();
 
-#if ESP_BT_BRINGUP_TEST
+#if ESP_BT_BRINGUP_TEST && defined(ESP_BT_AUTO_CONNECT_MAC)
+	// DEV: skip discovery and reconnect straight to a known, already-bonded sink
+	// (ESP_BT_AUTO_CONNECT_MAC in settings_esp_link.h) so testing doesn't require
+	// re-pairing every flash. Fire the connect, then poll status to streaming
+	// (bounded so a missing/asleep device just times out and boot continues).
+	if (bt != ESP_LINK_BT_OFF && bt != 0xFF) {
+		static const uint8_t auto_mac[6] = ESP_BT_AUTO_CONNECT_MAC;
+		printf("[esp_link] BT: auto-connecting to %02x:%02x:%02x:%02x:%02x:%02x...\n",
+		       auto_mac[0], auto_mac[1], auto_mac[2], auto_mac[3], auto_mac[4], auto_mac[5]);
+		esp_link_bt_connect(auto_mac);
+		esp_link_bt_status_t st;
+		for (int i = 0; i < 10; ++i) {           // up to ~10s to reach streaming
+			sleep_ms(1000);
+			watchdog_update();
+			if (esp_link_bt_get_status(&st)) {
+				printf("[esp_link] BT: status=%u\n", st.state);
+				if (st.state == ESP_LINK_BT_STREAMING) break;
+			}
+		}
+	}
+#elif ESP_BT_BRINGUP_TEST
 	// Phase 1 self-test: drive the whole BT flow from the RP2350 over UART —
 	// scan for sinks, list them, connect the first, then poll status until it is
 	// streaming. Put a BT speaker/headphone in pairing mode to see it connect.
