@@ -118,11 +118,24 @@ static size_t audio_stream_core(const void *pcm, size_t nframes,
                                 bool src_is_s32, uint8_t channels,
                                 uint16_t gain_q8)
 {
-    static uint8_t tx[ESP_SPI_SLAVE_BUF];
-    static uint8_t rx[ESP_SPI_SLAVE_BUF];
+    // The burst scratch buffers (8 KB total) are heap-allocated ON FIRST USE
+    // rather than pinned in .bss. BT streaming only starts well after the app has
+    // laid out its big buffers (e.g. the 64 KB MP3 `pData`), so keeping these out
+    // of static SRAM leaves the low heap free for those SRAM-first allocations to
+    // win a contiguous block -- .bss here would just lower the heap ceiling and
+    // could be the 8 KB that tips a decode buffer into slow PSRAM. If SRAM is
+    // tight these may themselves land in PSRAM, which is the right trade: they
+    // only feed programmed-I/O SPI, far cheaper there than a hot decode buffer.
+    static uint8_t *tx = NULL;
+    static uint8_t *rx = NULL;
 
     if (!pcm || nframes == 0) {
         return 0;
+    }
+    if (!tx) tx = (uint8_t *)malloc(ESP_SPI_SLAVE_BUF);
+    if (!rx) rx = (uint8_t *)malloc(ESP_SPI_SLAVE_BUF);
+    if (!tx || !rx) {
+        return 0;   // no scratch -> skip this burst (audio just drops; no crash)
     }
 
     const int16_t *src16 = (const int16_t *)pcm;

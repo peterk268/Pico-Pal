@@ -52,6 +52,7 @@ void step_counter_save(void);
 
 size_t sfe_mem_size(void);
 size_t sfe_mem_max_free_size(void);
+size_t sfe_mem_sram_max_free_size(void);
 size_t sfe_mem_used(void);
 size_t sfe_mem_sram_size(void);
 size_t sfe_mem_sram_used(void);

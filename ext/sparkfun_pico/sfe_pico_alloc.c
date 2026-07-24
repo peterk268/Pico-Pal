@@ -219,6 +219,19 @@ size_t sfe_mem_max_free_size(void)
     return max_free;
 }
 
+// Largest contiguous FREE block in the on-chip SRAM pool only (ignores PSRAM).
+// This is what decides whether an SRAM-first allocation (e.g. the MP3 decoder's
+// 64 KB pData) lands in fast SRAM or spills to slow PSRAM -- SRAM free *total*
+// can be ample yet fragmented into holes too small for the request.
+size_t sfe_mem_sram_max_free_size(void)
+{
+    if (!sfe_pico_alloc_init() || !_mem_heap || !_mem_sram_pool)
+        return 0;
+    size_t max_free = 0;
+    tlsf_walk_pool(_mem_sram_pool, max_free_walker, &max_free);
+    return max_free;
+}
+
 static bool memory_size_walker(void *ptr, size_t size, int used, void *user)
 {
     *((size_t *)user) += size;
