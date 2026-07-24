@@ -3156,40 +3156,78 @@ static play_result_t mp3_play_single_track(const char *filepath,
 #endif
 
             static uint64_t last_i2s = 0;
+#if ENABLE_ESP && USE_I2S_32BIT
+            static uint64_t bt_next_us = 0;   // BT software-metronome deadline
+#endif
             uint64_t i2s_now = time_us_64();
 
             bool rotate_audio_buffers = false;
             bool replay_previous_chunk = false;
             bool dma_accepted;
-            if (paused) {
-                dma_accepted = i2s_dma_write_silence_non_blocking(&i2s_config);
-            } else {
-                const i2s_sample_t *dma_src;
-                if (fill_ready) {
-                    dma_src = buf_decoding;
-                    rotate_audio_buffers = true;
-                } else {
-                    // Decoder fell behind: replay last known-good audio.
-                    dma_src = buf_play;
-                    replay_previous_chunk = true;
-                }
-#if USE_I2S_32BIT
-                dma_accepted = i2s_dma_write_direct_non_blocking(&i2s_config, dma_src); // zero-copy from PSRAM
-#else
-                dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
-#endif
+
 #if ENABLE_ESP && USE_I2S_32BIT
-                // BT owns the audio: the I2S DMA stays running as the realtime
-                // metronome (DAC powered off), and when it accepts this buffer we
-                // tee the SAME PCM out to the ESP ring. int32 (int16<<16) source,
-                // channels-packed; a mono track is duplicated to L,R. gain folds
-                // in the volume pot (the DAC can't, it's off). Paused frames aren't
-                // teed -> the ring underflows to silence, matching the DAC path.
-                if (g_bt_streaming && dma_accepted) {
-                    esp_link_spi_audio_stream_s32((const int32_t *)dma_src,
-                                                  PCM_FRAME_COUNT, channels, g_bt_gain_q8);
+            if (g_bt_streaming) {
+                // BT owns the audio: the DAC is powered off, so the I2S DMA is
+                // NOT fed here -- it idles (no PSRAM read-master, no hard refill
+                // deadline). Buffer consumption is paced to real time by a
+                // monotonic advancing deadline instead, and each consumed buffer
+                // is teed to the ESP ring (which has ~278 ms of slack to absorb
+                // the timing jitter). Mirrors the GBC BT metronome. Keeping the
+                // tee blocking here for now: we're isolating the effect of
+                // removing the I2S metronome. See [[project_bt_audio_plan]].
+                uint64_t period_us = (uint64_t)PCM_FRAME_COUNT * 1000000ULL
+                                     / (track_sample_rate ? track_sample_rate : 44100);
+                if (bt_next_us == 0) bt_next_us = i2s_now + period_us;   // arm
+
+                if (i2s_now < bt_next_us) {
+                    dma_accepted = false;                  // not buffer time yet
+                } else {
+                    bt_next_us += period_us;
+                    // Anti-windup: after a real stall/pause, resync rather than
+                    // burning a burst of un-paced catch-up buffers.
+                    if ((int64_t)(i2s_now - bt_next_us) > (int64_t)(period_us * 4))
+                        bt_next_us = i2s_now + period_us;
+                    dma_accepted = true;
+                    if (!paused) {
+                        const i2s_sample_t *dma_src;
+                        if (fill_ready) {
+                            dma_src = buf_decoding;
+                            rotate_audio_buffers = true;
+                        } else {
+                            dma_src = buf_play;            // decoder behind: replay
+                            replay_previous_chunk = true;
+                        }
+                        // int32 (int16<<16), channels-packed; mono dup'd to L,R.
+                        // gain folds in the volume pot (the DAC can't -- it's off).
+                        // Paused frames aren't teed -> ring underflows to silence.
+                        esp_link_spi_audio_stream_s32((const int32_t *)dma_src,
+                                                      PCM_FRAME_COUNT, channels, g_bt_gain_q8);
+                    }
                 }
+            } else
 #endif
+            {
+#if ENABLE_ESP && USE_I2S_32BIT
+                bt_next_us = 0;   // not streaming: re-arm the metronome next entry
+#endif
+                if (paused) {
+                    dma_accepted = i2s_dma_write_silence_non_blocking(&i2s_config);
+                } else {
+                    const i2s_sample_t *dma_src;
+                    if (fill_ready) {
+                        dma_src = buf_decoding;
+                        rotate_audio_buffers = true;
+                    } else {
+                        // Decoder fell behind: replay last known-good audio.
+                        dma_src = buf_play;
+                        replay_previous_chunk = true;
+                    }
+#if USE_I2S_32BIT
+                    dma_accepted = i2s_dma_write_direct_non_blocking(&i2s_config, dma_src); // zero-copy from PSRAM
+#else
+                    dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
+#endif
+                }
             }
 
             if (dma_accepted) {
