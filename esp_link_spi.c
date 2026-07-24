@@ -105,7 +105,18 @@ bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
     return true;
 }
 
-size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes)
+/* Shared burst engine: pack `nframes` of the source PCM into 16-bit stereo AUDIO
+ * chunks and clock them to the ESP ring. `src_is_s32` selects the source layout:
+ *   false -> int16 stereo, interleaved L,R      (GBC `stream`, native int16)
+ *   true  -> int32 (int16<<16), `channels`-packed (Music PCM buffers); a mono
+ *            source (channels==1) is duplicated to both output channels.
+ * `gain_q8` is a Q8 amplitude scale (256 == unity, 0 == silence); applied on the
+ * RP side because over BT the DAC (which normally does volume) is powered off.
+ * Reads the ring free-space off MISO and stops early when it can't hold another
+ * full frame (intentional slow-drift/overflow drop). Returns frames sent. */
+static size_t audio_stream_core(const void *pcm, size_t nframes,
+                                bool src_is_s32, uint8_t channels,
+                                uint16_t gain_q8)
 {
     static uint8_t tx[ESP_SPI_SLAVE_BUF];
     static uint8_t rx[ESP_SPI_SLAVE_BUF];
@@ -113,6 +124,10 @@ size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes)
     if (!pcm || nframes == 0) {
         return 0;
     }
+
+    const int16_t *src16 = (const int16_t *)pcm;
+    const int32_t *src32 = (const int32_t *)pcm;
+    const bool     unity = (gain_q8 >= 256u);
 
     size_t sent = 0;
     while (sent < nframes) {
@@ -132,7 +147,29 @@ size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes)
         tx[5] = (uint8_t)(burst >> 8);
         tx[6] = 0;
         tx[7] = 0;
-        memcpy(&tx[ESP_SPI_AUDIO_HDR], &pcm[sent * 2], burst * 4u);
+
+        /* Convert + (optionally) attenuate this burst into the tx payload as
+         * 16-bit stereo. Scaling by gain_q8<=256 can only shrink magnitude, so
+         * the result always fits int16 -> no clamp needed. */
+        int16_t *out = (int16_t *)&tx[ESP_SPI_AUDIO_HDR];
+        for (size_t i = 0; i < burst; ++i) {
+            int32_t l, r;
+            if (src_is_s32) {
+                const int32_t *f = &src32[(sent + i) * channels];
+                l = f[0] >> 16;
+                r = (channels >= 2) ? (f[1] >> 16) : l;
+            } else {
+                const int16_t *f = &src16[(sent + i) * 2];
+                l = f[0];
+                r = f[1];
+            }
+            if (!unity) {
+                l = (l * (int32_t)gain_q8) >> 8;
+                r = (r * (int32_t)gain_q8) >> 8;
+            }
+            *out++ = (int16_t)l;
+            *out++ = (int16_t)r;
+        }
         size_t nbytes = ESP_SPI_AUDIO_HDR + burst * 4u;   /* always 4-aligned */
 
         esp_spi_claim_format();
@@ -157,6 +194,19 @@ size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes)
     }
 
     return sent;
+}
+
+size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes,
+                                 uint16_t gain_q8)
+{
+    return audio_stream_core(pcm, nframes, false, 2, gain_q8);
+}
+
+size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
+                                     uint8_t channels, uint16_t gain_q8)
+{
+    return audio_stream_core(pcm, nframes, true,
+                             channels ? channels : 2, gain_q8);
 }
 
 static void hexdump(const char *tag, const uint8_t *b, unsigned n)

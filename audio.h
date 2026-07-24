@@ -16,6 +16,13 @@
 #endif
 
 uint16_t current_volume_level = 0;
+#if ENABLE_ESP
+// Q8 amplitude gain (256 == unity, 0 == silence) applied to PCM sent over BT.
+// Over Bluetooth the DAC that normally does volume is powered off, so read_volume()
+// folds the volume pot into this software gain instead. Read by the BT audio tee
+// (esp_link_spi_audio_stream*) in main.c (GBC) and mp3.h (Music). See [[project_bt_audio_plan]].
+volatile uint16_t g_bt_gain_q8 = 256;
+#endif
 bool is_muted = false;
 bool headphones_present = false;
 bool prev_headphones_present = false;
@@ -258,6 +265,15 @@ void read_volume() {
         // Clip edges
         if (adc_val < ADC_MIN_CLIP) adc_val = 0;
         else if (adc_val > ADC_MAX_CLIP) adc_val = ADC_MAX_CLIP;
+
+#if ENABLE_ESP
+        // Software volume for BT (DAC is powered off while streaming). Linear
+        // amplitude map from the pot; matches the pot the DAC path also reads, so
+        // the same knob works whether audio goes to the DAC or over Bluetooth.
+        // (Perceptual-curve / AVRCP polish is deferred to Phase 5.)
+        uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
+        g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
+#endif
 
 #if USE_LINEAR_VOLUME_SCALING
         // Scale to 0–DAC_MAX_VOL

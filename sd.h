@@ -3452,6 +3452,12 @@ void rom_file_selector() {
 			a       = gpio_read(IOX_B_A);
 			b       = gpio_read(IOX_B_B);
 			start   = gpio_read(IOX_B_START);
+#if ENABLE_ESP
+			// Service a Port1-sourced ESP event (BT doorbell) so it doesn't leave
+			// nINT stuck asserted at the home screen (a Port0 button read won't
+			// clear it). Detail is picked up by whichever app the user launches.
+			esp_event_poll();
+#endif
 		}
 
 		if (!start && prev_start) {   // just pressed
