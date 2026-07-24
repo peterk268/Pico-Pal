@@ -20,10 +20,15 @@ static inline void print_mem_stats(void)
     size_t psram_used  = sfe_mem_psram_used();
     size_t pex_total   = psram_explicit_size();
     size_t pex_used    = psram_explicit_used();
-    printf("[MEM] SRAM %u/%u KB (%.1f%% free %u KB) | PSRAM %u/%u KB (%.1f%% free %u KB) | PSRAM-aud %u/%u KB\n",
+    // Largest CONTIGUOUS free SRAM block: SRAM free can be ample yet fragmented
+    // into holes too small for a big alloc (e.g. the 64 KB MP3 pData) -> spill to
+    // slow PSRAM. This is the number that predicts that spill.
+    size_t sram_hole   = sfe_mem_sram_max_free_size();
+    printf("[MEM] SRAM %u/%u KB (%.1f%% free %u KB, hole %u KB) | PSRAM %u/%u KB (%.1f%% free %u KB) | PSRAM-aud %u/%u KB\n",
            (unsigned)(sram_used / 1024), (unsigned)(sram_total / 1024),
            sram_total ? (float)(sram_total - sram_used) * 100.0f / (float)sram_total : 0.0f,
            (unsigned)((sram_total - sram_used) / 1024),
+           (unsigned)(sram_hole / 1024),
            (unsigned)(psram_used / 1024), (unsigned)(psram_total / 1024),
            psram_total ? (float)(psram_total - psram_used) * 100.0f / (float)psram_total : 0.0f,
            (unsigned)((psram_total - psram_used) / 1024),

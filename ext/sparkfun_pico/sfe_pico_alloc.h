@@ -40,6 +40,9 @@ extern "C"
     void *sfe_mem_realloc(void *ptr, size_t size);
     void *sfe_mem_calloc(size_t num, size_t size);
     size_t sfe_mem_max_free_size(void);
+    // Largest contiguous free block in the SRAM pool only (diagnostic: predicts
+    // whether an SRAM-first alloc will land in SRAM vs spill to PSRAM).
+    size_t sfe_mem_sram_max_free_size(void);
     size_t sfe_mem_size(void);
     size_t sfe_mem_used(void);
     // Per-pool breakdown: on-chip SRAM vs external PSRAM.

@@ -2981,6 +2981,18 @@ static play_result_t mp3_play_single_track(const char *filepath,
     // report the landing pool by address so a silent PSRAM spill is visible.
     // PCM_FORCE_PSRAM=1: force PSRAM (frees ~96KB SRAM, glitch returns).
     bool pcm_first_alloc = (!s_pcmA || !s_pcmB);
+    if (pcm_first_alloc) {
+        // Decisive fragmentation datapoint: the largest contiguous SRAM hole at
+        // the moment Music allocates its big buffers. If this is < the request
+        // (pData 64 KB, PCM buf 48 KB) the alloc spills to slow PSRAM -> long
+        // decode -> BT crumple. pData already allocated (drmp3_init) by now, so
+        // this reflects what's left after it.
+#if PRINT_MEM_STATS
+        printf("[MEM] at MP3 alloc: largest SRAM hole = %u KB (SRAM free %u KB)\n",
+               (unsigned)(sfe_mem_sram_max_free_size() / 1024),
+               (unsigned)((sfe_mem_sram_size() - sfe_mem_sram_used()) / 1024));
+#endif
+    }
 #if PCM_FORCE_PSRAM
     if (!s_pcmA) s_pcmA = (i2s_sample_t *)psram_malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
     if (!s_pcmB) s_pcmB = (i2s_sample_t *)psram_malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
@@ -3134,6 +3146,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 watchdog_reboot(0, 0, 0); // Force reboot
             }
 
+#if ENABLE_ESP
+            // Event-driven (ESP doorbell): on a BT streaming edge, flip the DAC
+            // power and drive g_bt_streaming for the tee below. Cheap no-op unless
+            // the doorbell fired (serviced by esp_event_poll() in the controls
+            // block). On disconnect it re-inits the DAC so I2S output resumes
+            // seamlessly (the DMA never stopped). See [[project_bt_audio_plan]].
+            bt_audio_service();
+#endif
+
             static uint64_t last_i2s = 0;
             uint64_t i2s_now = time_us_64();
 
@@ -3156,6 +3177,18 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 dma_accepted = i2s_dma_write_direct_non_blocking(&i2s_config, dma_src); // zero-copy from PSRAM
 #else
                 dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
+#endif
+#if ENABLE_ESP && USE_I2S_32BIT
+                // BT owns the audio: the I2S DMA stays running as the realtime
+                // metronome (DAC powered off), and when it accepts this buffer we
+                // tee the SAME PCM out to the ESP ring. int32 (int16<<16) source,
+                // channels-packed; a mono track is duplicated to L,R. gain folds
+                // in the volume pot (the DAC can't, it's off). Paused frames aren't
+                // teed -> the ring underflows to silence, matching the DAC path.
+                if (g_bt_streaming && dma_accepted) {
+                    esp_link_spi_audio_stream_s32((const int32_t *)dma_src,
+                                                  PCM_FRAME_COUNT, channels, g_bt_gain_q8);
+                }
 #endif
             }
 
@@ -3320,6 +3353,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 btn_left  = !gpio_read(IOX_B_LEFT);
                 btn_right = !gpio_read(IOX_B_RIGHT);
                 btn_start = !gpio_read(IOX_B_START);
+
+#if ENABLE_ESP
+                // nINT is shared across both IOX ports: a Port1-sourced ESP event
+                // (BT state change doorbell) won't be cleared by the Port0 button
+                // read above, so also service the ESP event line here (reads Port1,
+                // edge-detects P16, clears nINT). bt_audio_service() at the loop top
+                // consumes the resulting g_esp_event_pending next iteration.
+                esp_event_poll();
+#endif
             }
 
             uint64_t now_us = time_us_64();

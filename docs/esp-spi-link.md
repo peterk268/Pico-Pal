@@ -126,14 +126,23 @@ recognized, non-NOP** command frame. Junk (partial clocking, all-zero NOP
 read-backs, stray bus traffic) leaves the prepared response intact, so the
 request→response two-step can't be desynced under load.
 
-## Bus arbitration (important, still partial)
+## Bus arbitration (single-core-0, no mutex needed)
 
 SPI0 is **shared** with SD and LCD. The master reconfigures baud/format and
 toggles `IOX_ESP_nCS` per transaction (mirrors the SD driver's per-op
-`spi_set_baudrate`). **There is no bus mutex yet** — the bring-up test runs early
-in boot before heavy SD/LCD traffic. Before doing ESP SPI concurrently with SD
-(e.g. streaming audio read from SD out to the ESP), a real bus-ownership mutex is
-required.
+`spi_set_baudrate`). There is **no bus mutex, and none is needed**: every SPI0
+user runs on **core0** and they therefore serialize naturally —
+- SD reads/writes (FatFs, incl. the Music decoder's continuous reads) — core0,
+- LCD commands (`init_spi_lcd`/`lcd_hold_from_gram` in gpu.h, "core0 only") — core0,
+- ESP transactions (`esp_link_spi_*`) — core0.
+
+**core1 runs only `render_loop()`** (DPI/scanvideo over the *parallel* bus) and
+never touches SPI0. Nothing preempts a transaction mid-flight (no IRQ does SPI),
+so back-to-back SD-read → ESP-send calls each complete fully before the next
+reconfigures the bus. This is why Music-over-BT (Phase 3) streams SD-decoded PCM
+out to the ESP **without** a mutex — exactly like GBC's SD saves interleave with
+its audio tee. A mutex would only become necessary if a second core (or an IRQ)
+were given SPI0 access.
 
 ## Building & versioning
 
