@@ -14,6 +14,23 @@
 #define ENABLE_ESP 0
 #endif
 
+// Board variant: 1 = this board has an accessory on IOX P17, so that pin is a
+// real chip-select OUTPUT (IOX_ACCESSORY_nCS). 0 = no accessory, and P17 must
+// stay an INPUT.
+//
+// P17 was originally SD card detect and on most boards it is still wired to the
+// socket's CD pin — a mechanical switch to GND that is closed whenever a card is
+// seated. Configuring it as an output then drives the IOX high into that short,
+// sinking current continuously for no reason. It has also turned up wired to the
+// IMU's INT pin on at least one board, where driving it fights the LSM6DSO's own
+// output and knocks the IMU off I2C entirely (WHO_AM_I fails -> g_step_ready
+// never set -> no step count and no step flash in the top bar, silently).
+// Input is the safe default on every board built so far; flip this to 1 only for
+// a board that genuinely has an accessory hanging off P17.
+#ifndef BOARD_HAS_ACCESSORY
+#define BOARD_HAS_ACCESSORY 0
+#endif
+
 // ENABLE_ESP is the single master for the ESP32 co-processor: the link feature
 // (esp_link.c) only exists on this board, so turn it on with the board. Must be
 // set BEFORE settings_esp_link.h so its #ifndef default (0) doesn't win.

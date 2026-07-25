@@ -110,6 +110,20 @@
 #define IOX_ESP_BOOT         IOX_SD_nEN
 #endif
 
+// IOX Port 1 direction byte: 1 = input, 0 = output. Register bit N == pin P1N,
+// so bit7 is P17 (IOX_ACCESSORY_nCS) and bit6 is P16.
+//
+// Every Port 1 config write must start from this, so the two call sites can't
+// drift apart — esp_event_line_enable() re-asserts the WHOLE byte when it flips
+// P16 to an input, which would otherwise silently turn P17 back into an output.
+// P17 is an input unless the board has an accessory on it; see BOARD_HAS_ACCESSORY
+// in settings.h for why driving it is harmful on the boards that don't.
+#if BOARD_HAS_ACCESSORY
+#define IOX_PORT1_CONFIG   0b00000000
+#else
+#define IOX_PORT1_CONFIG   0b10000000
+#endif
+
 
 void set_up_select() {
     gpio_set_function(GPIO_B_SELECT, GPIO_FUNC_SIO);
@@ -301,10 +315,13 @@ void config_iox_ports() {
 
     // Port 0: all inputs (buttons and DVI detect)
     config_iox_port(0, 0b11111111);
-    // Port 1: outputs (SD, LCD, ESP, Audio control signals) & Camera nCS Input
-    config_iox_port(1, 0b00000000);
+    // Port 1: outputs (SD, LCD, ESP, Audio control signals); P17 direction is
+    // board-dependent (see IOX_PORT1_CONFIG / BOARD_HAS_ACCESSORY).
+    config_iox_port(1, IOX_PORT1_CONFIG);
 
-    // Initialize IOX outputs to defaults
+    // Initialize IOX outputs to defaults. The P17 value here is ignored by the
+    // IOX unless BOARD_HAS_ACCESSORY made it an output — writing the output
+    // register of an input pin is harmless.
     write_iox_port1(0, 1, 1, 0, 0, 0, 1, 1);
 
     sleep_ms(1);
@@ -367,8 +384,9 @@ volatile bool g_esp_event_pending      = false;  // set on an edge; consumer cle
 // Flip IOX P16 to INPUT so the ESP can drive it as the event line. Call ONCE,
 // only after all ESP strap/flashing use of P16 is finished.
 void esp_event_line_enable(void) {
-    // Port1: bit6 (P16) input, all other bits stay outputs.
-    config_iox_port(1, 0b01000000);
+    // Port1: bit6 (P16) input for the event line, on top of the board's base
+    // config so P17's direction is preserved rather than reset to output.
+    config_iox_port(1, IOX_PORT1_CONFIG | 0b01000000);
     read_io_expander_states(1);               // baseline read + clear Port1 nINT
     g_esp_event_last = esp_boot_state;         // P16 level (== sd_nen_state alias)
     g_esp_event_line_enabled = true;
