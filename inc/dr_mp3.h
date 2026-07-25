@@ -2482,11 +2482,12 @@ DRMP3_API void drmp3dec_f32_to_s16(const float *in, drmp3_int16 *out, size_t num
 #define DRMP3_SEEK_LEADING_MP3_FRAMES   2
 #endif
 
-/* LOCAL CHANGE RP2350-GBC: upstream defines this unguarded. Wrapped in #ifndef so
-   settings.h can shrink the read buffer (see DRMP3_DATA_CHUNK_SIZE there). Must stay
-   meaningfully below DRMP3_DATA_CHUNK_SIZE — it is the refill low-water mark, and if
-   the two are equal every decode call refills with a one-frame-sized read.
-   Re-apply on re-vendor. */
+/* LOCAL CHANGE RP2350-GBC: upstream defines this unguarded. Wrapped in #ifndef so the
+   read-buffer size is overridable from settings.h — see the DRMP3_DATA_CHUNK_SIZE block
+   there for the sizing tradeoff (we currently sit at upstream 64K/16K; a 16K/4K attempt
+   was reverted for UI stutter). Must stay meaningfully below DRMP3_DATA_CHUNK_SIZE — it
+   is the refill low-water mark, and if the two are equal every decode call refills with
+   a one-frame-sized read. Re-apply on re-vendor. */
 #ifndef DRMP3_MIN_DATA_CHUNK_SIZE
 #define DRMP3_MIN_DATA_CHUNK_SIZE   16384
 #endif

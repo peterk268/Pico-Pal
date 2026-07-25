@@ -168,34 +168,81 @@
 #define ALARM_AUDIO_FORCE_PSRAM 0
 #endif
 
-// dr_mp3 SD read buffer (s_drmp3_pdata, mp3.h) — MP3 tracks only. Upstream is
-// 64 KB CAP / 16 KB MIN; we run 16/4 to reclaim 48 KB SRAM, the single largest
-// music-mode allocation and the one whose PSRAM spill caused MP3 crackling.
+// dr_mp3 SD read buffer (s_drmp3_pdata, mp3.h) — MP3 tracks only; freed up front
+// for WAV/FLAC/M4A (mp3_play_single_track), so this SRAM is MP3-path-only.
 //
-// dr_mp3 refills when dataSize < MIN, reading (CAP - dataSize), so the CAP-MIN
-// gap is the working window: here 12 KB, ~29 frames (~750 ms) @128 kbps between
-// reads. Bandwidth was never the limit (40 KB/s at 320 kbps vs ~2 MB/s at 24 MHz
-// SPI); the constraints are all decoder-side, and BOTH constants must move
-// together — shrinking CAP alone makes dataSize < MIN true on every call, turning
-// this into a memmove + ~400-byte read per MP3 frame.
+// Held at upstream 64 KB CAP / 16 KB MIN. We tried 16/4 (2026-07-25) to reclaim
+// 48 KB and REVERTED it: audio was fine, including 320 kbps on hardware, but the
+// UI stuttered noticeably more often. dr_mp3 refills when dataSize < MIN, reading
+// (CAP - dataSize), so CAP-MIN is the working window and sets the refill interval:
+//   64/16 -> 48 KB window, one ~24 ms read every ~3 s @128 kbps
+//   16/4  -> 12 KB window, one  ~6 ms read every ~750 ms
+// Same total blocking, 4x the frequency — and rare-but-larger hitches are visibly
+// better than frequent small ones here. The read blocks the UI because decode runs
+// on core0 inside the playback loop; core1 is busy with scanvideo, so there is no
+// cheap place to move SD I/O to. Read frequency and buffer size are the SAME knob
+// in opposite directions, so this is a perceptual tradeoff, not a bug to fix.
 //
-// Floors on CAP, from inc/dr_mp3.h:
-//   - one frame + 4 B, else drmp3d_match_frame() fails and re-reads. Worst case
-//     frame is 1441 B (320 kbps @ 32 kHz), so MIN 4 KB holds ~2.8 of them.
-//   - DRMP3_MAX_FREE_FORMAT_FRAME_SIZE (2304 B). Below this the realloc grow path
-//     (dr_mp3.h ~2833) fires on ordinary files and churns s_drmp3_pdata — exactly
-//     the fragmentation this buffer is pinned to avoid.
+// Not worth re-litigating for SRAM: MP3 already had ~47 KB free, while the tightest
+// codec (ALAC, ~13 KB) frees this buffer anyway and gains nothing. If a future
+// feature genuinely needs MP3-path SRAM, 32 KB / 8 KB is the middle ground
+// (24 KB window, ~1.5 s between reads, ~32 KB reclaimed).
+//
+// Constraints if these are ever changed (from inc/dr_mp3.h) — BOTH must move
+// together, since shrinking CAP alone makes dataSize < MIN true on every call,
+// turning this into a memmove + ~400-byte read per MP3 frame:
+//   - CAP needs one frame + 4 B, else drmp3d_match_frame() fails and re-reads.
+//     Worst case frame is 1441 B (320 kbps @ 32 kHz).
+//   - CAP must clear DRMP3_MAX_FREE_FORMAT_FRAME_SIZE (2304 B), or the realloc grow
+//     path (dr_mp3.h ~2833) fires on ordinary files and churns s_drmp3_pdata —
+//     exactly the fragmentation this pinned buffer exists to prevent.
 //   - the 10-frame sync match (10 × 1441 = 14.4 KB) is where upstream's "16 K"
-//     comes from, but it degrades gracefully (returns nmatch > 0 when the buffer
-//     runs short) and only matters at initial sync / resync, not steady state.
-// Also cuts peak blocking: one 64 KB refill was a ~22-32 ms stall inside a 139 ms
-// PCM buffer; 12 KB is ~6 ms.
-// Raise back to 65536/16384 if a 320 kbps or free-format file ever misbehaves.
+//     comes from; it degrades gracefully (returns nmatch > 0 when the buffer runs
+//     short) and only matters at initial sync / resync, not steady state.
+// Bandwidth is never the limit: 40 KB/s at 320 kbps vs ~2 MB/s at 24 MHz SPI.
 #ifndef DRMP3_DATA_CHUNK_SIZE
-#define DRMP3_DATA_CHUNK_SIZE      (16 * 1024)
+#define DRMP3_DATA_CHUNK_SIZE      (64 * 1024)
 #endif
 #ifndef DRMP3_MIN_DATA_CHUNK_SIZE
-#define DRMP3_MIN_DATA_CHUNK_SIZE  (4 * 1024)
+#define DRMP3_MIN_DATA_CHUNK_SIZE  (16 * 1024)
+#endif
+
+// Max bytes per single f_read on the MP3 path (mp3_fatfs_read, mp3.h). 0 = off.
+//
+// Decouples read SIZE from buffer size. dr_mp3 otherwise asks for the whole free
+// tail of pData (~48 KB = one ~24 ms blocking read on core0's playback loop).
+// The other three codecs read 4 KB at a time and never hitch the UI despite doing
+// 10-30x MORE reads and up to 8x more bytes/sec (WAV: 43 reads/s, 176 KB/s vs
+// MP3's 0.33 reads/s, 16 KB/s) — so per-read size, not frequency or throughput,
+// is what the UI feels. 4 KB matches dr_wav's conv buf and dr_flac's cacheL2.
+//
+// Safe: only a ZERO return means EOF to dr_mp3 (drmp3__on_read_clamped); a short
+// non-zero read leaves dataSize below MIN and it simply refills on the next frame.
+// Costs one extra memmove per refill (<=MIN bytes of SRAM, a few us) — negligible.
+//
+// TESTED 2026-07-25 AND DISABLED (kept as a knob; do not re-enable blindly).
+// At 4 KB with 64/16 this made the UI hitch MORE frequent, not less — hitch rate
+// tracked read COUNT (0.33 -> 1.3 -> ~4 per sec across 64/16, 16/4, and this),
+// so per-read size is not the mechanism. But raw read count isn't either, or WAV
+// (43 reads/s) would be unwatchable. Leading hypothesis is now VARIANCE: WAV reads
+// in every decode call (uniform per-buffer cost) while MP3 reads in only some
+// (spiky). Unconfirmed — measure before acting on it.
+#ifndef MP3_READ_CLAMP_BYTES
+#define MP3_READ_CLAMP_BYTES       0
+#endif
+
+// DIAGNOSTIC, OFF BY DEFAULT — 1 = split each music decode into SD I/O vs decoder
+// CPU and print a windowed summary (mp3.h). Added 2026-07-25 while chasing the MP3
+// UI hitch; kept (not deleted) because that investigation is PARKED, not closed —
+// MP3 peaks at 68 ms of a 70 ms budget vs WAV's 30 ms, so the real fix is UI update
+// scheduling, and this is the tool for that work when it happens.
+// The summary printf itself blocks UART for a few ms, so turn it OFF for normal use
+// and never judge smoothness while it's on — read the numbers only.
+#ifndef MP3_IO_PROFILE
+#define MP3_IO_PROFILE         0
+#endif
+#ifndef MP3_IO_PROFILE_WINDOW
+#define MP3_IO_PROFILE_WINDOW  16   // decodes per summary line (~2.2 s @44.1 kHz)
 #endif
 
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
