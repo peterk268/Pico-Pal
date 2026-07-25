@@ -1079,7 +1079,9 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
                 rowbuf[0] = 0; // filter type 0
                 for (uint32_t x = 0; x < LCD_WIDTH; x++) {
                     uint8_t r, g, b;
-                    rgb565_to_rgb888(front_fb->data[row_index][x], &r, &g, &b);
+                    // unwarm: strip the night blue-light shift so the saved PNG
+                    // is the game's real colors, not the panel's night look.
+                    rgb565_to_rgb888(unwarm_rgb565(front_fb->data[row_index][x]), &r, &g, &b);
                     rowbuf[1 + 3*x + 0] = r;
                     rowbuf[1 + 3*x + 1] = g;
                     rowbuf[1 + 3*x + 2] = b;

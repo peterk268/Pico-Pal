@@ -967,6 +967,22 @@ static inline void washed_desaturate_level(uint8_t *r, uint8_t *g, uint8_t *b, u
     }
 }
 
+// Inverse of the warm tint above, for pixels pulled back out of the framebuffer
+// (screenshots). The night shift is a viewing-comfort effect on the panel — it
+// has no business being baked into a PNG that gets looked at in daylight. Only
+// the tint is undone; wash_out is a deliberate look and stays. Exact except
+// where the tint clipped a channel, which the 565 framebuffer can't recover.
+static inline uint16_t unwarm_rgb565(uint16_t px) {
+    if (active_warmth == 0) return px;
+    uint16_t w = active_warmth >> 2;              // same 0..63 step as the tint
+    uint8_t r8 = ((px >> 11) & 0x1F); r8 = (r8 << 3) | (r8 >> 2);
+    uint8_t g8 = ((px >>  5) & 0x3F); g8 = (g8 << 2) | (g8 >> 4);
+    uint8_t b8 = ( px        & 0x1F); b8 = (b8 << 3) | (b8 >> 2);
+    r8 = (r8 > w) ? (uint8_t)(r8 - w) : 0;
+    b8 = (b8 + w > 255) ? 255 : (uint8_t)(b8 + w);
+    return ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
+}
+
 // MARK: Shift GBC Color
 uint16_t shift_components(uint16_t pixel) {
     // Extract components
