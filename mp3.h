@@ -1195,8 +1195,34 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 }
 
 // ===================================================================
+// TEMPORARY DIAGNOSTIC (MP3_IO_PROFILE, settings.h) — splits the per-buffer
+// decode time into SD I/O vs decoder CPU, for the MP3 UI-hitch investigation.
+// The existing max-only counter can't distinguish "MP3 sits at 44ms and spikes
+// to 68 on read buffers" from "MP3 sits near 68 constantly", and those need
+// different fixes. Wraps the read callbacks of MP3/WAV/FLAC (the three that
+// share fatfs_read_retry here) so the comparison is apples-to-apples.
+// DELETE once the investigation is closed.
+// ===================================================================
+#if MP3_IO_PROFILE
+static uint32_t g_prof_io_us;      // us inside f_read since last reset
+static uint32_t g_prof_io_bytes;
+static uint16_t g_prof_io_count;
+static inline UINT prof_fatfs_read(FIL *f, void *dst, UINT len) {
+    uint64_t t0 = time_us_64();
+    UINT br = fatfs_read_retry(f, dst, len);
+    g_prof_io_us    += (uint32_t)(time_us_64() - t0);
+    g_prof_io_bytes += br;
+    g_prof_io_count++;
+    return br;
+}
+#define PROF_READ(f, d, l) prof_fatfs_read((f), (d), (l))
+#else
+#define PROF_READ(f, d, l) fatfs_read_retry((f), (d), (l))
+#endif
+
+// ===================================================================
 // MP3 direct FatFS read callback (no ring buffer — dr_mp3 buffers
-// internally in DRMP3_DATA_CHUNK_SIZE (16 KB) chunks, same shape as the
+// internally in DRMP3_DATA_CHUNK_SIZE (64 KB) chunks, same shape as the
 // WAV/FLAC/M4A paths).
 // Reads go through fatfs_read_retry() (sd.h) so a transient SPI
 // error doesn't masquerade as EOF.
@@ -1208,12 +1234,24 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 // working onSeek would make drmp3_init() rewind to absolute byte 0 when
 // it doesn't see "ID3" at the current position (our pre-skipped audio
 // frames) and re-read the whole tag — including artwork — through the
-// shared persistent allocator (and a tag larger than the 16 KB buffer
+// shared persistent allocator (and a tag larger than the 64 KB buffer
 // would force it to realloc-grow). Forward-only avoids that.
+//
+// READ CLAMP (MP3_READ_CLAMP_BYTES, settings.h): dr_mp3 always asks for the
+// whole free tail of pData (up to ~48 KB), which is one ~24 ms blocking SD read
+// on the core0 playback loop — visible as a UI hitch. WAV/FLAC read 4 KB at a
+// time (dr_wav's conv buf / dr_flac's cacheL2) at 10-30x the rate and never
+// hitch, so per-read SIZE is the axis that matters, not frequency. Clamping
+// here gives MP3 the same profile. Safe because only a ZERO return means EOF
+// (drmp3__on_read_clamped, dr_mp3.h): a short non-zero read just leaves dataSize
+// below MIN and dr_mp3 refills again on the next frame.
 // ===================================================================
 static size_t mp3_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     mp3_stream_t *s = (mp3_stream_t *)pUserData;
-    return (size_t)fatfs_read_retry(&s->file, pBufferOut, (UINT)bytesToRead);
+#if MP3_READ_CLAMP_BYTES
+    if (bytesToRead > (size_t)MP3_READ_CLAMP_BYTES) bytesToRead = (size_t)MP3_READ_CLAMP_BYTES;
+#endif
+    return (size_t)PROF_READ(&s->file, pBufferOut, (UINT)bytesToRead);
 }
 
 // ===================================================================
@@ -1221,7 +1259,7 @@ static size_t mp3_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRe
 // ===================================================================
 static size_t wav_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     FIL *f = (FIL *)pUserData;
-    return (size_t)fatfs_read_retry(f, pBufferOut, (UINT)bytesToRead);
+    return (size_t)PROF_READ(f, pBufferOut, (UINT)bytesToRead);
 }
 
 static drwav_bool32 wav_fatfs_seek(void *pUserData, int offset, drwav_seek_origin origin) {
@@ -1256,7 +1294,7 @@ static void wav_estimate_track_duration(drwav *wav) {
 // ===================================================================
 static size_t flac_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     FIL *f = (FIL *)pUserData;
-    return (size_t)fatfs_read_retry(f, pBufferOut, (UINT)bytesToRead);
+    return (size_t)PROF_READ(f, pBufferOut, (UINT)bytesToRead);
 }
 
 static drflac_bool32 flac_fatfs_seek(void *pUserData, int offset, drflac_seek_origin origin) {
@@ -2012,27 +2050,27 @@ void mp3_prefetch_finalize_for_music(void) {
 //   Subtotal                   ~263 KB → ~71 KB heap free
 //
 // Music mode SRAM budget (16-bit shown; 32-bit notes inline):
-//   s_drmp3_pdata  (mp3.h)      16 KB  — drmp3 read buffer; MP3 TRACKS ONLY now.
-//                                        (was 64 KB; see DRMP3_DATA_CHUNK_SIZE in
-//                                        settings.h). Freed up front for WAV/FLAC/M4A
-//                                        tracks (they never use it) → +16 KB for them.
+//   s_drmp3_pdata  (mp3.h)      64 KB  — drmp3 read buffer; MP3 TRACKS ONLY now.
+//                                        (size = DRMP3_DATA_CHUNK_SIZE, settings.h).
+//                                        Freed up front for WAV/FLAC/M4A tracks
+//                                        (they never use it) → +64 KB SRAM for them.
 //   s_pcmA + s_pcmB (mp3.h)     48 KB  — PCM double-buffers (24 KB each @16-bit).
 //                                        @32-bit these are 96 KB and live in PSRAM
 //                                        (PCM_ALLOC), NOT SRAM.
 //   I2S DMA buffer (main.c)     24 KB  — PCM_FRAME_COUNT(6144) × 4 B (@32-bit: 48 KB,
 //                                        stays in SRAM).
-//   Subtotal (16-bit MP3)       ~88 KB → ~246 KB heap free between tracks
+//   Subtotal (16-bit MP3)      ~136 KB → ~198 KB heap free between tracks
 //   @32-bit non-MP3 (e.g. ALAC): only the 48 KB SRAM dma_buf is audio-resident in
 //                                SRAM; PCM(96 KB) in PSRAM, drmp3 buffer freed.
 //
 // Persistent SRAM allocations:
-//   drmp3 pData                 16 KB  — static via drmp3_sram_malloc; persists
+//   drmp3 pData                 64 KB  — static via drmp3_sram_malloc; persists
 //                                        across MP3 tracks but FREED up front when
 //                                        a WAV/FLAC/M4A track starts (MP3-only buffer)
 //   drflac state                64 KB  — persistent static via drflac_sram_malloc
 //                                        (only when DRFLAC_PERSISTENT_SRAM=1;
 //                                         when 0, drflac uses normal malloc/free per track)
-//   Subtotal persistent       16–80 KB — allocated on first playback
+//   Subtotal persistent      64–128 KB — allocated on first playback
 //
 // Per-track (freed at track end):
 //   flac_seekcache              ~6 KB  — 512-entry dynamic seek cache
@@ -2060,7 +2098,7 @@ void mp3_prefetch_finalize_for_music(void) {
 // the MP3 decoder uses it (reclaims DRMP3_DATA_CHUNK_SIZE for those formats).
 static uint8_t *s_drmp3_pdata = NULL;
 static size_t   s_drmp3_pdata_cap = 0;
-#define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 16KB (settings.h)
+#define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 64KB (settings.h)
 
 static void *drmp3_sram_malloc(size_t sz, void *pUserData) {
     (void)pUserData;
@@ -2613,7 +2651,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool is_m4a  = has_m4a_extension(filepath);
     bool is_mp3  = !is_wav && !is_flac && !is_m4a;
 
-    // The 16KB drmp3 read buffer (s_drmp3_pdata) is only used by the MP3 decoder.
+    // The 64KB drmp3 read buffer (s_drmp3_pdata) is only used by the MP3 decoder.
     // Release it for WAV/FLAC/M4A tracks so they reclaim that SRAM — freed here,
     // up front (before their decoders allocate) so there's no transient
     // double-allocation peak. An MP3 track re-creates it below / via the drmp3
@@ -2992,7 +3030,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (pcm_first_alloc) {
         // Decisive fragmentation datapoint: the largest contiguous SRAM hole at
         // the moment Music allocates its big buffers. If this is < the request
-        // (pData 16 KB, PCM buf 48 KB) the alloc spills to slow PSRAM -> long
+        // (pData 64 KB, PCM buf 48 KB) the alloc spills to slow PSRAM -> long
         // decode -> BT crumple. pData already allocated (drmp3_init) by now, so
         // this reflects what's left after it.
 #if PRINT_MEM_STATS
@@ -3258,6 +3296,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
             // Decode into buf_decoding only when we actually need another chunk.
             if (!fill_ready && !paused) {
+#if MP3_IO_PROFILE
+                g_prof_io_us = 0; g_prof_io_bytes = 0; g_prof_io_count = 0;
+#endif
                 uint64_t decode_start = time_us_64();
                 uint64_t frames = DECODE_FRAMES(buf_decoding);
                 uint64_t decode_us = time_us_64() - decode_start;
@@ -3268,6 +3309,37 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
                     printf("  [%s max decode: %llu us (budget: 70ms)]\n", fmt, decode_us);
                 }
+#if MP3_IO_PROFILE
+                // Windowed decode/IO split. decode_us INCLUDES g_prof_io_us (the
+                // reads happen inside DECODE_FRAMES), so cpu = decode - io.
+                {
+                    static uint32_t w_n, w_reads;
+                    static uint32_t w_dec_sum, w_dec_max, w_io_sum, w_io_max, w_bytes;
+                    static uint32_t w_dec_min = 0xFFFFFFFFu, w_cpu_max;
+                    uint32_t d  = (uint32_t)decode_us;
+                    uint32_t io = g_prof_io_us;
+                    uint32_t cpu = (d > io) ? (d - io) : 0;
+                    w_n++; w_reads += g_prof_io_count; w_bytes += g_prof_io_bytes;
+                    w_dec_sum += d; w_io_sum += io;
+                    if (d   > w_dec_max) w_dec_max = d;
+                    if (d   < w_dec_min) w_dec_min = d;
+                    if (io  > w_io_max)  w_io_max  = io;
+                    if (cpu > w_cpu_max) w_cpu_max = cpu;
+                    if (w_n >= MP3_IO_PROFILE_WINDOW) {
+                        const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
+                        printf("[PROF %s] n=%lu dec avg/min/max=%lu/%lu/%lu us | io avg/max=%lu/%lu us"
+                               " | cpu max=%lu us | reads=%lu (%lu B)\n",
+                               fmt, (unsigned long)w_n,
+                               (unsigned long)(w_dec_sum / w_n), (unsigned long)w_dec_min,
+                               (unsigned long)w_dec_max,
+                               (unsigned long)(w_io_sum / w_n), (unsigned long)w_io_max,
+                               (unsigned long)w_cpu_max,
+                               (unsigned long)w_reads, (unsigned long)w_bytes);
+                        w_n = w_reads = w_dec_sum = w_dec_max = w_io_sum = w_io_max = 0;
+                        w_bytes = w_cpu_max = 0; w_dec_min = 0xFFFFFFFFu;
+                    }
+                }
+#endif
 
                 if (frames > 0) {
                     played_frames += frames;
