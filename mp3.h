@@ -1196,7 +1196,8 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 
 // ===================================================================
 // MP3 direct FatFS read callback (no ring buffer — dr_mp3 buffers
-// internally in 64 KB chunks, same shape as the WAV/FLAC/M4A paths).
+// internally in DRMP3_DATA_CHUNK_SIZE (16 KB) chunks, same shape as the
+// WAV/FLAC/M4A paths).
 // Reads go through fatfs_read_retry() (sd.h) so a transient SPI
 // error doesn't masquerade as EOF.
 // pUserData is the mp3_stream_t* so drmp3_on_meta receives it too.
@@ -1207,7 +1208,8 @@ static void drmp3_on_meta(void *pUserData, const drmp3_metadata *m) {
 // working onSeek would make drmp3_init() rewind to absolute byte 0 when
 // it doesn't see "ID3" at the current position (our pre-skipped audio
 // frames) and re-read the whole tag — including artwork — through the
-// shared 64 KB persistent allocator. Forward-only avoids that.
+// shared persistent allocator (and a tag larger than the 16 KB buffer
+// would force it to realloc-grow). Forward-only avoids that.
 // ===================================================================
 static size_t mp3_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     mp3_stream_t *s = (mp3_stream_t *)pUserData;
@@ -2010,26 +2012,27 @@ void mp3_prefetch_finalize_for_music(void) {
 //   Subtotal                   ~263 KB → ~71 KB heap free
 //
 // Music mode SRAM budget (16-bit shown; 32-bit notes inline):
-//   s_drmp3_pdata  (mp3.h)      64 KB  — drmp3 read buffer; MP3 TRACKS ONLY now.
-//                                        Freed up front for WAV/FLAC/M4A tracks
-//                                        (they never use it) → +64 KB SRAM for them.
+//   s_drmp3_pdata  (mp3.h)      16 KB  — drmp3 read buffer; MP3 TRACKS ONLY now.
+//                                        (was 64 KB; see DRMP3_DATA_CHUNK_SIZE in
+//                                        settings.h). Freed up front for WAV/FLAC/M4A
+//                                        tracks (they never use it) → +16 KB for them.
 //   s_pcmA + s_pcmB (mp3.h)     48 KB  — PCM double-buffers (24 KB each @16-bit).
 //                                        @32-bit these are 96 KB and live in PSRAM
 //                                        (PCM_ALLOC), NOT SRAM.
 //   I2S DMA buffer (main.c)     24 KB  — PCM_FRAME_COUNT(6144) × 4 B (@32-bit: 48 KB,
 //                                        stays in SRAM).
-//   Subtotal (16-bit MP3)      ~136 KB → ~198 KB heap free between tracks
+//   Subtotal (16-bit MP3)       ~88 KB → ~246 KB heap free between tracks
 //   @32-bit non-MP3 (e.g. ALAC): only the 48 KB SRAM dma_buf is audio-resident in
 //                                SRAM; PCM(96 KB) in PSRAM, drmp3 buffer freed.
 //
 // Persistent SRAM allocations:
-//   drmp3 pData                 64 KB  — static via drmp3_sram_malloc; persists
+//   drmp3 pData                 16 KB  — static via drmp3_sram_malloc; persists
 //                                        across MP3 tracks but FREED up front when
 //                                        a WAV/FLAC/M4A track starts (MP3-only buffer)
 //   drflac state                64 KB  — persistent static via drflac_sram_malloc
 //                                        (only when DRFLAC_PERSISTENT_SRAM=1;
 //                                         when 0, drflac uses normal malloc/free per track)
-//   Subtotal persistent      64–128 KB — allocated on first playback
+//   Subtotal persistent       16–80 KB — allocated on first playback
 //
 // Per-track (freed at track end):
 //   flac_seekcache              ~6 KB  — 512-entry dynamic seek cache
@@ -2048,16 +2051,16 @@ void mp3_prefetch_finalize_for_music(void) {
 // ===================================================================
 
 // Persistent buffer for drmp3's internal pData.
-// drmp3 uses onRealloc(NULL, 64KB) for its first allocation (equivalent
+// drmp3 uses onRealloc(NULL, DRMP3_DATA_CHUNK_SIZE) for its first allocation (equivalent
 // to malloc). Our custom callbacks intercept this and return s_drmp3_pdata
 // instead of calling system malloc, keeping pData in SRAM (always SRAM — hot,
 // random-access — never PSRAM). The onFree callback is a no-op, so it survives
 // across MP3 tracks; it is instead freed EXPLICITLY at the top of
 // mp3_play_single_track when a non-MP3 (WAV/FLAC/M4A) track starts, since only
-// the MP3 decoder uses it (reclaims 64 KB SRAM for those formats).
+// the MP3 decoder uses it (reclaims DRMP3_DATA_CHUNK_SIZE for those formats).
 static uint8_t *s_drmp3_pdata = NULL;
 static size_t   s_drmp3_pdata_cap = 0;
-#define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 64KB
+#define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 16KB (settings.h)
 
 static void *drmp3_sram_malloc(size_t sz, void *pUserData) {
     (void)pUserData;
@@ -2075,7 +2078,7 @@ static void *drmp3_sram_malloc(size_t sz, void *pUserData) {
 static void *drmp3_sram_realloc(void *p, size_t sz, void *pUserData) {
     (void)pUserData;
     // NULL realloc = first allocation. Route through persistent buffer so we
-    // don't leak a new 64KB block on every drmp3_init (our free is a no-op).
+    // don't leak a new pData block on every drmp3_init (our free is a no-op).
     if (p == NULL || p == s_drmp3_pdata) {
         if (sz <= s_drmp3_pdata_cap) return s_drmp3_pdata;
         uint8_t *np = (uint8_t *)realloc(s_drmp3_pdata, sz);
@@ -2610,7 +2613,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool is_m4a  = has_m4a_extension(filepath);
     bool is_mp3  = !is_wav && !is_flac && !is_m4a;
 
-    // The 64KB drmp3 read buffer (s_drmp3_pdata) is only used by the MP3 decoder.
+    // The 16KB drmp3 read buffer (s_drmp3_pdata) is only used by the MP3 decoder.
     // Release it for WAV/FLAC/M4A tracks so they reclaim that SRAM — freed here,
     // up front (before their decoders allocate) so there's no transient
     // double-allocation peak. An MP3 track re-creates it below / via the drmp3
@@ -2989,7 +2992,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (pcm_first_alloc) {
         // Decisive fragmentation datapoint: the largest contiguous SRAM hole at
         // the moment Music allocates its big buffers. If this is < the request
-        // (pData 64 KB, PCM buf 48 KB) the alloc spills to slow PSRAM -> long
+        // (pData 16 KB, PCM buf 48 KB) the alloc spills to slow PSRAM -> long
         // decode -> BT crumple. pData already allocated (drmp3_init) by now, so
         // this reflects what's left after it.
 #if PRINT_MEM_STATS

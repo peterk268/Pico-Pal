@@ -168,6 +168,36 @@
 #define ALARM_AUDIO_FORCE_PSRAM 0
 #endif
 
+// dr_mp3 SD read buffer (s_drmp3_pdata, mp3.h) — MP3 tracks only. Upstream is
+// 64 KB CAP / 16 KB MIN; we run 16/4 to reclaim 48 KB SRAM, the single largest
+// music-mode allocation and the one whose PSRAM spill caused MP3 crackling.
+//
+// dr_mp3 refills when dataSize < MIN, reading (CAP - dataSize), so the CAP-MIN
+// gap is the working window: here 12 KB, ~29 frames (~750 ms) @128 kbps between
+// reads. Bandwidth was never the limit (40 KB/s at 320 kbps vs ~2 MB/s at 24 MHz
+// SPI); the constraints are all decoder-side, and BOTH constants must move
+// together — shrinking CAP alone makes dataSize < MIN true on every call, turning
+// this into a memmove + ~400-byte read per MP3 frame.
+//
+// Floors on CAP, from inc/dr_mp3.h:
+//   - one frame + 4 B, else drmp3d_match_frame() fails and re-reads. Worst case
+//     frame is 1441 B (320 kbps @ 32 kHz), so MIN 4 KB holds ~2.8 of them.
+//   - DRMP3_MAX_FREE_FORMAT_FRAME_SIZE (2304 B). Below this the realloc grow path
+//     (dr_mp3.h ~2833) fires on ordinary files and churns s_drmp3_pdata — exactly
+//     the fragmentation this buffer is pinned to avoid.
+//   - the 10-frame sync match (10 × 1441 = 14.4 KB) is where upstream's "16 K"
+//     comes from, but it degrades gracefully (returns nmatch > 0 when the buffer
+//     runs short) and only matters at initial sync / resync, not steady state.
+// Also cuts peak blocking: one 64 KB refill was a ~22-32 ms stall inside a 139 ms
+// PCM buffer; 12 KB is ~6 ms.
+// Raise back to 65536/16384 if a 320 kbps or free-format file ever misbehaves.
+#ifndef DRMP3_DATA_CHUNK_SIZE
+#define DRMP3_DATA_CHUNK_SIZE      (16 * 1024)
+#endif
+#ifndef DRMP3_MIN_DATA_CHUNK_SIZE
+#define DRMP3_MIN_DATA_CHUNK_SIZE  (4 * 1024)
+#endif
+
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
 // TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
 #define PRINT_MEM_STATS 0
