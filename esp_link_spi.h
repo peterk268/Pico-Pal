@@ -73,6 +73,12 @@ size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes,
 size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
                                      uint8_t channels, uint16_t gain_q8);
 
+/* Mono downmix for the streams above: both output channels get (L+R)/2. The DAC
+ * normally does this in hardware (reg 0x3F data path), but it's powered off
+ * while BT owns the audio, so the same choice is folded in here instead. Set by
+ * audio.h's set_mono_mix(). */
+void esp_link_spi_audio_set_mono(bool mono);
+
 #ifdef __cplusplus
 }
 #endif

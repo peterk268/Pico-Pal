@@ -38,6 +38,10 @@ static void mp3_get_3d_text(char *out, size_t sz) {
     snprintf(out, sz, "%s", g_3d_enabled ? "ON" : "OFF");
 }
 
+static void mp3_get_mono_text(char *out, size_t sz) {
+    snprintf(out, sz, "%s", g_mono_audio ? "Mono" : "Stereo");
+}
+
 static void mp3_get_always_on_text(char *out, size_t sz) {
     snprintf(out, sz, "%s", g_mp3_always_on ? "ON" : "OFF");
 }
@@ -141,6 +145,13 @@ static void mp3_toggle_3d(void) {
     if (is_mp3_app) set_3d(g_3d_enabled ? 0x15 : 0x00, 0x00);
 }
 
+// Stereo <-> mono. Live it's a single DAC data-path write (the codec sums
+// (L+R)/2 itself); offline we only flip the flag, applied on the next launch.
+static void mp3_toggle_mono(void) {
+    if (is_mp3_app) set_mono_mix(!g_mono_audio);
+    else            g_mono_audio = !g_mono_audio;
+}
+
 // Always-On Display: when ON, the Music app dims + stays lit on idle instead of
 // sleeping. Just flips the flag (persisted in system.bin); the idle loop reads
 // it on the next timeout. No live effect needed — toggling happens while awake.
@@ -203,6 +214,7 @@ static void mp3_reset_audio_defaults(void) {
     audio_mode    = AUDIO_AUTO;
     g_eq_preset   = EQ_FLAT;
     g_spk_gain    = SPK_GAIN_12DB;
+    g_mono_audio  = false;          // stereo is the default
 
     if (is_mp3_app) {
         set_gain(g_analog_gain);
@@ -211,6 +223,7 @@ static void mp3_reset_audio_defaults(void) {
         apply_eq_preset(g_eq_preset);
 #endif
         set_3d(0x15, 0x00);
+        set_mono_mix(g_mono_audio);
         apply_audio_mode();
     }
 }
@@ -223,10 +236,10 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-// FULL scope: 5 top + EQ + 3D + Gain + SpkGain + Output + Reset + Always-On +
-// Idle Check-In + Pocket + Twist-to-Menu + Background + 3 Night + Time&Battery +
-// Clear Queue.
-#define MP3_MENU_MAX 22
+// FULL scope: 5 top + EQ + 3D + Gain + SpkGain + Output + Channels + Reset +
+// Always-On + Idle Check-In + Pocket + Twist-to-Menu + Background + 3 Night +
+// Time&Battery + Clear Queue.
+#define MP3_MENU_MAX 23
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -289,6 +302,10 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Audio Output", IG_ITEM_VALUE, mp3_get_audio_mode_text,
         mp3_audio_mode_inc, mp3_audio_mode_dec, mp3_audio_mode_inc, IG_ACT_NONE }));
+    // Stereo (default) or a (L+R)/2 mono downmix — done in the DAC, free.
+    MP3_PUT(((ig_menu_item_t){
+        "Channels       ", IG_ITEM_TOGGLE, mp3_get_mono_text,
+        mp3_toggle_mono, mp3_toggle_mono, mp3_toggle_mono, IG_ACT_NONE }));
     MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));

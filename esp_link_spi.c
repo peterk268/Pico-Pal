@@ -105,6 +105,12 @@ bool esp_link_spi_request(uint8_t cmd, const uint8_t *payload, uint8_t len,
     return true;
 }
 
+/* Mono downmix flag for the tee (see esp_link_spi.h). The DAC does this in
+ * hardware when it owns the audio; it's off during BT, so we sum here. */
+static bool s_audio_mono = false;
+
+void esp_link_spi_audio_set_mono(bool mono) { s_audio_mono = mono; }
+
 /* Shared burst engine: pack `nframes` of the source PCM into 16-bit stereo AUDIO
  * chunks and clock them to the ESP ring. `src_is_s32` selects the source layout:
  *   false -> int16 stereo, interleaved L,R      (GBC `stream`, native int16)
@@ -175,6 +181,9 @@ static size_t audio_stream_core(const void *pcm, size_t nframes,
                 const int16_t *f = &src16[(sent + i) * 2];
                 l = f[0];
                 r = f[1];
+            }
+            if (s_audio_mono) {
+                l = r = (l + r) >> 1;
             }
             if (!unity) {
                 l = (l * (int32_t)gain_q8) >> 8;

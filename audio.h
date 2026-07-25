@@ -57,6 +57,14 @@ extern audio_output_mode_t audio_mode;
 
 uint8_t g_analog_gain = ANALOG_GAIN;  // runtime-editable analog gain ceiling
 bool    g_3d_enabled  = true;          // mirrors set_3d(0x15,0x00) called in setup_dac
+bool    g_mono_audio  = false;         // false = stereo (default), true = (L+R)/2 to both channels
+
+// DAC data-path setup (page 0, reg 0x3F): D7/D6 power L/R DAC, D5-D4 pick the
+// LEFT DAC's source, D3-D2 the RIGHT DAC's, D1-D0 = volume soft-step (00).
+// 01 = "own" channel, 11 = the (L+R)/2 mono mix, so mono is a free hardware
+// downmix — no per-sample CPU work on the decode path. See set_mono_mix().
+#define DAC_DATAPATH_STEREO  0xD4   // 1101 0100: L<-L, R<-R
+#define DAC_DATAPATH_MONO    0xFC   // 1111 1100: L<-(L+R)/2, R<-(L+R)/2
 
 // ========== EQ Presets & Speaker Gain ==========
 typedef enum { EQ_FLAT=0, EQ_BASS_PLUS, EQ_TREBLE_PLUS, EQ_V_CURVE, EQ_VOCAL, EQ_PRESET_COUNT } eq_preset_t;
@@ -435,6 +443,20 @@ void set_3d(uint8_t msb_3d, uint8_t lsb_3d) {
     dac_i2c_write(8, 0x41, lsb_3d);
 }
 
+// Stereo <-> mono. The DAC does the (L+R)/2 sum itself (reg 0x3F data-path
+// mux), so this is one I2C write and costs nothing per sample. Safe to flip
+// while the DAC is running — it's a digital mux ahead of the volume soft-step.
+//
+// Over BT the DAC is powered off entirely, so the same choice has to be made
+// again in the PCM tee that feeds the ESP (esp_link_spi_audio_set_mono).
+void set_mono_mix(bool mono) {
+    g_mono_audio = mono;
+    dac_i2c_write(0, 0x3F, mono ? DAC_DATAPATH_MONO : DAC_DATAPATH_STEREO);
+#if ENABLE_ESP
+    esp_link_spi_audio_set_mono(mono);
+#endif
+}
+
 // MCLK-less clocking for TLV320DAC3101:
 // PLL_CLKIN = BCLK, CODEC_CLKIN = PLL_CLK
 // PLL multiplies BCLK by 32 (P=1, R=1, J=32, D=0).
@@ -561,7 +583,9 @@ void setup_dac() {
     // --- Power up phase ---
     // Power on DAC and mute
     dac_i2c_write(1, 0x23, 0x44); // DAC_L & R mix routing
-    dac_i2c_write(0, 0x3F, 0xD4); // DAC data path set up, l and r dac powered on
+    // DAC data path set up, l and r dac powered on. Honours the mono pref so a
+    // re-init (BT disconnect, power-save exit) doesn't silently snap back to stereo.
+    dac_i2c_write(0, 0x3F, g_mono_audio ? DAC_DATAPATH_MONO : DAC_DATAPATH_STEREO);
     set_volume(0x00, 0x00); // set DAC volume to minimum
     mute_dac(); // DAC muted
 
