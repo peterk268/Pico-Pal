@@ -45,7 +45,15 @@
  * boot for up to ~25s while it scans/connects; set 0 for normal firmware (the BT
  * stack still comes up idle, just no auto self-test). */
 #ifndef ESP_BT_BRINGUP_TEST
-#define ESP_BT_BRINGUP_TEST 1
+#define ESP_BT_BRINGUP_TEST 0
+#endif
+
+/* Music-over-BT refill diagnostics: one line per second on the serial console with
+ * frames/s actually delivered to the ESP ring, transactions used, and the ring
+ * free-space + BT state read back off MISO. Healthy == frames/s tracking the
+ * track's sample rate (~44100). Set 0 once the path is trusted. */
+#ifndef MP3_BT_REFILL_DEBUG
+#define MP3_BT_REFILL_DEBUG 0
 #endif
 
 /* DEV convenience: auto-connect a known, ALREADY-BONDED BT sink at boot, skipping
@@ -93,7 +101,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 18   /* 1.18: BT state changes ring the doorbell (event-driven, no host poll) */
+#define ESP_LINK_FW_EXPECTED_MINOR 19   /* 1.19: demand-refill doorbell (ESP rings when its BT ring drains) */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

@@ -22,6 +22,11 @@ uint16_t current_volume_level = 0;
 // folds the volume pot into this software gain instead. Read by the BT audio tee
 // (esp_link_spi_audio_stream*) in main.c (GBC) and mp3.h (Music). See [[project_bt_audio_plan]].
 volatile uint16_t g_bt_gain_q8 = 256;
+// True while BT audio is streaming: the GBC audio site tees its 16-bit PCM to
+// the ESP over the SPI fat pipe (BT out) and skips the local DAC path. Declared
+// up here (not with the rest of the BT hand-off below) because read_volume()
+// needs it -- see the pot/rail note there.
+volatile bool g_bt_streaming = false;
 #endif
 bool is_muted = false;
 bool headphones_present = false;
@@ -275,12 +280,22 @@ void read_volume() {
         else if (adc_val > ADC_MAX_CLIP) adc_val = ADC_MAX_CLIP;
 
 #if ENABLE_ESP
-        // Software volume for BT (DAC is powered off while streaming). Linear
-        // amplitude map from the pot; matches the pot the DAC path also reads, so
-        // the same knob works whether audio goes to the DAC or over Bluetooth.
-        // (Perceptual-curve / AVRCP polish is deferred to Phase 5.)
-        uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
-        g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
+        // Software volume for BT (the DAC that normally does volume is powered off
+        // while streaming). Linear amplitude map from the same pot the DAC path
+        // reads, so one knob works either way.
+        //
+        // BUT ONLY WHILE THE AUDIO RAIL IS UP. The pot is powered from the rail
+        // IOX_AUDIO_EN gates, so the moment BT takes over and we cut that rail the
+        // ADC reads ~0 -- and this map would then compute gain 0, i.e. multiply
+        // every sample by zero and send digital silence over a perfectly healthy
+        // link. That is exactly what it did: audible until the first read_volume()
+        // after the hand-off, then silence forever. So while streaming, hold the
+        // gain latched at its last rail-up value (see bt_latch_gain_from_pot(),
+        // called just before the rail drops).
+        if (!g_bt_streaming) {
+            uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
+            g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
+        }
 #endif
 
 #if USE_LINEAR_VOLUME_SCALING
@@ -660,9 +675,21 @@ static inline void alternate_eq(void)
 
 #if ENABLE_ESP
 // MARK: - Bluetooth audio DAC hand-off (Phase 2)
-// True while BT audio is streaming: the GBC audio site tees its 16-bit PCM to
-// the ESP over the SPI fat pipe (BT out) and skips the local DAC path.
-volatile bool g_bt_streaming = false;
+// (g_bt_streaming is declared near the top of this file -- read_volume() needs it.)
+
+// Latch the BT software gain from the volume pot. MUST be called while the audio
+// rail is still up -- the pot is powered from the rail IOX_AUDIO_EN gates, so once
+// we cut it for BT the ADC reads ~0. This is the last honest look at the knob, so
+// the position it was at when BT took over is the volume BT gets. (While streaming
+// the knob is physically unreadable; the sink's own volume still applies.)
+static inline void bt_latch_gain_from_pot(void)
+{
+    adc_select_input(GPIO_AUD_POT_ADC - 40);
+    uint16_t adc_val = read_adc();
+    if (adc_val > ADC_MAX_CLIP) adc_val = ADC_MAX_CLIP;
+    uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
+    g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
+}
 
 // Service a BT state-change EVENT, then flip DAC power on the streaming edge.
 //
@@ -677,10 +704,42 @@ volatile bool g_bt_streaming = false;
 //                    PIO/DMA keep clocking, so the GBC loop stays paced).
 //   BT drops      -> power the DAC back on and RE-INIT it (setup_dac) + re-run
 //                    headphone routing, exactly like extreme_powersave_exit().
+// Set by the doorbell when the ESP's BT ring has drained and wants a top-up.
+// Consumed by the Music refill path (mp3.h); irrelevant to the GBC blocking tee.
+volatile bool g_bt_refill_wanted = false;
+
+// Restore local audio output after the BT stream drops (disconnect / stop): power
+// the DAC back on and re-init it, exactly like extreme_powersave_exit(). Shared by
+// bt_audio_service() (GBC/boot, UART-detected) and the Music refill path
+// (MISO-detected). Clears both BT flags.
+static inline void bt_stream_dropped(void)
+{
+    gpio_write(IOX_AUDIO_EN, 1);            // power DAC back on
+    sleep_ms(10);                           // LDO settle before DAC I2C
+    setup_dac();                            // re-init (was power-cycled)
+    detect_headphones();
+    prev_headphones_present = !headphones_present;  // force routing re-eval
+    g_bt_streaming     = false;
+    g_bt_refill_wanted = false;
+    printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
+}
+
+// GBC + boot-reconcile doorbell handler (UART). The GBC tee is proactive (its
+// blocking i2s_dma_write keeps the ESP ring full), so here we only reconcile
+// connect/disconnect. fw 1.19 adds frequent demand-refill doorbells, which for
+// GBC are spurious -> rate-limit the streaming-state UART round-trip so they don't
+// steal loop time (disconnect is rare; ~300 ms detection is fine).
 static inline void bt_audio_service(void)
 {
     if (!g_esp_event_pending) return;   // event-driven: no doorbell => nothing to do
     g_esp_event_pending = false;        // consume the edge
+
+    if (g_bt_streaming) {
+        static uint32_t last_check_us = 0;
+        uint32_t now = time_us_32();
+        if (now - last_check_us < 300000u) return;   // skip refill-doorbell spam
+        last_check_us = now;
+    }
 
     esp_link_bt_status_t st;
     if (!esp_link_bt_get_status(&st)) return;
@@ -688,16 +747,34 @@ static inline void bt_audio_service(void)
     if (streaming == g_bt_streaming) return;   // event, but not a streaming edge
 
     if (streaming) {
+        bt_latch_gain_from_pot();               // last look at the knob (rail up)
         gpio_write(IOX_AUDIO_EN, 0);            // DAC off, BT owns audio
+        g_bt_streaming     = true;
+        g_bt_refill_wanted = true;              // prime the first Music top-up
         printf("[bt] streaming -> DAC powered down, audio to BT\n");
     } else {
-        gpio_write(IOX_AUDIO_EN, 1);            // power DAC back on
-        sleep_ms(10);                           // LDO settle before DAC I2C
-        setup_dac();                            // re-init (was power-cycled)
-        detect_headphones();
-        prev_headphones_present = !headphones_present;  // force routing re-eval
-        printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
+        bt_stream_dropped();                    // DAC back on + re-init
     }
-    g_bt_streaming = streaming;
+}
+
+// Music-app doorbell handler. While streaming, a doorbell is the ESP asking for a
+// ring refill: just flag it (NO UART) -- the refill path reads ring-free + BT
+// state off MISO to pace the top-up AND to catch a disconnect. Before streaming,
+// it's a connect edge: one UART GET_STATUS to take audio over to BT.
+static inline void bt_music_doorbell(void)
+{
+    if (!g_esp_event_pending) return;
+    g_esp_event_pending = false;
+
+    if (g_bt_streaming) { g_bt_refill_wanted = true; return; }
+
+    esp_link_bt_status_t st;
+    if (!esp_link_bt_get_status(&st)) return;
+    if (st.state != ESP_LINK_BT_STREAMING) return;   // still connecting / other
+    bt_latch_gain_from_pot();                        // last look at the knob (rail up)
+    gpio_write(IOX_AUDIO_EN, 0);
+    g_bt_streaming     = true;
+    g_bt_refill_wanted = true;
+    printf("[bt] streaming -> DAC powered down, audio to BT\n");
 }
 #endif // ENABLE_ESP

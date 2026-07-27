@@ -422,6 +422,17 @@ int main(void)
 	}
 #endif
 	watchdog_update();
+#if ENABLE_ESP
+	// The BT connect above (auto-connect or scan bring-up) may have reached
+	// STREAMING right here at boot — BEFORE any app loop was running
+	// esp_event_poll()/bt_audio_service() to catch the state-change doorbell edge.
+	// With that edge missed, g_bt_streaming would stay false in the music/GBC app,
+	// so the tee never runs and the DAC is never powered down (BT sink silent).
+	// Force a one-shot reconcile: flag a pending event so the first app-loop
+	// bt_audio_service() reads the real ESP state and syncs DAC power +
+	// g_bt_streaming. Harmless no-op if BT never connected.
+	g_esp_event_pending = true;
+#endif
 #endif
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
