@@ -12,6 +12,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>   /* malloc for the tee burst scratch */
 #include <string.h>
 
 #include "pico/stdlib.h"
@@ -111,124 +112,199 @@ static bool s_audio_mono = false;
 
 void esp_link_spi_audio_set_mono(bool mono) { s_audio_mono = mono; }
 
-/* Shared burst engine: pack `nframes` of the source PCM into 16-bit stereo AUDIO
- * chunks and clock them to the ESP ring. `src_is_s32` selects the source layout:
- *   false -> int16 stereo, interleaved L,R      (GBC `stream`, native int16)
+/* ------------------------------------------------------------------------- *
+ * Audio streaming to the ESP BT ring.
+ *
+ * A "tee" packs `nframes` of source PCM into 16-bit stereo AUDIO chunks and
+ * clocks them to the ESP over CS-bounded bursts (<= ESP_SPI_AUDIO_MAX_FRAMES
+ * frames each; one CS assertion = one slave DMA transaction). `src_is_s32`
+ * selects the source layout:
+ *   false -> int16 stereo, interleaved L,R       (GBC `stream`, native int16)
  *   true  -> int32 (int16<<16), `channels`-packed (Music PCM buffers); a mono
  *            source (channels==1) is duplicated to both output channels.
  * `gain_q8` is a Q8 amplitude scale (256 == unity, 0 == silence); applied on the
  * RP side because over BT the DAC (which normally does volume) is powered off.
- * Reads the ring free-space off MISO and stops early when it can't hold another
- * full frame (intentional slow-drift/overflow drop). Returns frames sent. */
-static size_t audio_stream_core(const void *pcm, size_t nframes,
-                                bool src_is_s32, uint8_t channels,
-                                uint16_t gain_q8)
+ *
+ * Two callers:
+ *   - GBC game audio: esp_link_spi_audio_stream() sends a whole (small) frame's
+ *     worth back-to-back in one blocking call; its own blocking i2s_dma_write
+ *     paces to 44.1 kHz and keeps the ESP ring full proactively.
+ *   - Music-over-BT: esp_link_spi_audio_send_chunk_s32() sends ONE small chunk
+ *     (a couple of bursts) per ESP refill doorbell so the playback loop stays
+ *     responsive, and hands back the ring free-space + BT state the ESP reported
+ *     on MISO so the caller can demand-pace itself and spot disconnects.
+ *
+ * Each burst is one atomic, self-contained CS transaction, so the shared spi0 bus
+ * is free between bursts (an SD read can slot in) -- no DMA, no bus read-master.
+ * Every burst also reads the ring free-space back off MISO and clears the tee
+ * when it can't hold another full burst (overflow drop = back-pressure). */
+
+typedef struct {
+    const void *pcm;        /* source buffer                                   */
+    size_t      nframes;    /* total frames to send                            */
+    size_t      sent;       /* frames already sent                             */
+    bool        src_is_s32;
+    uint8_t     channels;   /* s32 packing (mono dup'd to L,R)                  */
+    uint16_t    gain_q8;
+    bool        active;     /* frames remain AND ring not full                 */
+    /* Last MISO status seen (the ESP's RESP_AUDIO reply: ring free-space in
+     * frames + coarse BT state byte). Valid only if status_valid. */
+    bool        status_valid;
+    uint16_t    last_free;
+    uint8_t     last_state;
+} audio_tee_t;
+
+/* Burst scratch, heap-allocated ON FIRST USE rather than pinned in .bss. BT
+ * streaming only starts well after the app has laid out its big buffers (e.g.
+ * the 64 KB MP3 pData), so keeping these out of static SRAM leaves the low heap
+ * free for those SRAM-first allocations. If SRAM is tight they may land in
+ * PSRAM, which is fine -- they only feed programmed-I/O SPI. Shared by every
+ * tee: the blocking and incremental drains all run on core0 and never nest. */
+static uint8_t *s_tee_tx = NULL;
+static uint8_t *s_tee_rx = NULL;
+
+static bool tee_scratch_ready(void)
 {
-    // The burst scratch buffers (8 KB total) are heap-allocated ON FIRST USE
-    // rather than pinned in .bss. BT streaming only starts well after the app has
-    // laid out its big buffers (e.g. the 64 KB MP3 `pData`), so keeping these out
-    // of static SRAM leaves the low heap free for those SRAM-first allocations to
-    // win a contiguous block -- .bss here would just lower the heap ceiling and
-    // could be the 8 KB that tips a decode buffer into slow PSRAM. If SRAM is
-    // tight these may themselves land in PSRAM, which is the right trade: they
-    // only feed programmed-I/O SPI, far cheaper there than a hot decode buffer.
-    static uint8_t *tx = NULL;
-    static uint8_t *rx = NULL;
+    if (!s_tee_tx) s_tee_tx = (uint8_t *)malloc(ESP_SPI_SLAVE_BUF);
+    if (!s_tee_rx) s_tee_rx = (uint8_t *)malloc(ESP_SPI_SLAVE_BUF);
+    return s_tee_tx && s_tee_rx;
+}
 
-    if (!pcm || nframes == 0) {
-        return 0;
-    }
-    if (!tx) tx = (uint8_t *)malloc(ESP_SPI_SLAVE_BUF);
-    if (!rx) rx = (uint8_t *)malloc(ESP_SPI_SLAVE_BUF);
-    if (!tx || !rx) {
-        return 0;   // no scratch -> skip this burst (audio just drops; no crash)
+/* Send ONE CS-bounded burst of the tee. Clears t->active when the source is
+ * exhausted or the ring signals it can't hold another burst. */
+static void tee_send_burst(audio_tee_t *t)
+{
+    uint8_t *tx = s_tee_tx, *rx = s_tee_rx;
+
+    size_t burst = t->nframes - t->sent;
+    if (burst > ESP_SPI_AUDIO_MAX_FRAMES) {
+        burst = ESP_SPI_AUDIO_MAX_FRAMES;
     }
 
-    const int16_t *src16 = (const int16_t *)pcm;
-    const int32_t *src32 = (const int32_t *)pcm;
-    const bool     unity = (gain_q8 >= 256u);
+    /* header: sync sync cmd rsv n_lo n_hi rsv rsv */
+    tx[0] = ESP_LINK_SYNC0;
+    tx[1] = ESP_LINK_SYNC1;
+    tx[2] = ESP_SPI_CMD_AUDIO;
+    tx[3] = 0;
+    tx[4] = (uint8_t)(burst & 0xFFu);
+    tx[5] = (uint8_t)(burst >> 8);
+    tx[6] = 0;
+    tx[7] = 0;
 
-    size_t sent = 0;
-    while (sent < nframes) {
-        size_t burst = nframes - sent;
-        if (burst > ESP_SPI_AUDIO_MAX_FRAMES) {
-            burst = ESP_SPI_AUDIO_MAX_FRAMES;
-        }
-
-        /* One burst = one CS assertion = one slave DMA transaction. Clock the
-         * 8-byte header + burst*4 PCM bytes contiguously, then deassert CS to end
-         * the slave's transaction. No mid-burst re-arm, so nothing to race. */
-        tx[0] = ESP_LINK_SYNC0;
-        tx[1] = ESP_LINK_SYNC1;
-        tx[2] = ESP_SPI_CMD_AUDIO;
-        tx[3] = 0;
-        tx[4] = (uint8_t)(burst & 0xFFu);
-        tx[5] = (uint8_t)(burst >> 8);
-        tx[6] = 0;
-        tx[7] = 0;
-
-        /* Convert + (optionally) attenuate this burst into the tx payload as
-         * 16-bit stereo. Scaling by gain_q8<=256 can only shrink magnitude, so
-         * the result always fits int16 -> no clamp needed. */
-        int16_t *out = (int16_t *)&tx[ESP_SPI_AUDIO_HDR];
+    /* Convert + (optionally) attenuate this burst into the tx payload as 16-bit
+     * stereo. gain_q8 <= 256 can only shrink magnitude -> always fits int16. */
+    const bool unity = (t->gain_q8 >= 256u);
+    int16_t *out = (int16_t *)&tx[ESP_SPI_AUDIO_HDR];
+    if (t->src_is_s32) {
+        const int32_t *src = (const int32_t *)t->pcm;
+        const uint8_t  ch  = t->channels;
         for (size_t i = 0; i < burst; ++i) {
-            int32_t l, r;
-            if (src_is_s32) {
-                const int32_t *f = &src32[(sent + i) * channels];
-                l = f[0] >> 16;
-                r = (channels >= 2) ? (f[1] >> 16) : l;
-            } else {
-                const int16_t *f = &src16[(sent + i) * 2];
-                l = f[0];
-                r = f[1];
-            }
-            if (s_audio_mono) {
-                l = r = (l + r) >> 1;
-            }
-            if (!unity) {
-                l = (l * (int32_t)gain_q8) >> 8;
-                r = (r * (int32_t)gain_q8) >> 8;
-            }
+            const int32_t *f = &src[(t->sent + i) * ch];
+            int32_t l = f[0] >> 16;
+            int32_t r = (ch >= 2) ? (f[1] >> 16) : l;
+            if (s_audio_mono) { l = r = (l + r) >> 1; }
+            if (!unity) { l = (l * (int32_t)t->gain_q8) >> 8;
+                          r = (r * (int32_t)t->gain_q8) >> 8; }
             *out++ = (int16_t)l;
             *out++ = (int16_t)r;
         }
-        size_t nbytes = ESP_SPI_AUDIO_HDR + burst * 4u;   /* always 4-aligned */
-
-        esp_spi_claim_format();
-        esp_cs_assert();
-        sleep_us(ESP_SPI_CS_SETUP_US);
-        spi_write_read_blocking(ESP_SPI_HW, tx, rx, nbytes);
-        esp_cs_deassert();
-
-        sent += burst;
-
-        /* MISO carries the status the slave prepared during the PREVIOUS burst
-         * (lags one frame — fine for a slowly-changing fill level). If the ring
-         * can't even hold another full frame, stop: drop the rest so the ring
-         * drains back down (bounds latency + is the slow clock-drift release). */
-        if (rx[0] == ESP_LINK_SYNC0 && rx[1] == ESP_LINK_SYNC1 &&
-            rx[2] == ESP_SPI_RESP_AUDIO) {
-            uint16_t freef = (uint16_t)(rx[3] | (rx[4] << 8));
-            if (freef < burst) {
-                break;
-            }
+    } else {
+        const int16_t *src = (const int16_t *)t->pcm;
+        for (size_t i = 0; i < burst; ++i) {
+            const int16_t *f = &src[(t->sent + i) * 2];
+            int32_t l = f[0], r = f[1];
+            if (s_audio_mono) { l = r = (l + r) >> 1; }
+            if (!unity) { l = (l * (int32_t)t->gain_q8) >> 8;
+                          r = (r * (int32_t)t->gain_q8) >> 8; }
+            *out++ = (int16_t)l;
+            *out++ = (int16_t)r;
         }
     }
+    size_t nbytes = ESP_SPI_AUDIO_HDR + burst * 4u;   /* always 4-aligned */
 
-    return sent;
+    esp_spi_claim_format();
+    esp_cs_assert();
+    sleep_us(ESP_SPI_CS_SETUP_US);
+    spi_write_read_blocking(ESP_SPI_HW, tx, rx, nbytes);
+    esp_cs_deassert();
+
+    t->sent += burst;
+
+    /* Capture the MISO status the slave prepared during the PREVIOUS transaction
+     * (lags one -- fine for a slowly-changing level/state): ring free-space in
+     * frames [3..4] + coarse BT state byte [5]. */
+    if (rx[0] == ESP_LINK_SYNC0 && rx[1] == ESP_LINK_SYNC1 &&
+        rx[2] == ESP_SPI_RESP_AUDIO) {
+        t->last_free    = (uint16_t)(rx[3] | (rx[4] << 8));
+        t->last_state   = rx[5];
+        t->status_valid = true;
+    }
+
+    if (t->sent >= t->nframes) {
+        t->active = false;                       /* whole source sent */
+    } else if (t->status_valid && t->last_free < burst) {
+        t->active = false;                       /* ring full: drop the rest */
+    }
+}
+
+/* Blocking full drain (GBC): send every burst in one call. Returns frames sent. */
+static size_t audio_stream_blocking(const void *pcm, size_t nframes,
+                                    bool src_is_s32, uint8_t channels,
+                                    uint16_t gain_q8)
+{
+    if (!pcm || nframes == 0 || !tee_scratch_ready()) {
+        return 0;
+    }
+    audio_tee_t t = { .pcm = pcm, .nframes = nframes, .sent = 0,
+                      .src_is_s32 = src_is_s32,
+                      .channels = channels ? channels : 2,
+                      .gain_q8 = gain_q8, .active = true };
+    while (t.active) {
+        tee_send_burst(&t);
+    }
+    return t.sent;
 }
 
 size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes,
                                  uint16_t gain_q8)
 {
-    return audio_stream_core(pcm, nframes, false, 2, gain_q8);
+    return audio_stream_blocking(pcm, nframes, false, 2, gain_q8);
 }
 
 size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
                                      uint8_t channels, uint16_t gain_q8)
 {
-    return audio_stream_core(pcm, nframes, true,
-                             channels ? channels : 2, gain_q8);
+    return audio_stream_blocking(pcm, nframes, true, channels, gain_q8);
+}
+
+/* Demand-driven chunk send (Music-over-BT): blocking-send `nframes` (proven path,
+ * = the GBC-validated tee), and hand back the ring free-space + BT state the ESP
+ * reported on MISO. Call it once per refill doorbell with a small nframes so the
+ * loop stays responsive between chunks. nframes==0 sends a header-only "peek" to
+ * read status without pushing PCM (used to detect disconnect when the current
+ * buffer is already drained). *free_out is frames of ring space; *state_out is
+ * ESP_LINK_BT_* (from the shared proto). Both default to 0xFFFF/0xFF if the ESP
+ * didn't present a valid status this call. */
+size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
+                                         uint8_t channels, uint16_t gain_q8,
+                                         uint16_t *free_out, uint8_t *state_out)
+{
+    if (nframes > 0 && !pcm) nframes = 0;        /* null src -> peek, never deref */
+
+    audio_tee_t t = { .pcm = pcm, .nframes = nframes, .sent = 0,
+                      .src_is_s32 = true, .channels = channels ? channels : 2,
+                      .gain_q8 = gain_q8, .active = true, .status_valid = false };
+
+    if (tee_scratch_ready()) {
+        /* active starts true so a 0-frame tee still clocks ONE header-only
+         * transaction (burst computes to 0) -- that's the peek. */
+        while (t.active) {
+            tee_send_burst(&t);
+        }
+    }
+    if (free_out)  *free_out  = t.status_valid ? t.last_free  : 0xFFFFu;
+    if (state_out) *state_out = t.status_valid ? t.last_state : 0xFFu;
+    return t.sent;
 }
 
 static void hexdump(const char *tag, const uint8_t *b, unsigned n)

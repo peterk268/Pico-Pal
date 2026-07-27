@@ -50,6 +50,17 @@ static const char *TAG = "esp_link_bt";
 static int16_t s_ring[BT_RING_FRAMES * 2];
 static volatile uint32_t s_ring_w, s_ring_r;      /* frame indices, free-running */
 
+/* Demand-refill doorbell: when the A2DP consumer has drained the ring to at least
+ * BT_REFILL_SIGNAL_FREE frames of free space, ring the RP2350 (same nINT doorbell
+ * as state changes; the RP demuxes via the MISO status) so it tops the ring back
+ * up. Level-triggered but rate-limited to once per BT_REFILL_MIN_GAP_FRAMES
+ * actually drained, so a lagging producer keeps getting nudged (no deadlock) while
+ * a keeping-up one isn't spammed. Must exceed the RP's ESP_SPI_AUDIO_REFILL_
+ * TARGET_FREE so the two form a hysteresis band. */
+#define BT_REFILL_SIGNAL_FREE    6144u
+#define BT_REFILL_MIN_GAP_FRAMES 1024u
+static uint32_t s_refill_drained;                 /* frames drained since last poke */
+
 /* A2DP callback events are dispatched to BtAppTask through this signal. */
 enum { BT_SM_A2D_EVT = 0x01 };
 
@@ -292,6 +303,7 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
     uint32_t w = s_ring_w;                   /* snapshot producer index once     */
     __atomic_thread_fence(__ATOMIC_ACQUIRE); /* ...before reading the ring data  */
     uint32_t r = s_ring_r;
+    uint32_t r0 = r;
     for (int i = 0; i < need; i++) {
         if (w != r) {                        /* data available */
             uint32_t idx = (r % BT_RING_FRAMES) * 2;
@@ -304,6 +316,14 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
         }
     }
     s_ring_r = r;
+
+    /* Demand-refill doorbell (see BT_REFILL_* above). */
+    s_refill_drained += (r - r0);
+    uint32_t freef = BT_RING_FRAMES - (w - r);
+    if (freef >= BT_REFILL_SIGNAL_FREE && s_refill_drained >= BT_REFILL_MIN_GAP_FRAMES) {
+        s_refill_drained = 0;
+        esp_link_event_signal();
+    }
     return need * 4;
 }
 
