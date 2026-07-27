@@ -1364,6 +1364,73 @@ static inline void mp3_zero_pcm_tail(i2s_sample_t *pcm,
     memset(pcm + start, 0, (total - start) * sizeof(i2s_sample_t));
 }
 
+#if ENABLE_ESP && USE_I2S_32BIT
+// ---------------------------------------------------------------------------
+// 48k -> 44.1k resample for the Bluetooth path.
+//
+// WHY THIS EXISTS: Bluedroid's A2DP source hardcodes its PCM feeding rate to
+// 44100 (btc_a2dp_source_setup_codec(), "for now hardcode 44.1 khz"), and there
+// is no public API or Kconfig to change it. Its encoder CAN run at 48k, but the
+// only reconfigure path (btc_a2dp_source_pcm2sbc_init) just re-inits the local
+// SBC encoder -- it never renegotiates AVDTP with the sink, so switching mid
+// stream would emit 48k frames inside a stream the sink negotiated at 44.1k.
+// Doing it natively means patching IDF itself, which we can't reach from our
+// component. So we meet the ESP where it is: hand it 44.1k always. A 48k track
+// otherwise plays ~8.8% slow and ~1.4 semitones flat over BT.
+//
+// IN PLACE IS SAFE, and only for DOWN-sampling: output frame i reads source
+// position i*src_rate/44100, and src_rate > 44100 makes that >= i, so the read
+// cursor is always at or ahead of the write cursor and we never clobber input we
+// still need. Up-sampling would clobber (and overrun), hence the guard below --
+// sub-44.1k tracks are left alone rather than corrupted.
+//
+// `phase_q16` carries the fractional read position across buffers so the rate is
+// exact long-term (resetting it each buffer would drift and tick every 139 ms).
+// Linear interpolation is plenty here: the result is SBC-encoded (lossy) straight
+// afterwards, and this costs ~0.3 ms against a ~120 ms decode.
+//
+// Returns the number of output frames now valid in `pcm`.
+static inline uint32_t mp3_resample_to_44100_inplace(i2s_sample_t *pcm,
+                                                     uint32_t in_frames,
+                                                     uint32_t src_rate,
+                                                     uint8_t channels,
+                                                     uint32_t *phase_q16)
+{
+    if (!pcm || !in_frames || !channels || src_rate <= 44100u) {
+        if (phase_q16) *phase_q16 = 0;
+        return in_frames;                    // nothing to do (or unsafe to do)
+    }
+
+    const uint32_t step = (uint32_t)(((uint64_t)src_rate << 16) + 22050u) / 44100u;
+    uint32_t pos = phase_q16 ? *phase_q16 : 0;
+    uint32_t out = 0;
+
+    while ((pos >> 16) < in_frames) {
+        const uint32_t i0   = pos >> 16;
+        const uint32_t frac = pos & 0xFFFFu;
+        // Clamp the tail: the very last frame has no successor to interpolate
+        // toward. Worst case is a sub-sample error once per buffer -- inaudible,
+        // and far simpler than carrying a frame across the rotation.
+        const uint32_t i1 = (i0 + 1u < in_frames) ? (i0 + 1u) : i0;
+
+        for (uint8_t c = 0; c < channels; ++c) {
+            // Samples are int16<<16; interpolate on the int16 values so the
+            // difference can't overflow, then re-widen.
+            const int32_t a = (int32_t)(pcm[(size_t)i0 * channels + c] >> 16);
+            const int32_t b = (int32_t)(pcm[(size_t)i1 * channels + c] >> 16);
+            const int32_t v = a + (int32_t)((((int64_t)(b - a)) * (int32_t)frac) >> 16);
+            pcm[(size_t)out * channels + c] = (i2s_sample_t)(v << 16);
+        }
+        pos += step;
+        ++out;
+    }
+
+    // Leftover fractional position carries into the next buffer.
+    if (phase_q16) *phase_q16 = pos - (in_frames << 16);
+    return out;
+}
+#endif  // ENABLE_ESP && USE_I2S_32BIT
+
 #if USE_I2S_32BIT
 
 // dr_mp3 is fixed-point — s16 is its NATIVE output. Decode straight into the s32
@@ -3130,6 +3197,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
     uint8_t  bt_bad_state   = 0;      // consecutive non-STREAMING status reads
     // Latched "audio beats UI" state (hysteresis; see the controls guard below).
     bool     bt_ui_gated    = false;
+    // Frames the BT tee may stream out of buf_play / buf_decoding. Equal to
+    // PCM_FRAME_COUNT unless the buffer was resampled down to 44.1k, which yields
+    // fewer -- so these ride along with the buffers through the rotate below and
+    // the tee must use bt_play_frames, NOT PCM_FRAME_COUNT.
+    uint32_t bt_rs_phase       = 0;   // fractional read position, carried across buffers
+    uint32_t bt_play_frames    = PCM_FRAME_COUNT;
+    uint32_t bt_decoded_frames = PCM_FRAME_COUNT;
+    if (g_bt_streaming && track_sample_rate > 44100u) {
+        bt_play_frames    = mp3_resample_to_44100_inplace(buf_play, PCM_FRAME_COUNT,
+                                track_sample_rate, channels, &bt_rs_phase);
+        bt_decoded_frames = mp3_resample_to_44100_inplace(buf_decoding, PCM_FRAME_COUNT,
+                                track_sample_rate, channels, &bt_rs_phase);
+    }
 #endif
 
     bool next_track_requested = false;
@@ -3243,8 +3323,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 // So when the ring is behind, audio wins: keep sending inside this
                 // pass until it's comfortable again.
                 for (uint32_t chunk = 0; chunk < ESP_SPI_AUDIO_MAX_CHUNKS_PER_PASS; ++chunk) {
-                    uint32_t rem = (bt_send_off < PCM_FRAME_COUNT)
-                                 ? (PCM_FRAME_COUNT - bt_send_off) : 0;
+                    uint32_t rem = (bt_send_off < bt_play_frames)
+                                 ? (bt_play_frames - bt_send_off) : 0;
                     if (!rem) break;                       // buffer done; rotate below
                     if ((int32_t)(time_us_32() - bt_next_ask_us) < 0) break;  // no room yet
 
@@ -3353,7 +3433,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 // streamed to the ESP (bt_send_off) AND the next is decoded. The
                 // shared swap block below then resets bt_send_off. Demand-driven
                 // decode => no drift. See [[project_bt_audio_plan]].
-                dma_accepted = (!paused && bt_send_off >= PCM_FRAME_COUNT && fill_ready);
+                dma_accepted = (!paused && bt_send_off >= bt_play_frames && fill_ready);
                 if (dma_accepted) {
                     rotate_audio_buffers = true;
                 }
@@ -3389,7 +3469,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
                     fill_ready = false;  // decode again on next loop
 #if ENABLE_ESP && USE_I2S_32BIT
-                    bt_send_off = 0;     // new buffer -> stream it from the start
+                    bt_send_off    = 0;  // new buffer -> stream it from the start
+                    bt_play_frames = bt_decoded_frames;   // ride along with the swap
 #endif
                 }
                 last_i2s = i2s_now;
@@ -3451,6 +3532,18 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 if (frames > 0) {
                     played_frames += frames;
                     mp3_zero_pcm_tail(buf_decoding, frames, PCM_FRAME_COUNT, channels);
+#if ENABLE_ESP && USE_I2S_32BIT
+                    // Resample this buffer down to 44.1k for the BT tee (the ESP's
+                    // A2DP source is fixed at 44100 -- see the helper). AFTER the
+                    // played_frames accounting above, which must stay in the
+                    // track's own rate so the time display / seek stay correct.
+                    // Only the BT tee consumes a resampled buffer: while streaming
+                    // the DAC is powered down and the I2S path is skipped entirely.
+                    bt_decoded_frames = (g_bt_streaming && track_sample_rate > 44100u)
+                        ? mp3_resample_to_44100_inplace(buf_decoding, PCM_FRAME_COUNT,
+                              track_sample_rate, channels, &bt_rs_phase)
+                        : PCM_FRAME_COUNT;
+#endif
 
                     // Record a seekpoint every ~10 seconds for FLAC files without a seektable.
                     // f_tell is up to FLAC_READ_AHEAD_BYTES ahead of the actual decode position;
