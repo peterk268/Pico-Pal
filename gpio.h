@@ -369,6 +369,30 @@ void read_io_expander_states(int8_t port) {
     }
 }
 
+// Clear a Port1-SOURCED nINT latch.
+//
+// The IOX only deasserts nINT when the port that CHANGED is read, so a Port1
+// input transition that nobody reads latches the line low FOREVER. P17 is an
+// input on boards without an accessory (see IOX_PORT1_CONFIG), and with
+// ENABLE_ESP off no app-loop code reads Port1 at all — so one transition on it
+// (floating pin, card-detect switch, IMU INT) permanently pins nINT. That in
+// turn permanently bypasses the music loop's 10ms controls guard, which starves
+// lv_tick_inc() of whole milliseconds and halves the UI refresh rate. This never
+// showed up on the ESP board because esp_event_poll() reads Port1 on every
+// button press and clears the latch as a side effect.
+//
+// Deliberately does NOT go through read_io_expander_states(1): that assigns the
+// Port1 OUTPUT shadows (SD/LCD/audio enables, chip selects) from read-back pin
+// levels, and a loaded or contended pin would then corrupt the next composed
+// Port1 write. We only need the register READ itself to clear the latch, so the
+// value is discarded.
+void iox_clear_port1_latch(void) {
+    uint8_t reg = IOX_INPUT_1_REG, discard = 0;
+    i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, &reg, 1, true);
+    i2c_read_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, &discard, 1, false);
+    (void)discard;
+}
+
 #if ENABLE_ESP
 // MARK: - ESP event line (Phase A doorbell)
 // The ESP drives its GPIO0 (wired to IOX P16 == IOX_ESP_BOOT, Port1 bit6). After
