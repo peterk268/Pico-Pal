@@ -76,7 +76,7 @@ size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
 /* Mono downmix for the streams above: both output channels get (L+R)/2. The DAC
  * normally does this in hardware (reg 0x3F data path), but it's powered off
  * while BT owns the audio, so the same choice is folded in here instead. Set by
- * audio.h's set_mono_mix(). */
+ * audio.h's apply_channel_mode(). */
 void esp_link_spi_audio_set_mono(bool mono);
 
 /* Music-over-BT demand refill: the ESP rings the doorbell when its ring drains;

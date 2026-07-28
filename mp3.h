@@ -724,7 +724,7 @@ typedef struct {
     bool     three_d_enabled;
     uint8_t  audio_output_mode;             // offset 8 — end of the v1 layout
     uint8_t  sort_newest;                   // offset 9 (was _reserved[0]): 0=name, 1=newest-added
-    uint8_t  mono_audio;                    // offset 10 (was _reserved[1]): 0=stereo, 1=mono downmix
+    uint8_t  channel_mode;                  // offset 10 (was _reserved[1]): 0=stereo, 1=mono, 2=auto (spk mono / HP stereo)
     uint8_t  _reserved[1];                  // pad to the original 12-byte size
     // --- v2 fields begin at offset 12 (= old struct size), so a shorter v1
     //     file loads cleanly and these keep their defaults. ---
@@ -745,7 +745,7 @@ static void mp3_init_saved_settings(void) {
     g_mp3_saved_settings.three_d_enabled = g_3d_enabled;
     g_mp3_saved_settings.audio_output_mode = (uint8_t)audio_mode;
     g_mp3_saved_settings.sort_newest = g_music_sort_newest;
-    g_mp3_saved_settings.mono_audio = g_mono_audio;
+    g_mp3_saved_settings.channel_mode = (uint8_t)g_channel_mode;
     memcpy(g_mp3_saved_settings.np_bg_pref, g_np_bg_pref, sizeof(g_np_bg_pref));
 }
 
@@ -758,7 +758,7 @@ void save_mp3_audio_settings(bool hold_sd_busy) {
         .three_d_enabled   = g_3d_enabled,
         .audio_output_mode = (uint8_t)audio_mode,
         .sort_newest       = g_music_sort_newest,
-        .mono_audio        = g_mono_audio
+        .channel_mode      = (uint8_t)g_channel_mode
     };
     memcpy(s.np_bg_pref, g_np_bg_pref, sizeof(s.np_bg_pref));
 
@@ -830,7 +830,8 @@ bool load_mp3_audio_settings(bool sd_mounted) {
     g_3d_enabled  = s.three_d_enabled;
     audio_mode    = (audio_output_mode_t)s.audio_output_mode;
     g_music_sort_newest = s.sort_newest ? 1 : 0;
-    g_mono_audio  = s.mono_audio ? true : false;   // v1 files have 0 here -> stereo
+    // v1 files have 0 here -> stereo; anything out of range falls back to stereo too
+    g_channel_mode = (s.channel_mode < CH_MODE_COUNT) ? (channel_mode_t)s.channel_mode : CH_STEREO;
     memcpy(g_np_bg_pref, s.np_bg_pref, sizeof(g_np_bg_pref));
 #ifndef MP3_BG_ALLOW_RANDOM
     // When Random is disabled at compile time, rewrite any persisted Random back
@@ -848,15 +849,16 @@ bool load_mp3_audio_settings(bool sd_mounted) {
         set_spk_driver_gain(g_spk_gain);
         if (g_3d_enabled) set_3d(0x15, 0x00);
         else              set_3d(0x00, 0x00);
-        set_mono_mix(g_mono_audio);
+        apply_channel_mode();
         apply_audio_mode();
     }
 
     // Remember this as the loaded state (for change detection on next save)
     g_mp3_saved_settings = s;
 
-    printf("I Loaded mp3 audio settings: gain=%d spk=%d eq=%d 3d=%d mode=%d mono=%d\n",
-           g_analog_gain, g_spk_gain, g_eq_preset, g_3d_enabled, audio_mode, g_mono_audio);
+    printf("I Loaded mp3 audio settings: gain=%d spk=%d eq=%d 3d=%d mode=%d chan=%d (mono=%d)\n",
+           g_analog_gain, g_spk_gain, g_eq_preset, g_3d_enabled, audio_mode,
+           (int)g_channel_mode, (int)g_mono_audio);
     return true;
 }
 
