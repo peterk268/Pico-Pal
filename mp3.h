@@ -3185,6 +3185,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
     bool fill_ready = (frames_decoding > 0);
     uint32_t replayed_chunk_count = 0;
+    // Controls/UI passes that ran past the I2S refill deadline. Distinct from
+    // replayed_chunk_count (which is the DECODER falling behind): this is the UI
+    // holding the loop too long, i.e. the thing the deadline reserve exists to
+    // prevent. Should stay 0; anything else means raise MP3_UI_RESERVE_MIN_US.
+    uint32_t ui_deadline_overruns = 0;
 #if ENABLE_ESP && USE_I2S_32BIT
     // Frames of the current buf_play already streamed to the ESP BT ring (demand
     // refill). Reset to 0 on every buffer rotate; when it reaches PCM_FRAME_COUNT
@@ -3705,11 +3710,23 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // fit before the deadline is a single controls pass, so reserve the
             // measured worst case of THAT instead. Never exceeds the old 70ms, so
             // this can only widen the window, never narrow it.
+            //
+            // SAFETY: the I2S DMA is a SINGLE channel with no chaining — the next
+            // transfer only starts when this loop calls the write again, so past
+            // the PIO FIFO (~0.1ms) there is no hardware slack at all. A pass that
+            // overruns the deadline is an audible gap, not a soft miss. Hence the
+            // MIN floor: the reserve never shrinks below a full LVGL redraw's worth
+            // of time no matter what the measurement says, so a rare heavy pass
+            // that hasn't been seen yet still has room to land.
             uint64_t period_us  = (PCM_FRAME_COUNT*1000000ULL / track_sample_rate);
-            uint64_t reserve_us = (fill_ready || paused)
-                                ? (uint64_t)ctrl_cost_us + MP3_UI_RESERVE_MARGIN_US
-                                : 70*1000;
-            if (reserve_us > 70*1000) reserve_us = 70*1000;
+            uint64_t reserve_us;
+            if (fill_ready || paused) {
+                reserve_us = (uint64_t)ctrl_cost_us + MP3_UI_RESERVE_MARGIN_US;
+                if (reserve_us < MP3_UI_RESERVE_MIN_US) reserve_us = MP3_UI_RESERVE_MIN_US;
+            } else {
+                reserve_us = 70*1000;               // a decode still has to fit
+            }
+            if (reserve_us > MP3_UI_RESERVE_MAX_US) reserve_us = MP3_UI_RESERVE_MAX_US;
             if (bt_urgent ||
                 (!bt_stream_mode && now_guard - last_i2s > period_us - reserve_us) ||
                 (!nint_active && now_guard - last_controls_us < 10*1000)) {
@@ -4603,10 +4620,20 @@ static play_result_t mp3_play_single_track(const char *filepath,
         // (set to now_guard when the guard let us through) so it covers the button
         // reads and the LVGL redraw together. Rise instantly, decay ~1.5%/pass.
         {
-            uint32_t pass_us = (uint32_t)(time_us_64() - last_controls_us);
+            uint64_t pass_end = time_us_64();
+            uint32_t pass_us  = (uint32_t)(pass_end - last_controls_us);
             if (pass_us > MP3_UI_RESERVE_MAX_US) pass_us = MP3_UI_RESERVE_MAX_US;
+            // Rise instantly, and decay only ~0.2%/pass (~16s) rather than ~1.5%
+            // (~2s). The reserve exists for the RARE expensive pass — a full LVGL
+            // redraw among a run of cheap no-op ones — so forgetting it after two
+            // seconds of quiet is exactly the wrong behaviour: the next redraw
+            // would find the reserve back down at the floor.
             if (pass_us > ctrl_cost_us) ctrl_cost_us = pass_us;
-            else                        ctrl_cost_us -= (ctrl_cost_us - pass_us) >> 6;
+            else                        ctrl_cost_us -= (ctrl_cost_us - pass_us) >> 9;
+            // Did this pass run past the DMA deadline? That's the case that can
+            // actually be heard, so count it rather than assume it never happens.
+            // Reported at track end next to the decoder-behind count.
+            if (!paused && pass_end - last_i2s > period_us) ui_deadline_overruns++;
         }
         // ==================================================
 
@@ -4725,6 +4752,10 @@ END_PLAYBACK:
 
     if (replayed_chunk_count > 0) {
         printf("MP3 underrun recovery events: %lu\n", (unsigned long)replayed_chunk_count);
+    }
+    if (ui_deadline_overruns > 0) {
+        printf("MP3 UI passes past the DMA deadline: %lu (raise MP3_UI_RESERVE_MIN_US)\n",
+               (unsigned long)ui_deadline_overruns);
     }
 
     // If we exited the loop before hitting inactivity restore, bring LCD back now.
