@@ -4430,8 +4430,14 @@ typedef struct {
     lv_opa_t  last_opa;
 } launcher_shadow_t;
 
-static launcher_shadow_t g_lsh[LAUNCHER_SHADOW_MAX];
-static uint8_t           g_lsh_n = 0;
+// Heap, not .bss, and freed at the launcher handoff. As a static array this was
+// 352 bytes of permanently-resident SRAM that only the homescreen ever touches —
+// and because .bss sits below the heap, it pushed EVERY later heap allocation up
+// by that much for the whole session (it was visible as the music decoder's
+// pData moving 0x20041C44 -> 0x20041DA8). Launcher-only state has no business
+// costing the apps anything after the launcher is gone.
+static launcher_shadow_t *g_lsh   = NULL;
+static uint8_t            g_lsh_n = 0;
 
 // Mirror one pair: text, position, fade opacity and hidden state. Colours are
 // re-picked whenever the text changes, because a label that grew, shrank or is
@@ -4466,7 +4472,7 @@ static void launcher_shadow_refresh(launcher_shadow_t *p, bool force) {
 // sibling moved to the label's own child index, i.e. drawn immediately before
 // it — NOT lv_obj_move_background(), which would drop it behind g_bg_img.
 static void launcher_shadow_add(lv_obj_t *lbl) {
-    if (!lbl || g_lsh_n >= LAUNCHER_SHADOW_MAX) return;
+    if (!lbl || !g_lsh || g_lsh_n >= LAUNCHER_SHADOW_MAX) return;
     lv_obj_t *sh = lv_label_create(lv_obj_get_parent(lbl));
     if (!sh) return;
     lv_obj_set_style_text_font(sh, lv_obj_get_style_text_font(lbl, LV_PART_MAIN), 0);
@@ -4479,6 +4485,7 @@ static void launcher_shadow_add(lv_obj_t *lbl) {
 // Called from the launcher's input loop and from launcher_show(), so a swapped
 // app name never renders a frame ahead of its shadow.
 static void launcher_shadows_sync(void) {
+    if (!g_lsh) return;
     for (uint8_t i = 0; i < g_lsh_n; i++) launcher_shadow_refresh(&g_lsh[i], false);
 }
 
@@ -4578,7 +4585,11 @@ launcher_app_t run_launcher(void) {
     // Standard 160x144 LVGL screen (hardware-upscaled like every other UI).
     lv_init();
     memset(lvgl_fb, 0, lvgl_fb_bytes);
-    g_lsh_n = 0;            // shadow pairs point at objects lv_init just wiped
+    // Shadow pairs point at objects lv_init just wiped, so the table starts empty
+    // every time. Allocated here and freed at the handoff below; if the alloc
+    // fails the homescreen simply renders without shadows rather than failing.
+    g_lsh_n = 0;
+    if (!g_lsh) g_lsh = (launcher_shadow_t *)calloc(LAUNCHER_SHADOW_MAX, sizeof(*g_lsh));
 
     static lv_disp_draw_buf_t draw_buf;
     lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
@@ -5099,6 +5110,10 @@ launcher_app_t run_launcher(void) {
     // blank the displayed framebuffer and hold it briefly before tearing down.
     // The chosen app then draws over black instead of over stale launcher pixels.
     launcher_free_images(st);
+    // Shadow table goes back to the heap too — the labels it pointed at died with
+    // lv_deinit() above, and holding it would put the launcher's 352 bytes under
+    // every allocation the chosen app makes.
+    free(g_lsh); g_lsh = NULL; g_lsh_n = 0;
     free(st);
     // this ensure that we are not pulling lvgl_fb in core1 anymore and thus protecting the core
     // from any race conditions while other parts of the code potentially mess with lvgl_fb.
