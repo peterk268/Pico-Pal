@@ -4207,9 +4207,62 @@ static lv_img_dsc_t *launcher_wrap_img(uint16_t *pix, int w, int h) {
     return dsc;
 }
 
-// Install a decoded RGB565 buffer as the launcher background: dimmed so the
-// white UI text stays readable, then faded up over the white theme. On success
-// ownership of `pix` passes to the g_bg_* globals (freed via
+// Mean luma (0..255) over a rect of a decoded RGB565 buffer, clamped to the
+// image. Subsampled to ~16x16 samples: this only has to answer "light or dark
+// here?", and it runs on the blocking boot path. Mirrors pack_rgb565's
+// LV_COLOR_16_SWAP handling.
+static uint8_t launcher_bg_luma_rect(const uint16_t *pix, int w, int h,
+                                     int x0, int y0, int x1, int y1) {
+    if (!pix || w <= 0 || h <= 0) return 0;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w - 1) x1 = w - 1;
+    if (y1 > h - 1) y1 = h - 1;
+    if (x1 < x0 || y1 < y0) return 0;
+    const int step_x = ((x1 - x0 + 1) / 16) > 0 ? ((x1 - x0 + 1) / 16) : 1;
+    const int step_y = ((y1 - y0 + 1) / 16) > 0 ? ((y1 - y0 + 1) / 16) : 1;
+    uint32_t sum = 0, n = 0;
+    for (int y = y0; y <= y1; y += step_y) {
+        const uint16_t *row = pix + (size_t)y * (size_t)w;
+        for (int x = x0; x <= x1; x += step_x) {
+            uint16_t v = row[x];
+#if defined(LV_COLOR_16_SWAP) && LV_COLOR_16_SWAP
+            v = (uint16_t)((v << 8) | (v >> 8));
+#endif
+            uint32_t r = ((v >> 11) & 0x1F) << 3;
+            uint32_t g = ((v >>  5) & 0x3F) << 2;
+            uint32_t b = ( v        & 0x1F) << 3;
+            sum += (r * 77 + g * 151 + b * 28) >> 8;   // ITU-R BT.601 luma
+            n++;
+        }
+    }
+    return n ? (uint8_t)(sum / n) : 0;
+}
+
+static uint8_t launcher_bg_mean_luma(const uint16_t *pix, int w, int h) {
+    return launcher_bg_luma_rect(pix, w, h, 0, 0, w - 1, h - 1);
+}
+
+// Luma above this counts as "light" -> dark text on top. White text on a bright
+// wallpaper is unreadable (and vice versa).
+#ifndef LAUNCHER_BG_LIGHT_LUMA
+#define LAUNCHER_BG_LIGHT_LUMA   140
+#endif
+
+// Colour of the dark half of the pair (the light half is plain white).
+#ifndef LAUNCHER_FG_DARK_HEX
+#define LAUNCHER_FG_DARK_HEX     0x101010
+#endif
+
+// True when the installed homescreen picture is light *overall*. Only used for
+// whole-screen decisions (the picture's own tint, the pre-launch flash);
+// individual text items ask launcher_fg_over_bg() about their own patch.
+static bool g_launcher_bg_light = false;
+
+// Install a decoded RGB565 buffer as the launcher background: tinted so the UI
+// text stays readable (dark tint under white text on a dark picture, light tint
+// under dark text on a light one), then faded up over the white theme. On
+// success ownership of `pix` passes to the g_bg_* globals (freed via
 // lvgl_bg_free_current); on failure `pix` is freed here. Returns true if the
 // background was installed. Shared by the SD bg.png and embedded-default paths.
 static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
@@ -4220,8 +4273,11 @@ static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
     g_bg_dsc = bdsc; g_bg_pix = pix;
     lv_img_set_src(g_bg_img, bdsc);
     lv_obj_center(g_bg_img);
-    // Darken the image so the white UI text stays readable.
-    lv_obj_set_style_img_recolor(g_bg_img, lv_color_black(), 0);
+    // Push the picture away from the text colour it will sit under: darken a
+    // dark picture (white text), lighten a light one (dark text).
+    g_launcher_bg_light = (launcher_bg_mean_luma(pix, w, h) >= LAUNCHER_BG_LIGHT_LUMA);
+    lv_obj_set_style_img_recolor(g_bg_img, g_launcher_bg_light ? lv_color_white()
+                                                               : lv_color_black(), 0);
     lv_obj_set_style_img_recolor_opa(g_bg_img, LV_OPA_10/2, 0);
     lv_obj_move_background(g_bg_img);
     // Start hidden and fade up over the white cont. Bars/labels (full opacity,
@@ -4229,6 +4285,116 @@ static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
     lv_obj_set_style_opa(g_bg_img, LV_OPA_TRANSP, 0);
     lv_obj_fade_in(g_bg_img, LAUNCHER_BG_FADE_MS, 0);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Per-element contrast over the homescreen picture.
+//
+// A single light/dark verdict for the whole picture fails on a wallpaper that
+// is bright on one side and dark on the other: whichever colour the text takes,
+// half of it disappears. So each text item is coloured from the patch of
+// picture directly beneath IT, and is backed by a 1px shadow copy in the
+// opposite colour, which carries the item across a light/dark edge running
+// through the middle of the item itself (where no single colour can win).
+// ---------------------------------------------------------------------------
+
+// Margin (px) added around a label's box before sampling, so a glyph sitting
+// right on the edge of a bright patch is judged with its surroundings.
+#ifndef LAUNCHER_FG_SAMPLE_PAD
+#define LAUNCHER_FG_SAMPLE_PAD   3
+#endif
+
+// Pick the text colour for `obj` from the picture underneath it. Returns white
+// (dark patch) or LAUNCHER_FG_DARK_HEX (light patch); *out_light reports which
+// way the patch went, so callers can colour a shadow the opposite way. With no
+// picture installed it falls back to the whole-image verdict.
+static lv_color_t launcher_fg_over_bg(lv_obj_t *obj, bool *out_light) {
+    bool light = g_launcher_bg_light;
+    if (obj && g_bg_img && g_bg_dsc && g_bg_pix) {
+        lv_area_t oa, ia;
+        lv_obj_get_coords(obj, &oa);
+        lv_obj_get_coords(g_bg_img, &ia);   // picture is centred; map screen -> image
+        const int pad = LAUNCHER_FG_SAMPLE_PAD;
+        const int iw = (int)g_bg_dsc->header.w, ih = (int)g_bg_dsc->header.h;
+        int x0 = oa.x1 - ia.x1 - pad, y0 = oa.y1 - ia.y1 - pad;
+        int x1 = oa.x2 - ia.x1 + pad, y1 = oa.y2 - ia.y1 + pad;
+        if (x1 < 0 || y1 < 0 || x0 > iw - 1 || y0 > ih - 1) {
+            // Picture smaller than the screen and this item sits in the margin:
+            // the backdrop there is the white cont, so it needs dark text.
+            light = true;
+        } else {
+            light = (launcher_bg_luma_rect((const uint16_t *)g_bg_pix, iw, ih,
+                                           x0, y0, x1, y1) >= LAUNCHER_BG_LIGHT_LUMA);
+        }
+    }
+    if (out_light) *out_light = light;
+    return light ? lv_color_hex(LAUNCHER_FG_DARK_HEX) : lv_color_white();
+}
+
+// Registered foreground/shadow label pairs. Small fixed table: the homescreen
+// has 7 text items (2 per bar, app name, 2 arrows).
+#ifndef LAUNCHER_SHADOW_MAX
+#define LAUNCHER_SHADOW_MAX   8
+#endif
+#define LAUNCHER_SHADOW_TXT   32
+
+typedef struct {
+    lv_obj_t *fg;                       // the real label
+    lv_obj_t *sh;                       // its shadow, drawn one index earlier
+    char      last[LAUNCHER_SHADOW_TXT];// last text mirrored onto the shadow
+    lv_opa_t  last_opa;
+} launcher_shadow_t;
+
+static launcher_shadow_t g_lsh[LAUNCHER_SHADOW_MAX];
+static uint8_t           g_lsh_n = 0;
+
+// Mirror one pair: text, position, fade opacity and hidden state. Colours are
+// re-picked whenever the text changes, because a label that grew, shrank or is
+// centred/right-aligned now sits over a different patch of picture.
+static void launcher_shadow_refresh(launcher_shadow_t *p, bool force) {
+    const char *txt = lv_label_get_text(p->fg);
+    if (!txt) txt = "";
+    if (force || strncmp(txt, p->last, LAUNCHER_SHADOW_TXT - 1) != 0) {
+        strncpy(p->last, txt, LAUNCHER_SHADOW_TXT - 1);
+        p->last[LAUNCHER_SHADOW_TXT - 1] = '\0';
+        lv_label_set_text(p->sh, txt);
+        lv_obj_update_layout(p->fg);            // settle coords before sampling
+        bool light;
+        lv_obj_set_style_text_color(p->fg, launcher_fg_over_bg(p->fg, &light), 0);
+        lv_obj_set_style_text_color(p->sh, light ? lv_color_white()
+                                                 : lv_color_hex(LAUNCHER_FG_DARK_HEX), 0);
+        lv_obj_set_pos(p->sh, lv_obj_get_x(p->fg) + 1, lv_obj_get_y(p->fg) + 1);
+    }
+    // Everything below runs every loop iteration, so only WRITE on a change:
+    // lv_obj_add_flag/clear_flag(HIDDEN) invalidate the object unconditionally,
+    // which would redraw all the shadows on every frame for nothing.
+    lv_opa_t o = lv_obj_get_style_text_opa(p->fg, LV_PART_MAIN);
+    if (force || o != p->last_opa) { lv_obj_set_style_text_opa(p->sh, o, 0); p->last_opa = o; }
+    bool hid = lv_obj_has_flag(p->fg, LV_OBJ_FLAG_HIDDEN);
+    if (hid != lv_obj_has_flag(p->sh, LV_OBJ_FLAG_HIDDEN)) {
+        if (hid) lv_obj_add_flag(p->sh, LV_OBJ_FLAG_HIDDEN);
+        else     lv_obj_clear_flag(p->sh, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// Give `lbl` a shadow and colour it for the picture beneath it. The shadow is a
+// sibling moved to the label's own child index, i.e. drawn immediately before
+// it — NOT lv_obj_move_background(), which would drop it behind g_bg_img.
+static void launcher_shadow_add(lv_obj_t *lbl) {
+    if (!lbl || g_lsh_n >= LAUNCHER_SHADOW_MAX) return;
+    lv_obj_t *sh = lv_label_create(lv_obj_get_parent(lbl));
+    if (!sh) return;
+    lv_obj_set_style_text_font(sh, lv_obj_get_style_text_font(lbl, LV_PART_MAIN), 0);
+    lv_obj_move_to_index(sh, (int32_t)lv_obj_get_index(lbl));
+    launcher_shadow_t *p = &g_lsh[g_lsh_n++];
+    p->fg = lbl; p->sh = sh; p->last[0] = '\0'; p->last_opa = LV_OPA_COVER;
+    launcher_shadow_refresh(p, true);
+}
+
+// Called from the launcher's input loop and from launcher_show(), so a swapped
+// app name / arrow never renders a frame ahead of its shadow.
+static void launcher_shadows_sync(void) {
+    for (uint8_t i = 0; i < g_lsh_n; i++) launcher_shadow_refresh(&g_lsh[i], false);
 }
 
 // Update the carousel to show app `sel`: icon (or fallback square), name,
@@ -4272,6 +4438,10 @@ static void launcher_show(launcher_state_t *st, int sel, lv_obj_t *icon_img, lv_
     if (sel >= APP_COUNT - 1)  lv_obj_add_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
     else                       lv_obj_clear_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
 
+    // New name/hint/arrow state -> re-mirror the shadows now, before the fade
+    // below pumps LVGL (otherwise the old text ghosts behind the new one).
+    launcher_shadows_sync();
+
     if (animate) {
         // New icon starts transparent, then fades up to full.
         lv_obj_set_style_opa(icon_img, LV_OPA_TRANSP, 0);
@@ -4297,6 +4467,7 @@ launcher_app_t run_launcher(void) {
     // Standard 160x144 LVGL screen (hardware-upscaled like every other UI).
     lv_init();
     memset(lvgl_fb, 0, lvgl_fb_bytes);
+    g_lsh_n = 0;            // shadow pairs point at objects lv_init just wiped
 
     static lv_disp_draw_buf_t draw_buf;
     lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
@@ -4490,10 +4661,16 @@ launcher_app_t run_launcher(void) {
     }
 #endif // LAUNCHER_ENABLE_BG
 
-    // No picture: fall back to the readable dark-on-white theme so the white
-    // bar/label text isn't invisible on the white background.
+    // Text colour vs. the picture:
+    //   - no picture -> dark text on the opaque white theme (the white text
+    //                   built above would be invisible), bars fully opaque.
+    //   - picture    -> every text item picks its own colour from the patch of
+    //                   picture beneath it and gets a 1px shadow in the
+    //                   opposite colour, so neither a bright wallpaper nor a
+    //                   light/dark split inside one label can hide it. Bars
+    //                   stay translucent so the image still shows through.
     if (!have_bg) {
-        lv_color_t dark = lv_color_hex(0x101010);
+        lv_color_t dark = lv_color_hex(LAUNCHER_FG_DARK_HEX);
         lv_obj_set_style_text_color(name_lbl, dark, 0);
         lv_obj_set_style_text_color(arrow_l, dark, 0);
         lv_obj_set_style_text_color(arrow_r, dark, 0);
@@ -4503,6 +4680,27 @@ launcher_app_t run_launcher(void) {
             lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), dark, 0);
         for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
             lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), dark, 0);
+        lv_tick_inc(1);
+        lv_timer_handler();
+    } else {
+        // Snapshot the bar children first: launcher_shadow_add() inserts into
+        // the same parent, so the child list grows while we walk it.
+        lv_obj_t *bar_txt[LAUNCHER_SHADOW_MAX];
+        uint8_t   bar_n = 0;
+        lv_obj_t *bars[2] = { top_bar, bot_bar };
+        for (int b = 0; b < 2; b++)
+            for (uint32_t i = 0; i < lv_obj_get_child_cnt(bars[b]) && bar_n < LAUNCHER_SHADOW_MAX; i++) {
+                lv_obj_t *ch = lv_obj_get_child(bars[b], i);
+                if (lv_obj_check_type(ch, &lv_label_class)) bar_txt[bar_n++] = ch;
+            }
+        for (uint8_t i = 0; i < bar_n; i++) launcher_shadow_add(bar_txt[i]);
+        launcher_shadow_add(name_lbl);
+        launcher_shadow_add(arrow_l);
+        launcher_shadow_add(arrow_r);
+        if (auto_launch_overlay && g_launcher_bg_light) {
+            // The pre-launch flash has to darken a light picture, not brighten it.
+            lv_obj_set_style_bg_color(auto_launch_overlay, lv_color_black(), 0);
+        }
         lv_tick_inc(1);
         lv_timer_handler();
     }
@@ -4652,6 +4850,10 @@ launcher_app_t run_launcher(void) {
                 else if (!mp3_prefetch_done())  mp3_prefetch_step(32);
             }
         }
+
+        // Mirror the clock/battery/steps text (and its flash fade) onto the
+        // shadows before rendering. No-op when there's no picture.
+        launcher_shadows_sync();
 
         lv_tick_inc(5);
         lv_timer_handler();
