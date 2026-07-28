@@ -260,6 +260,25 @@
 #define MP3_IO_PROFILE_WINDOW  16   // decodes per summary line (~2.2 s @44.1 kHz)
 #endif
 
+// Music controls/UI deadline reserve (mp3.h). The playback loop refuses to run a
+// controls+UI pass when too little time remains before the next I2S DMA refill.
+// That reserve used to be a flat 70ms, which assumed a decode still had to fit in
+// it — but the decode has already happened by then, and MP3's ~87ms decode plus a
+// 70ms reserve exceeds the whole 139ms buffer period, so the gate never opened and
+// the UI got ZERO passes per buffer (visible as scrolling that only moves while
+// PAUSED, and only on MP3s — WAV/FLAC decode in ~30ms and always had room).
+//
+// With the next buffer already decoded, the only thing that must fit before the
+// deadline is ONE controls pass, so the reserve tracks the measured worst case of
+// that plus this margin. MAX caps it at the old flat value, so the window can only
+// get wider than the previous behaviour, never narrower.
+#ifndef MP3_UI_RESERVE_MARGIN_US
+#define MP3_UI_RESERVE_MARGIN_US   6000
+#endif
+#ifndef MP3_UI_RESERVE_MAX_US
+#define MP3_UI_RESERVE_MAX_US      70000
+#endif
+
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
 // TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
 #define PRINT_MEM_STATS 0
