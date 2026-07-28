@@ -272,8 +272,22 @@
 // deadline is ONE controls pass, so the reserve tracks the measured worst case of
 // that plus this margin. MAX caps it at the old flat value, so the window can only
 // get wider than the previous behaviour, never narrower.
+//
+// MIN is the safety floor and the number to raise if anything ever goes wrong.
+// The I2S DMA is a single unchained channel (ext/i2s/i2s.c): the next transfer
+// only starts when the playback loop calls the write again, so there is no
+// hardware slack behind a late pass — an overrun is an audible gap. 30ms comfortably
+// exceeds a full-screen LVGL redraw at this resolution, so even a heavy pass the
+// measurement hasn't seen yet still lands before the deadline. Cost of the floor
+// is small: at 48kHz (128ms period, ~62ms decode) it still leaves ~36ms of UI
+// window, i.e. ~3 passes per buffer against the ZERO the flat 70ms produced.
+// mp3.h counts any pass that does run past the deadline and prints the total at
+// track end ("UI passes past the DMA deadline"); that should stay at 0.
 #ifndef MP3_UI_RESERVE_MARGIN_US
 #define MP3_UI_RESERVE_MARGIN_US   6000
+#endif
+#ifndef MP3_UI_RESERVE_MIN_US
+#define MP3_UI_RESERVE_MIN_US      30000
 #endif
 #ifndef MP3_UI_RESERVE_MAX_US
 #define MP3_UI_RESERVE_MAX_US      70000
