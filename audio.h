@@ -331,6 +331,14 @@ typedef enum {
     HS_BTN_PREV,
 } hs_button_t;
 
+// Click-and-hold gestures: hold the 2nd click to fast-forward, the 3rd to
+// rewind. Unlike the click events this is a LEVEL, not an edge — it stays set
+// for as long as the key is down, because the music loop feeds it into the same
+// btn_right/btn_left hold-to-seek path the physical buttons use (adaptive step,
+// repeat interval, per-codec seeking) rather than duplicating any of it.
+typedef enum { HS_SEEK_NONE = 0, HS_SEEK_FWD, HS_SEEK_REV } hs_seek_t;
+hs_seek_t g_hs_seek = HS_SEEK_NONE;
+
 #define HS_BTN_POLL_US 30000  // 30ms: HW debounce is 16ms, presses are >100ms
 
 // R116 during the measurement: D7=1 volume-by-pin (powers the SAR), D5-D4=00 no
@@ -349,6 +357,14 @@ typedef enum {
 // the burst. Sets the play/pause latency, so it's kept tight — the cost of tight
 // is that a slow triple-click dispatches as "next" at the second click.
 #define HS_CLICK_WINDOW_US 250000
+
+// How long the final click of a burst must stay down to become a seek instead
+// of a click. Comfortably longer than a click's own press (~100ms) so ordinary
+// double/triple-clicking never trips it. Seeking then starts SEEK_HOLD_TIME_MS
+// after that, since the gesture drives the normal hold-to-seek path — and a
+// gesture released in between simply lands on that path's tap action, which is
+// the same next/prev the click count would have produced. Nothing to special-case.
+#define HS_HOLD_US 300000
 
 // Reference for the SAR codes this board produces, kept with the experiment
 // below. The SAR spans 0..AVDD/2 (1.65V) over 128 codes (~12.9mV/code) and the
@@ -398,15 +414,22 @@ static uint8_t hs_sar_read_raw(void) {
 // mute — the press path is silent-free now.
 static hs_button_t hs_button_poll(void) {
     static bool     armed      = true;   // false while a press is still held
+    static bool     holding    = false;  // this press became a seek gesture
     static uint8_t  clicks     = 0;
+    static uint64_t down_us    = 0;
     static uint64_t last_up_us = 0;
     static uint64_t next_us    = 0;
 
-    if (!g_headset_has_mic) { armed = true; clicks = 0; return HS_BTN_NONE; }
+    // Bail-outs have to drop the seek too, or an unplug mid-gesture leaves the
+    // music loop seeking against a button nobody is holding.
+    if (!g_headset_has_mic) {
+        armed = true; holding = false; clicks = 0; g_hs_seek = HS_SEEK_NONE;
+        return HS_BTN_NONE;
+    }
 #if ENABLE_ESP
     // Over BT the DAC (and with it the detect block) is powered down, and the
     // audio isn't going to the jack anyway.
-    if (g_bt_streaming) return HS_BTN_NONE;
+    if (g_bt_streaming) { holding = false; g_hs_seek = HS_SEEK_NONE; return HS_BTN_NONE; }
 #endif
 
     uint64_t now = time_us_64();
@@ -422,15 +445,40 @@ static hs_button_t hs_button_poll(void) {
     bool went_down = (f[0] & 0x20) != 0;
     bool held_now  = (f[2] & 0x20) != 0;
 
-    if (armed && went_down) armed = false;          // press
-    if (!armed && !held_now) {                      // release -> one click
+    if (armed && went_down) {                       // press
+        armed   = false;
+        down_us = now;
+    }
+
+    // Held past the threshold with clicks already banked -> seek gesture. Only
+    // the 2nd and 3rd press qualify; holding the 1st does nothing (that's the
+    // slot Apple gives Siri, and there's nothing here that wants it).
+    if (!armed && held_now && !holding && (int64_t)(now - down_us) >= HS_HOLD_US) {
+        if (clicks == 1)      { holding = true; g_hs_seek = HS_SEEK_FWD; }
+        else if (clicks == 2) { holding = true; g_hs_seek = HS_SEEK_REV; }
+        if (HS_BUTTON_DEBUG && holding)
+            printf("[HS] hold after %u clicks -> %s\n", clicks,
+                   g_hs_seek == HS_SEEK_FWD ? "fast-forward" : "rewind");
+    }
+
+    if (!armed && !held_now) {                      // release
         armed = true;
+        if (holding) {
+            // The gesture already did its work through the seek path. Swallow the
+            // burst so it can't also dispatch a click action behind it.
+            holding   = false;
+            g_hs_seek = HS_SEEK_NONE;
+            clicks    = 0;
+            return HS_BTN_NONE;
+        }
         if (clicks < 255) clicks++;
         last_up_us = now;
         if (HS_BUTTON_DEBUG) printf("[HS] click %u\n", clicks);
     }
 
-    if (clicks == 0 || (int64_t)(now - last_up_us) < HS_CLICK_WINDOW_US)
+    // Nothing dispatches while a key is still down: without the armed check a
+    // click-then-hold would fire play/pause in the middle of the hold.
+    if (!armed || clicks == 0 || (int64_t)(now - last_up_us) < HS_CLICK_WINDOW_US)
         return HS_BTN_NONE;
 
     hs_button_t evt = clicks == 1 ? HS_BTN_PLAYPAUSE
