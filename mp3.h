@@ -4051,9 +4051,36 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 }
             }
 
-            // If buttons are locked, ignore everything EXCEPT the lock combo above.
-            // (We still got here, so START+SELECT can always unlock.)
-            if (g_buttons_locked || select_was_combo) {
+#if ENABLE_HEADSET_BUTTONS
+            // The remote survives the button lock — locking is for a pocketed
+            // device, which is precisely when the remote is the only control the
+            // user still has. Physical buttons are zeroed for this tick so that
+            // letting the headset past the lock can't also let a pocket press
+            // through, and this has to sit AFTER the combo block above or
+            // START+SELECT could never unlock.
+            //
+            // The linger on hs_seek_prev buys one extra tick after a seek gesture
+            // ends, so the LEFT/RIGHT handler gets to see the release edge. Without
+            // it a gesture released before the seek threshold would do nothing
+            // while locked, instead of the next/prev it does when unlocked.
+            static hs_seek_t hs_seek_prev = HS_SEEK_NONE;
+            bool hs_active = (hs_evt != HS_BTN_NONE) ||
+                             (g_hs_seek != HS_SEEK_NONE) || (hs_seek_prev != HS_SEEK_NONE);
+            hs_seek_prev = g_hs_seek;
+
+            if (g_buttons_locked && hs_active) {
+                btn_a = btn_b = btn_up = btn_down = btn_start = false;
+                select_btn = false;
+                btn_left   = (g_hs_seek == HS_SEEK_REV);
+                btn_right  = (g_hs_seek == HS_SEEK_FWD);
+            }
+#else
+            const bool hs_active = false;
+#endif
+
+            // If buttons are locked, ignore everything EXCEPT the lock combo above
+            // (we still got here, so START+SELECT can always unlock) and the remote.
+            if ((g_buttons_locked && !hs_active) || select_was_combo) {
                 goto STORE_PREV_BUTTONS;
             }
 
@@ -4155,14 +4182,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // handled upstream, by feeding those same buttons). Music only: this
             // is the one loop that polls it — the DAC flags presses in-game too,
             // they're just ignored.
-            // NOT live while the buttons are locked: the lock bails to
-            // STORE_PREV_BUTTONS above this, taking the remote with it. Arguably
-            // backwards for a pocketed device — the remote is the one control you
-            // still want then — but that's the current behaviour, not an oversight
-            // to "fix" locally without deciding what the lock is for.
-            // Counts as interaction so the idle check-in doesn't fire at someone
-            // who's using it, but does NOT wake the screen: audio control with the
-            // display off is the point.
+            // Live even while the buttons are locked — see the hs_active block at
+            // the lock bail above, which is what lets the remote (and only the
+            // remote) through. Counts as interaction so the idle check-in doesn't
+            // fire at someone who's using it, but does NOT wake the screen: audio
+            // control with the display off is the point, locked or not.
             switch (hs_evt) {
                 case HS_BTN_PLAYPAUSE:
                     last_interaction_us = now_us;
