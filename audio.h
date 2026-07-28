@@ -31,6 +31,11 @@ volatile bool g_bt_streaming = false;
 bool is_muted = false;
 bool headphones_present = false;
 bool prev_headphones_present = false;
+#if ENABLE_HEADSET_BUTTONS
+// True only for a TRRS headset (mic contact present, P0 R67 D6-D5 == 11) — the
+// only kind that can carry an inline remote. Gates the whole button poll.
+bool g_headset_has_mic = false;
+#endif
 bool audio_pause_active = false;
 static uint8_t *vol_lut_spk = NULL;
 static uint8_t *vol_lut_hp  = NULL;
@@ -205,6 +210,28 @@ void detect_headphones() {
     uint8_t data;
     dac_i2c_read(0, 0x43, &data, 1);
     headphones_present = (data & 0x60) != 0;
+#if ENABLE_HEADSET_BUTTONS && HS_BUTTON_DEBUG
+    // EXPERIMENT: does R67 move when a key the press comparator ignores is held?
+    // The type bits are derived from the mic-line impedance, which 240R/470R do
+    // change — if they flip 11 -> 01 that is the trigger the press flag never
+    // gives us, and one muted hs_sar_read_raw() on it could then separate the two
+    // keys. Hold each key for ~1s (this only runs at the 10Hz HP poll) and watch:
+    //   type unchanged at 11  -> the impedance change isn't visible here either;
+    //                            clicks are the only mechanism, stop digging.
+    //   type flips to 01/00   -> promising, AND it means the g_headset_has_mic
+    //                            gate in hs_button_poll() would eat those presses.
+    static uint8_t prev_r67 = 0xFF;
+    if (data != prev_r67) {
+        printf("[HS] R67=0x%02X type=%u%u\n", data, (data >> 6) & 1, (data >> 5) & 1);
+        prev_r67 = data;
+    }
+#endif
+#if ENABLE_HEADSET_BUTTONS
+    // D6-D5: 01 = headset without mic (plain TRS), 11 = headset WITH mic (TRRS).
+    // Only the latter can have an inline remote, and it's what gates every extra
+    // I2C read the button poll does — a plain pair of headphones costs nothing.
+    g_headset_has_mic = (data & 0x60) == 0x60;
+#endif
 }
 
 #if ENABLE_DRC
@@ -262,6 +289,160 @@ void power_off_drivers() {
         dac_i2c_write(1, 0x20, 0x00); // Class-D Amplifier powered off
     }
 }
+
+#if ENABLE_HEADSET_BUTTONS
+// MARK: - Headset inline-remote buttons (music only)
+//
+// The DAC's headset block (P0 R67, already armed for jack detection) also flags
+// button presses on the mic contact: P0 R44 D5 is a sticky "a button went down"
+// bit (cleared by reading it) and P0 R46 D5 is the live held state. That flag is
+// BINARY — it says a key was pressed, never which one.
+//
+// So the three keys are told apart by COUNTING CLICKS, not by measuring them:
+// 1 = play/pause, 2 = next, 3 = prev, dispatched once the burst goes quiet.
+//
+// Reading which key it was is a dead end on this part, and it was tried on
+// hardware (2026-07-27) before settling for this — don't re-attempt it:
+//   - The press comparator only trips on a near-short. Measured: the 0R
+//     play/pause key raises the flag every time; the 240R and 470R keys never
+//     raise it at all, so nothing even tells us to go and look.
+//   - Making them trip needs a much larger MICBIAS series resistor to drag them
+//     under the threshold, which in the same stroke squashes them into adjacent
+//     SAR codes. The two requirements move in opposite directions; there is no
+//     series value that satisfies both.
+//   - Polling the SAR instead of the flag doesn't rescue it either: the only ADC
+//     on that pin is the one behind "pin volume control", and its enable bit
+//     (R116 D7) IS the volume hijack — it drives DAC volume from the pin, so a
+//     0R key reads as +18dB. Each sample must therefore be bracketed by a mute,
+//     which is affordable once per press but becomes a ~6% duty cycle of silence
+//     at any poll rate fast enough to catch one.
+// The one untested lever is whether R67's headset-type bits move when those keys
+// are pressed (see HS_BUTTON_DEBUG in detect_headphones) — that would give the
+// trigger the press flag doesn't, at which point a single muted SAR read on the
+// trigger could classify the key. hs_sar_read_raw() is kept for that experiment.
+//
+// No interrupt pin is involved — the DAC's GPIO1 isn't routed to the RP2350, and
+// TI explicitly supports polling these flags. This runs off the music loop's
+// existing controls tick and only when a TRRS headset is actually plugged in.
+typedef enum {
+    HS_BTN_NONE = 0,
+    HS_BTN_PLAYPAUSE,
+    HS_BTN_NEXT,
+    HS_BTN_PREV,
+} hs_button_t;
+
+#define HS_BTN_POLL_US 30000  // 30ms: HW debounce is 16ms, presses are >100ms
+
+// R116 during the measurement: D7=1 volume-by-pin (powers the SAR), D5-D4=00 no
+// hysteresis, D2-D0=111 fastest throughput. D6 picks the SAR clock — MCLK when
+// we have one (16.9MHz at 384fs => ~2.8kHz, ~0.36ms/conversion), else the
+// internal RC oscillator (~1.4kHz, ~0.7ms). Settle covers two conversions.
+#if USE_MCLK
+#define HS_SAR_CTRL_ON   0xC7
+#define HS_SAR_SETTLE_US 1000
+#else
+#define HS_SAR_CTRL_ON   0x87
+#define HS_SAR_SETTLE_US 2000
+#endif
+
+// How long after a release to keep waiting for another click before acting on
+// the burst. Sets the play/pause latency, so it's kept tight — the cost of tight
+// is that a slow triple-click dispatches as "next" at the second click.
+#define HS_CLICK_WINDOW_US 250000
+
+// Reference for the SAR codes this board produces, kept with the experiment
+// below. The SAR spans 0..AVDD/2 (1.65V) over 128 codes (~12.9mV/code) and the
+// mic node is MICBIAS divided by the pressed key:
+//     code ~= 128 * Vbias * Rkey / ((Rseries + Rkey) * 1.65)
+// v5 has a 10k series resistor on MICBIAS (2.5V), so with a CTIA remote:
+//     play/pause 0R -> 0mV -> code 0   (measured: 0, and it is the only key
+//     next     240R -> 59mV -> code ~4  the press comparator ever flags)
+//     prev     470R -> 112mV -> code ~9
+//     no key  ~2.2k -> 451mV -> code ~35
+// Note the 10k is NOT the problem and should stay: the working key is a hard
+// short, which reads 0mV at any series value, and 10k draws less MICBIAS current
+// than the standard 2.2k would.
+#if HS_BUTTON_DEBUG
+// One SAR conversion on the mic pin, muted throughout (see the note above for
+// why the mute is not optional). Debug-only now that clicks are counted rather
+// than measured — it's the instrument for the R67 experiment, not a control path.
+static uint8_t hs_sar_read_raw(void) {
+    bool was_muted = is_muted;
+    if (!was_muted) mute_dac();
+
+    dac_i2c_write(0, 0x74, HS_SAR_CTRL_ON);
+    sleep_us(HS_SAR_SETTLE_US);
+    uint8_t v = 0;
+    dac_i2c_read(0, 0x75, &v, 1);
+#if HS_BUTTON_DEBUG
+    // Second look, one settle later. The two agreeing means the code is real;
+    // disagreeing means it was still settling (raise HS_SAR_SETTLE_US) — worth
+    // knowing before blaming the window boundaries for a misread key.
+    {
+        uint8_t v2 = 0;
+        sleep_us(HS_SAR_SETTLE_US);
+        dac_i2c_read(0, 0x75, &v2, 1);
+        printf("[HS] sar raw=%u then %u\n", v & 0x7F, v2 & 0x7F);
+    }
+#endif
+    dac_i2c_write(0, 0x74, 0x00);  // volume back under register control...
+
+    set_volume(current_volume_level, current_volume_level);  // ...and restored
+    if (!was_muted) unmute_dac();
+    return v & 0x7F;
+}
+#endif  // HS_BUTTON_DEBUG
+
+// Count clicks on the one button the DAC can see, and dispatch the burst once it
+// goes quiet: 1 = play/pause, 2 = next, 3 = prev. Nothing is measured, so no
+// mute — the press path is silent-free now.
+static hs_button_t hs_button_poll(void) {
+    static bool     armed      = true;   // false while a press is still held
+    static uint8_t  clicks     = 0;
+    static uint64_t last_up_us = 0;
+    static uint64_t next_us    = 0;
+
+    if (!g_headset_has_mic) { armed = true; clicks = 0; return HS_BTN_NONE; }
+#if ENABLE_ESP
+    // Over BT the DAC (and with it the detect block) is powered down, and the
+    // audio isn't going to the jack anyway.
+    if (g_bt_streaming) return HS_BTN_NONE;
+#endif
+
+    uint64_t now = time_us_64();
+    if ((int64_t)(now - next_us) < 0) return HS_BTN_NONE;
+    next_us = now + HS_BTN_POLL_US;
+
+    // 0x2C = sticky flags (cleared by this read), 0x2D reserved, 0x2E = live state.
+    // One burst read gets both; the other sticky bits it clears (driver short
+    // circuit, DRC threshold) are not used anywhere else. The sticky bit is what
+    // catches a tap that lands entirely between two polls.
+    uint8_t f[3];
+    dac_i2c_read(0, 0x2C, f, 3);
+    bool went_down = (f[0] & 0x20) != 0;
+    bool held_now  = (f[2] & 0x20) != 0;
+
+    if (armed && went_down) armed = false;          // press
+    if (!armed && !held_now) {                      // release -> one click
+        armed = true;
+        if (clicks < 255) clicks++;
+        last_up_us = now;
+        if (HS_BUTTON_DEBUG) printf("[HS] click %u\n", clicks);
+    }
+
+    if (clicks == 0 || (int64_t)(now - last_up_us) < HS_CLICK_WINDOW_US)
+        return HS_BTN_NONE;
+
+    hs_button_t evt = clicks == 1 ? HS_BTN_PLAYPAUSE
+                    : clicks == 2 ? HS_BTN_NEXT
+                    : clicks == 3 ? HS_BTN_PREV
+                                  : HS_BTN_NONE;    // 4+ = fumbled, ignore
+    if (HS_BUTTON_DEBUG && evt == HS_BTN_NONE)
+        printf("[HS] %u clicks -> ignored\n", clicks);
+    clicks = 0;
+    return evt;
+}
+#endif  // ENABLE_HEADSET_BUTTONS
 
 void read_volume() {
     static uint64_t next_vol_us = 0;
@@ -558,8 +739,22 @@ void setup_dac() {
     dac_i2c_write(0, 0x3c, 0x0b); // PRB 11: Filter B, Stereo, 6 biquads, IIR
 #endif
 
-    dac_i2c_write(0, 0x74, 0x00); // VOL/MICDETECT SAR ADC
+    dac_i2c_write(0, 0x74, 0x00); // VOL/MICDETECT SAR ADC off: volume stays under
+                                  // register control (the pot). hs_sar_read_raw()
+                                  // borrows it for a couple of ms per remote press.
+#if ENABLE_HEADSET_BUTTONS
+    // Headset detection on + 16ms debounce on button presses (D1-D0=10). Insertion
+    // debounce (D4-D2) stays at its validated 16ms. Without a debounce here a
+    // bouncing remote contact can latch several press events per click.
+    dac_i2c_write(0, 0x43, 0x82);
+    // MICBIAS to 2.5V so the remote's resistor ladder has something to divide.
+    // D3=0 leaves it auto-managed: the DAC only powers it once a headset is
+    // actually detected, so an empty jack costs nothing. Without this the mic
+    // line floats and neither the "with microphone" type nor any button reads.
+    dac_i2c_write(1, 0x2E, 0x02);
+#else
     dac_i2c_write(0, 0x43, 0x80); // Headset detection enabled
+#endif
 
     set_3d(0x15, 0x00); // 3D on by default; disabled below if headphones detected
 

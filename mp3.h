@@ -4119,6 +4119,40 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
             }
 
+#if ENABLE_HEADSET_BUTTONS
+            // Inline remote on a TRRS headset → the same three actions as B /
+            // RIGHT-tap / LEFT-tap. Music only: this is the one loop that calls
+            // it (the DAC flags presses in-game too, they're just ignored).
+            // Deliberately still live while the buttons are locked — locking is
+            // for pocketed hardware buttons, and reaching for the remote instead
+            // is exactly what the remote is for. It counts as interaction so the
+            // idle check-in doesn't fire at someone who's using it, but it does
+            // NOT wake the screen: audio control with the display off is the point.
+            switch (hs_button_poll()) {
+                case HS_BTN_PLAYPAUSE:
+                    last_interaction_us = now_us;
+                    paused = !paused;
+                    toggle_speakers_if_paused();
+                    printf("[HS] %s\n", paused ? "Paused" : "Playing");
+                    update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
+                    break;
+                case HS_BTN_NEXT:
+                    last_interaction_us = now_us;
+                    printf("[HS] >> Next track\n");
+                    next_track_requested = true;
+                    result = PLAY_RESULT_NEXT;
+                    goto END_PLAYBACK;
+                case HS_BTN_PREV:
+                    last_interaction_us = now_us;
+                    printf("[HS] << Previous track\n");
+                    prev_track_requested = true;
+                    result = PLAY_RESULT_PREV;
+                    goto END_PLAYBACK;
+                default:
+                    break;
+            }
+#endif
+
             // LEFT: tap = prev track, hold = seek backward
             if (btn_left) {
                 if (!prev_btn_left) {

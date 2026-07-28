@@ -119,6 +119,21 @@
 // in ext/i2s/i2s.c (fractional@340MHz gives ±0.005% at both rates, HW-validated 2026-07-11).
 #define I2S_PRINT_CLOCK_ON_PLAY 0
 
+// Inline-remote (TRRS headset) buttons — MUSIC ONLY. Needs the jack's mic
+// contact wired to the DAC's VOL/MICDET pin (11) with MICBIAS (pin 12) on the
+// same node; setup_dac() powers MICBIAS and arms the detect block. The DAC only
+// reports "a button was pressed" (P0 R44 D5), so which key it was is resolved by
+// briefly handing volume control to the pin and reading the 7-bit SAR — see
+// hs_button_poll() in audio.h for why that costs a ~2ms DAC mute per press.
+#define ENABLE_HEADSET_BUTTONS 1
+
+// Set to 1 to printf the raw 7-bit SAR value for every headset button press
+// ("[HS] sar=NN"). Use it to calibrate HS_SAR_* windows in audio.h: click each
+// key several times and take the range averages. Also prints presses that fall
+// outside every window, which is how you spot the wrong polarity (see the
+// HS_SAR_* comment block) or a remote whose keys the DAC never flags at all.
+#define HS_BUTTON_DEBUG 0
+
 // Set to 1 to enable the music SELECT+A hotkey that swaps the DAC processing
 // block (PRB 25/11 <-> PRB 1) for a live EQ-on/off A/B comparison. When 0 the
 // combo does nothing and the row is hidden from the Settings app hotkeys list.
