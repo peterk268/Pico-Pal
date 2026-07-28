@@ -3744,6 +3744,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 // edge-detects P16, clears nINT). bt_audio_service() at the loop top
                 // consumes the resulting g_esp_event_pending next iteration.
                 esp_event_poll();
+#else
+                // Same shared-nINT problem, no ESP to service it: if the line is
+                // STILL asserted after the Port0 read, the change came from Port1
+                // (P17 is an input on these boards) and only a Port1 read clears
+                // it. Left latched, nint_active below is permanently true, the
+                // 10ms controls guard never applies, and the sub-millisecond
+                // passes that follow starve lv_tick_inc() of whole milliseconds —
+                // the UI then refreshes and animates at roughly half speed while
+                // audio and button reads look perfectly healthy.
+                if (!gpio_read(GPIO_IOX_nINT)) iox_clear_port1_latch();
 #endif
             }
 
@@ -4534,11 +4544,23 @@ static play_result_t mp3_play_single_track(const char *filepath,
         if (/*time_since_last_update >= 10000 && */!g_mp3_inactive) {   // 10 ms (100 Hz UI updates)
             // printf("%llu us\n", (unsigned long long)time_since_last_update);
             uint32_t inc_ms = (uint32_t)(time_since_last_update / 1000);
-            if (inc_ms > 300) inc_ms = 0;   // clamp to avoid anim jump on initial load of file.. otherwise increments range from 10ms-88ms
+            // Clamp to avoid an anim jump on initial load of a file; otherwise
+            // increments range from 10ms-88ms. A clamped gap is DISCARDED, not
+            // carried — carrying it would just re-clamp on the next pass and
+            // stall the clock permanently.
+            bool clamped = (inc_ms > 300);
+            if (clamped) inc_ms = 0;
             lv_tick_inc(inc_ms);
             mp3_np_bg_spin_tick();          // advance Now Playing background (frozen when paused)
             lv_timer_handler();
-            last_lvgl_update = now;
+            // Carry the sub-millisecond remainder rather than dropping it. This
+            // block can run far more often than once per millisecond (the 10ms
+            // controls guard is bypassed whenever IOX_nINT is asserted), and
+            // parking last_lvgl_update at "now" would then throw away the whole
+            // interval on EVERY such pass: lv_tick_inc() gets 0, LVGL's clock
+            // falls behind real time, and the UI refreshes and animates at a
+            // fraction of speed while audio and buttons look perfectly healthy.
+            last_lvgl_update = clamped ? now : (now - (time_since_last_update % 1000));
 
             // Update now-playing time label and progress bar.
             // Use played_frames with seek correction for smooth ~1-second updates.
