@@ -4167,12 +4167,52 @@ void print_sd_free_space(void) {
 #endif
 
 // Carousel icon crossfade when switching apps: the icon dips to transparent
-// (revealing the background) and back. Tuned for a quick glimpse, not a crawl.
-#ifndef LAUNCHER_ICON_FADE_STEPS
-#define LAUNCHER_ICON_FADE_STEPS   10
+// (revealing the background), swaps, and rises back. Driven from elapsed time
+// by the launcher's input loop — NOT a fixed number of passes — so the speed
+// doesn't drift when a pass runs long (a prefetch slice, an SD hit). A quick
+// dip out and a slower rise back reads better than a symmetric fade.
+#ifndef LAUNCHER_ICON_FADE_OUT_MS
+#define LAUNCHER_ICON_FADE_OUT_MS  110
 #endif
-#ifndef LAUNCHER_ICON_FADE_STEP_MS
-#define LAUNCHER_ICON_FADE_STEP_MS 12
+#ifndef LAUNCHER_ICON_FADE_IN_MS
+#define LAUNCHER_ICON_FADE_IN_MS   220
+#endif
+
+// Two tapped direction presses closer together than this mean the user is
+// travelling, not admiring the transition. Should comfortably exceed the
+// crossfade itself, or a tap landing just after one finishes would animate
+// again mid-journey.
+#ifndef LAUNCHER_NAV_SNAP_MS
+#define LAUNCHER_NAV_SNAP_MS       400
+#endif
+
+// Spammed taps don't wait for the dip-out — the new icon appears at once — but
+// they still get a transition on this (much shorter) scale, so every tap
+// visibly registers instead of the carousel just teleporting. Opacity alone is
+// a weak signal on a 64px icon over ~100ms, so the icon also SLIDES in from the
+// side it came from: the movement is what the eye actually catches, and it
+// shows which way you went. A hold is different: it snaps outright, with no
+// transition at all, because a stream of pops during a scroll is just flicker.
+#ifndef LAUNCHER_ICON_SPAM_FADE_MS
+#define LAUNCHER_ICON_SPAM_FADE_MS 140
+#endif
+#ifndef LAUNCHER_ICON_SPAM_FROM_OPA
+#define LAUNCHER_ICON_SPAM_FROM_OPA LV_OPA_30
+#endif
+// How far (px) the icon starts off-centre on a tap. Negative of the direction
+// travelled, i.e. pressing right brings the new icon in from the right.
+#ifndef LAUNCHER_ICON_SPAM_SLIDE_PX
+#define LAUNCHER_ICON_SPAM_SLIDE_PX 20
+#endif
+
+// Hold left/right (or up/down) to keep moving: the first repeat waits
+// _DELAY_MS so a normal press is never mistaken for a hold, then repeats every
+// _PERIOD_MS.
+#ifndef LAUNCHER_NAV_REPEAT_DELAY_MS
+#define LAUNCHER_NAV_REPEAT_DELAY_MS  400
+#endif
+#ifndef LAUNCHER_NAV_REPEAT_PERIOD_MS
+#define LAUNCHER_NAV_REPEAT_PERIOD_MS 130
 #endif
 
 typedef struct {
@@ -4402,25 +4442,24 @@ static void launcher_shadows_sync(void) {
 // Step the carousel icon's opacity in/out, ticking LVGL each step so the
 // transition renders. Both icon objects are driven together; only the visible
 // one shows the fade, so callers don't have to track which is active.
-static void launcher_fade_icon(lv_obj_t *icon_img, lv_obj_t *icon_sq, bool fade_in) {
-    for (int s = 1; s <= LAUNCHER_ICON_FADE_STEPS; s++) {
-        int n = fade_in ? s : (LAUNCHER_ICON_FADE_STEPS - s);
-        lv_opa_t o = (lv_opa_t)(LV_OPA_COVER * n / LAUNCHER_ICON_FADE_STEPS);
-        lv_obj_set_style_opa(icon_img, o, 0);
-        lv_obj_set_style_opa(icon_sq,  o, 0);
-        lv_tick_inc(LAUNCHER_ICON_FADE_STEP_MS);
-        lv_timer_handler();
-        sleep_ms(LAUNCHER_ICON_FADE_STEP_MS);
-    }
+// Carousel icon transition state: opacity plus a horizontal offset from centre
+// (0 = settled). Both icon objects are driven together; only the visible one
+// shows it, so callers don't have to track which is active.
+static void launcher_icon_fx(lv_obj_t *icon_img, lv_obj_t *icon_sq, lv_opa_t o, lv_coord_t dx) {
+    lv_obj_set_style_opa(icon_img, o, 0);
+    lv_obj_set_style_opa(icon_sq,  o, 0);
+    lv_obj_set_style_translate_x(icon_img, dx, 0);
+    lv_obj_set_style_translate_x(icon_sq,  dx, 0);
 }
 
+// Apply app `sel` to the carousel widgets. Content only — the crossfade is
+// stepped by the input loop (see the fade state machine in run_launcher), so
+// buttons stay live throughout instead of being ignored for the fade's
+// duration. Called at the transparent point of a fade, or immediately when the
+// user is spamming left/right.
 static void launcher_show(launcher_state_t *st, int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
                           lv_obj_t *name_lbl, lv_obj_t *hint_lbl,
-                          lv_obj_t *arrow_l, lv_obj_t *arrow_r, bool animate) {
-    // Fade the outgoing icon out (down to transparent) so the background shows
-    // through during the switch, then swap and fade the new icon back in.
-    if (animate) launcher_fade_icon(icon_img, icon_sq, false);
-
+                          lv_obj_t *arrow_l, lv_obj_t *arrow_r) {
     if (st->icon_dsc[sel]) {
         lv_img_set_src(icon_img, st->icon_dsc[sel]);
         lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
@@ -4438,16 +4477,9 @@ static void launcher_show(launcher_state_t *st, int sel, lv_obj_t *icon_img, lv_
     if (sel >= APP_COUNT - 1)  lv_obj_add_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
     else                       lv_obj_clear_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
 
-    // New name/hint/arrow state -> re-mirror the shadows now, before the fade
-    // below pumps LVGL (otherwise the old text ghosts behind the new one).
+    // New name/hint/arrow state -> re-mirror the shadows in the same pass, so
+    // the next render never shows the old text ghosting behind the new one.
     launcher_shadows_sync();
-
-    if (animate) {
-        // New icon starts transparent, then fades up to full.
-        lv_obj_set_style_opa(icon_img, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_opa(icon_sq,  LV_OPA_TRANSP, 0);
-        launcher_fade_icon(icon_img, icon_sq, true);
-    }
 }
 
 // Returns the chosen launcher_app_t. Blocks until the user picks an app.
@@ -4612,7 +4644,7 @@ launcher_app_t run_launcher(void) {
 
     int sel = last_used_app;
     if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
-    launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, false);
+    launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
 
     // Reveal the white theme immediately: flush it once before touching the SD
     // card so the async backlight ramp fades in over the UI (white + centered
@@ -4710,6 +4742,26 @@ launcher_app_t run_launcher(void) {
     static bool prev_left = true, prev_right = true, prev_a = true, prev_start = true;
     bool prev_up = true, prev_down = true, prev_b = true;
     start = gpio_read(IOX_B_START);
+
+    // Carousel crossfade state, advanced by the loop below from elapsed time:
+    // fade_dir is -1 out / +1 in / 0 settled, fade_from_us is when the current
+    // direction began, fade_opa is the level it has reached, fade_in_ms is the
+    // rise scale in force (full for a deliberate press, short for a tapped
+    // one). The icon starts fully opaque and settled. last_nav_us separates
+    // deliberate presses from spammed ones.
+    int        fade_dir   = 0;
+    lv_opa_t   fade_opa   = LV_OPA_COVER;
+    uint32_t   fade_in_ms = LAUNCHER_ICON_FADE_IN_MS;
+    lv_coord_t fade_slide = 0;    // px off centre at the start of a tap's slide
+    uint64_t   fade_from_us = 0;
+    uint64_t   last_nav_us  = 0;
+
+    // Hold-to-repeat state for the direction buttons: which way is currently
+    // held (0 = none), when that hold started or last repeated, and whether the
+    // initial delay has already elapsed.
+    int      nav_held    = 0;
+    uint64_t nav_hold_us = 0;
+    bool     nav_repeating = false;
     print_memory_usage();
 
     // Pocket use case: if Music or Games was the last app used (so it's
@@ -4792,8 +4844,104 @@ launcher_app_t run_launcher(void) {
             start = gpio_read(IOX_B_START);
         }
 
-        if (((!left && prev_left) || (!up && prev_up))     && sel > 0)             { sel--; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
-        if (((!right && prev_right) || (!down && prev_down)) && sel < APP_COUNT - 1) { sel++; launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r, true); }
+        // Direction input. The carousel crossfade never blocks here: it is
+        // advanced once per loop pass below, so input is always sampled within
+        // one pass (~8ms) instead of being swallowed by a 240ms sleep loop.
+        // The button state read above persists between IOX interrupts, so a
+        // held direction reads as held here and can repeat.
+        uint64_t now_nav = time_us_64();
+        int nav = 0;
+        int held = 0;
+        if      (!left  || !up)   held = -1;
+        else if (!right || !down) held = +1;
+
+        if (held != nav_held) {              // press or release edge
+            nav_held = held;
+            nav_hold_us = now_nav;
+            nav_repeating = false;
+            nav = held;                      // fresh press moves immediately
+        } else if (held) {                   // still held: repeat on schedule
+            uint64_t due = nav_repeating ? (LAUNCHER_NAV_REPEAT_PERIOD_MS * 1000ULL)
+                                         : (LAUNCHER_NAV_REPEAT_DELAY_MS  * 1000ULL);
+            if (now_nav - nav_hold_us >= due) {
+                nav = held;
+                nav_hold_us = now_nav;
+                nav_repeating = true;
+            }
+        }
+        // Don't run off either end (a hold at the last app just sits there).
+        if ((nav < 0 && sel <= 0) || (nav > 0 && sel >= APP_COUNT - 1)) nav = 0;
+
+        if (nav) {
+            sel += nav;
+            bool holding  = nav_repeating;   // a hold is travelling by definition
+            bool spamming = !holding &&
+                            (now_nav - last_nav_us) < (LAUNCHER_NAV_SNAP_MS * 1000ULL);
+            last_nav_us = now_nav;
+
+            if (holding || spamming) {
+                // Don't make the user wait out a dip: the new app is on screen
+                // this pass either way.
+                launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
+            }
+            if (holding) {
+                // Scrolling: snap outright, no animation.
+                fade_dir = 0; fade_opa = LV_OPA_COVER; fade_slide = 0;
+                launcher_icon_fx(icon_img, icon_sq, fade_opa, 0);
+            } else if (spamming) {
+                // Tapped: slide the already-swapped icon in from the side it
+                // came from, fading up as it lands, on the short scale.
+                // Re-triggered by each tap, so a burst reads as a kick per
+                // press rather than a teleport.
+                fade_dir = 1;
+                fade_in_ms = LAUNCHER_ICON_SPAM_FADE_MS;
+                fade_opa = LAUNCHER_ICON_SPAM_FROM_OPA;
+                fade_slide = (lv_coord_t)(nav * LAUNCHER_ICON_SPAM_SLIDE_PX);
+                fade_from_us = now_nav - (uint64_t)fade_opa * (fade_in_ms * 1000ULL) / LV_OPA_COVER;
+                launcher_icon_fx(icon_img, icon_sq, fade_opa, fade_slide);
+            } else {
+                // Deliberate single press: dip the icon out, swap at the
+                // transparent point, rise back in on the full scale. Starting
+                // the fade-out from the CURRENT level (rather than full)
+                // reverses a fade-in already in progress without a jump.
+                fade_dir = -1;
+                fade_in_ms = LAUNCHER_ICON_FADE_IN_MS;
+                fade_slide = 0;              // the unhurried transition doesn't slide
+                fade_from_us = now_nav - (uint64_t)(LV_OPA_COVER - fade_opa)
+                                         * (LAUNCHER_ICON_FADE_OUT_MS * 1000ULL) / LV_OPA_COVER;
+            }
+        }
+
+        // Advance the crossfade from elapsed time. The swap happens at the
+        // transparent point, against the LATEST sel — so input arriving
+        // mid-fade moves the target rather than queueing up transitions.
+        if (fade_dir) {
+            uint32_t dur_ms = (fade_dir < 0) ? LAUNCHER_ICON_FADE_OUT_MS : fade_in_ms;
+            uint64_t el     = now_nav - fade_from_us;
+            uint32_t el_ms  = (uint32_t)(el / 1000ULL);
+            lv_opa_t prog   = (el_ms >= dur_ms) ? LV_OPA_COVER
+                                                : (lv_opa_t)((LV_OPA_COVER * el_ms) / dur_ms);
+            fade_opa = (fade_dir < 0) ? (lv_opa_t)(LV_OPA_COVER - prog) : prog;
+            // Slide (taps only) runs off the same progress, from its starting
+            // offset to centred, so it lands exactly as the icon reaches full.
+            lv_coord_t dx = 0;
+            if (fade_slide) {
+                int rem  = (int)LV_OPA_COVER - (int)prog;
+                int span = (int)LV_OPA_COVER - (int)LAUNCHER_ICON_SPAM_FROM_OPA;
+                if (rem < 0)   rem = 0;
+                if (span <= 0) span = 1;
+                dx = (lv_coord_t)((int)fade_slide * rem / span);
+            }
+            launcher_icon_fx(icon_img, icon_sq, fade_opa, dx);
+            if (el_ms >= dur_ms) {
+                if (fade_dir < 0) {   // transparent: swap content, turn around
+                    launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
+                    fade_dir = 1; fade_from_us = now_nav;
+                } else {
+                    fade_dir = 0; fade_slide = 0;
+                }
+            }
+        }
 
         if ((!a && prev_a) || (!start && prev_start)) {
             result = (launcher_app_t)sel;
