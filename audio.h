@@ -67,12 +67,21 @@ extern audio_output_mode_t audio_mode;
 
 uint8_t g_analog_gain = ANALOG_GAIN;  // runtime-editable analog gain ceiling
 bool    g_3d_enabled  = true;          // mirrors set_3d(0x15,0x00) called in setup_dac
-bool    g_mono_audio  = false;         // false = stereo (default), true = (L+R)/2 to both channels
+
+// Channel mode (user pref) vs g_mono_audio (what the hardware is actually doing).
+// CH_AUTO is for people who don't like the built-in speakers' narrow stereo: the
+// two drivers sit only ~70mm apart, so the stereo image is cramped rather than
+// wide, and folding it to mono can just sound better. Headphones (and BT, an
+// external sink) still get the real image. Resolved by apply_channel_mode().
+typedef enum { CH_STEREO = 0, CH_MONO = 1, CH_AUTO = 2, CH_MODE_COUNT } channel_mode_t;
+channel_mode_t g_channel_mode = CH_STEREO;
+bool    g_mono_audio  = false;         // effective state: true = (L+R)/2 to both channels
+void apply_channel_mode(void);         // re-resolves g_mono_audio from g_channel_mode
 
 // DAC data-path setup (page 0, reg 0x3F): D7/D6 power L/R DAC, D5-D4 pick the
 // LEFT DAC's source, D3-D2 the RIGHT DAC's, D1-D0 = volume soft-step (00).
 // 01 = "own" channel, 11 = the (L+R)/2 mono mix, so mono is a free hardware
-// downmix — no per-sample CPU work on the decode path. See set_mono_mix().
+// downmix — no per-sample CPU work on the decode path. See apply_channel_mode().
 #define DAC_DATAPATH_STEREO  0xD4   // 1101 0100: L<-L, R<-R
 #define DAC_DATAPATH_MONO    0xFC   // 1111 1100: L<-(L+R)/2, R<-(L+R)/2
 
@@ -600,6 +609,13 @@ void read_volume() {
             if (g_3d_enabled) set_3d(0x15, 0x00); // Restore 3D for speakers
         }
     }
+
+    // Channels = Auto: mono on the speaker, stereo on headphones. Independent of
+    // audio_mode — in SPK+HP both outputs are live, and headphones win there.
+    if (g_channel_mode == CH_AUTO && headphones_present != prev_headphones_present) {
+        apply_channel_mode();
+    }
+
     // Update the previous state for next check
     prev_headphones_present = headphones_present;
 }
@@ -710,13 +726,29 @@ void set_3d(uint8_t msb_3d, uint8_t lsb_3d) {
 // while the DAC is running — it's a digital mux ahead of the volume soft-step.
 //
 // Over BT the DAC is powered off entirely, so the same choice has to be made
-// again in the PCM tee that feeds the ESP (esp_link_spi_audio_set_mono).
-void set_mono_mix(bool mono) {
+// again in the PCM tee that feeds the ESP (esp_link_spi_audio_set_mono) — and
+// the I2C write has to be skipped, since the codec has no rail.
+//
+// AUTO resolves against the live headphone/BT state; read_volume() re-runs this
+// on the insert/remove edge and the BT streaming edges do the same.
+void apply_channel_mode(void) {
+    bool mono = (g_channel_mode == CH_MONO) ||
+                (g_channel_mode == CH_AUTO && !headphones_present
+#if ENABLE_ESP
+                 && !g_bt_streaming
+#endif
+                );
     g_mono_audio = mono;
-    dac_i2c_write(0, 0x3F, mono ? DAC_DATAPATH_MONO : DAC_DATAPATH_STEREO);
 #if ENABLE_ESP
     esp_link_spi_audio_set_mono(mono);
+    if (g_bt_streaming) return;   // DAC unpowered (IOX_AUDIO_EN low) — don't touch I2C
 #endif
+    dac_i2c_write(0, 0x3F, mono ? DAC_DATAPATH_MONO : DAC_DATAPATH_STEREO);
+}
+
+void set_channel_mode(channel_mode_t mode) {
+    g_channel_mode = (mode < CH_MODE_COUNT) ? mode : CH_STEREO;
+    apply_channel_mode();
 }
 
 // MCLK-less clocking for TLV320DAC3101:
@@ -892,6 +924,9 @@ void setup_dac() {
         disable_drc();
 #endif
     }
+    // Now that the jack state is known, settle the data-path mux (matters for
+    // CH_AUTO, where the 0x3F write above could only use the previous state).
+    apply_channel_mode();
 
     unmute_dac(); // Unmute DAC
 }
@@ -975,13 +1010,15 @@ volatile bool g_bt_refill_wanted = false;
 // (MISO-detected). Clears both BT flags.
 static inline void bt_stream_dropped(void)
 {
+    // Clear the streaming flag FIRST: setup_dac() ends in apply_channel_mode(),
+    // which skips the I2C write while it thinks BT still owns the (unpowered) DAC.
+    g_bt_streaming     = false;
+    g_bt_refill_wanted = false;
     gpio_write(IOX_AUDIO_EN, 1);            // power DAC back on
     sleep_ms(10);                           // LDO settle before DAC I2C
     setup_dac();                            // re-init (was power-cycled)
     detect_headphones();
     prev_headphones_present = !headphones_present;  // force routing re-eval
-    g_bt_streaming     = false;
-    g_bt_refill_wanted = false;
     printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
 }
 
@@ -1012,6 +1049,7 @@ static inline void bt_audio_service(void)
         gpio_write(IOX_AUDIO_EN, 0);            // DAC off, BT owns audio
         g_bt_streaming     = true;
         g_bt_refill_wanted = true;              // prime the first Music top-up
+        apply_channel_mode();                   // BT sink is stereo under CH_AUTO
         printf("[bt] streaming -> DAC powered down, audio to BT\n");
     } else {
         bt_stream_dropped();                    // DAC back on + re-init
@@ -1036,6 +1074,7 @@ static inline void bt_music_doorbell(void)
     gpio_write(IOX_AUDIO_EN, 0);
     g_bt_streaming     = true;
     g_bt_refill_wanted = true;
+    apply_channel_mode();                            // BT sink is stereo under CH_AUTO
     printf("[bt] streaming -> DAC powered down, audio to BT\n");
 }
 #endif // ENABLE_ESP

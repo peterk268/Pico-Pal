@@ -38,8 +38,12 @@ static void mp3_get_3d_text(char *out, size_t sz) {
     snprintf(out, sz, "%s", g_3d_enabled ? "ON" : "OFF");
 }
 
+// "Spk Mono" = the auto mode: mono out of the built-in speakers (whose ~70mm
+// spacing makes for a narrow stereo image some people would rather not hear),
+// real stereo the moment headphones (or a BT sink) take over.
 static void mp3_get_mono_text(char *out, size_t sz) {
-    snprintf(out, sz, "%s", g_mono_audio ? "Mono" : "Stereo");
+    static const char *names[] = { "Stereo", "Mono", "Spk Mono" };
+    snprintf(out, sz, "%s", names[(int)g_channel_mode % CH_MODE_COUNT]);
 }
 
 static void mp3_get_always_on_text(char *out, size_t sz) {
@@ -145,11 +149,19 @@ static void mp3_toggle_3d(void) {
     if (is_mp3_app) set_3d(g_3d_enabled ? 0x15 : 0x00, 0x00);
 }
 
-// Stereo <-> mono. Live it's a single DAC data-path write (the codec sums
-// (L+R)/2 itself); offline we only flip the flag, applied on the next launch.
-static void mp3_toggle_mono(void) {
-    if (is_mp3_app) set_mono_mix(!g_mono_audio);
-    else            g_mono_audio = !g_mono_audio;
+// Stereo / Mono / Spk Mono (mono on the speaker, stereo on headphones). Live it's
+// a single DAC data-path write (the codec sums (L+R)/2 itself) plus the BT tee;
+// offline we only store the pref, applied on the next launch.
+static void mp3_channels_set(channel_mode_t next) {
+    if (is_mp3_app) set_channel_mode(next);
+    else            g_channel_mode = next;
+}
+static void mp3_channels_inc(void) {
+    mp3_channels_set((channel_mode_t)((g_channel_mode + 1) % CH_MODE_COUNT));
+}
+static void mp3_channels_dec(void) {
+    mp3_channels_set(g_channel_mode == CH_STEREO ? (channel_mode_t)(CH_MODE_COUNT - 1)
+                                                 : (channel_mode_t)(g_channel_mode - 1));
 }
 
 // Always-On Display: when ON, the Music app dims + stays lit on idle instead of
@@ -214,7 +226,7 @@ static void mp3_reset_audio_defaults(void) {
     audio_mode    = AUDIO_AUTO;
     g_eq_preset   = EQ_FLAT;
     g_spk_gain    = SPK_GAIN_12DB;
-    g_mono_audio  = false;          // stereo is the default
+    g_channel_mode = CH_STEREO;     // stereo is the default
 
     if (is_mp3_app) {
         set_gain(g_analog_gain);
@@ -223,7 +235,7 @@ static void mp3_reset_audio_defaults(void) {
         apply_eq_preset(g_eq_preset);
 #endif
         set_3d(0x15, 0x00);
-        set_mono_mix(g_mono_audio);
+        apply_channel_mode();
         apply_audio_mode();
     }
 }
@@ -302,10 +314,11 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Audio Output", IG_ITEM_VALUE, mp3_get_audio_mode_text,
         mp3_audio_mode_inc, mp3_audio_mode_dec, mp3_audio_mode_inc, IG_ACT_NONE }));
-    // Stereo (default) or a (L+R)/2 mono downmix — done in the DAC, free.
+    // Stereo (default), a (L+R)/2 mono downmix, or "Spk Mono" = downmix only while
+    // the built-in speakers are the output. All done in the DAC, free.
     MP3_PUT(((ig_menu_item_t){
-        "Channels       ", IG_ITEM_TOGGLE, mp3_get_mono_text,
-        mp3_toggle_mono, mp3_toggle_mono, mp3_toggle_mono, IG_ACT_NONE }));
+        "Channels       ", IG_ITEM_VALUE, mp3_get_mono_text,
+        mp3_channels_inc, mp3_channels_dec, mp3_channels_inc, IG_ACT_NONE }));
     MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));
