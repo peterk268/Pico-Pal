@@ -3644,12 +3644,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // is accounted for in the remaining-budget calculation.
             // Budget: DMA period (~139ms 44.1k / ~128ms 48k) - 90ms guard = ~49ms window for decode+controls.
             static uint64_t last_controls_us = 0;
-            // Measured worst-case cost of one controls+UI pass, used as the
-            // deadline reserve once the next buffer is already decoded (see the
-            // guard below). Rises immediately to any new worst case and decays
-            // slowly, so a one-off long redraw widens the reserve at once but
-            // doesn't pin it there forever.
-            static uint32_t ctrl_cost_us = 12000;
             uint64_t now_guard = time_us_64();
             // DMA deadline guard: never bypass — skipping controls here protects audio.
             // 10ms minimum-interval guard: bypass when IOX_nINT is asserted (button currently
@@ -3693,25 +3687,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 (uint32_t)(time_us_32() - (uint32_t)last_controls_us) > ESP_SPI_AUDIO_GATE_MAX_UI_GAP_US)
                 bt_urgent = false;
 #endif
-            // The 70ms reserve is there so a PENDING decode still fits before the
-            // DMA deadline. Once fill_ready is true (or we're paused) nothing will
-            // decode again until the DMA accepts this buffer, so continuing to
-            // reserve 70ms is dead time — and for MP3 it is CATASTROPHIC dead
-            // time: its ~68ms decode nearly fills the 69ms window on its own, so
-            // the reserve lands exactly on the post-decode spin and the UI gets
-            // ONE pass per buffer (~7Hz, and one scrolled row per pass). That's
-            // why pausing appears to "fix" scrolling: no decode, whole window is
-            // UI. With the next buffer already in hand the only thing that has to
-            // fit before the deadline is a single controls pass, so reserve the
-            // measured worst case of THAT instead. Never exceeds the old 70ms, so
-            // this can only widen the window, never narrow it.
-            uint64_t period_us  = (PCM_FRAME_COUNT*1000000ULL / track_sample_rate);
-            uint64_t reserve_us = (fill_ready || paused)
-                                ? (uint64_t)ctrl_cost_us + MP3_UI_RESERVE_MARGIN_US
-                                : 70*1000;
-            if (reserve_us > 70*1000) reserve_us = 70*1000;
             if (bt_urgent ||
-                (!bt_stream_mode && now_guard - last_i2s > period_us - reserve_us) ||
+                (!bt_stream_mode &&
+                 now_guard - last_i2s > (PCM_FRAME_COUNT*1000000ULL / track_sample_rate) - 70*1000) ||
                 (!nint_active && now_guard - last_controls_us < 10*1000)) {
                 continue;
             }
@@ -4597,16 +4575,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 }
                 mp3_update_progress(cur_ms, g_total_duration_ms);
             }
-        }
-        // Cost of this whole controls+UI pass, which is what the deadline guard
-        // reserves once the next buffer is decoded. Measured from last_controls_us
-        // (set to now_guard when the guard let us through) so it covers the button
-        // reads and the LVGL redraw together. Rise instantly, decay ~1.5%/pass.
-        {
-            uint32_t pass_us = (uint32_t)(time_us_64() - last_controls_us);
-            if (pass_us > MP3_UI_RESERVE_MAX_US) pass_us = MP3_UI_RESERVE_MAX_US;
-            if (pass_us > ctrl_cost_us) ctrl_cost_us = pass_us;
-            else                        ctrl_cost_us -= (ctrl_cost_us - pass_us) >> 6;
         }
         // ==================================================
 
