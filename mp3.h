@@ -3693,6 +3693,17 @@ static play_result_t mp3_play_single_track(const char *filepath,
             static bool btn_left  = false;
             static bool btn_right = false;
             static bool btn_start = false;
+#if ENABLE_HEADSET_BUTTONS
+            // btn_left/btn_right are recomputed every tick as "physical OR headset
+            // seek gesture" (see below), so the physical state needs its own home —
+            // the IOX only refreshes on an interrupt, and a stale true would leave
+            // the loop seeking forever after the remote let go.
+            static bool btn_left_phys  = false;
+            static bool btn_right_phys = false;
+#else
+            #define btn_left_phys  btn_left
+            #define btn_right_phys btn_right
+#endif
 
 
             #define ANY_BUTTON_PRESSED \
@@ -3708,8 +3719,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 btn_b     = !gpio_read(IOX_B_B);
                 btn_up    = !gpio_read(IOX_B_UP);
                 btn_down  = !gpio_read(IOX_B_DOWN);
-                btn_left  = !gpio_read(IOX_B_LEFT);
-                btn_right = !gpio_read(IOX_B_RIGHT);
+                btn_left_phys  = !gpio_read(IOX_B_LEFT);
+                btn_right_phys = !gpio_read(IOX_B_RIGHT);
                 btn_start = !gpio_read(IOX_B_START);
 
 #if ENABLE_ESP
@@ -3723,6 +3734,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
 
             uint64_t now_us = time_us_64();
+
+#if ENABLE_HEADSET_BUTTONS
+            // Polled here, ahead of every "goto STORE_PREV_BUTTONS", so the seek
+            // level is folded into the buttons before anything reads them. The
+            // click event is acted on further down, next to the B/LEFT/RIGHT taps.
+            hs_button_t hs_evt = hs_button_poll();
+            btn_left  = btn_left_phys  || g_hs_seek == HS_SEEK_REV;
+            btn_right = btn_right_phys || g_hs_seek == HS_SEEK_FWD;
+#endif
+
             bool woke_from_inactive_this_tick = false;
 
             // Expire the transient "Queue full" notice: restore the left hint to
@@ -3757,7 +3778,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
 
             if (g_mp3_checkin_active) {
-                if (ANY_BUTTON_PRESSED && !g_buttons_locked) {
+#if ENABLE_HEADSET_BUTTONS
+                // A remote click has to dismiss too, and be consumed doing it —
+                // otherwise it falls through to the handlers below and PAUSES the
+                // music, while the overlay stays up and times out into a pause
+                // anyway. Not gated on the button lock: the remote ignores it.
+                bool checkin_hs = (hs_evt != HS_BTN_NONE);
+#else
+                bool checkin_hs = false;
+#endif
+                if ((ANY_BUTTON_PRESSED && !g_buttons_locked) || checkin_hs) {
                     // Any button dismisses: tear the overlay down, re-arm the
                     // window, and swallow this button (and the rest) until release
                     // so nothing leaks into a GUI action.
@@ -4121,14 +4151,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
 #if ENABLE_HEADSET_BUTTONS
             // Inline remote on a TRRS headset → the same three actions as B /
-            // RIGHT-tap / LEFT-tap. Music only: this is the one loop that calls
-            // it (the DAC flags presses in-game too, they're just ignored).
-            // Deliberately still live while the buttons are locked — locking is
-            // for pocketed hardware buttons, and reaching for the remote instead
-            // is exactly what the remote is for. It counts as interaction so the
-            // idle check-in doesn't fire at someone who's using it, but it does
-            // NOT wake the screen: audio control with the display off is the point.
-            switch (hs_button_poll()) {
+            // RIGHT-tap / LEFT-tap (the 2nd/3rd-click-and-hold seek gestures are
+            // handled upstream, by feeding those same buttons). Music only: this
+            // is the one loop that polls it — the DAC flags presses in-game too,
+            // they're just ignored.
+            // NOT live while the buttons are locked: the lock bails to
+            // STORE_PREV_BUTTONS above this, taking the remote with it. Arguably
+            // backwards for a pocketed device — the remote is the one control you
+            // still want then — but that's the current behaviour, not an oversight
+            // to "fix" locally without deciding what the lock is for.
+            // Counts as interaction so the idle check-in doesn't fire at someone
+            // who's using it, but does NOT wake the screen: audio control with the
+            // display off is the point.
+            switch (hs_evt) {
                 case HS_BTN_PLAYPAUSE:
                     last_interaction_us = now_us;
                     paused = !paused;
