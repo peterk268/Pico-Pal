@@ -3277,6 +3277,18 @@ static play_result_t mp3_play_single_track(const char *filepath,
     while (1) {
             watchdog_update();
 
+#if ENABLE_HEADSET_BUTTONS
+            // Serviced HERE, at the top of the loop, NOT down in the controls
+            // block — the controls gate below blacks out for ~70ms of every buffer
+            // window, and the DAC's press flag is a single sticky BIT: two clicks
+            // landing in one blackout merge into one press and a double-click gets
+            // read as a single (i.e. pause). This keeps its own ~30ms cadence and
+            // latches whatever it dispatches, so the controls block picks the event
+            // up whenever it next runs. Costs one ~200us I2C read per 30ms, and
+            // nothing at all unless a TRRS headset is plugged in.
+            hs_button_service();
+#endif
+
             if (!gpio_read(GPIO_SW_OUT)) {
                 mp3_save_shutdown(current_track_index, played_frames, track_sample_rate, stream, mp3); // saves + settles the card
 
@@ -3736,10 +3748,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
             uint64_t now_us = time_us_64();
 
 #if ENABLE_HEADSET_BUTTONS
-            // Polled here, ahead of every "goto STORE_PREV_BUTTONS", so the seek
+            // Taken here, ahead of every "goto STORE_PREV_BUTTONS", so the seek
             // level is folded into the buttons before anything reads them. The
-            // click event is acted on further down, next to the B/LEFT/RIGHT taps.
-            hs_button_t hs_evt = hs_button_poll();
+            // event itself was detected at the top of the loop (hs_button_service)
+            // and latched; it's acted on further down, by the B/LEFT/RIGHT taps.
+            hs_button_t hs_evt = hs_button_take();
             btn_left  = btn_left_phys  || g_hs_seek == HS_SEEK_REV;
             btn_right = btn_right_phys || g_hs_seek == HS_SEEK_FWD;
 #endif
