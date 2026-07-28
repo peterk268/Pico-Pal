@@ -409,10 +409,28 @@ static uint8_t hs_sar_read_raw(void) {
 }
 #endif  // HS_BUTTON_DEBUG
 
+// Latched click event, written by hs_button_service() and drained by
+// hs_button_take(). The two are deliberately split: the service has to run on a
+// steady cadence to catch every press, while the loop that acts on events runs
+// in bursts. If a second event lands before the first is taken the newer one
+// wins — losing a stale action beats acting on it late.
+static hs_button_t g_hs_pending = HS_BTN_NONE;
+
+static inline hs_button_t hs_button_take(void) {
+    hs_button_t e = g_hs_pending;
+    g_hs_pending = HS_BTN_NONE;
+    return e;
+}
+
 // Count clicks on the one button the DAC can see, and dispatch the burst once it
 // goes quiet: 1 = play/pause, 2 = next, 3 = prev. Nothing is measured, so no
-// mute — the press path is silent-free now.
-static hs_button_t hs_button_poll(void) {
+// mute — the press path is silence-free now.
+//
+// MUST be called on a steady ~HS_BTN_POLL_US cadence, from somewhere the audio
+// pipeline can't starve. The press flag is a single sticky bit, so it cannot
+// represent two presses: whatever happens between two calls arrives as ONE press
+// and the clicks get undercounted (a double-click reading as a pause).
+static void hs_button_service(void) {
     static bool     armed      = true;   // false while a press is still held
     static bool     holding    = false;  // this press became a seek gesture
     static uint8_t  clicks     = 0;
@@ -424,16 +442,16 @@ static hs_button_t hs_button_poll(void) {
     // music loop seeking against a button nobody is holding.
     if (!g_headset_has_mic) {
         armed = true; holding = false; clicks = 0; g_hs_seek = HS_SEEK_NONE;
-        return HS_BTN_NONE;
+        return;
     }
 #if ENABLE_ESP
     // Over BT the DAC (and with it the detect block) is powered down, and the
     // audio isn't going to the jack anyway.
-    if (g_bt_streaming) { holding = false; g_hs_seek = HS_SEEK_NONE; return HS_BTN_NONE; }
+    if (g_bt_streaming) { holding = false; g_hs_seek = HS_SEEK_NONE; return; }
 #endif
 
     uint64_t now = time_us_64();
-    if ((int64_t)(now - next_us) < 0) return HS_BTN_NONE;
+    if ((int64_t)(now - next_us) < 0) return;
     next_us = now + HS_BTN_POLL_US;
 
     // 0x2C = sticky flags (cleared by this read), 0x2D reserved, 0x2E = live state.
@@ -469,7 +487,7 @@ static hs_button_t hs_button_poll(void) {
             holding   = false;
             g_hs_seek = HS_SEEK_NONE;
             clicks    = 0;
-            return HS_BTN_NONE;
+            return;
         }
         if (clicks < 255) clicks++;
         last_up_us = now;
@@ -479,7 +497,7 @@ static hs_button_t hs_button_poll(void) {
     // Nothing dispatches while a key is still down: without the armed check a
     // click-then-hold would fire play/pause in the middle of the hold.
     if (!armed || clicks == 0 || (int64_t)(now - last_up_us) < HS_CLICK_WINDOW_US)
-        return HS_BTN_NONE;
+        return;
 
     hs_button_t evt = clicks == 1 ? HS_BTN_PLAYPAUSE
                     : clicks == 2 ? HS_BTN_NEXT
@@ -488,7 +506,7 @@ static hs_button_t hs_button_poll(void) {
     if (HS_BUTTON_DEBUG && evt == HS_BTN_NONE)
         printf("[HS] %u clicks -> ignored\n", clicks);
     clicks = 0;
-    return evt;
+    if (evt != HS_BTN_NONE) g_hs_pending = evt;
 }
 #endif  // ENABLE_HEADSET_BUTTONS
 
