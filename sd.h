@@ -3633,15 +3633,18 @@ void rom_file_selector() {
 // MARK: SETTINGS
 // --- System settings ---
 
-// Apps shown on the home/launcher carousel, in left-to-right order:
-// Games, Music, Alarm, G-Meter, Photos, Steps, Settings.
+// Apps shown on the home/launcher carousel, in left-to-right order. This enum
+// IS the carousel order — the launcher's label/hint/icon tables are keyed by
+// these values — so reordering the apps means editing only this list. The
+// values are persisted as last_used_app, so a reorder makes an already-saved
+// value name a different app once, until the next launch re-saves it.
 typedef enum {
     APP_GAMES    = 0,
     APP_MUSIC    = 1,
     APP_ALARM    = 2,
-    APP_GMETER   = 3,
-    APP_PHOTOS   = 4,
-    APP_STEPS    = 5,
+    APP_PHOTOS   = 3,
+    APP_STEPS    = 4,
+    APP_GMETER   = 5,
     APP_SETTINGS = 6,
     APP_COUNT    = 7
 } launcher_app_t;
@@ -4166,43 +4169,57 @@ void print_sd_free_space(void) {
 #define LAUNCHER_BG_FADE_MS   200
 #endif
 
-// Carousel icon crossfade when switching apps: the icon dips to transparent
-// (revealing the background), swaps, and rises back. Driven from elapsed time
-// by the launcher's input loop — NOT a fixed number of passes — so the speed
-// doesn't drift when a pass runs long (a prefetch slice, an SD hit). A quick
-// dip out and a slower rise back reads better than a symmetric fade.
-#ifndef LAUNCHER_ICON_FADE_OUT_MS
-#define LAUNCHER_ICON_FADE_OUT_MS  110
+// --- Coverflow carousel -----------------------------------------------------
+// The apps sit on a strip: the selected one centred at full size, its
+// neighbours peeking in at each side, scaled down and dimmed by how far they
+// are from centre. Navigating glides the strip rather than cutting between
+// icons.
+//
+// Layout is derived from a continuous scroll position (see cf_pos in
+// run_launcher), so an icon's distance from centre is fractional mid-glide and
+// its size/opacity track it smoothly.
+//
+// SLOTS is the number of icon objects, not the number on screen: only three are
+// ever visible. The outer two are the staging area at |d| >= ~1.6, off both
+// edges, so an icon can slide in and out instead of popping into existence.
+// Off-screen objects are clipped by LVGL and cost nothing to draw.
+#ifndef LAUNCHER_CF_SLOTS
+#define LAUNCHER_CF_SLOTS      5           // app indices sel-2 .. sel+2
 #endif
-#ifndef LAUNCHER_ICON_FADE_IN_MS
-#define LAUNCHER_ICON_FADE_IN_MS   220
+#ifndef LAUNCHER_CF_SPACING
+#define LAUNCHER_CF_SPACING    52          // px between neighbouring icon centres
+#endif
+#ifndef LAUNCHER_CF_SIDE_ZOOM
+#define LAUNCHER_CF_SIDE_ZOOM  160         // LVGL zoom at |d| >= 1 (256 = 100%)
+#endif
+#ifndef LAUNCHER_CF_SIDE_OPA
+#define LAUNCHER_CF_SIDE_OPA   LV_OPA_50   // opacity at |d| >= 1
+#endif
+#ifndef LAUNCHER_CF_Y
+#define LAUNCHER_CF_Y          -8          // strip's vertical offset from centre
+#endif
+// At SPACING 52 / SIDE_ZOOM 160 the icons touch but never overlap (centre spans
+// +/-32, the neighbour 32..72), so the draw order never has to be reshuffled.
+// Raising SPACING opens gaps; lowering it (or raising SIDE_ZOOM) makes them
+// overlap, which would need per-frame reordering to look right.
+
+// Glide durations by input type. A deliberate press gets the unhurried one; a
+// spammed tap something short; a hold something shorter still, so the strip
+// scrolls continuously (it lands inside the repeat period below).
+#ifndef LAUNCHER_CF_GLIDE_MS
+#define LAUNCHER_CF_GLIDE_MS       220
+#endif
+#ifndef LAUNCHER_CF_GLIDE_TAP_MS
+#define LAUNCHER_CF_GLIDE_TAP_MS   140
+#endif
+#ifndef LAUNCHER_CF_GLIDE_HOLD_MS
+#define LAUNCHER_CF_GLIDE_HOLD_MS   90
 #endif
 
 // Two tapped direction presses closer together than this mean the user is
-// travelling, not admiring the transition. Should comfortably exceed the
-// crossfade itself, or a tap landing just after one finishes would animate
-// again mid-journey.
+// travelling, not admiring the transition, and get the shorter glide.
 #ifndef LAUNCHER_NAV_SNAP_MS
 #define LAUNCHER_NAV_SNAP_MS       400
-#endif
-
-// Spammed taps don't wait for the dip-out — the new icon appears at once — but
-// they still get a transition on this (much shorter) scale, so every tap
-// visibly registers instead of the carousel just teleporting. Opacity alone is
-// a weak signal on a 64px icon over ~100ms, so the icon also SLIDES in from the
-// side it came from: the movement is what the eye actually catches, and it
-// shows which way you went. A hold is different: it snaps outright, with no
-// transition at all, because a stream of pops during a scroll is just flicker.
-#ifndef LAUNCHER_ICON_SPAM_FADE_MS
-#define LAUNCHER_ICON_SPAM_FADE_MS 140
-#endif
-#ifndef LAUNCHER_ICON_SPAM_FROM_OPA
-#define LAUNCHER_ICON_SPAM_FROM_OPA LV_OPA_30
-#endif
-// How far (px) the icon starts off-centre on a tap. Negative of the direction
-// travelled, i.e. pressing right brings the new icon in from the right.
-#ifndef LAUNCHER_ICON_SPAM_SLIDE_PX
-#define LAUNCHER_ICON_SPAM_SLIDE_PX 20
 #endif
 
 // Hold left/right (or up/down) to keep moving: the first repeat waits
@@ -4432,53 +4449,78 @@ static void launcher_shadow_add(lv_obj_t *lbl) {
 }
 
 // Called from the launcher's input loop and from launcher_show(), so a swapped
-// app name / arrow never renders a frame ahead of its shadow.
+// app name never renders a frame ahead of its shadow.
 static void launcher_shadows_sync(void) {
     for (uint8_t i = 0; i < g_lsh_n; i++) launcher_shadow_refresh(&g_lsh[i], false);
 }
 
-// Update the carousel to show app `sel`: icon (or fallback square), name,
-// context hint, and the two edge arrows (hidden at the ends).
-// Step the carousel icon's opacity in/out, ticking LVGL each step so the
-// transition renders. Both icon objects are driven together; only the visible
-// one shows the fade, so callers don't have to track which is active.
-// Carousel icon transition state: opacity plus a horizontal offset from centre
-// (0 = settled). Both icon objects are driven together; only the visible one
-// shows it, so callers don't have to track which is active.
-static void launcher_icon_fx(lv_obj_t *icon_img, lv_obj_t *icon_sq, lv_opa_t o, lv_coord_t dx) {
-    lv_obj_set_style_opa(icon_img, o, 0);
-    lv_obj_set_style_opa(icon_sq,  o, 0);
-    lv_obj_set_style_translate_x(icon_img, dx, 0);
-    lv_obj_set_style_translate_x(icon_sq,  dx, 0);
+// Show/hide without the unconditional invalidate a bare add/clear_flag costs.
+static void launcher_set_hidden(lv_obj_t *o, bool hide) {
+    if (hide == lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) return;
+    if (hide) lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else      lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
 }
 
-// Apply app `sel` to the carousel widgets. Content only — the crossfade is
-// stepped by the input loop (see the fade state machine in run_launcher), so
-// buttons stay live throughout instead of being ignored for the fade's
-// duration. Called at the transparent point of a fade, or immediately when the
-// user is spamming left/right.
-static void launcher_show(launcher_state_t *st, int sel, lv_obj_t *icon_img, lv_obj_t *icon_sq,
-                          lv_obj_t *name_lbl, lv_obj_t *hint_lbl,
-                          lv_obj_t *arrow_l, lv_obj_t *arrow_r) {
-    if (st->icon_dsc[sel]) {
-        lv_img_set_src(icon_img, st->icon_dsc[sel]);
-        lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(icon_sq, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_set_style_bg_color(icon_sq, lv_color_hex(st->fallback_col[sel]), 0);
-        lv_obj_clear_flag(icon_sq, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(icon_img, LV_OBJ_FLAG_HIDDEN);
+// Point the strip's slots at apps sel-2 .. sel+2. Slot k always holds the same
+// app index relative to `sel`, so this runs once per selection change; the
+// per-frame work is launcher_cf_layout() below. Positions come from the app's
+// ABSOLUTE index, so re-pointing the slots as sel moves doesn't disturb the
+// picture — each app stays where the strip says it should be.
+static void launcher_cf_assign(launcher_state_t *st, int sel, lv_obj_t **slot) {
+    for (int k = 0; k < LAUNCHER_CF_SLOTS; k++) {
+        int idx = sel - (LAUNCHER_CF_SLOTS / 2) + k;
+        if (idx < 0 || idx >= APP_COUNT) { lv_img_set_src(slot[k], NULL); continue; }
+        if (st->icon_dsc[idx]) {
+            lv_img_set_src(slot[k], st->icon_dsc[idx]);
+            lv_obj_set_style_bg_opa(slot[k], LV_OPA_TRANSP, 0);
+        } else {
+            // No PNG for this app: fall back to its colored square. The square
+            // is the object's own background, so it doesn't scale with zoom —
+            // acceptable, since every shipped app has an icon.
+            lv_img_set_src(slot[k], NULL);
+            lv_obj_set_style_bg_color(slot[k], lv_color_hex(st->fallback_col[idx]), 0);
+            lv_obj_set_style_bg_opa(slot[k], LV_OPA_COVER, 0);
+        }
     }
+}
+
+// Place every slot for scroll position `pos` (app units, 8.8 fixed point).
+// An app at distance d from centre sits at d * SPACING px, scaled and faded
+// from full at d = 0 to SIDE_ZOOM/SIDE_OPA at |d| >= 1. Beyond |d| = 2 it is
+// off both screen edges and gets hidden so it costs nothing to draw.
+static void launcher_cf_layout(int sel, lv_obj_t **slot, int32_t pos) {
+    for (int k = 0; k < LAUNCHER_CF_SLOTS; k++) {
+        int idx = sel - (LAUNCHER_CF_SLOTS / 2) + k;
+        if (idx < 0 || idx >= APP_COUNT) { launcher_set_hidden(slot[k], true); continue; }
+
+        int32_t d  = ((int32_t)idx << 8) - pos;      // 8.8 app units from centre
+        int32_t ad = (d < 0) ? -d : d;
+        if (ad >= (2 << 8)) { launcher_set_hidden(slot[k], true); continue; }
+
+        int32_t f = (ad > 256) ? 256 : ad;           // 0 = centred, 256 = a full step out
+        lv_coord_t x    = (lv_coord_t)((d * LAUNCHER_CF_SPACING) >> 8);
+        uint16_t   zoom = (uint16_t)(256 - (((256 - LAUNCHER_CF_SIDE_ZOOM) * f) >> 8));
+        lv_opa_t   opa  = (lv_opa_t)(LV_OPA_COVER -
+                                     (((LV_OPA_COVER - LAUNCHER_CF_SIDE_OPA) * f) >> 8));
+
+        launcher_set_hidden(slot[k], false);
+        lv_obj_set_style_translate_x(slot[k], x, 0);
+        lv_img_set_zoom(slot[k], zoom);
+        lv_obj_set_style_opa(slot[k], opa, 0);
+    }
+}
+
+// Apply app `sel`: strip contents, name and context hint. Content only — the
+// glide is advanced by the input loop, so buttons stay live throughout instead
+// of being ignored for the transition's duration.
+static void launcher_show(launcher_state_t *st, int sel, lv_obj_t **slot,
+                          lv_obj_t *name_lbl, lv_obj_t *hint_lbl) {
+    launcher_cf_assign(st, sel, slot);
     lv_label_set_text(name_lbl, st->label[sel]);
     lv_label_set_text(hint_lbl, st->hint[sel]);
 
-    if (sel <= 0)              lv_obj_add_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
-    else                       lv_obj_clear_flag(arrow_l, LV_OBJ_FLAG_HIDDEN);
-    if (sel >= APP_COUNT - 1)  lv_obj_add_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
-    else                       lv_obj_clear_flag(arrow_r, LV_OBJ_FLAG_HIDDEN);
-
-    // New name/hint/arrow state -> re-mirror the shadows in the same pass, so
-    // the next render never shows the old text ghosting behind the new one.
+    // New name/hint state -> re-mirror the shadows in the same pass, so the
+    // next render never shows the old text ghosting behind the new one.
     launcher_shadows_sync();
 }
 
@@ -4528,42 +4570,53 @@ launcher_app_t run_launcher(void) {
     // Heap-allocated launcher state (moved off static .bss to ease RAM pressure).
     launcher_state_t *st = (launcher_state_t *)calloc(1, sizeof(launcher_state_t));
 
+    // Per-app icon, name, hint and no-icon fallback colour, keyed by the app's
+    // enum value — so the carousel order is the launcher_app_t order and
+    // nothing else, and reordering the apps means editing only that enum.
 #ifdef HAVE_launcher_icon_games_png
-    st->icon_data[0]     = launcher_icon_games_png;
-    st->icon_data_len[0] = launcher_icon_games_png_len;
+    st->icon_data[APP_GAMES]     = launcher_icon_games_png;
+    st->icon_data_len[APP_GAMES] = launcher_icon_games_png_len;
 #endif
 #ifdef HAVE_launcher_icon_music_png
-    st->icon_data[1]     = launcher_icon_music_png;
-    st->icon_data_len[1] = launcher_icon_music_png_len;
+    st->icon_data[APP_MUSIC]     = launcher_icon_music_png;
+    st->icon_data_len[APP_MUSIC] = launcher_icon_music_png_len;
 #endif
 #ifdef HAVE_launcher_icon_alarm_png
-    st->icon_data[2]     = launcher_icon_alarm_png;
-    st->icon_data_len[2] = launcher_icon_alarm_png_len;
-#endif
-#ifdef HAVE_launcher_icon_gmeter_png
-    st->icon_data[3]     = launcher_icon_gmeter_png;
-    st->icon_data_len[3] = launcher_icon_gmeter_png_len;
+    st->icon_data[APP_ALARM]     = launcher_icon_alarm_png;
+    st->icon_data_len[APP_ALARM] = launcher_icon_alarm_png_len;
 #endif
 #ifdef HAVE_launcher_icon_photos_png
-    st->icon_data[4]     = launcher_icon_photos_png;
-    st->icon_data_len[4] = launcher_icon_photos_png_len;
+    st->icon_data[APP_PHOTOS]    = launcher_icon_photos_png;
+    st->icon_data_len[APP_PHOTOS] = launcher_icon_photos_png_len;
 #endif
 #ifdef HAVE_launcher_icon_steps_png
-    st->icon_data[5]     = launcher_icon_steps_png;
-    st->icon_data_len[5] = launcher_icon_steps_png_len;
+    st->icon_data[APP_STEPS]     = launcher_icon_steps_png;
+    st->icon_data_len[APP_STEPS] = launcher_icon_steps_png_len;
+#endif
+#ifdef HAVE_launcher_icon_gmeter_png
+    st->icon_data[APP_GMETER]    = launcher_icon_gmeter_png;
+    st->icon_data_len[APP_GMETER] = launcher_icon_gmeter_png_len;
 #endif
 #ifdef HAVE_launcher_icon_settings_png
-    st->icon_data[6]     = launcher_icon_settings_png;
-    st->icon_data_len[6] = launcher_icon_settings_png_len;
+    st->icon_data[APP_SETTINGS]  = launcher_icon_settings_png;
+    st->icon_data_len[APP_SETTINGS] = launcher_icon_settings_png_len;
 #endif
 
-    st->label[0] = "Games";   st->label[1] = "Music";          st->label[2] = "Alarm";     st->label[3] = "G-Meter";
-    st->hint[0]  = "Play a game"; st->hint[1] = "Listen to music"; st->hint[2] = "Go to bed"; st->hint[3] = "Drive your car";
-    st->fallback_col[0] = 0x3070D0; st->fallback_col[1] = 0x30A050;
-    st->fallback_col[2] = 0xD06030; st->fallback_col[3] = 0x9040C0;
-    st->label[4] = "Photos";   st->hint[4] = "View your pics";  st->fallback_col[4] = 0xC71585;
-    st->label[5] = "Steps";    st->hint[5] = "Take a walk"; st->fallback_col[5] = 0x00BFA5;
-    st->label[6] = "Settings"; st->hint[6] = "Perfect your Pal"; st->fallback_col[6] = 0x607D8B;
+    st->label[APP_GAMES]    = "Games";    st->hint[APP_GAMES]    = "Play a game";
+    st->label[APP_MUSIC]    = "Music";    st->hint[APP_MUSIC]    = "Listen to music";
+    st->label[APP_ALARM]    = "Alarm";    st->hint[APP_ALARM]    = "Go to bed";
+    st->label[APP_PHOTOS]   = "Photos";   st->hint[APP_PHOTOS]   = "View your pics";
+    st->label[APP_STEPS]    = "Steps";    st->hint[APP_STEPS]    = "Take a walk";
+    st->label[APP_GMETER]   = "G-Meter";  st->hint[APP_GMETER]   = "Drive your car";
+    st->label[APP_SETTINGS] = "Settings"; st->hint[APP_SETTINGS] = "Perfect your Pal";
+
+    st->fallback_col[APP_GAMES]    = 0x3070D0;
+    st->fallback_col[APP_MUSIC]    = 0x30A050;
+    st->fallback_col[APP_ALARM]    = 0xD06030;
+    st->fallback_col[APP_PHOTOS]   = 0xC71585;
+    st->fallback_col[APP_STEPS]    = 0x00BFA5;
+    st->fallback_col[APP_GMETER]   = 0x9040C0;
+    st->fallback_col[APP_SETTINGS] = 0x607D8B;
 
     // App icons are embedded at build time from the project's images/ folder.
     for (int i = 0; i < APP_COUNT; i++) {
@@ -4592,36 +4645,28 @@ launcher_app_t run_launcher(void) {
     for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
         lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), lv_color_white(), 0);
 
-    // Carousel: single centered icon + name, with edge arrows.
-    lv_obj_t *icon_img = lv_img_create(cont);
-    lv_obj_clear_flag(icon_img, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(icon_img, 12, 0);
-    lv_obj_set_style_clip_corner(icon_img, true, 0);   // clip the PNG to rounded corners
-    lv_obj_align(icon_img, LV_ALIGN_CENTER, 0, -8);
-
-    lv_obj_t *icon_sq = lv_obj_create(cont);
-    lv_obj_set_size(icon_sq, 64, 64);
-    lv_obj_set_style_radius(icon_sq, 12, 0);
-    lv_obj_set_style_border_width(icon_sq, 0, 0);
-    lv_obj_clear_flag(icon_sq, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_align(icon_sq, LV_ALIGN_CENTER, 0, -8);
+    // Coverflow strip: one icon object per visible-or-staging slot, all aligned
+    // to the same centre and moved apart by their translate_x. Created before
+    // the auto-launch overlay so that stays on top of the centre icon. No edge
+    // arrows: a missing neighbour is what tells you you're at an end.
+    lv_obj_t *slot[LAUNCHER_CF_SLOTS];
+    for (int k = 0; k < LAUNCHER_CF_SLOTS; k++) {
+        slot[k] = lv_img_create(cont);
+        lv_obj_clear_flag(slot[k], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(slot[k], 64, 64);              // icons are 64x64; also
+        lv_obj_set_style_radius(slot[k], 12, 0);       // sizes the fallback square
+        lv_obj_set_style_border_width(slot[k], 0, 0);
+        lv_obj_set_style_pad_all(slot[k], 0, 0);
+        lv_obj_set_style_bg_opa(slot[k], LV_OPA_TRANSP, 0);
+        lv_obj_set_style_clip_corner(slot[k], true, 0);  // rounded corners on the PNG
+        lv_obj_align(slot[k], LV_ALIGN_CENTER, 0, LAUNCHER_CF_Y);
+        lv_obj_add_flag(slot[k], LV_OBJ_FLAG_HIDDEN);    // laid out below
+    }
 
     lv_obj_t *name_lbl = lv_label_create(cont);
     lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(name_lbl, ui_text, 0);
     lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, 36);
-
-    lv_obj_t *arrow_l = lv_label_create(cont);
-    lv_label_set_text(arrow_l, LV_SYMBOL_LEFT);
-    lv_obj_set_style_text_font(arrow_l, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(arrow_l, ui_text, 0);
-    lv_obj_align(arrow_l, LV_ALIGN_LEFT_MID, 2, 0);
-
-    lv_obj_t *arrow_r = lv_label_create(cont);
-    lv_label_set_text(arrow_r, LV_SYMBOL_RIGHT);
-    lv_obj_set_style_text_font(arrow_r, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(arrow_r, ui_text, 0);
-    lv_obj_align(arrow_r, LV_ALIGN_RIGHT_MID, -2, 0);
 
     // Overlay that fades in over the pre-selected icon during the 1s before
     // auto-launch to telegraph that something is about to happen. Only created
@@ -4644,7 +4689,8 @@ launcher_app_t run_launcher(void) {
 
     int sel = last_used_app;
     if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
-    launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
+    launcher_show(st, sel, slot, name_lbl, hint_left);
+    launcher_cf_layout(sel, slot, (int32_t)sel << 8);   // strip at rest, centred
 
     // Reveal the white theme immediately: flush it once before touching the SD
     // card so the async backlight ramp fades in over the UI (white + centered
@@ -4704,8 +4750,6 @@ launcher_app_t run_launcher(void) {
     if (!have_bg) {
         lv_color_t dark = lv_color_hex(LAUNCHER_FG_DARK_HEX);
         lv_obj_set_style_text_color(name_lbl, dark, 0);
-        lv_obj_set_style_text_color(arrow_l, dark, 0);
-        lv_obj_set_style_text_color(arrow_r, dark, 0);
         lv_obj_set_style_bg_opa(top_bar, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_opa(bot_bar, LV_OPA_COVER, 0);
         for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
@@ -4727,8 +4771,6 @@ launcher_app_t run_launcher(void) {
             }
         for (uint8_t i = 0; i < bar_n; i++) launcher_shadow_add(bar_txt[i]);
         launcher_shadow_add(name_lbl);
-        launcher_shadow_add(arrow_l);
-        launcher_shadow_add(arrow_r);
         if (auto_launch_overlay && g_launcher_bg_light) {
             // The pre-launch flash has to darken a light picture, not brighten it.
             lv_obj_set_style_bg_color(auto_launch_overlay, lv_color_black(), 0);
@@ -4743,18 +4785,17 @@ launcher_app_t run_launcher(void) {
     bool prev_up = true, prev_down = true, prev_b = true;
     start = gpio_read(IOX_B_START);
 
-    // Carousel crossfade state, advanced by the loop below from elapsed time:
-    // fade_dir is -1 out / +1 in / 0 settled, fade_from_us is when the current
-    // direction began, fade_opa is the level it has reached, fade_in_ms is the
-    // rise scale in force (full for a deliberate press, short for a tapped
-    // one). The icon starts fully opaque and settled. last_nav_us separates
-    // deliberate presses from spammed ones.
-    int        fade_dir   = 0;
-    lv_opa_t   fade_opa   = LV_OPA_COVER;
-    uint32_t   fade_in_ms = LAUNCHER_ICON_FADE_IN_MS;
-    lv_coord_t fade_slide = 0;    // px off centre at the start of a tap's slide
-    uint64_t   fade_from_us = 0;
-    uint64_t   last_nav_us  = 0;
+    // Coverflow glide state, advanced by the loop below from elapsed time:
+    // cf_pos is where the strip currently sits (app units, 8.8 fixed point),
+    // cf_from where the running glide started, and sel is always its target.
+    // The strip starts settled on the pre-selected app. last_nav_us separates
+    // deliberate presses from spammed ones (they get different durations).
+    int32_t  cf_pos     = (int32_t)sel << 8;
+    int32_t  cf_from    = cf_pos;
+    uint32_t cf_dur_ms  = LAUNCHER_CF_GLIDE_MS;
+    uint64_t cf_start_us = 0;
+    bool     cf_moving  = false;
+    uint64_t last_nav_us = 0;
 
     // Hold-to-repeat state for the direction buttons: which way is currently
     // held (0 = none), when that hold started or last repeated, and whether the
@@ -4879,68 +4920,37 @@ launcher_app_t run_launcher(void) {
                             (now_nav - last_nav_us) < (LAUNCHER_NAV_SNAP_MS * 1000ULL);
             last_nav_us = now_nav;
 
-            if (holding || spamming) {
-                // Don't make the user wait out a dip: the new app is on screen
-                // this pass either way.
-                launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
-            }
-            if (holding) {
-                // Scrolling: snap outright, no animation.
-                fade_dir = 0; fade_opa = LV_OPA_COVER; fade_slide = 0;
-                launcher_icon_fx(icon_img, icon_sq, fade_opa, 0);
-            } else if (spamming) {
-                // Tapped: slide the already-swapped icon in from the side it
-                // came from, fading up as it lands, on the short scale.
-                // Re-triggered by each tap, so a burst reads as a kick per
-                // press rather than a teleport.
-                fade_dir = 1;
-                fade_in_ms = LAUNCHER_ICON_SPAM_FADE_MS;
-                fade_opa = LAUNCHER_ICON_SPAM_FROM_OPA;
-                fade_slide = (lv_coord_t)(nav * LAUNCHER_ICON_SPAM_SLIDE_PX);
-                fade_from_us = now_nav - (uint64_t)fade_opa * (fade_in_ms * 1000ULL) / LV_OPA_COVER;
-                launcher_icon_fx(icon_img, icon_sq, fade_opa, fade_slide);
-            } else {
-                // Deliberate single press: dip the icon out, swap at the
-                // transparent point, rise back in on the full scale. Starting
-                // the fade-out from the CURRENT level (rather than full)
-                // reverses a fade-in already in progress without a jump.
-                fade_dir = -1;
-                fade_in_ms = LAUNCHER_ICON_FADE_IN_MS;
-                fade_slide = 0;              // the unhurried transition doesn't slide
-                fade_from_us = now_nav - (uint64_t)(LV_OPA_COVER - fade_opa)
-                                         * (LAUNCHER_ICON_FADE_OUT_MS * 1000ULL) / LV_OPA_COVER;
-            }
+            // Name/hint and the slot contents update NOW: the strip is what
+            // animates, and it glides from wherever it currently is toward the
+            // new selection, so input mid-glide retargets instead of queueing.
+            launcher_show(st, sel, slot, name_lbl, hint_left);
+            cf_from     = cf_pos;
+            cf_start_us = now_nav;
+            cf_dur_ms   = holding  ? LAUNCHER_CF_GLIDE_HOLD_MS :
+                          spamming ? LAUNCHER_CF_GLIDE_TAP_MS  : LAUNCHER_CF_GLIDE_MS;
+            cf_moving   = true;
+            // Re-place immediately: the slots now point at different apps, so
+            // their positions must follow in the same pass or the strip renders
+            // one frame of new icons at old positions.
+            launcher_cf_layout(sel, slot, cf_pos);
         }
 
-        // Advance the crossfade from elapsed time. The swap happens at the
-        // transparent point, against the LATEST sel — so input arriving
-        // mid-fade moves the target rather than queueing up transitions.
-        if (fade_dir) {
-            uint32_t dur_ms = (fade_dir < 0) ? LAUNCHER_ICON_FADE_OUT_MS : fade_in_ms;
-            uint64_t el     = now_nav - fade_from_us;
-            uint32_t el_ms  = (uint32_t)(el / 1000ULL);
-            lv_opa_t prog   = (el_ms >= dur_ms) ? LV_OPA_COVER
-                                                : (lv_opa_t)((LV_OPA_COVER * el_ms) / dur_ms);
-            fade_opa = (fade_dir < 0) ? (lv_opa_t)(LV_OPA_COVER - prog) : prog;
-            // Slide (taps only) runs off the same progress, from its starting
-            // offset to centred, so it lands exactly as the icon reaches full.
-            lv_coord_t dx = 0;
-            if (fade_slide) {
-                int rem  = (int)LV_OPA_COVER - (int)prog;
-                int span = (int)LV_OPA_COVER - (int)LAUNCHER_ICON_SPAM_FROM_OPA;
-                if (rem < 0)   rem = 0;
-                if (span <= 0) span = 1;
-                dx = (lv_coord_t)((int)fade_slide * rem / span);
+        // Advance the glide from elapsed time, ease-out so it decelerates into
+        // place. Nothing is touched once settled, so an idle homescreen redraws
+        // nothing at all.
+        if (cf_moving) {
+            int32_t  target = (int32_t)sel << 8;
+            uint32_t el_ms  = (uint32_t)((now_nav - cf_start_us) / 1000ULL);
+            if (el_ms >= cf_dur_ms) {
+                cf_pos = target;
+                cf_moving = false;
+            } else {
+                uint32_t p   = (256u * el_ms) / cf_dur_ms;      // 0..255 linear
+                uint32_t inv = 256u - p;
+                uint32_t e   = 256u - ((inv * inv) >> 8);       // ease-out quadratic
+                cf_pos = cf_from + (int32_t)(((int64_t)(target - cf_from) * (int32_t)e) >> 8);
             }
-            launcher_icon_fx(icon_img, icon_sq, fade_opa, dx);
-            if (el_ms >= dur_ms) {
-                if (fade_dir < 0) {   // transparent: swap content, turn around
-                    launcher_show(st, sel, icon_img, icon_sq, name_lbl, hint_left, arrow_l, arrow_r);
-                    fade_dir = 1; fade_from_us = now_nav;
-                } else {
-                    fade_dir = 0; fade_slide = 0;
-                }
-            }
+            launcher_cf_layout(sel, slot, cf_pos);
         }
 
         if ((!a && prev_a) || (!start && prev_start)) {
