@@ -576,6 +576,9 @@ static void draw_options_list(lv_obj_t *list,
             lv_obj_set_style_bg_color(row_obj, lv_color_hex(accent_hex), LV_PART_MAIN);
             lv_label_set_long_mode(row_obj, LV_LABEL_LONG_SCROLL_CIRCULAR);
             lv_obj_set_style_anim_speed(row_obj, 20, 0);
+            // Curve the top/bottom of the bar at the ends of the menu.
+            ui_list_row_edges(row_obj, idx == 0, idx == (item_count - 1),
+                              lv_color_hex(accent_hex));
         } else {
             lv_obj_set_width(row_obj, DISP_HOR_RES - 30);
             lv_label_set_long_mode(row_obj, LV_LABEL_LONG_CLIP);
@@ -871,13 +874,7 @@ void in_game_menu() {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
     // === Options List ===
-    lv_obj_t *list = lv_list_create(cont);
-    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
-    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_color(list, lv_color_black(), 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *list = ui_menu_list_create(cont);
 
     lv_obj_t *status_label;
     lv_obj_t *top_bar = create_top_bar(cont, &status_label);
