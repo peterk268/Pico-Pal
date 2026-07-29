@@ -403,14 +403,67 @@ static int mp3_queue_pop(void) {
 #define MP3_TRACK_MARK_NUDGE  (-1)  // x offset of the marker's right edge vs the row's left edge
 // Glyph for the currently-playing row.
 #define MP3_NOW_PLAYING_GLYPH  LV_SYMBOL_PLAY
-// The play triangle sits a touch high vs the row text; nudge it down a pixel.
-#define MP3_NOW_PLAYING_Y_NUDGE 1
+// Vertical trim for the font glyph vs the row text (+down / -up). Only used when
+// MP3_NOW_PLAYING_CUSTOM_GLYPH is off — see the note there for why no value of
+// this can look right.
+#define MP3_NOW_PLAYING_Y_NUDGE 0
+
+// --- Why the now-playing mark is not the font's play glyph -------------------
+// In Montserrat 10 (line box 11px, baseline on row 9) LV_SYMBOL_PLAY has a 9x11
+// box at ofs_y -2, so it inks rows 0..10 — the ENTIRE line box, 2px above the
+// capitals and 2px below the baseline, with its centre on row 5.0. The text it
+// sits beside centres on 5.0 for capitals but 6.0 for x-height, so mixed-case
+// track names read as centred on ~5.5. A whole-pixel offset can only put the
+// glyph at 5.0 (reads high) or 6.0 (reads low) — the value we actually want is
+// half a pixel, which the font cannot express.
+// So the mark is drawn instead as a 7x8 triangle: an EVEN height straddles the
+// half pixel, landing it on rows 2..9, centre 5.5 — top on the cap line, bottom
+// a pixel under the baseline. Set this to 0 to go back to the font glyph (and
+// pick your poison with MP3_NOW_PLAYING_Y_NUDGE).
+// Resizing: keep the height EVEN and MP3_PLAY_MARK_Y = (11 - height) / 2, or the
+// half-pixel problem comes straight back.
+#ifndef MP3_NOW_PLAYING_CUSTOM_GLYPH
+#define MP3_NOW_PLAYING_CUSTOM_GLYPH 1
+#endif
+// Top of the triangle measured from the top of the row's 11px line box.
+#define MP3_PLAY_MARK_Y 2
+
+// 8-bit alpha coverage, antialiased. Alpha-only images take their colour from
+// the style's img_recolor at draw time, so this one copy serves both the
+// white-on-accent (selected row) and accent-on-white cases.
+//
+// The corners are rounded, not mitred: the shape is every point within 1.1px of
+// a triangle inset by the same 1.1 (a Minkowski sum with a disc), which blunts
+// the apex and both left corners while leaving the solid core and the 7x8
+// bounding box untouched. Going much past ~1.2 starts hollowing out the top and
+// bottom rows and the mark reads a size smaller; the inset degenerates entirely
+// at the triangle's 2.32px inradius.
+static const uint8_t mp3_play_mark_map[] = {
+    0x12, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xDF, 0xFB, 0x91, 0x12, 0x00, 0x00, 0x00,
+    0xFF, 0xFF, 0xFF, 0xED, 0x6E, 0x04, 0x00,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB4, 0x00,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB4, 0x00,
+    0xFF, 0xFF, 0xFF, 0xED, 0x6E, 0x04, 0x00,
+    0xDF, 0xFB, 0x91, 0x12, 0x00, 0x00, 0x00,
+    0x12, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+static const lv_img_dsc_t mp3_play_mark_img = {
+    .header.cf          = LV_IMG_CF_ALPHA_8BIT,
+    .header.always_zero = 0,
+    .header.reserved    = 0,
+    .header.w           = 7,
+    .header.h           = 8,
+    .data_size          = sizeof(mp3_play_mark_map),
+    .data               = mp3_play_mark_map,
+};
 
 static lv_obj_t   *g_track_marker_objs[MP3_MAX_TRACK_MARKERS] = {0};
 static lv_obj_t   *g_track_mark_rows[MP3_MAX_TRACK_MARKERS]   = {0};
 static const char *g_track_mark_glyph[MP3_MAX_TRACK_MARKERS]  = {0};
 static lv_color_t  g_track_mark_color[MP3_MAX_TRACK_MARKERS];
 static lv_coord_t  g_track_mark_yofs[MP3_MAX_TRACK_MARKERS]   = {0};
+static bool        g_track_mark_play[MP3_MAX_TRACK_MARKERS]   = {0};  // now-playing mark (vs a queue digit)
 static uint8_t     g_track_mark_pending = 0;
 
 // Delete the overlay markers currently on screen (call when leaving / rebuilding
@@ -426,12 +479,16 @@ static void mp3_clear_track_markers(void) {
 }
 
 // Remember that a row needs a marker; placed after the list is laid out.
-static void mp3_mark_remember(lv_obj_t *row, const char *glyph, lv_color_t color, lv_coord_t y_ofs) {
+// is_play marks the now-playing row, which is drawn as the triangle image
+// rather than a text glyph (see MP3_NOW_PLAYING_CUSTOM_GLYPH).
+static void mp3_mark_remember(lv_obj_t *row, const char *glyph, lv_color_t color,
+                              lv_coord_t y_ofs, bool is_play) {
     if (g_track_mark_pending >= MP3_MAX_TRACK_MARKERS) return;
     g_track_mark_rows[g_track_mark_pending]  = row;
     g_track_mark_glyph[g_track_mark_pending] = glyph;
     g_track_mark_color[g_track_mark_pending] = color;
     g_track_mark_yofs[g_track_mark_pending]  = y_ofs;
+    g_track_mark_play[g_track_mark_pending]  = is_play;
     g_track_mark_pending++;
 }
 
@@ -447,7 +504,22 @@ static void mp3_place_track_markers(lv_obj_t *list) {
     for (int i = 0; i < g_track_mark_pending; i++) {
         lv_obj_t *row = g_track_mark_rows[i];
         if (!row) continue;
-        lv_obj_t *mk = lv_label_create(cont);
+        lv_obj_t *mk;
+#if MP3_NOW_PLAYING_CUSTOM_GLYPH
+        if (g_track_mark_play[i]) {
+            mk = lv_img_create(cont);
+            lv_img_set_src(mk, &mp3_play_mark_img);
+            lv_obj_set_style_img_recolor(mk, g_track_mark_color[i], 0);
+            lv_obj_set_style_img_recolor_opa(mk, LV_OPA_COVER, 0);
+            // Placed off the row's TOP, not its middle: centring a 6px mark in
+            // an 11px row would round down to rows 2..7 and read high again.
+            lv_obj_align_to(mk, row, LV_ALIGN_OUT_LEFT_TOP,
+                            MP3_TRACK_MARK_NUDGE, MP3_PLAY_MARK_Y);
+            g_track_marker_objs[i] = mk;
+            continue;
+        }
+#endif
+        mk = lv_label_create(cont);
         lv_label_set_text(mk, g_track_mark_glyph[i]);
         lv_obj_set_style_text_font(mk, LV_FONT_DEFAULT, 0);
         lv_obj_set_style_pad_all(mk, 0, 0);
@@ -974,7 +1046,8 @@ void draw_track_list(lv_obj_t *list,
             mp3_mark_remember(item,
                 now_playing ? MP3_NOW_PLAYING_GLYPH : MP3_QUEUE_MARK_STR[qpos],
                 mark_color,
-                now_playing ? MP3_NOW_PLAYING_Y_NUDGE : 0);
+                now_playing ? MP3_NOW_PLAYING_Y_NUDGE : 0,
+                now_playing);
         }
     }
 
