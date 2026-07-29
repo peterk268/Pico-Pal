@@ -521,12 +521,29 @@ while(true)
 	battery_resume_pending = false;
 #endif
 
+	// Set by the in-game menu's "Restart Game" row (see restart_rom below).
+	// A restart re-enters the init block WITHOUT going back through the picker,
+	// so the ROM already in PSRAM is reused as-is.
+	bool rom_restarting = false;
+restart_rom:
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gb_active, true, __ATOMIC_RELEASE);
 
 
 	// MARK: - Initialise GB context
-	gb_alloc_ram();
+	// On a restart the existing 32KB cart-RAM block is kept: it holds the live
+	// battery save (a power cycle doesn't clear cart RAM on real hardware), and
+	// re-allocating here would leak the old block since nothing freed it.
+	if (!rom_restarting)
+		gb_alloc_ram();
+	else {
+		// Restart = cold boot: wipe the console's own memories so a game that
+		// sniffs stale WRAM can't take this for a soft reset. gb_reset() only
+		// clears VRAM, and only on the no-bootrom path. Cart RAM is NOT touched.
+		memset(gb.wram, 0, sizeof(gb.wram));
+		memset(gb.vram, 0, sizeof(gb.vram));
+		memset(gb.oam,  0, sizeof(gb.oam));
+	}
 	ret = gb_init(&gb, &gb_rom_read, &gb_rom_read16, &gb_rom_read32,
 		      &gb_cart_ram_read, &gb_cart_ram_write, &gb_error, NULL);
 #if ENABLE_BOOTROM
@@ -547,7 +564,8 @@ while(true)
 	// A blank 93LC56 EEPROM reads 0xFF; pre-fill the 256-byte cart RAM backing
 	// store so a save-less cart matches real hardware. read_cart_ram_file()
 	// (called later) overwrites this if a save file exists.
-	if (gb.mbc == 7 && ram)
+	// (Skipped on a restart — the EEPROM contents are the live save.)
+	if (gb.mbc == 7 && ram && !rom_restarting)
 		memset(ram, 0xFF, 0x100);
 
 	// Only MBC7 carts touch the IMU. Configure the accel at 104 Hz, +/-4g and
@@ -581,6 +599,11 @@ while(true)
 	if (manual_palette_selected != -1) {
 		manual_assign_palette(*palette, manual_palette_selected);
 	}
+	// gb_init_lcd() clears frame_skip. Restarting while Turbo / Battery Saving
+	// is on would leave run_mode saying "skipping" and the emulator not doing
+	// it, so re-assert it here (a fresh ROM load always starts in MODE_NORMAL).
+	if (rom_restarting && run_mode != MODE_NORMAL)
+		gb.direct.frame_skip = true;
 #endif
 
     // MARK: - Audio Init
@@ -591,20 +614,25 @@ while(true)
 	putstdio("AUDIO ");
 #endif
 
-#if ENABLE_SDCARD		
+#if ENABLE_SDCARD
 	// MARK: - Load Auto State
-	if (auto_load_state || force_auto_load) {
-		bool load_success = read_cart_save_state(&gb, 0, false);
+	// A restart deliberately loads NEITHER: restoring the auto-state would put
+	// the game straight back where it was (the opposite of restarting), and the
+	// battery save on the card is older than the cart RAM we just kept.
+	if (!rom_restarting) {
+		if (auto_load_state || force_auto_load) {
+			bool load_success = read_cart_save_state(&gb, 0, false);
 
-		// If auto-load fails, fall back to battery save
-		if (!load_success) {
-			printf("Auto load state failed.\n");
+			// If auto-load fails, fall back to battery save
+			if (!load_success) {
+				printf("Auto load state failed.\n");
+				read_cart_ram_file(&gb, false);
+			}
+		} else {
+			// MARK: - Load Save File
+			// Auto-load disabled -> battery save only
 			read_cart_ram_file(&gb, false);
 		}
-	} else {
-		// MARK: - Load Save File
-		// Auto-load disabled -> battery save only
-		read_cart_ram_file(&gb, false);
 	}
 #endif
 
@@ -928,6 +956,14 @@ while(true)
 							g_request_exit_to_rom_selector = false;
 							goto out;
 						}
+						if (g_request_restart_rom) {
+							g_request_restart_rom = false;
+							rom_restarting = true;
+							// Blank the frame so the old game's last frame
+							// doesn't flash before the boot ROM draws.
+							memset(front_fb->data, 0, sizeof(front_fb->data));
+							goto restart_rom;
+						}
 					}
 				}
 			}
@@ -975,6 +1011,13 @@ while(true)
 				if (g_request_exit_to_rom_selector) {
 					g_request_exit_to_rom_selector = false;
 					goto out;
+				}
+				// Restart Game: re-init on the ROM already in PSRAM.
+				if (g_request_restart_rom) {
+					g_request_restart_rom = false;
+					rom_restarting = true;
+					memset(front_fb->data, 0, sizeof(front_fb->data));
+					goto restart_rom;
 				}
 			}
 
