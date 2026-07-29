@@ -260,6 +260,39 @@
 #define MP3_IO_PROFILE_WINDOW  16   // decodes per summary line (~2.2 s @44.1 kHz)
 #endif
 
+// 1 = link dr_mp3's DSP inner cluster (drmp3d_synth, synth_pair, L3_imdct36,
+// L3_imdct12, L3_dct3_9 — tagged DRMP3_HOT in inc/dr_mp3.h) into SRAM instead of
+// running it from XIP flash. PLACEMENT ONLY: the float path is untouched and the
+// decoded output is bit-identical — this exists because we keep dr_mp3 precisely
+// FOR its floating-point accuracy, so every speedup has to be numerically free.
+//
+// Why it should help: that cluster is a tight FMA loop (drmp3d_synth alone is 64x
+// vfma.f32 + 64x vadd.f32 + 83x vldr) and upstream dr_mp3 has ZERO
+// __not_in_flash_func, so today every decode also streams instructions over the
+// flash bus that the SD card and PSRAM are contending for. Same reasoning as
+// PGB_HOT for the emulator and the .time_critical scanout path in gpu.h.
+//
+// COST: unlike the malloc'd s_drmp3_pdata (MP3-only, freed for other codecs),
+// SRAM-resident CODE is linked in permanently at boot and comes off EVERY app's
+// free heap. ~3.8KB against measured headroom: MP3 ~47KB, GBC ~23KB, ALAC ~13KB
+// (the floor — watch that one). Tagging also perturbs inlining, so the real size
+// shifts. Set to 0 to put it back in flash if the SRAM is ever needed elsewhere.
+//
+// MEASURED ON HARDWARE 2026-07-28 — same track (Take on Me.mp3, 48kHz), same
+// build otherwise, cpu-only decodes (no 48KB refill read in either sample):
+//     flash-resident cluster:  52981 -> 62953 us
+//     SRAM-resident cluster:   39779 -> 39956 us      ~= 36% faster
+// Free heap confirms the cost is exactly what the map said: 333504 -> 329648 B
+// (3856 B). Peter's verdict on feel: "pretty incredible". Worth every byte.
+#ifndef MP3_DECODER_HOT_IN_SRAM
+#define MP3_DECODER_HOT_IN_SRAM 0
+#endif
+#if MP3_DECODER_HOT_IN_SRAM
+#define DRMP3_HOT __attribute__((section(".time_critical.drmp3")))
+#else
+#define DRMP3_HOT
+#endif
+
 // 1 = print SRAM/PSRAM heap usage on every battery-timer tick (debug). The
 // TLSF allocator wraps malloc/free, so these numbers cover all dynamic memory.
 #define PRINT_MEM_STATS 0
