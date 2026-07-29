@@ -121,6 +121,7 @@ typedef enum {
     IG_ACT_NONE = 0,
     IG_ACT_EXIT_SAVE,
     IG_ACT_EXIT_NOSAVE,
+    IG_ACT_RESTART,         // re-init the loaded ROM from its boot vector
     IG_ACT_SLEEP,
     // Sub-screen openers handled inline by the owning menu loop (they need the
     // list/hint widgets, which a void press_a() callback can't reach).
@@ -617,7 +618,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 24
+#define IG_MENU_MAX 25
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -706,6 +707,7 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
 
     if (full) IG_PUT(((ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE }));
     if (full) IG_PUT(((ig_menu_item_t){ "Exit Game w/o Save", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_NOSAVE }));
+    if (full) IG_PUT(((ig_menu_item_t){ "Restart Game",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_RESTART }));
     if (full) IG_PUT(((ig_menu_item_t){ "Sleep",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_SLEEP }));
 
     #undef IG_PUT
@@ -1054,6 +1056,11 @@ void in_game_menu() {
         g_request_exit_to_rom_selector = true;
     } else if (requested_action == IG_ACT_EXIT_NOSAVE) {
         g_request_exit_to_rom_selector = true;
+    } else if (requested_action == IG_ACT_RESTART) {
+        // Power-cycle the cart: main.c re-runs gb_init/gb_reset on the ROM
+        // already in PSRAM. Cart RAM (the live battery save) is deliberately
+        // kept, exactly like pulling the power on real hardware.
+        g_request_restart_rom = true;
     } else if (requested_action == IG_ACT_SLEEP) {
         // Save + sleep (panel off, 20MHz, WFI until a button) then resume.
         ig_enter_sleep();

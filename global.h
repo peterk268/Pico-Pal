@@ -168,6 +168,9 @@ static uint32_t fps_last_time = 0;
 
 static volatile bool g_in_game_menu = false;
 static volatile bool g_request_exit_to_rom_selector = false;
+// "Restart Game": re-init the emulator on the ROM that is already in PSRAM
+// (no picker, no re-read from SD). Handled by the restart_rom label in main.c.
+static volatile bool g_request_restart_rom = false;
 static volatile bool g_request_exit_menu = false;
 
 bool should_skip_audio_frame = false;
