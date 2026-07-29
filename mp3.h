@@ -394,9 +394,9 @@ static int mp3_queue_pop(void) {
 // --- Track-list status markers (now-playing play glyph / play-next ">") ------
 // Drawn as a small overlay layer rather than as part of each row, so they sit
 // in the list's existing left margin without changing any row styling/indent.
-// (The list has clip_corner=true and would otherwise clip anything a row drew
-// into that margin.) They are children of the list's parent container and
-// re-created on every list redraw.
+// (A row would otherwise have to draw outside its own bounds to reach that
+// margin.) They are children of the list's parent container and re-created on
+// every list redraw.
 // At most one marker per visible row (now-playing glyph OR a queue-position
 // digit), so cap at the number of rows on screen.
 #define MP3_MAX_TRACK_MARKERS VISIBLE_ITEMS
@@ -950,6 +950,11 @@ void draw_track_list(lv_obj_t *list,
 
             lv_label_set_long_mode(item, LV_LABEL_LONG_SCROLL_CIRCULAR);
             lv_obj_set_style_anim_speed(item, 20, 0);
+            // Curve the top/bottom of the bar at the ends of the track list.
+            // (The window always starts on the selected track, so this lands
+            // next to the wrap separator.)
+            ui_list_row_edges(item, idx == 0, idx == (num_file - 1),
+                              lv_color_hex(ACCENT_COLOR));
         } else {
             lv_obj_set_width(item, DISP_HOR_RES - 30);
             lv_label_set_long_mode(item, LV_LABEL_LONG_CLIP);
@@ -5517,13 +5522,7 @@ void play_mp3_stream(const char *start_filename) {
     g_track_mark_pending = 0;
 
     // === Music List ===
-    lv_obj_t *list = lv_list_create(cont);
-    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
-    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_color(list, lv_color_black(), 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *list = ui_menu_list_create(cont);
 
     lv_obj_t *status_label;
     mp3_top_bar = create_top_bar(cont, &status_label);

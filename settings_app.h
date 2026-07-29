@@ -417,13 +417,7 @@ void run_settings_app(void) {
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
-    lv_obj_t *list = lv_list_create(cont);
-    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
-    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_color(list, lv_color_black(), 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *list = ui_menu_list_create(cont);
 
     lv_obj_t *status_label;
     create_top_bar(cont, &status_label);

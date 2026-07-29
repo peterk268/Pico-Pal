@@ -2021,6 +2021,99 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
 
 static const char* basename_from_path(const char *path);
 
+// ============================================================
+// Shared menu-list style
+// ------------------------------------------------------------
+// Every scrolling list in the UI — ROM picker, music track list, in-game and
+// now-playing menus, the Settings app — is the same white pane sitting between
+// the top and bottom bars, so they are all built by ui_menu_list_create() and
+// highlight their selected row the same way.
+//
+// End-of-list cue: the selected row's accent bar is rounded on its TOP corners
+// when it is the FIRST item and on its BOTTOM corners when it is the LAST, so
+// you can see at a glance where the list begins and ends. See
+// ui_list_row_edges() for how the two-corner rounding is done.
+// ============================================================
+
+// Build the standard list pane. Callers add their own extras afterwards (the
+// ROM picker, for one, makes it transparent when a backdrop image is loaded).
+static lv_obj_t *ui_menu_list_create(lv_obj_t *parent) {
+    lv_obj_t *list = lv_list_create(parent);
+    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
+    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(list, lv_color_black(), 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    // The default theme clips rows to the pane's rounded corners, which curved
+    // whichever row happened to sit at the top of the page whether or not it
+    // was the first item. Off, so the only curvature is the deliberate
+    // first/last-item cue below.
+    lv_obj_set_style_clip_corner(list, false, 0);
+    return list;
+}
+
+// Round the selected row's outer corners when it sits at an end of the list:
+// top corners on the first item, bottom corners on the last one. A row in the
+// middle is left square.
+//
+// Rounding the row object itself is not enough: LVGL caps a corner radius at
+// half the rect's height, and a row is only one line tall (11px), so the pane's
+// 7px radius would flatten out to 5px. Instead the highlight is redrawn as a
+// rounded bar that OVERHANGS the row by the radius, inside a row-sized window
+// that clips the overhang away. The bar is tall enough to keep the full radius,
+// and the clipped end comes out square for free. Window and bar sit behind the
+// rows so the row's own text still draws on top; the row's square background is
+// switched off since the bar now supplies the fill.
+//
+// Both are children of the list, so the lv_obj_clean(list) that starts the next
+// redraw drops them — nothing to track.
+//
+// `fill` must match the row's highlight color.
+static void ui_list_row_edges(lv_obj_t *row, bool is_first, bool is_last, lv_color_t fill) {
+    if (!row || (!is_first && !is_last)) return;
+
+    lv_obj_t *list = lv_obj_get_parent(row);
+    if (!list) return;
+
+    // Match the pane's own corner radius so an end-of-list row reads as part of
+    // the frame.
+    lv_coord_t r = lv_obj_get_style_radius(list, LV_PART_MAIN);
+    if (r <= 0) return;
+
+    lv_obj_update_layout(list);        // row geometry must be valid before we mirror it
+    lv_coord_t row_h = lv_obj_get_height(row);
+    if (row_h <= 0) return;
+
+    // Clipping window: exactly the row, transparent, under the rows.
+    lv_obj_t *win = lv_obj_create(list);
+    lv_obj_remove_style_all(win);
+    lv_obj_add_flag(win, LV_OBJ_FLAG_IGNORE_LAYOUT);   // not a row; keep it out of the flex flow
+    lv_obj_clear_flag(win, LV_OBJ_FLAG_SCROLLABLE);
+    // The theme grows a row's fill by the list's horizontal padding on each side
+    // (list_item_grow), so the visible highlight spans the full pane width.
+    lv_obj_set_size(win, lv_obj_get_width(list), row_h);
+    lv_obj_align_to(win, row, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_move_background(win);
+
+    // The highlight bar, overhanging past whichever end has to stay flush.
+    // Rounded at both ends when it is the only item — nothing to overhang into,
+    // so that one lone case keeps the shallower half-height curve.
+    bool both = (is_first && is_last);
+    lv_obj_t *bar = lv_obj_create(win);
+    lv_obj_remove_style_all(bar);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(bar, fill, 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(bar, r, 0);
+    lv_obj_set_size(bar, LV_PCT(100), both ? row_h : row_h + r);
+    lv_obj_align(bar, both      ? LV_ALIGN_CENTER
+                    : is_first  ? LV_ALIGN_TOP_MID
+                                : LV_ALIGN_BOTTOM_MID, 0, 0);
+
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, LV_PART_MAIN);
+}
+
 void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uint16_t selected, uint16_t page_start) {
     lv_obj_clean(list);
     if (show_settings) {
@@ -2055,6 +2148,9 @@ void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uin
             lv_obj_set_style_text_color(list_title, lv_color_black(), 0);
             lv_label_set_long_mode(list_title, LV_LABEL_LONG_SCROLL_CIRCULAR); // enable scroll
             lv_obj_set_style_anim_speed(list_title, 20, 0); // adjust speed
+            // Curve the top/bottom of the bar at the ends of the ROM list.
+            ui_list_row_edges(list_title, (i + page_start) == 0,
+                              (i + page_start) == (num_file - 1), lv_color_hex(0x33CC66));
 
             // create a one-shot timer to wait 500ms before starting scroll
             // if (scroll_timer) {
@@ -3346,13 +3442,7 @@ void rom_file_selector() {
     }
 
     // === ROM List ===
-    lv_obj_t *list = lv_list_create(cont);
-    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
-    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_color(list, lv_color_black(), 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *list = ui_menu_list_create(cont);
 #if SHOW_PICS_IN_MENU
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, LV_PART_MAIN);
 #else

@@ -650,13 +650,7 @@ void open_mp3_menu(void) {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
     // List (occupies most of screen, leaving room for top/bottom bars)
-    lv_obj_t *list = lv_list_create(overlay);
-    lv_obj_set_size(list, DISP_HOR_RES, DISP_VER_RES - 20);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 7);
-    lv_obj_set_style_bg_color(list, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_color(list, lv_color_black(), 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t *list = ui_menu_list_create(overlay);
 
     // Top bar
     lv_obj_t *status_label;
