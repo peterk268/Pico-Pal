@@ -1634,7 +1634,16 @@ static void drmp3_L3_antialias(float *grbuf, int nbands)
     }
 }
 
-static void drmp3_L3_dct3_9(float *y)
+/* LOCAL CHANGE RP2350-GBC: DRMP3_HOT tags the DSP inner cluster (dct3_9, imdct36,
+   imdct12, synth_pair, synth) so it can be linked into SRAM instead of executing
+   from XIP flash — see MP3_DECODER_HOT_IN_SRAM in settings.h. Placement only: the
+   float math is untouched, output is bit-identical. Empty by default so an
+   un-overridden copy of this header behaves exactly like upstream. */
+#ifndef DRMP3_HOT
+#define DRMP3_HOT
+#endif
+
+DRMP3_HOT static void drmp3_L3_dct3_9(float *y)
 {
     float s0, s1, s2, s3, s4, s5, s6, s7, s8, t0, t2, t4;
 
@@ -1674,7 +1683,7 @@ static void drmp3_L3_dct3_9(float *y)
     y[8] = s4 + s7;
 }
 
-static void drmp3_L3_imdct36(float *grbuf, float *overlap, const float *window, int nbands)
+DRMP3_HOT static void drmp3_L3_imdct36(float *grbuf, float *overlap, const float *window, int nbands)
 {
     int i, j;
     static const float g_twid9[18] = {
@@ -1740,7 +1749,7 @@ static void drmp3_L3_idct3(float x0, float x1, float x2, float *dst)
     dst[2] = a1 - m1;
 }
 
-static void drmp3_L3_imdct12(float *x, float *dst, float *overlap)
+DRMP3_HOT static void drmp3_L3_imdct12(float *x, float *dst, float *overlap)
 {
     static const float g_twid3[6] = { 0.79335334f,0.92387953f,0.99144486f, 0.60876143f,0.38268343f,0.13052619f };
     float co[3], si[3];
@@ -2043,7 +2052,7 @@ static float drmp3d_scale_pcm(float sample)
 }
 #endif
 
-static void drmp3d_synth_pair(drmp3d_sample_t *pcm, int nch, const float *z)
+DRMP3_HOT static void drmp3d_synth_pair(drmp3d_sample_t *pcm, int nch, const float *z)
 {
     float a;
     a  = (z[14*64] - z[    0]) * 29;
@@ -2068,7 +2077,7 @@ static void drmp3d_synth_pair(drmp3d_sample_t *pcm, int nch, const float *z)
     pcm[16*nch] = drmp3d_scale_pcm(a);
 }
 
-static void drmp3d_synth(float *xl, drmp3d_sample_t *dstl, int nch, float *lins)
+DRMP3_HOT static void drmp3d_synth(float *xl, drmp3d_sample_t *dstl, int nch, float *lins)
 {
     int i;
     float *xr = xl + 576*(nch - 1);
