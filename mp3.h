@@ -1825,6 +1825,10 @@ static int mp3_scan_dir(const char *dir) {
         fr = f_readdir(&dir_obj, &fno);
         if (fr != FR_OK || fno.fname[0] == '\0')
             break;
+        // Unlike the incremental prefetch below, this is the SYNCHRONOUS fallback
+        // and runs the whole card in one go — pet the dog like every other
+        // readdir walk in the project does.
+        watchdog_update();
 
         // Skip directories
         if (fno.fattrib & AM_DIR)

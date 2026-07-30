@@ -17,8 +17,9 @@
 //
 // Memory: instead of a per-sample byte-offset table (heavy for AAC, which has
 // ~4x more packets than ALAC), offsets are computed from the compact chunk map
-// (stco + stsc) via a running cursor; only the sample-size table is held in RAM
-// (as uint16 — both AAC AUs and mono/stereo ALAC packets are < 64 KB).
+// (stco + stsc) via a running cursor. The stsz and stco tables stay on disk and
+// are read through fixed-size sliding windows, so RAM use is independent of
+// track length no matter how long the file is.
 //
 // Non-audio / unsupported .m4a (e.g. HE-AAC-only or other codecs) fail cleanly
 // so the caller can skip the track.
@@ -32,6 +33,7 @@
 #include <stdio.h>
 
 #include "ff.h"          // FatFs — FIL, f_read, f_lseek, f_size
+#include "hardware/watchdog.h"   // watchdog_update() in the O(sample_count) walks
 #include "alac_shim.h"
 #include "aac_shim.h"
 
@@ -46,6 +48,9 @@
 // length (no per-sample arrays) — there is no file-size limit. Tunables:
 #ifndef M4A_STSZ_CACHE
 #define M4A_STSZ_CACHE   512         // sliding window of stsz sizes held in RAM (×4B)
+#endif
+#ifndef M4A_STCO_CACHE
+#define M4A_STCO_CACHE   128         // sliding window of stco chunk offsets (×4B)
 #endif
 #ifndef M4A_ANCHOR_STEP
 #define M4A_ANCHOR_STEP  512         // record a seek anchor every N packets
@@ -83,6 +88,18 @@ typedef struct {
     uint32_t  sz_cache[M4A_STSZ_CACHE];
     uint32_t  sz_cache_base;         // first sample index held
     uint32_t  sz_cache_n;            // entries held (0 = empty)
+
+    // stco sliding-window cache. Without it m4a_chunk_off() did one f_lseek +
+    // 4-byte read PER CHUNK, and because the geometry walk alternates stsz <->
+    // stco those seeks jump backwards, so FatFs re-walks the cluster chain from
+    // the file start every time. On a long track (or any file with moov after a
+    // large mdat) that is thousands of chain walks and the watchdog bites -- the
+    // same failure mode as the FLAC no-seektable resume. One refill per
+    // M4A_STCO_CACHE chunks instead. Chunks are far rarer than samples (tens of
+    // samples per chunk), so 128 entries covers thousands of packets.
+    uint32_t  co_cache[M4A_STCO_CACHE];
+    uint32_t  co_cache_base;         // first 0-based chunk index held
+    uint32_t  co_cache_n;            // entries held (0 = empty)
 
     // Sparse seek index: file offset of every M4A_ANCHOR_STEP-th packet. ~few KB
     // for hours of audio; NULL if allocation failed (seek then walks from start).
@@ -393,6 +410,19 @@ static bool m4a_parse_geometry(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
     return true;
 }
 
+// Fill `n` big-endian u32 table entries at the current file position into `dst`.
+// One bulk f_read instead of n 4-byte ones: the entries are unpacked in place
+// (each is self-contained, so ascending order is safe). Returns entries filled.
+static uint32_t m4a_fill_be32(FIL *f, uint32_t *dst, uint32_t n) {
+    UINT br = fatfs_read_retry(f, dst, (UINT)n * 4);
+    n = (uint32_t)(br / 4);
+    const uint8_t *b = (const uint8_t *)dst;
+    for (uint32_t i = 0; i < n; i++)
+        dst[i] = ((uint32_t)b[i*4] << 24) | ((uint32_t)b[i*4+1] << 16) |
+                 ((uint32_t)b[i*4+2] << 8) |  (uint32_t)b[i*4+3];
+    return n;
+}
+
 // Size (bytes) of packet `s`, streamed from stsz via the sliding-window cache.
 static uint32_t m4a_size_of(m4a_t *m, uint32_t s) {
     if (m->stsz_uniform) return m->stsz_uniform;
@@ -400,19 +430,37 @@ static uint32_t m4a_size_of(m4a_t *m, uint32_t s) {
         uint32_t want = M4A_STSZ_CACHE;
         if ((uint64_t)s + want > m->sample_count) want = m->sample_count - s;
         if (f_lseek(m->file, (FSIZE_t)(m->stsz_pos + (uint64_t)s * 4)) != FR_OK) return 0;
-        for (uint32_t i = 0; i < want; i++) m->sz_cache[i] = m4a_rd_u32(m->file);
+        m->sz_cache_n    = m4a_fill_be32(m->file, m->sz_cache, want);
         m->sz_cache_base = s;
-        m->sz_cache_n    = want;
+        if (m->sz_cache_n == 0) return 0;
     }
     return m->sz_cache[s - m->sz_cache_base];
 }
 
-// File offset of 1-based chunk `chunk1`, read on demand from stco/co64.
+// File offset of 1-based chunk `chunk1`, served from the stco sliding window.
 static uint32_t m4a_chunk_off(m4a_t *m, uint32_t chunk1) {
     if (chunk1 < 1 || chunk1 > m->chunk_count) return 0;
-    FSIZE_t p = (FSIZE_t)(m->stco_pos + (uint64_t)(chunk1 - 1) * (m->stco_is64 ? 8 : 4));
-    if (f_lseek(m->file, p) != FR_OK) return 0;
-    return m->stco_is64 ? (uint32_t)m4a_rd_u64(m->file) : m4a_rd_u32(m->file);
+    uint32_t c = chunk1 - 1;                       // 0-based table index
+
+    if (c < m->co_cache_base || c >= m->co_cache_base + m->co_cache_n) {
+        uint32_t esz  = m->stco_is64 ? 8u : 4u;
+        uint32_t want = M4A_STCO_CACHE;
+        if ((uint64_t)c + want > m->chunk_count) want = m->chunk_count - c;
+        if (f_lseek(m->file, (FSIZE_t)(m->stco_pos + (uint64_t)c * esz)) != FR_OK) return 0;
+        if (m->stco_is64) {
+            // co64 entries are 8 bytes, so they can't be unpacked in place into a
+            // u32 window. Read them sequentially (no seek per entry) and keep the
+            // low 32 bits, which is what this player has always used.
+            uint32_t i = 0;
+            for (; i < want; i++) m->co_cache[i] = (uint32_t)m4a_rd_u64(m->file);
+            m->co_cache_n = i;
+        } else {
+            m->co_cache_n = m4a_fill_be32(m->file, m->co_cache, want);
+        }
+        m->co_cache_base = c;
+        if (m->co_cache_n == 0) return 0;
+    }
+    return m->co_cache[c - m->co_cache_base];
 }
 
 // Map packet `p` -> its 1-based chunk and remaining samples in that chunk, in
@@ -483,8 +531,12 @@ static void m4a_cursor_set(m4a_t *m, uint32_t p) {
         m->cur_offset = m4a_chunk_off(m, 1);
         m4a_chunk_of_sample(m, 0, &m->cur_chunk, &m->rem_in_chunk);
     }
-    while (m->cur_sample < p)
+    while (m->cur_sample < p) {
         m4a_cursor_advance(m, m4a_size_of(m, m->cur_sample));
+        // Bounded by M4A_ANCHOR_STEP when the anchor array exists, but a failed
+        // anchor malloc makes this walk from sample 0 — pet the dog either way.
+        if ((m->cur_sample & 0x3FF) == 0) watchdog_update();
+    }
 }
 
 // One sequential pass over the geometry at open: build the sparse seek anchors
@@ -507,6 +559,10 @@ static void m4a_build_index(m4a_t *m) {
         uint32_t sz = m4a_size_of(m, s);
         if (sz > maxsz) maxsz = sz;
         m4a_cursor_advance(m, sz);
+        // This walk is O(sample_count) -- ~150k iterations for an hour of AAC,
+        // with an SD refill every M4A_STSZ_CACHE/M4A_STCO_CACHE entries. Cheap
+        // insurance so a long track can't trip the dog before playback starts.
+        if ((s & 0x3FF) == 0) watchdog_update();
     }
     m->pkt_cap = maxsz;
 

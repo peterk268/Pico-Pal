@@ -2815,6 +2815,17 @@ static bool png_load_rgb565_from_fatfs(const char *path,
 
 #define PNG_WND_SIZE 32768u
 
+// IDAT read granularity. This used to be 512, which was the worst possible
+// choice: the IDAT payload never starts on a sector boundary (8-byte signature
+// + IHDR + PLTE + chunk headers precede it, and every IDAT boundary eats a
+// 4-byte CRC), so a 512-byte read always straddled two sectors and FatFs could
+// never take its multi-sector fast path -- the whole picture came off the card
+// as single-block CMD17s, one per 512 bytes. Same trap the screenshot writer
+// hit from the other direction (see png_wsink_t above). At 4 KB the middle
+// seven sectors of each read go out as one multi-block burst even though the
+// start stays misaligned.
+#define PNG_SRC_BUF_SIZE 4096u
+
 typedef struct {
     FIL     *f;                 // file source (use_mem == false)
     const uint8_t *mem;         // memory source (use_mem == true)
@@ -2822,7 +2833,7 @@ typedef struct {
     bool     use_mem;
     uint32_t chunk_remaining;   // bytes left in current IDAT chunk
     bool     ended;             // hit IEND / EOF / error
-    uint8_t  buf[512];
+    uint8_t  buf[PNG_SRC_BUF_SIZE];
     uint32_t buf_pos, buf_len;
 } png_src_t;
 
@@ -2987,6 +2998,13 @@ static void png_sink_row(png_sink_t *k) {
     memcpy(prev, d, st);
     k->cur_y++;
     k->lfill = 0;
+    // The decode is one long inflate with no other progress point, and the
+    // callers (launcher homescreen bg.png on every boot, Photo Viewer on every
+    // page) run under the 2 s dog. Nothing bounds a user-supplied picture's
+    // size, so pet per scanline -- otherwise a big PNG dropped on the card is
+    // an unrecoverable boot loop (the homescreen decodes before any UI exists
+    // to change it).
+    watchdog_update();
     if (k->cur_y >= k->h) k->done = true;
 }
 
