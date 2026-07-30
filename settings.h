@@ -441,6 +441,7 @@ void print_memory_usage() {
 
 void hardfault_handler_c(uint32_t *sp); // fwd decl (referenced from asm)
 void release_power(void);               // defined in gpio.h (included later)
+void crash_save_arm(void);              // defined in crash_save.h (included later)
 
 void __attribute__((naked)) isr_hardfault(void) {
     __asm volatile
@@ -492,6 +493,15 @@ void hardfault_handler_c(uint32_t *sp) {
     fault_puts(" HFSR="); fault_hex(hfsr);
     fault_puts("\n");
     uart_default_tx_wait_blocking();
+
+    // Preserve the in-progress battery save across the reboot. SRAM survives a
+    // watchdog reset, so this only has to CRC cart RAM and describe it in a
+    // NOLOAD header; the next boot verifies and flushes it to the card. Pure
+    // SRAM work — no printf, no malloc, no PSRAM, nothing that could fault
+    // again in here. Runs after the dump above so a fault inside it can't cost
+    // us the crash report.
+    crash_save_arm();
+    watchdog_update();   // the CRC takes ~3ms for 32KB
 
 #if HARDFAULT_HOLD
     // Debug: hold here (feeding the watchdog) so the report stays on screen
