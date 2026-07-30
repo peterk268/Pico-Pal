@@ -7,6 +7,50 @@
 #define ENABLE_SAVE_ON_POWER_OFF 1
 #define ENABLE_AUTO_SAVE 0
 #define ENABLE_BOOTROM 0
+
+// ---------------------------------------------------------------------------
+// Fast battery-save (.sav) auto-save — crash insurance during gameplay.
+//
+// Deliberately SEPARATE from ENABLE_AUTO_SAVE above: that one is the heavy
+// periodic snapshot (.sav + full save state + 46KB exit screen, ~130KB, panel
+// torn down). This one writes ONLY the 512B sectors of cart RAM the game
+// actually changed, in place, with the display live and core1 still rendering.
+// Both can be on at once; they don't share state.
+//
+// Trigger is the MBC RAM-enable gate closing (write of !=0x0A to 0000-1FFF
+// after a write of 0x0A) — on real hardware games MUST disable cart RAM when
+// they finish saving or the battery save corrupts on power-down, so that
+// falling edge is the game telling us "the save is committed". Games that use
+// SRAM as scratch RAM (leaving the gate open and scribbling) never produce the
+// edge, so they don't trigger a flush; the quiesce/stale timers below are the
+// fallback that eventually persists them anyway.
+#define ENABLE_SRAM_AUTOSAVE 0
+// How often the dirty bit is sampled, in frames. SameBoy uses 15 (~0.25s at
+// 60fps) and detects "the game stopped writing" across two of these windows.
+#define SRAM_AUTOSAVE_SAMPLE_FRAMES 15
+// Floor between flushes. Measured on hardware, a flush costs 26-82ms almost
+// regardless of payload, so this is the knob that decides how often you can
+// drop a frame. Desktop emulators need no such limit — mGBA mmaps the file and
+// RetroArch writes on a background thread; ours blocks the emulation loop.
+#define SRAM_AUTOSAVE_MIN_GAP_MS   30000
+// Hard ceiling: flush even if the game never stops writing, and the ONLY
+// trigger for a game that keeps changing its save data continuously (Super
+// Mario Land 2 does — measured, every flush there fires as "stale"). This is
+// the real bound on "how much can a crash cost me", and it is also exactly how
+// often such a game drops a frame, so it is the annoyance/insurance dial:
+//   60000  = lose at most 1 min, hitch every 1 min
+//   300000 = lose at most 5 min, hitch every 5 min  (default: still nothing
+//            like the hour you were worried about, 5x fewer interruptions)
+// Well-behaved games that go quiet after saving never reach this at all — they
+// flush within ~0.5s of the save via the writes-stopped edge.
+#define SRAM_AUTOSAVE_MAX_STALE_MS 300000
+// Print per-flush timing + sector count (use to tune the budget on hardware).
+#define SRAM_AUTOSAVE_DEBUG 0
+// Escape hatch: 1 restores the classic shutdown_lcd/start_lcd teardown around
+// the flush (panel blanks for the write). Only needed if running SD with the
+// video engine live turns out to glitch scanout after all — the flush is short
+// and the render path is SRAM-resident, but this is the untested part.
+#define SRAM_AUTOSAVE_LCD_TEARDOWN 0
 // Board variant: 1 = new HW where IOX P16 is the ESP32 boot-mode strap and the
 // SD card is hardwired-enabled; 0 = legacy HW where IOX P16 is the SD_nEN
 // (active-low SD enable). Kept 0 for backwards compatibility with older boards.

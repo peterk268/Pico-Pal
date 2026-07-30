@@ -39,6 +39,9 @@ void gb_cart_ram_write(struct gb_s *gb, const uint_fast32_t addr,
 {
 	ram[addr] = val;
 	ram_changed = true;
+#if ENABLE_SRAM_AUTOSAVE
+	sram_dirty_mark();   // one byte store; the interval tick does the thinking
+#endif
 }
 
 /**

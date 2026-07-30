@@ -209,6 +209,299 @@ int build_save_path_from_flash(save_type_t type, char *out_path, size_t out_path
 }
 
 
+#if ENABLE_SRAM_AUTOSAVE
+// ===========================================================================
+// Battery-save (.sav) auto-save during gameplay — crash insurance.
+//
+// Modelled on what real emulators do, after a first attempt built on a wrong
+// premise (details below, so nobody rebuilds it):
+//
+//   SameBoy (SDL/main.c, vblank callback) samples ONE dirty bit every 15 frames
+//   and saves when the previous window was dirty and the current one is clean —
+//   i.e. when the game's writes have STOPPED:
+//       if (battery_dirty && !GB_get_battery_dirty(gb)) GB_save_battery(...);
+//       battery_dirty = GB_get_battery_dirty(gb); GB_clear_battery_dirty(gb);
+//   mGBA does the same with a frame-age threshold (GBSramClean -> mSavedataClean).
+//   RetroArch's autosave thread memcmp's the save against a shadow copy and
+//   writes only when they differ, on a fixed interval.
+//
+// NONE of them look at the MBC RAM-enable gate. The first version of this code
+// did, on the theory that games close the gate only after committing a save.
+// Hardware disproved it: Pokémon Orange closes the gate EVERY FRAME, because
+// games bracket all SRAM access that way, not just saves. Don't reintroduce it.
+//
+// The second wrong idea was writing only the dirty 512B sectors. Measured on
+// this hardware, a flush costs 26-82ms almost regardless of payload (512B took
+// 82ms; 4.5KB took 35ms) — mount/open/close/unmount plus the card's small-write
+// latency are the whole cost. So we write cart RAM whole, like everyone else,
+// and spend the effort on NOT WRITING AT ALL:
+//
+//   * quiescence  — writes happened, then stopped (SameBoy's edge)
+//   * dedupe      — memcmp against a shadow of what's on the card (RetroArch's)
+//   * rate limit  — floor between flushes, since ours costs frames and theirs
+//                   costs microseconds (mGBA mmaps the file; RetroArch has a
+//                   background thread; we block the emulation loop on core0)
+//
+// Two deliberate differences from write_cart_ram_file() below:
+//   * FA_OPEN_ALWAYS, not FA_CREATE_ALWAYS. CREATE_ALWAYS truncates first, so a
+//     crash mid-write would destroy the save we already had — the exact thing
+//     this feature exists to prevent.
+//   * No shutdown_lcd/start_lcd: the panel runs off DPI, nCS is parked high and
+//     FatFs re-claims the SPI pins per acquire, so the screen stays live.
+//     SRAM_AUTOSAVE_LCD_TEARDOWN=1 restores the teardown if that ever glitches.
+// ===========================================================================
+
+static char     g_sav_path[PATH_MAX_LEN];
+static bool     g_sav_path_valid = false;
+static uint8_t *g_sav_shadow = NULL;        // copy of what is ON THE CARD
+static bool     g_sav_shadow_valid = false; // true = shadow provably matches the file
+static bool     g_sav_shadow_tried = false; // don't retry a failed alloc every tick
+static uint32_t g_sram_flush_ms = 0;        // last flush (ms since boot)
+static bool     g_sram_was_dirty = false;   // previous sample window had writes
+// Latches the "writes stopped" edge. SameBoy acts on that edge immediately, but
+// our flush can be blocked by the rate limiter — without a latch the edge would
+// be lost and the save would wait for the staleness ceiling instead of going out
+// as soon as the floor expires.
+static bool     g_sram_ready = false;
+static uint32_t g_sram_first_ms = 0;        // when the current dirty run started
+static bool     g_sram_pending = false;     // unsaved writes outstanding
+
+// One-time lazy allocation (32KB PSRAM). If it fails we simply run without
+// dedupe: correctness is unaffected, only the flush count.
+static inline void sram_shadow_alloc_once(void) {
+    if (g_sav_shadow || g_sav_shadow_tried) return;
+    g_sav_shadow_tried = true;
+    g_sav_shadow = (uint8_t *)psram_malloc(SRAM_MAX_BYTES);
+}
+
+// Assert "shadow == what is on the card". Only legal right after the WHOLE file
+// has been written or read.
+static inline void sram_shadow_sync_all(void) {
+    sram_shadow_alloc_once();
+    if (!g_sav_shadow) { g_sav_shadow_valid = false; return; }
+    memcpy(g_sav_shadow, ram, SRAM_MAX_BYTES);
+    g_sav_shadow_valid = true;
+}
+
+// Everything outstanding is on the card. Called by the full-file paths (menu
+// save, power-off save, .sav load), so the shadow is known good afterwards.
+static inline void sram_autosave_mark_clean(void) {
+    sram_shadow_sync_all();
+    g_sram_pending   = false;
+    g_sram_was_dirty = false;
+    g_sram_ready     = false;
+    g_sram_touched   = false;
+}
+
+// Call on every ROM (re)load, BEFORE the load itself: loading a .sav validates
+// the shadow, so resetting afterwards would throw that away. A save-state resume
+// leaves the shadow invalid on purpose — cart RAM then does NOT match the .sav,
+// so the first flush must write regardless of what the stale shadow says.
+static inline void sram_autosave_reset(void) {
+    g_sav_path_valid   = false;
+    g_sav_shadow_valid = false;
+    g_sram_flush_ms    = 0;
+    g_sram_pending     = false;
+    g_sram_was_dirty   = false;
+    g_sram_ready       = false;
+    g_sram_touched     = false;
+}
+
+/**
+ * Resolve + cache the .sav path once, at ROM load time.
+ *
+ * build_save_path_from_flash() costs a flash settings read plus three f_mkdir
+ * directory walks — measured at ~41ms, which is MORE than the data write. Doing
+ * it lazily meant the session's first flush paid it mid-gameplay. Called from
+ * the load path instead, where the screen is already mid-transition.
+ */
+static void sram_autosave_prepare(void) {
+    if (g_sav_path_valid) return;
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) return;
+    if (build_save_path_from_flash(SAVE_BATTERY, g_sav_path, PATH_MAX_LEN, -1) == 0)
+        g_sav_path_valid = true;
+    f_unmount(pSD->pcName);
+}
+
+/**
+ * Write cart RAM to the .sav in one shot. Returns true on success.
+ */
+static bool sram_autosave_flush(struct gb_s *gb) {
+    size_t save_size = 0;
+    gb_get_save_size_s(gb, &save_size);
+    if (save_size == 0) return true;
+    // `ram` is a fixed 32KB block; carts declaring 64/128KB would run off it.
+    if (save_size > SRAM_MAX_BYTES) save_size = SRAM_MAX_BYTES;
+
+#if SRAM_AUTOSAVE_LCD_TEARDOWN
+    shutdown_lcd(false, false);
+#endif
+#if SRAM_AUTOSAVE_DEBUG
+    // Split timing: a total alone can't tell you whether to optimise the data
+    // path or the file-system overhead, and here it is overwhelmingly the latter.
+    const uint32_t t0 = time_us_32();
+    uint32_t t_mount = 0, t_open = 0, t_write = 0, t_close = 0;
+#endif
+
+    bool ok = false;
+    FIL fil;
+    bool file_opened = false;
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
+#if SRAM_AUTOSAVE_DEBUG
+    t_mount = time_us_32() - t0;
+#endif
+    if (fr != FR_OK) {
+        printf("E sram_autosave f_mount: %s (%d)\n", FRESULT_str(fr), fr);
+#if SRAM_AUTOSAVE_LCD_TEARDOWN
+        start_lcd(false, false);
+#endif
+        return false;
+    }
+
+    // The path costs a flash settings read plus three f_mkdir directory walks —
+    // more than the data write — so resolve it once per ROM session.
+    if (!g_sav_path_valid) {
+        if (build_save_path_from_flash(SAVE_BATTERY, g_sav_path, PATH_MAX_LEN, -1) != 0) {
+            printf("E sram_autosave build_save_path failed\n");
+            goto cleanup;
+        }
+        g_sav_path_valid = true;
+    }
+
+#if SRAM_AUTOSAVE_DEBUG
+    const uint32_t t_open0 = time_us_32();
+#endif
+    fr = f_open(&fil, g_sav_path, FA_OPEN_ALWAYS | FA_WRITE);
+#if SRAM_AUTOSAVE_DEBUG
+    t_open = time_us_32() - t_open0;
+#endif
+    if (fr != FR_OK) {
+        printf("E sram_autosave f_open(%s): %s (%d)\n", g_sav_path, FRESULT_str(fr), fr);
+        goto cleanup;
+    }
+    file_opened = true;
+
+#if SRAM_AUTOSAVE_DEBUG
+    const uint32_t t_write0 = time_us_32();
+#endif
+    size_t written = 0;
+    while (written < save_size) {
+        UINT chunk = (UINT)((save_size - written) > 4096 ? 4096 : (save_size - written));
+        UINT bw = 0;
+        fr = f_write(&fil, (const uint8_t *)ram + written, chunk, &bw);
+        if (fr != FR_OK || bw != chunk) {
+            printf("E sram_autosave f_write: %s (%d)\n", FRESULT_str(fr), fr);
+            goto cleanup;
+        }
+        written += bw;
+        watchdog_update();
+    }
+#if SRAM_AUTOSAVE_DEBUG
+    t_write = time_us_32() - t_write0;
+#endif
+
+    ok = true;
+    sram_shadow_sync_all();   // whole file just written: shadow == card
+
+cleanup:
+#if SRAM_AUTOSAVE_DEBUG
+    { const uint32_t t_close0 = time_us_32();
+#endif
+    if (file_opened) {
+        FRESULT fr2 = f_close(&fil);   // commits the dir entry + FAT
+        if (fr2 != FR_OK) printf("E sram_autosave f_close: %s (%d)\n", FRESULT_str(fr2), fr2);
+    }
+    f_unmount(pSD->pcName);
+#if SRAM_AUTOSAVE_DEBUG
+    t_close = time_us_32() - t_close0; }
+#endif
+
+#if SRAM_AUTOSAVE_LCD_TEARDOWN
+    start_lcd(false, false);
+#endif
+#if SRAM_AUTOSAVE_DEBUG
+    printf("I sram_autosave %u bytes in %u us (mount %u, open %u, write %u, close+unmount %u)%s\n",
+           (unsigned)save_size, (unsigned)(time_us_32() - t0),
+           (unsigned)t_mount, (unsigned)t_open, (unsigned)t_write, (unsigned)t_close,
+           ok ? "" : " FAILED");
+#endif
+    return ok;
+}
+
+/**
+ * Interval tick. Call once per frame; it only does real work every
+ * SRAM_AUTOSAVE_SAMPLE_FRAMES frames, mirroring SameBoy's vblank counter.
+ *
+ * @param allowed  false to defer (menu open, etc.)
+ */
+static void sram_autosave_tick(struct gb_s *gb, bool allowed) {
+    static uint32_t frame_ctr = 0;
+    if (++frame_ctr < SRAM_AUTOSAVE_SAMPLE_FRAMES) return;
+    frame_ctr = 0;
+
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    // Sample-and-clear, exactly SameBoy's battery_dirty handshake.
+    const bool dirty_now = g_sram_touched;
+    g_sram_touched = false;
+    if (dirty_now && !g_sram_pending) {
+        g_sram_pending  = true;
+        g_sram_first_ms = now;
+    }
+
+    // Writes stopped => the game's save routine finished. New writes disarm it
+    // again, so a multi-window save burst is flushed once, at the end.
+    if (g_sram_was_dirty && !dirty_now) g_sram_ready = true;
+    else if (dirty_now)                 g_sram_ready = false;
+    g_sram_was_dirty = dirty_now;
+
+    if (!g_sram_pending || !allowed) return;
+
+    // The staleness ceiling covers games that never go quiet (cart RAM used as
+    // scratch), which would otherwise never produce the edge above.
+    const bool stale = (now - g_sram_first_ms) >= SRAM_AUTOSAVE_MAX_STALE_MS;
+    if (!g_sram_ready && !stale) return;
+
+    // Floor between flushes. Ours blocks the emulation loop for tens of ms, so
+    // unlike a desktop emulator we cannot just write whenever we feel like it.
+    if (g_sram_flush_ms && (now - g_sram_flush_ms) < SRAM_AUTOSAVE_MIN_GAP_MS) return;
+
+    // Dedupe LAST, right before committing: a game that rewrote cart RAM with
+    // the same bytes is not a save, and this is what keeps a scribbling game
+    // from costing a single SD transaction.
+    //
+    // Compare only the cart's real save size, not the whole 32KB block. The
+    // compare is SRAM vs PSRAM and it is NOT free — measured ~2.7ms for 32KB —
+    // so an 8KB cart was paying 4x more than it needed to. Bytes past save_size
+    // are never written by the game and never reach the file.
+    size_t cmp_size = 0;
+    gb_get_save_size_s(gb, &cmp_size);
+    if (cmp_size > SRAM_MAX_BYTES) cmp_size = SRAM_MAX_BYTES;
+    if (g_sav_shadow && g_sav_shadow_valid && cmp_size &&
+        memcmp((const uint8_t *)ram, g_sav_shadow, cmp_size) == 0) {
+#if SRAM_AUTOSAVE_DEBUG
+        printf("I sram_autosave: unchanged, no SD write\n");
+#endif
+        g_sram_pending = false;
+        g_sram_ready   = false;
+        return;
+    }
+
+#if SRAM_AUTOSAVE_DEBUG
+    printf("I sram_autosave: flush (%s)\n", g_sram_ready ? "writes stopped" : "stale");
+#endif
+    if (sram_autosave_flush(gb)) {
+        g_sram_pending = false;
+        g_sram_ready   = false;
+    }
+    g_sram_flush_ms = now;
+}
+#endif // ENABLE_SRAM_AUTOSAVE
+
+
 void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 
 	size_t save_size;
@@ -253,6 +546,10 @@ void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 		f_unmount(pSD->pcName);	
 
 		if (!hold_sd_busy) start_lcd(false, false);
+#if ENABLE_SRAM_AUTOSAVE
+		// Cart RAM now mirrors the file — nothing outstanding to flush.
+		sram_autosave_mark_clean();
+#endif
 		printf("I read_cart_ram_file(%s) COMPLETE (%lu bytes)\n",save_path,save_size);
         free(save_path);
 	} else {
@@ -324,6 +621,12 @@ void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 
 	success = true;
 	printf("I write_cart_ram_file(%s) COMPLETE (%lu bytes)\n", save_path, save_size);
+#if ENABLE_SRAM_AUTOSAVE
+	// The whole file is now on the card, so nothing is outstanding for the
+	// incremental auto-save (menu save / power-off save / low-battery save all
+	// land here).
+	sram_autosave_mark_clean();
+#endif
 
 cleanup:
 	if (file_opened) {

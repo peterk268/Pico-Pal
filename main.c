@@ -614,6 +614,16 @@ restart_rom:
 	putstdio("AUDIO ");
 #endif
 
+#if ENABLE_SRAM_AUTOSAVE && ENABLE_SDCARD
+	// New ROM session: drop the previous game's cached .sav path and invalidate
+	// the shadow copy. Must run BEFORE the loads below, because loading a .sav
+	// re-validates the shadow (cart RAM then provably matches the file) — doing
+	// this afterwards would throw that away and force a needless full rewrite.
+	// Loading a save state instead leaves the shadow invalid on purpose: cart
+	// RAM no longer matches the .sav, so the first flush rewrites it in full.
+	sram_autosave_reset();
+#endif
+
 #if ENABLE_SDCARD
 	// MARK: - Load Auto State
 	// A restart deliberately loads NEITHER: restoring the auto-state would put
@@ -634,6 +644,11 @@ restart_rom:
 			read_cart_ram_file(&gb, false);
 		}
 	}
+#if ENABLE_SRAM_AUTOSAVE
+	// Resolve the .sav path now (~41ms of flash read + f_mkdir walks) so the
+	// first in-game flush doesn't pay it as an extra frame drop.
+	sram_autosave_prepare();
+#endif
 #endif
 
 	putstdio("\n> ");
@@ -655,7 +670,6 @@ restart_rom:
 #if ENABLE_AUTO_SAVE
 	uint8_t save_wait_counter = 0;
 #endif
-
 	sync_gb_rtc(&gb);
     // MARK: - Game Play
 	while(1)
@@ -847,6 +861,18 @@ restart_rom:
 			should_skip_audio_frame = !should_skip_audio_frame;
 # endif
 		}
+#endif
+
+#if ENABLE_SRAM_AUTOSAVE && ENABLE_SDCARD
+		// MARK: - Battery-save auto-flush
+		// Placed immediately after i2s_dma_write handed the DAC this frame's
+		// buffer: that is the point of maximum slack in the frame (a whole
+		// buffer period before the audio can underrun), so a short SD write
+		// lands in time the loop would otherwise spend blocked in the next
+		// i2s_dma_write's drain-wait. Cheap no-op on frames with nothing dirty.
+		// Skipped while the in-game menu is up so we can't collide with the
+		// menu's own SD operations.
+		sram_autosave_tick(&gb, !g_in_game_menu);
 #endif
 
 		// MARK: - Update buttons state
