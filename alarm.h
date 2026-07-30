@@ -818,6 +818,7 @@ static bool alarm_find_audio_file(char *out_path, size_t max_len) {
     dir_open = true;
 
     while (f_readdir(dir, fno) == FR_OK && fno->fname[0]) {
+        watchdog_update();   // /alarm is normally tiny, but nothing stops a big drop
         if (fno->fattrib & AM_DIR) continue;
         if (has_mp3_extension(fno->fname) ||
             has_wav_extension(fno->fname) ||
