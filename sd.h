@@ -837,9 +837,29 @@ static int build_screenshot_path_from_flash(int screenshot_num, char *out_path, 
 }
 
 // ------------------------------------------------------------
-// Chunk writer that streams and maintains CRC
+// Sector-aligned write sink
+//
+// The PNG is emitted in small pieces (a 481-byte scanline, a 5-byte deflate
+// block header, a 4-byte CRC...). Handing those straight to f_write is the slow
+// way to fill a card: FatFs only takes its multi-sector fast path when the write
+// is >= 512 bytes AND the file position is already sector-aligned, which a
+// 481-byte row never is. Everything therefore dribbled through the file's single
+// sector cache and left as ~136 separate CMD24 single-block transactions, each
+// paying its own command + busy-wait + CMD13 status round trip.
+//
+// So we accumulate into a multiple-of-512 buffer and only ever hand f_write
+// whole sectors. That keeps fptr aligned on every call, so FatFs issues one
+// disk_write() per flush and the driver turns it into a single CMD25 multi-block
+// burst. Only the final short tail is written unaligned.
 // ------------------------------------------------------------
-static FRESULT write_bytes(FIL *fil, const void *buf, UINT len) {
+typedef struct {
+    FIL      *fil;
+    uint8_t  *buf;   // NULL => pass through straight to f_write
+    uint32_t  cap;   // multiple of 512
+    uint32_t  len;
+} png_wsink_t;
+
+static FRESULT png_wsink_raw_write(FIL *fil, const void *buf, UINT len) {
     UINT bw = 0;
     FRESULT fr = f_write(fil, buf, len, &bw);
     if (fr != FR_OK) return fr;
@@ -847,14 +867,51 @@ static FRESULT write_bytes(FIL *fil, const void *buf, UINT len) {
     return FR_OK;
 }
 
-static FRESULT write_png_chunk_begin(FIL *fil, const char type[4], uint32_t data_len, uint32_t *crc_io) {
+// final=false flushes only whole sectors (keeps the file position aligned);
+// final=true flushes the remaining tail as well.
+static FRESULT png_wsink_flush(png_wsink_t *s, bool final) {
+    if (!s->buf || s->len == 0) return FR_OK;
+
+    uint32_t n = final ? s->len : (s->len & ~511u);
+    if (n == 0) return FR_OK;
+
+    FRESULT fr = png_wsink_raw_write(s->fil, s->buf, n);
+    if (fr != FR_OK) return fr;
+
+    s->len -= n;
+    if (s->len) memmove(s->buf, s->buf + n, s->len);   // carry the partial sector
+    return FR_OK;
+}
+
+static FRESULT write_bytes(png_wsink_t *s, const void *buf, UINT len) {
+    if (!s->buf) return png_wsink_raw_write(s->fil, buf, len);   // no staging buffer
+
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len) {
+        if (s->len == s->cap) {
+            FRESULT fr = png_wsink_flush(s, false);
+            if (fr != FR_OK) return fr;
+            // cap is a multiple of 512 and the flush left < 512 behind, so this
+            // always frees space -- no chance of spinning here.
+        }
+        uint32_t n = s->cap - s->len;
+        if (n > len) n = len;
+        memcpy(s->buf + s->len, p, n);
+        s->len += n;
+        p      += n;
+        len    -= n;
+    }
+    return FR_OK;
+}
+
+static FRESULT write_png_chunk_begin(png_wsink_t *s, const char type[4], uint32_t data_len, uint32_t *crc_io) {
     uint8_t len_be[4];
     be32(len_be, data_len);
 
-    FRESULT fr = write_bytes(fil, len_be, 4);
+    FRESULT fr = write_bytes(s, len_be, 4);
     if (fr != FR_OK) return fr;
 
-    fr = write_bytes(fil, type, 4);
+    fr = write_bytes(s, type, 4);
     if (fr != FR_OK) return fr;
 
     // CRC starts over type+data
@@ -864,18 +921,18 @@ static FRESULT write_png_chunk_begin(FIL *fil, const char type[4], uint32_t data
     return FR_OK;
 }
 
-static FRESULT write_png_chunk_data(FIL *fil, const void *data, uint32_t len, uint32_t *crc_io) {
-    FRESULT fr = write_bytes(fil, data, (UINT)len);
+static FRESULT write_png_chunk_data(png_wsink_t *s, const void *data, uint32_t len, uint32_t *crc_io) {
+    FRESULT fr = write_bytes(s, data, (UINT)len);
     if (fr != FR_OK) return fr;
 
     *crc_io = crc32_update(*crc_io, data, len);
     return FR_OK;
 }
 
-static FRESULT write_png_chunk_end(FIL *fil, uint32_t crc) {
+static FRESULT write_png_chunk_end(png_wsink_t *s, uint32_t crc) {
     uint8_t crc_be[4];
     be32(crc_be, crc);
-    return write_bytes(fil, crc_be, 4);
+    return write_bytes(s, crc_be, 4);
 }
 
 // Parse "screenshotN.png" (case-insensitive) -> N, or -1 if it isn't one.
@@ -1020,6 +1077,17 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     const uint32_t row_bytes = 1 + (3 * LCD_WIDTH);
     uint8_t *rowbuf = (uint8_t *)malloc(row_bytes);
 
+    // Staging buffer for the sector-aligned sink. Bigger = fewer, longer CMD25
+    // bursts; take what we can get and fall back to unbuffered (still correct,
+    // just back to the old single-block speed) if the heap is too tight.
+    png_wsink_t sink = { .fil = &fil, .buf = NULL, .cap = 0, .len = 0 };
+    static const uint32_t sink_sizes[] = { 8192, 4096, 1024 };
+    for (size_t i = 0; i < count_of(sink_sizes); i++) {
+        sink.buf = (uint8_t *)malloc(sink_sizes[i]);
+        if (sink.buf) { sink.cap = sink_sizes[i]; break; }
+    }
+    if (!sink.buf) printf("W screenshot sink unbuffered (low heap)\n");
+
     if (!path || !ihdr || !rowbuf) {
         printf("E malloc failed (path=%p ihdr=%p rowbuf=%p)\n", path, ihdr, rowbuf);
         goto cleanup;
@@ -1053,7 +1121,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // PNG signature
     // ----------------------------
     static const uint8_t png_sig[8] = { 137,80,78,71,13,10,26,10 };
-    fr = write_bytes(&fil, png_sig, 8);
+    fr = write_bytes(&sink, png_sig, 8);
     if (fr != FR_OK) goto fail;
 
     // ----------------------------
@@ -1070,11 +1138,11 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
 
     {
         uint32_t crc = 0;
-        fr = write_png_chunk_begin(&fil, "IHDR", 13, &crc);
+        fr = write_png_chunk_begin(&sink, "IHDR", 13, &crc);
         if (fr != FR_OK) goto fail;
-        fr = write_png_chunk_data(&fil, ihdr, 13, &crc);
+        fr = write_png_chunk_data(&sink, ihdr, 13, &crc);
         if (fr != FR_OK) goto fail;
-        fr = write_png_chunk_end(&fil, crc);
+        fr = write_png_chunk_end(&sink, crc);
         if (fr != FR_OK) goto fail;
     }
 
@@ -1091,13 +1159,13 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     uint32_t idat_data_len = 2 + blocks * 5 + raw_bytes + 4;
 
     uint32_t idat_crc = 0;
-    fr = write_png_chunk_begin(&fil, "IDAT", idat_data_len, &idat_crc);
+    fr = write_png_chunk_begin(&sink, "IDAT", idat_data_len, &idat_crc);
     if (fr != FR_OK) goto fail;
 
     // zlib header: CMF/FLG (stored blocks friendly)
     {
         uint8_t zhdr[2] = { 0x78, 0x01 };
-        fr = write_png_chunk_data(&fil, zhdr, 2, &idat_crc);
+        fr = write_png_chunk_data(&sink, zhdr, 2, &idat_crc);
         if (fr != FR_OK) goto fail;
     }
 
@@ -1128,7 +1196,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
         bhdr[3] = (uint8_t)(NLEN & 0xFF);
         bhdr[4] = (uint8_t)((NLEN >> 8) & 0xFF);
 
-        fr = write_png_chunk_data(&fil, bhdr, 5, &idat_crc);
+        fr = write_png_chunk_data(&sink, bhdr, 5, &idat_crc);
         if (fr != FR_OK) goto fail;
 
         // Now emit block_len raw bytes.
@@ -1161,7 +1229,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
             // Update Adler32 with the raw bytes we are emitting
             adler32_update(&adler_a, &adler_b, &rowbuf[row_off], can);
 
-            fr = write_png_chunk_data(&fil, &rowbuf[row_off], can, &idat_crc);
+            fr = write_png_chunk_data(&sink, &rowbuf[row_off], can, &idat_crc);
             if (fr != FR_OK) goto fail;
 
             raw_pos    += can;
@@ -1174,11 +1242,11 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
         uint32_t adler = (adler_b << 16) | adler_a;
         uint8_t adler_be[4];
         be32(adler_be, adler);
-        fr = write_png_chunk_data(&fil, adler_be, 4, &idat_crc);
+        fr = write_png_chunk_data(&sink, adler_be, 4, &idat_crc);
         if (fr != FR_OK) goto fail;
     }
 
-    fr = write_png_chunk_end(&fil, idat_crc);
+    fr = write_png_chunk_end(&sink, idat_crc);
     if (fr != FR_OK) goto fail;
 
     // ----------------------------
@@ -1186,11 +1254,15 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // ----------------------------
     {
         uint32_t crc = 0;
-        fr = write_png_chunk_begin(&fil, "IEND", 0, &crc);
+        fr = write_png_chunk_begin(&sink, "IEND", 0, &crc);
         if (fr != FR_OK) goto fail;
-        fr = write_png_chunk_end(&fil, crc);
+        fr = write_png_chunk_end(&sink, crc);
         if (fr != FR_OK) goto fail;
     }
+
+    // Push the trailing partial sector out before the file is closed.
+    fr = png_wsink_flush(&sink, true);
+    if (fr != FR_OK) goto fail;
 
     ok = true;
     goto cleanup;
@@ -1213,6 +1285,7 @@ cleanup:
         printf("I screenshot saved: %s (%dx%d)\n", path ? path : "(null)", LCD_WIDTH, LCD_HEIGHT);
     }
 
+    free(sink.buf);
     free(rowbuf);
     free(ihdr);
     free(path);
