@@ -1047,6 +1047,57 @@ cleanup:
 }
 
 // ------------------------------------------------------------
+// Palette (color type 3) support for the screenshot writer.
+//
+// A GBC frame can only ever hold a few dozen distinct colors (8 BG + 8 OBJ
+// palettes of 4), so an indexed PNG stores one byte per pixel instead of three:
+// 160x144 goes from ~69KB to ~23KB, which is a third of the SD traffic to write
+// AND to read back in the Photos app. Anything with more than 256 colors (a
+// future camera accessory, say) simply falls back to the truecolor path.
+// ------------------------------------------------------------
+#define SCREENSHOT_MAX_PAL 256
+
+// Collect the distinct RGB565 values in the frame, ascending. Returns the entry
+// count, or -1 if the image needs more than 256 colors / the scratch bitmap
+// wouldn't allocate -- either way the caller falls back to truecolor.
+static int screenshot_build_palette(const framebuffer_t *fb, uint16_t *pal565) {
+    // 64Ki 1-bit flags = 8KB, so "have I seen this color" is O(1) instead of a
+    // linear rescan of the palette for all 23040 pixels.
+    uint32_t *seen = (uint32_t *)calloc(65536u / 32u, sizeof(uint32_t));
+    if (!seen) return -1;
+
+    int n = 0;
+    for (int y = 0; y < LCD_HEIGHT; y++) {
+        for (int x = 0; x < LCD_WIDTH; x++) {
+            uint16_t v = unwarm_rgb565(fb->data[y][x]);
+            uint32_t word = (uint32_t)v >> 5, bit = 1u << (v & 31);
+            if (seen[word] & bit) continue;
+            seen[word] |= bit;
+            if (++n > SCREENSHOT_MAX_PAL) { free(seen); return -1; }
+        }
+    }
+
+    // Emit ascending so the row encoder can binary-search for an index.
+    int k = 0;
+    for (uint32_t v = 0; v < 65536u && k < n; v++) {
+        if (seen[v >> 5] & (1u << (v & 31))) pal565[k++] = (uint16_t)v;
+    }
+    free(seen);
+    return n;
+}
+
+// The palette is sorted and was built from these exact pixels, so this always hits.
+static inline uint8_t screenshot_pal_index(const uint16_t *pal, int n, uint16_t v) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (pal[mid] == v) return (uint8_t)mid;
+        if (pal[mid] <  v) lo = mid + 1; else hi = mid - 1;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------
 // Main: Write screenshot PNG from framebuffer (RGB565)
 // ------------------------------------------------------------
 bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
@@ -1072,9 +1123,15 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // ----------------------------
     // Heap allocations
     // ----------------------------
+    // Palette first: its 8KB of scratch is freed before we take the staging
+    // buffer below, so the two don't stack up in the heap at the same time.
+    uint16_t *pal565 = (uint16_t *)malloc(SCREENSHOT_MAX_PAL * sizeof(uint16_t));
+    int  pal_n   = pal565 ? screenshot_build_palette(front_fb, pal565) : -1;
+    bool indexed = (pal_n > 0);
+
     char    *path  = (char *)malloc(PATH_MAX_LEN);
     uint8_t *ihdr  = (uint8_t *)malloc(13);
-    const uint32_t row_bytes = 1 + (3 * LCD_WIDTH);
+    const uint32_t row_bytes = indexed ? (1 + LCD_WIDTH) : (1 + (3 * LCD_WIDTH));
     uint8_t *rowbuf = (uint8_t *)malloc(row_bytes);
 
     // Staging buffer for the sector-aligned sink. Bigger = fewer, longer CMD25
@@ -1131,7 +1188,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     be32(&ihdr[0],  LCD_WIDTH);
     be32(&ihdr[4],  LCD_HEIGHT);
     ihdr[8]  = 8;  // bit depth
-    ihdr[9]  = 2;  // color type: truecolor RGB
+    ihdr[9]  = indexed ? 3 : 2;  // color type: palette, or truecolor RGB
     ihdr[10] = 0;  // compression
     ihdr[11] = 0;  // filter
     ihdr[12] = 0;  // interlace
@@ -1142,6 +1199,23 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
         if (fr != FR_OK) goto fail;
         fr = write_png_chunk_data(&sink, ihdr, 13, &crc);
         if (fr != FR_OK) goto fail;
+        fr = write_png_chunk_end(&sink, crc);
+        if (fr != FR_OK) goto fail;
+    }
+
+    // ----------------------------
+    // PLTE chunk (indexed only) -- must precede IDAT
+    // ----------------------------
+    if (indexed) {
+        uint32_t crc = 0;
+        fr = write_png_chunk_begin(&sink, "PLTE", (uint32_t)pal_n * 3, &crc);
+        if (fr != FR_OK) goto fail;
+        for (int i = 0; i < pal_n; i++) {
+            uint8_t e[3];
+            rgb565_to_rgb888(pal565[i], &e[0], &e[1], &e[2]);
+            fr = write_png_chunk_data(&sink, e, 3, &crc);
+            if (fr != FR_OK) goto fail;
+        }
         fr = write_png_chunk_end(&sink, crc);
         if (fr != FR_OK) goto fail;
     }
@@ -1211,14 +1285,21 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
             // Build row buffer if we are at row start
             if (row_off == 0) {
                 rowbuf[0] = 0; // filter type 0
-                for (uint32_t x = 0; x < LCD_WIDTH; x++) {
-                    uint8_t r, g, b;
-                    // unwarm: strip the night blue-light shift so the saved PNG
-                    // is the game's real colors, not the panel's night look.
-                    rgb565_to_rgb888(unwarm_rgb565(front_fb->data[row_index][x]), &r, &g, &b);
-                    rowbuf[1 + 3*x + 0] = r;
-                    rowbuf[1 + 3*x + 1] = g;
-                    rowbuf[1 + 3*x + 2] = b;
+                // unwarm: strip the night blue-light shift so the saved PNG
+                // is the game's real colors, not the panel's night look.
+                if (indexed) {
+                    for (uint32_t x = 0; x < LCD_WIDTH; x++) {
+                        rowbuf[1 + x] = screenshot_pal_index(
+                            pal565, pal_n, unwarm_rgb565(front_fb->data[row_index][x]));
+                    }
+                } else {
+                    for (uint32_t x = 0; x < LCD_WIDTH; x++) {
+                        uint8_t r, g, b;
+                        rgb565_to_rgb888(unwarm_rgb565(front_fb->data[row_index][x]), &r, &g, &b);
+                        rowbuf[1 + 3*x + 0] = r;
+                        rowbuf[1 + 3*x + 1] = g;
+                        rowbuf[1 + 3*x + 2] = b;
+                    }
                 }
             }
 
@@ -1282,9 +1363,12 @@ cleanup:
     if (!hold_sd_busy) start_lcd(false, false);
 
     if (ok) {
-        printf("I screenshot saved: %s (%dx%d)\n", path ? path : "(null)", LCD_WIDTH, LCD_HEIGHT);
+        printf("I screenshot saved: %s (%dx%d, %s)\n", path ? path : "(null)",
+               LCD_WIDTH, LCD_HEIGHT,
+               indexed ? "indexed" : "truecolor");
     }
 
+    free(pal565);
     free(sink.buf);
     free(rowbuf);
     free(ihdr);
@@ -2522,6 +2606,11 @@ static uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b) {
 // Decodes ONLY the PNGs you generate:
 // - IHDR: bit_depth=8, color_type=2 (RGB), interlace=0, filter per-row = 0
 // - IDAT: zlib header + DEFLATE stored blocks (no compression), then Adler32
+// NOTE: truecolor-only, and deliberately left that way. The screenshot writer now
+// emits indexed (color type 3) PNGs, which this rejects -- its only caller is the
+// random-screenshot LVGL background, a path being retired in favour of the ROM
+// background / homescreen picture. Anything that must read a modern screenshot
+// should use png_load_rgb565_inflate() below, which handles color types 2/3/6.
 static bool png_load_rgb565_from_fatfs(const char *path,
                                       uint16_t **out_pixels,
                                       int *out_w, int *out_h)
@@ -2852,6 +2941,8 @@ typedef struct {
     uint32_t  wpos;
     bool      done;         // all h rows produced
     bool      error;
+    const uint16_t *pal;    // color type 3: PLTE pre-packed to RGB565 (else NULL)
+    int       pal_n;        // number of palette entries
 } png_sink_t;
 
 static inline uint8_t png_paeth(int a, int b, int c) {
@@ -2879,12 +2970,20 @@ static void png_sink_row(png_sink_t *k) {
             default: k->error = true; return;
         }
     }
-    // For 16-bit samples (bps==2) the channels are big-endian; we use the MSB
-    // at offset c*bps. For 8-bit (bps==1) this is just d[x*bpp + c].
-    int bps = k->bps;
     uint16_t *orow = k->out + (size_t)k->cur_y * k->w;
-    for (uint32_t x = 0; x < k->w; x++)
-        orow[x] = pack_rgb565(d[x * bpp + 0 * bps], d[x * bpp + 1 * bps], d[x * bpp + 2 * bps]);
+    if (k->pal) {
+        // Color type 3: one byte per pixel, already packed to RGB565 at load.
+        for (uint32_t x = 0; x < k->w; x++) {
+            uint8_t idx = d[x];
+            orow[x] = (idx < k->pal_n) ? k->pal[idx] : 0;   // out-of-range index -> black
+        }
+    } else {
+        // For 16-bit samples (bps==2) the channels are big-endian; we use the MSB
+        // at offset c*bps. For 8-bit (bps==1) this is just d[x*bpp + c].
+        int bps = k->bps;
+        for (uint32_t x = 0; x < k->w; x++)
+            orow[x] = pack_rgb565(d[x * bpp + 0 * bps], d[x * bpp + 1 * bps], d[x * bpp + 2 * bps]);
+    }
     memcpy(prev, d, st);
     k->cur_y++;
     k->lfill = 0;
@@ -3021,6 +3120,60 @@ out:
     return ok;
 }
 
+// PNG_MAX_PAL entries of RGB565; the spec caps a bit-depth-8 palette at 256.
+#define PNG_MAX_PAL 256
+
+// Walk chunks from just-past-IHDR to the PLTE and unpack it to RGB565. The spec
+// requires PLTE before the first IDAT, so hitting IDAT/IEND first is a malformed
+// file. Leaves the source positioned after the palette, where the IDAT walker
+// takes over. Returns the entry count, or -1.
+static int png_read_plte_file(FIL *fp, uint16_t *pal) {
+    for (;;) {
+        uint8_t lb[4], tp[4];
+        if (!read_exact(fp, lb, 4) || !read_exact(fp, tp, 4)) return -1;
+        uint32_t len = be32_u(lb);
+
+        if (memcmp(tp, "PLTE", 4) == 0) {
+            if (len == 0 || len % 3 || len > PNG_MAX_PAL * 3) return -1;
+            int n = (int)(len / 3);
+            for (int i = 0; i < n; i++) {
+                uint8_t e[3];
+                if (!read_exact(fp, e, 3)) return -1;
+                pal[i] = pack_rgb565(e[0], e[1], e[2]);
+            }
+            uint8_t crc[4];
+            if (!read_exact(fp, crc, 4)) return -1;
+            return n;
+        }
+        if (memcmp(tp, "IDAT", 4) == 0 || memcmp(tp, "IEND", 4) == 0) return -1;
+        if (f_lseek(fp, f_tell(fp) + len + 4) != FR_OK) return -1;
+    }
+}
+
+// Same, over a memory buffer; *pos is advanced past the palette.
+static int png_read_plte_mem(const uint8_t *data, size_t len_total, size_t *pos, uint16_t *pal) {
+    for (;;) {
+        if (*pos + 8 > len_total) return -1;
+        uint32_t len = be32_u(data + *pos);
+        const uint8_t *tp = data + *pos + 4;
+        *pos += 8;
+
+        if (memcmp(tp, "PLTE", 4) == 0) {
+            if (len == 0 || len % 3 || len > PNG_MAX_PAL * 3) return -1;
+            if (*pos + len + 4 > len_total) return -1;
+            int n = (int)(len / 3);
+            for (int i = 0; i < n; i++) {
+                const uint8_t *e = data + *pos + (size_t)i * 3;
+                pal[i] = pack_rgb565(e[0], e[1], e[2]);
+            }
+            *pos += (size_t)len + 4;   // past palette + CRC
+            return n;
+        }
+        if (memcmp(tp, "IDAT", 4) == 0 || memcmp(tp, "IEND", 4) == 0) return -1;
+        *pos += (size_t)len + 4;
+    }
+}
+
 // Decode any standard PNG to a freshly malloc'd RGB565 buffer.
 static bool png_load_rgb565_inflate(const char *path,
                                     uint16_t **out_pixels, int *out_w, int *out_h) {
@@ -3044,33 +3197,46 @@ static bool png_load_rgb565_inflate(const char *path,
 
     uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
     uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
-    if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6) || interlace != 0 ||
+    // Color type 3 (palette) is what the screenshot writer emits; bit depth 8 only.
+    if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6 && ct != 3) ||
+        (ct == 3 && bd != 8) || interlace != 0 ||
         w == 0 || h == 0 || w > 4096 || h > 4096) {
         printf("E png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
         f_close(fp); free(fp);
         return false;
     }
-    int bps = (bd == 16) ? 2 : 1;          // 16-bit samples: keep the MSB
-    int bpp = ((ct == 6) ? 4 : 3) * bps;   // bytes per pixel
+    int bps = (bd == 16) ? 2 : 1;                              // 16-bit samples: keep the MSB
+    int bpp = (ct == 3) ? 1 : ((ct == 6) ? 4 : 3) * bps;       // bytes per pixel
 
     uint16_t  *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
     uint8_t   *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
     uint8_t   *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
     uint8_t   *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
     png_src_t *src = (png_src_t *)calloc(1, sizeof(*src));  // off the stack: 512-byte buf
-    if (!out || !wnd || !ln || !pv || !src) {
-        free(out); free(wnd); free(ln); free(pv); free(src); f_close(fp); free(fp); return false;
+    uint16_t  *pal = (ct == 3) ? (uint16_t *)malloc(PNG_MAX_PAL * sizeof(uint16_t)) : NULL;
+    if (!out || !wnd || !ln || !pv || !src || (ct == 3 && !pal)) {
+        free(out); free(wnd); free(ln); free(pv); free(src); free(pal); f_close(fp); free(fp); return false;
     }
     src->f = fp;
+
+    int pal_n = 0;
+    if (ct == 3) {
+        pal_n = png_read_plte_file(fp, pal);
+        if (pal_n <= 0) {
+            printf("E png missing/bad PLTE\n");
+            free(out); free(wnd); free(ln); free(pv); free(src); free(pal); f_close(fp); free(fp); return false;
+        }
+    }
 
     png_br_t  br = { .s = src, .bitbuf = 0, .bitcnt = 0 };
     png_sink_t k = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
                      .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
-                     .wnd = wnd, .wpos = 0, .done = false, .error = false };
+                     .wnd = wnd, .wpos = 0, .done = false, .error = false,
+                     .pal = pal, .pal_n = pal_n };
 
     bool ok = png_inflate(&br, &k) && k.done && !k.error;
 
-    free(src); free(wnd); free(ln); free(pv);
+    free(src); free(wnd); free(ln); free(pv); free(pal);
     f_close(fp); free(fp);
 
     if (!ok) { free(out); return false; }
@@ -3095,34 +3261,46 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
     const uint8_t *ihdr = p + 8;
     uint32_t w = be32_u(&ihdr[0]), h = be32_u(&ihdr[4]);
     uint8_t bd = ihdr[8], ct = ihdr[9], interlace = ihdr[12];
-    if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6) || interlace != 0 ||
+    if ((bd != 8 && bd != 16) || (ct != 2 && ct != 6 && ct != 3) ||
+        (ct == 3 && bd != 8) || interlace != 0 ||
         w == 0 || h == 0 || w > 4096 || h > 4096) {
         printf("E embedded png unsupported: bd=%u ct=%u il=%u %ux%u\n", bd, ct, interlace, (unsigned)w, (unsigned)h);
         return false;
     }
-    int bps = (bd == 16) ? 2 : 1;          // 16-bit samples: keep the MSB
-    int bpp = ((ct == 6) ? 4 : 3) * bps;   // bytes per pixel
+    int bps = (bd == 16) ? 2 : 1;                              // 16-bit samples: keep the MSB
+    int bpp = (ct == 3) ? 1 : ((ct == 6) ? 4 : 3) * bps;       // bytes per pixel
 
     uint16_t  *out = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
     uint8_t   *wnd = (uint8_t  *)malloc(PNG_WND_SIZE);
     uint8_t   *ln  = (uint8_t  *)malloc(1 + (size_t)w * bpp);
     uint8_t   *pv  = (uint8_t  *)calloc((size_t)w * bpp, 1);
     png_src_t *src = (png_src_t *)calloc(1, sizeof(*src));  // off the stack: 512-byte buf
-    if (!out || !wnd || !ln || !pv || !src) {
-        free(out); free(wnd); free(ln); free(pv); free(src); return false;
+    uint16_t  *pal = (ct == 3) ? (uint16_t *)malloc(PNG_MAX_PAL * sizeof(uint16_t)) : NULL;
+    if (!out || !wnd || !ln || !pv || !src || (ct == 3 && !pal)) {
+        free(out); free(wnd); free(ln); free(pv); free(src); free(pal); return false;
     }
     src->use_mem = true;
     src->mem     = data;
     src->mem_len = len;
     src->mem_pos = (size_t)(ihdr + 13 + 4 - data);   // just past IHDR + CRC
 
+    int pal_n = 0;
+    if (ct == 3) {
+        pal_n = png_read_plte_mem(data, len, &src->mem_pos, pal);
+        if (pal_n <= 0) {
+            printf("E embedded png missing/bad PLTE\n");
+            free(out); free(wnd); free(ln); free(pv); free(src); free(pal); return false;
+        }
+    }
+
     png_br_t  br = { .s = src, .bitbuf = 0, .bitcnt = 0 };
     png_sink_t k = { .out = out, .w = w, .h = h, .bpp = bpp, .bps = bps, .stride = w * bpp,
                      .line = ln, .prev = pv, .lfill = 0, .cur_y = 0,
-                     .wnd = wnd, .wpos = 0, .done = false, .error = false };
+                     .wnd = wnd, .wpos = 0, .done = false, .error = false,
+                     .pal = pal, .pal_n = pal_n };
 
     bool ok = png_inflate(&br, &k) && k.done && !k.error;
-    free(src); free(wnd); free(ln); free(pv);
+    free(src); free(wnd); free(ln); free(pv); free(pal);
     if (!ok) { free(out); return false; }
     *out_pixels = out;
     *out_w = (int)w;
