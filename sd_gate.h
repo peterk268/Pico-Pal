@@ -34,7 +34,7 @@ static sd_probe_t sd_probe(void) {
     sd_card_t *pSD = sd_get_by_num(0);
 
     hold_power();
-    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
 
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
     sd_probe_t res;
@@ -78,7 +78,7 @@ static bool sd_format_fat32(void) {
     };
 
     hold_power();
-    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
     g_sd_format_active = true;   // disk_write pets the dog for the duration
 
     FRESULT fr = f_mkfs(pSD->pcName, &opt, work, work_len);
