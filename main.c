@@ -64,6 +64,7 @@
 #include "psram.h"
 #endif
 #include "sd.h"
+#include "crash_save.h"
 #include "audio.h"
 #include "rtc.h"
 #include "night_profile.h"
@@ -243,6 +244,18 @@ int main(void)
 	// Start the hardware pedometer counting and resume today's step total from
 	// SD (RTC is set + SD is usable by here). Best-effort: no-op if IMU/SD absent.
 	step_counter_load();
+
+#if ENABLE_SDCARD
+	// MARK: - Crash recovery
+	// If the last boot ended in a hard fault mid-game, cart RAM is still sitting
+	// in SRAM (a watchdog reset doesn't clear it) — flush it to the .sav now.
+	// Placed as early as SD allows and BEFORE the audio buffer, framebuffers,
+	// LVGL and the launcher allocate: every allocation between the reset and
+	// this call is a chance for the heap to hand out the old cart-RAM block. The
+	// data CRC makes losing that race safe (the recovery is discarded), but
+	// running early makes losing it rare. No-op on a normal boot.
+	crash_save_recover();
+#endif
 
 	watchdog_update();
 	// SD WILL HANDLE SPI INIT
@@ -650,6 +663,19 @@ restart_rom:
 	sram_autosave_prepare();
 #endif
 #endif
+
+	// Arm crash recovery for this ROM. Deliberately AFTER the load above: cart
+	// RAM only holds a valid battery save once the .sav has finished loading
+	// into it, and persisting a half-loaded buffer would overwrite a good save
+	// file. Costs nothing during play — it only records what to preserve if the
+	// firmware faults.
+	{
+		size_t crash_sz = 0;
+		gb_get_save_size_s(&gb, &crash_sz);
+		if (crash_sz > 32768) crash_sz = 32768;   // `ram` is a fixed 32KB block
+		if (ram && crash_sz) crash_save_set_target(ram, (uint32_t)crash_sz);
+		else                 crash_save_clear_target();
+	}
 
 	putstdio("\n> ");
 	// resetting led timer because of bug
@@ -1194,6 +1220,12 @@ restart_rom:
 		
 		// To prevent the flicker of a game frame when exiting to rom selector
 		memset(front_fb->data, 0, sizeof(front_fb->data));
+
+		// Disarm crash recovery BEFORE freeing cart RAM: leaving the target set
+		// would point at a freed block, and a later fault (in the launcher, or
+		// in Music) would then CRC whatever reused that memory and write it over
+		// this game's .sav.
+		crash_save_clear_target();
 
 		// Clean up for the ROM selector
 		if (rom) {
