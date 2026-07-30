@@ -52,6 +52,26 @@ typedef struct {
 // Survives a watchdog reset: NOLOAD section, never touched by crt0.
 static crash_save_hdr_t __uninitialized_ram(g_crash_hdr);
 
+// ---------------------------------------------------------------------------
+// Crash report that survives the reboot.
+//
+// The fault handler's live dump goes out uart_default — physical pins (GPIO0 on
+// this board), NOT USB CDC. If you are watching /dev/tty.usbmodem you will never
+// see it, and it looks like the handler never ran. Worse, a UART that isn't
+// draining makes uart_putc_raw spin forever and takes the whole recovery with
+// it. So the registers are also parked in NOLOAD SRAM here and printed over
+// normal stdio on the next boot, where printf is safe again.
+// ---------------------------------------------------------------------------
+#define CRASH_REPORT_MAGIC 0x43524450u   // 'CRDP'
+
+typedef struct {
+    uint32_t magic;
+    uint32_t core, pc, lr, sp, cfsr, hfsr, bfar;
+    uint32_t crc;
+} crash_report_t;
+
+static crash_report_t __uninitialized_ram(g_crash_report);
+
 // What to preserve if we fault. Set only once the .sav has finished loading
 // into cart RAM — arming earlier could persist a half-loaded buffer over a
 // perfectly good save file.
@@ -84,6 +104,47 @@ static uint32_t crash_crc32(const uint8_t *p, uint32_t n) {
 
 static inline uint32_t crash_hdr_crc(const crash_save_hdr_t *h) {
     return crash_crc32((const uint8_t *)h, sizeof(*h) - sizeof(uint32_t));
+}
+
+// Called from the fault handler, before any I/O. Pure SRAM stores.
+void crash_report_store(uint32_t core, uint32_t pc, uint32_t lr, uint32_t sp,
+                        uint32_t cfsr, uint32_t hfsr, uint32_t bfar) {
+    g_crash_report.magic = CRASH_REPORT_MAGIC;
+    g_crash_report.core  = core; g_crash_report.pc   = pc;
+    g_crash_report.lr    = lr;   g_crash_report.sp   = sp;
+    g_crash_report.cfsr  = cfsr; g_crash_report.hfsr = hfsr;
+    g_crash_report.bfar  = bfar;
+    g_crash_report.crc   = crash_crc32((const uint8_t *)&g_crash_report,
+                                       sizeof(g_crash_report) - sizeof(uint32_t));
+}
+
+/**
+ * Print the previous boot's fault, if there was one. Safe stdio, so it lands on
+ * whatever console you actually have open. Call early in main().
+ */
+static void crash_report_print(void) {
+    // Always say something. Silence was ambiguous: it could mean "no crash", or
+    // "the handler never ran", or "you power-cycled so SRAM was wiped".
+    if (g_crash_report.magic != CRASH_REPORT_MAGIC) {
+        printf("crash_report: none (magic=0x%08lX)\n", (unsigned long)g_crash_report.magic);
+        return;
+    }
+    if (g_crash_report.crc != crash_crc32((const uint8_t *)&g_crash_report,
+                                          sizeof(g_crash_report) - sizeof(uint32_t))) {
+        printf("crash_report: magic OK but CRC bad — SRAM was disturbed\n");
+        g_crash_report.magic = 0;
+        return;
+    }
+    printf("\n*** PREVIOUS BOOT ENDED IN A HARDFAULT ***\n"
+           "  core=%u PC=0x%08lX LR=0x%08lX SP=0x%08lX\n"
+           "  CFSR=0x%08lX HFSR=0x%08lX BFAR=0x%08lX\n"
+           "  locate it: arm-none-eabi-addr2line -e RP2350_GBC.elf 0x%08lX\n\n",
+           (unsigned)g_crash_report.core,
+           (unsigned long)g_crash_report.pc,   (unsigned long)g_crash_report.lr,
+           (unsigned long)g_crash_report.sp,   (unsigned long)g_crash_report.cfsr,
+           (unsigned long)g_crash_report.hfsr, (unsigned long)g_crash_report.bfar,
+           (unsigned long)g_crash_report.pc);
+    g_crash_report.magic = 0;   // one-shot
 }
 
 static inline void crash_save_disarm(void) {
