@@ -878,51 +878,114 @@ static FRESULT write_png_chunk_end(FIL *fil, uint32_t crc) {
     return write_bytes(fil, crc_be, 4);
 }
 
+// Parse "screenshotN.png" (case-insensitive) -> N, or -1 if it isn't one.
+static int screenshot_index_from_name(const char *name) {
+    static const char pfx[] = "screenshot";
+    if (!name) return -1;
+
+    size_t i = 0;
+    for (; pfx[i]; i++) {
+        char c = name[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != pfx[i]) return -1;
+    }
+
+    if (name[i] < '0' || name[i] > '9') return -1;
+    long n = 0;
+    while (name[i] >= '0' && name[i] <= '9') {
+        n = n * 10 + (name[i++] - '0');
+        if (n > 1000000L) return -1;   // absurd index; ignore the file
+    }
+
+    static const char ext[] = ".png";
+    for (size_t e = 0; e < 4; e++) {
+        char c = name[i + e];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != ext[e]) return -1;
+    }
+    return name[i + 4] == '\0' ? (int)n : -1;
+}
+
+// Highest index the used-bitmap can track; past that we just append after the max.
+#define SCREENSHOT_SCAN_MAX 1024
+
 // Returns true and sets *out_num to the first available screenshot index.
+// Also hands back the save folder (no trailing slash) so the caller doesn't have
+// to rebuild it -- see the cost note below.
 // Returns false if it couldn't find one (or an unexpected FS error happened).
-static bool screenshot_find_free_num(int *out_num) {
+//
+// This walks the game's save folder ONCE. It used to probe screenshot0, 1, 2...
+// with f_stat until one was missing, but every probe first called
+// build_screenshot_path_from_flash(), i.e. a full mount + open + read of the ROM
+// settings file plus three f_mkdir calls -- ~5 SD ops per screenshot already on
+// the card. A game with a couple dozen shots blew the 2s watchdog before it ever
+// reached a free index and the console rebooted mid-capture.
+static bool screenshot_find_free_num(int *out_num, char *out_folder, size_t out_folder_sz) {
     if (!out_num) return false;
 
     bool ok = false;
+    bool dir_open = false;
 
-    // Heap allocate these instead of stack
-    FILINFO *fno = (FILINFO *)malloc(sizeof(FILINFO));
-    char *path   = (char *)malloc(PATH_MAX_LEN);
+    // Heap allocate these instead of stack (DIR/FILINFO are large with LFN on)
+    DIR     *dir  = (DIR *)malloc(sizeof(DIR));
+    FILINFO *fno  = (FILINFO *)malloc(sizeof(FILINFO));
+    char    *path = (char *)malloc(PATH_MAX_LEN);
+    uint8_t *used = (uint8_t *)calloc(SCREENSHOT_SCAN_MAX / 8, 1);
 
-    if (!fno || !path) {
-        printf("E malloc failed (fno=%p path=%p)\n", fno, path);
+    if (!dir || !fno || !path || !used) {
+        printf("E malloc failed (dir=%p fno=%p path=%p used=%p)\n", dir, fno, path, used);
         goto cleanup;
     }
 
-    // Start at 0; you can start at 1 if you prefer.
-    for (int n = 0; n < 100000; n++) { // cap so we don't loop forever
-        if (build_screenshot_path_from_flash(n, path, PATH_MAX_LEN) != 0) {
-            ok = false;
-            goto cleanup;
-        }
+    // One settings read + one mkdir pass; index 0 is just a throwaway to get the
+    // folder, which we recover by trimming the filename off.
+    if (build_screenshot_path_from_flash(0, path, PATH_MAX_LEN) != 0) {
+        goto cleanup;
+    }
+    char *slash = strrchr(path, '/');
+    if (!slash) goto cleanup;
+    *slash = '\0';
 
-        FRESULT fr = f_stat(path, fno);
-        if (fr == FR_NO_FILE) {
-            *out_num = n;
-            ok = true;
-            goto cleanup; // free slot found
-        }
+    FRESULT fr = f_opendir(dir, path);
+    if (fr != FR_OK) {
+        printf("E f_opendir(%s) error: %s (%d)\n", path, FRESULT_str(fr), fr);
+        goto cleanup;
+    }
+    dir_open = true;
+
+    int max_seen = -1;
+    for (;;) {
+        fr = f_readdir(dir, fno);
         if (fr != FR_OK) {
-            // Some other filesystem error
-            printf("E f_stat(%s) error: %s (%d)\n", path, FRESULT_str(fr), fr);
-            ok = false;
+            printf("E f_readdir(%s) error: %s (%d)\n", path, FRESULT_str(fr), fr);
             goto cleanup;
         }
+        if (fno->fname[0] == 0) break;          // end of directory
+        if (fno->fattrib & AM_DIR) continue;
+        watchdog_update();                       // cheap insurance on huge folders
 
-        // FR_OK => file exists, keep going
+        int n = screenshot_index_from_name((const char *)fno->fname);
+        if (n < 0) continue;
+        if (n > max_seen) max_seen = n;
+        if (n < SCREENSHOT_SCAN_MAX) used[n >> 3] |= (uint8_t)(1u << (n & 7));
     }
 
-    printf("E screenshot_find_free_num: ran out of indices\n");
-    ok = false;
+    *out_num = max_seen + 1;                     // fallback if 0..MAX-1 are all taken
+    for (int n = 0; n < SCREENSHOT_SCAN_MAX; n++) {
+        if (!(used[n >> 3] & (1u << (n & 7)))) { *out_num = n; break; }
+    }
+    if (out_folder && out_folder_sz) {
+        strncpy(out_folder, path, out_folder_sz - 1);
+        out_folder[out_folder_sz - 1] = '\0';
+    }
+    ok = true;
 
 cleanup:
+    if (dir_open) f_closedir(dir);
+    free(used);
     free(path);
     free(fno);
+    free(dir);
     return ok;
 }
 
@@ -965,13 +1028,16 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     int use_num = screenshot_num;
 
     if (use_num < 0) {
-        if (!screenshot_find_free_num(&use_num)) {
+        // The scan already read the ROM settings and made the folder, so it hands
+        // the folder back in `path` and we just append the filename -- no second
+        // build_screenshot_path_from_flash() (mount + settings read + 3x mkdir).
+        if (!screenshot_find_free_num(&use_num, path, PATH_MAX_LEN)) {
             printf("E could not find free screenshot number\n");
             goto cleanup;
         }
-    }
-
-    if (build_screenshot_path_from_flash(use_num, path, PATH_MAX_LEN) != 0) {
+        size_t flen = strlen(path);
+        snprintf(path + flen, PATH_MAX_LEN - flen, "/screenshot%d.png", use_num);
+    } else if (build_screenshot_path_from_flash(use_num, path, PATH_MAX_LEN) != 0) {
         printf("E build_screenshot_path_from_flash failed\n");
         goto cleanup;
     }
