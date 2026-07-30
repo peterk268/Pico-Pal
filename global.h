@@ -161,6 +161,28 @@ static volatile bool lcd_keep_alive = false;
 
 bool ram_changed = false;
 
+#if ENABLE_SRAM_AUTOSAVE
+// ---------------------------------------------------------------------------
+// Fast .sav auto-save (see settings.h, sd.h).
+//
+// One dirty bit, exactly like SameBoy's GB_get_battery_dirty/GB_clear_battery_dirty
+// and mGBA's sramDirty. An earlier version tracked dirty 512B sectors so a flush
+// could write only what moved; hardware measurement killed that idea — a flush
+// costs 26-82ms almost independent of payload (one 512B sector measured 82ms
+// while nine sectors measured 35ms), because mount/open/close/unmount and the
+// card's small-write latency are the entire cost. Sector granularity bought
+// nothing and cost a lot of complexity, so cart RAM is written whole, the way
+// every other emulator does it.
+// ---------------------------------------------------------------------------
+#define SRAM_MAX_BYTES 32768u   // size of the `ram` block
+
+// Set on any cart-RAM write; sampled+cleared on an interval to detect that the
+// game's writes have STOPPED. Separate from ram_changed, which ENABLE_AUTO_SAVE owns.
+static volatile bool g_sram_touched = false;
+
+static inline void sram_dirty_mark(void) { g_sram_touched = true; }
+#endif // ENABLE_SRAM_AUTOSAVE
+
 #if ENABLE_FPS_MONITORING
 static uint32_t fps_counter = 0;
 static uint32_t fps_last_time = 0;
