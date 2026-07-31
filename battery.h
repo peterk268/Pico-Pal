@@ -292,7 +292,7 @@ void enter_config() {
         sleep_ms(20);
     }
 
-    watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
+    watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
 
     return;
 }
@@ -616,7 +616,7 @@ void config_battery_monitor() {
         verify_chem();
         verify_design_capacity();
 #endif
-        watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
+        watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
     }
 
     bq_seal();
@@ -975,7 +975,7 @@ void light_sleep_loop(void) {
     }
 
     // Restore your normal watchdog timeout
-    watchdog_enable(WATCHDOG_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     // Restore power hold now that we have watchdog back
     hold_power();
@@ -1062,7 +1062,7 @@ void light_sleep_loop_pocket(void) {
         tight_loop_contents();
     }
 
-    watchdog_enable(WATCHDOG_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
+    watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
     hold_power();
     tick_timer_stop();
 
