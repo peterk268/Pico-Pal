@@ -344,18 +344,29 @@
 // Reserve, in microseconds, kept free before each I2S DMA deadline for one
 // controls+LVGL pass (mp3.h playback loop). Larger = safer audio, choppier UI.
 //
-// The UI window per buffer is (PCM_FRAME_COUNT / rate) - this:
-//     48.0 kHz -> 128.0 ms period -> 58 ms window at 70 ms
-//     44.1 kHz -> 139.3 ms period -> 69 ms window at 70 ms
-// and decode is spent out of that window first, so on a codec whose decode
-// exceeds the window there are ZERO UI passes on that buffer. 24-bit FLAC at
-// ~74 ms is exactly that case today. NOTE this is a UI knob, not an audio one:
-// audio only breaks if decode exceeds the whole PERIOD (74 vs 139 ms = 65 ms of
-// real margin), so lowering this trades UI smoothness against nothing but the
-// risk of overrunning a single pass. Size it with MP3_UI_PASS_PROFILE above --
-// do not guess.
+// 70 ms -> 50 ms on 2026-07-31, backed by measurement rather than the original
+// guess. What this has to cover is ONE controls+LVGL pass -- NOT decode, which
+// runs earlier in the same iteration and, once fill_ready is set, cannot be
+// delayed by a late UI pass. MP3_UI_PASS_PROFILE measured that pass at a 52 ms
+// worst case, which the track-list row recycling in draw_track_list() (mp3.h)
+// then cut to ~32 ms by turning a full teardown/rebuild per scroll step into
+// nine lv_label_set_text() calls. 50 ms leaves ~18 ms of margin over that.
+//
+// The UI window per buffer is (PCM_FRAME_COUNT / rate) - this, and decode is
+// spent out of that window first:
+//     48.0 kHz -> 128.0 ms period -> 78 ms window (was 58 at 70 ms)
+//     44.1 kHz -> 139.3 ms period -> 89 ms window (was 69 at 70 ms)
+// On a codec whose decode exceeds the window there are ZERO UI passes on that
+// buffer. 24-bit FLAC (~78 ms decode) was exactly that case at 70 ms; at 50 ms
+// it clears the bar by ~11 ms and gets about one pass, so it stays the worst
+// screen to scroll on and always will -- it simply eats most of its own period.
+//
+// NOTE this is a UI knob, not an audio one: audio only breaks if decode exceeds
+// the whole PERIOD (78 vs 139 ms = 61 ms of real margin), so lowering it trades
+// UI smoothness against nothing but the risk of overrunning a single pass.
+// Re-measure with MP3_UI_PASS_PROFILE before going lower -- do not guess.
 #ifndef MP3_UI_RESERVE_US
-#define MP3_UI_RESERVE_US  (70 * 1000)
+#define MP3_UI_RESERVE_US  (50 * 1000)
 #endif
 
 // 1 = link dr_mp3's DSP inner cluster (drmp3d_synth, synth_pair, L3_imdct36,
