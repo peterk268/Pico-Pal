@@ -315,6 +315,49 @@
 #define MP3_IO_PROFILE_WINDOW  16   // decodes per summary line (~2.2 s @44.1 kHz)
 #endif
 
+// DIAGNOSTIC, OFF BY DEFAULT — 1 = measure how long ONE controls+LVGL pass
+// actually takes, which is the number that should size the music UI reserve.
+//
+// The reserve (MP3_UI_RESERVE_US below) is checked BEFORE the controls block and
+// skips it when less than that remains before the next I2S DMA deadline. What it
+// has to cover is NOT decode -- decode runs earlier in the same iteration, and
+// once fill_ready is set the next decode cannot start until the DMA rotates, so
+// a late UI pass never delays one. It has to cover the time the loop spends away
+// from the DMA write, i.e. exactly one controls+LVGL pass. Nobody had measured
+// that; 70 ms was a conservative guess from when decode itself was 63-86 ms.
+//
+// Measured span is "gate passed" -> "back at the top of the playback loop", so a
+// continue/goto anywhere in the iteration is still accounted for. lv_timer_handler()
+// is timed separately because it is the expensive and variable half -- if the max
+// is dominated by LVGL the fix is UI scheduling, if it is the button/IOX half the
+// fix is elsewhere.
+//
+// Read pass max, add margin, set MP3_UI_RESERVE_US to that. The summary printf
+// blocks UART for a few ms, so never judge smoothness while this is on.
+#ifndef MP3_UI_PASS_PROFILE
+#define MP3_UI_PASS_PROFILE   0
+#endif
+#ifndef MP3_UI_PASS_PROFILE_WINDOW
+#define MP3_UI_PASS_PROFILE_WINDOW 64  // UI passes per summary line (~2 s)
+#endif
+
+// Reserve, in microseconds, kept free before each I2S DMA deadline for one
+// controls+LVGL pass (mp3.h playback loop). Larger = safer audio, choppier UI.
+//
+// The UI window per buffer is (PCM_FRAME_COUNT / rate) - this:
+//     48.0 kHz -> 128.0 ms period -> 58 ms window at 70 ms
+//     44.1 kHz -> 139.3 ms period -> 69 ms window at 70 ms
+// and decode is spent out of that window first, so on a codec whose decode
+// exceeds the window there are ZERO UI passes on that buffer. 24-bit FLAC at
+// ~74 ms is exactly that case today. NOTE this is a UI knob, not an audio one:
+// audio only breaks if decode exceeds the whole PERIOD (74 vs 139 ms = 65 ms of
+// real margin), so lowering this trades UI smoothness against nothing but the
+// risk of overrunning a single pass. Size it with MP3_UI_PASS_PROFILE above --
+// do not guess.
+#ifndef MP3_UI_RESERVE_US
+#define MP3_UI_RESERVE_US  (70 * 1000)
+#endif
+
 // 1 = link dr_mp3's DSP inner cluster (drmp3d_synth, synth_pair, L3_imdct36,
 // L3_imdct12, L3_dct3_9 — tagged DRMP3_HOT in inc/dr_mp3.h) into SRAM instead of
 // running it from XIP flash. PLACEMENT ONLY: the float path is untouched and the
