@@ -1302,7 +1302,7 @@ static inline UINT prof_fatfs_read(FIL *f, void *dst, UINT len) {
 
 // ===================================================================
 // MP3 direct FatFS read callback (no ring buffer — dr_mp3 buffers
-// internally in DRMP3_DATA_CHUNK_SIZE (64 KB) chunks, same shape as the
+// internally in DRMP3_DATA_CHUNK_SIZE (32 KB) chunks, same shape as the
 // WAV/FLAC/M4A paths).
 // Reads go through fatfs_read_retry() (sd.h) so a transient SPI
 // error doesn't masquerade as EOF.
@@ -2249,7 +2249,96 @@ void mp3_prefetch_finalize_for_music(void) {
 // the MP3 decoder uses it (reclaims DRMP3_DATA_CHUNK_SIZE for those formats).
 static uint8_t *s_drmp3_pdata = NULL;
 static size_t   s_drmp3_pdata_cap = 0;
-#define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 64KB (settings.h)
+#define DRMP3_PDATA_INIT_SIZE (DRMP3_DATA_CHUNK_SIZE)  // 32KB (settings.h)
+
+// ── The four big persistent music buffers ────────────────────────────────────
+// File scope (they were function-scope statics in mp3_play_single_track) so
+// mp3_reserve_big_buffers() can claim them at app entry. See that function for
+// why the timing matters.
+//
+//   s_pcmA / s_pcmB   48KB each, EVERY codec, whole session. Under 32-bit audio
+//                     the I2S DMA reads these DIRECTLY, so a PSRAM landing puts
+//                     the DMA back on the QMI bus -> white scanlines.
+//   s_drmp3_pdata     64KB, MP3 ONLY, freed when a non-MP3 track starts.
+//   s_mp3_state       ~32KB (sizeof(drmp3)), MP3 ONLY, same. Holds drmp3dec,
+//                     whose mdct_overlap/qmf_state the synthesis filterbank
+//                     reads AND writes every granule -- in PSRAM that is a QMI
+//                     round trip per frame, on the same bus as the XIP code
+//                     fetch. It is file-scope for the release path, NOT because
+//                     it gets reserved early; see mp3_reserve_big_buffers().
+static drmp3        *s_mp3_state = NULL;
+static i2s_sample_t *s_pcmA = NULL;
+static i2s_sample_t *s_pcmB = NULL;
+static const uint32_t PCM_BUF_MAX = PCM_FRAME_COUNT * 2; // stereo max
+
+// Release the two MP3-only buffers. Called when a WAV/FLAC/M4A track starts so
+// their decoders get that ~96KB back -- ALAC in particular has no headroom to
+// spare. They were reserved adjacently, so freeing both leaves ONE coalesced
+// ~96KB hole that the next MP3 track drops straight back into.
+static void mp3_release_mp3_only_buffers(void) {
+    if (s_drmp3_pdata) {
+        free(s_drmp3_pdata);
+        s_drmp3_pdata = NULL;
+        s_drmp3_pdata_cap = 0;
+    }
+    if (s_mp3_state) {
+        free(s_mp3_state);
+        s_mp3_state = NULL;
+    }
+}
+
+// ── Claim the big buffers while the heap is still one contiguous run ─────────
+// Called from play_mp3_stream() BEFORE any LVGL/track-list/playlist allocation.
+//
+// Why here and not lazily per-track: TLSF never relocates a live block (callers
+// hold raw pointers), so there is no defrag -- the ONLY lever on placement is
+// allocation ORDER. Apps never return (each switch reboots, main.c), so Music
+// starts with a virgin heap and its layout is decided entirely by what it asks
+// for first. Left lazy, ~93KB of UI churn goes first and the giants have to fit
+// in whatever run survives: measured on hardware, pData(64KB) took the front of
+// a 135KB hole and pcmB(48KB) then had nowhere to go and spilled to PSRAM, and
+// s_mp3_state(32KB) spilled even with 87KB reported free. Claimed here they come
+// out of one clean run and the UI fragments only the space above them.
+//
+// Order is deliberate: the two DMA-visible PCM buffers first (they must never
+// spill), then the MP3-only pair adjacent to each other so releasing them leaves
+// one coalesced hole rather than two stranded ones.
+//
+// Failure is NOT fatal -- each site below still allocates on demand, and the
+// allocator's own PSRAM fallback keeps playback working. SFE_ALLOC_TRACE will
+// say so loudly if that happens.
+// ONLY the PCM pair is reserved -- deliberately NOT the MP3-only buffers.
+//
+// The two classes of buffer have different lifetimes and want opposite
+// treatment. s_pcmA/s_pcmB are shared by every codec and live for the entire
+// session, so pinning them at the bottom of a virgin heap costs nothing (they
+// get allocated regardless) and takes them permanently out of the fragmentation
+// picture. Per-track codec state is the opposite: MP3's pData+drmp3, drflac's
+// state, the m4a/ALAC buffers -- each is claimed when its codec comes on and
+// released before the next one allocates (mp3_release_mp3_only_buffers runs at
+// the TOP of mp3_play_single_track). That is symmetric alloc/free, so those
+// blocks coalesce back into one run every time a track changes and the region
+// above the PCM buffers stays defragmented on its own.
+//
+// Reserving the MP3-only pair here too would fight that: it would pin 96KB of
+// MP3-specific state at the bottom, only for a FLAC/ALAC first track to
+// immediately hand it back, punching a permanent hole UNDER the long-lived UI
+// allocations where nothing can coalesce it away.
+static void mp3_reserve_big_buffers(void) {
+#if PRINT_MEM_STATS
+    printf("[MEM] before music reserve: SRAM free %u KB, largest hole %u KB\n",
+           (unsigned)((sfe_mem_sram_size() - sfe_mem_sram_used()) / 1024),
+           (unsigned)(sfe_mem_sram_max_free_size() / 1024));
+#endif
+    if (!s_pcmA) s_pcmA = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+    if (!s_pcmB) s_pcmB = (i2s_sample_t *)malloc(PCM_BUF_MAX * sizeof(i2s_sample_t));
+
+#define MP3_POOL(p) ((p) == NULL ? "FAILED" \
+                     : ((((uintptr_t)(p)) & 0xFF000000u) == 0x20000000u ? "SRAM" : "PSRAM"))
+    printf("[MEM] music reserve: pcmA=%p (%s) pcmB=%p (%s)\n",
+           (void *)s_pcmA, MP3_POOL(s_pcmA), (void *)s_pcmB, MP3_POOL(s_pcmB));
+#undef MP3_POOL
+}
 
 static void *drmp3_sram_malloc(size_t sz, void *pUserData) {
     (void)pUserData;
@@ -2780,13 +2869,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                            uint32_t resume_position_ms,
                                            int current_track_index) {
 
-    // Persistent allocations — see MEMORY STRATEGY comment above s_drmp3_pdata.
-    static drmp3    *s_mp3_state    = NULL;
-    // PCM decode buffers — persistent to prevent PSRAM spill on subsequent tracks.
-    // Always allocate max size (stereo) so mono tracks can reuse without realloc.
-    static i2s_sample_t *s_pcmA = NULL;
-    static i2s_sample_t *s_pcmB = NULL;
-    static const uint32_t PCM_BUF_MAX = PCM_FRAME_COUNT * 2; // stereo max
+    // s_mp3_state / s_pcmA / s_pcmB / PCM_BUF_MAX are now FILE-scope (declared
+    // above s_drmp3_pdata) so mp3_reserve_big_buffers() can claim them at app
+    // entry, before UI allocation fragments the heap. The on-demand allocations
+    // further down still stand as a fallback if the reservation was skipped.
 
 
     uint64_t played_frames = 0;
@@ -2802,16 +2888,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool is_m4a  = has_m4a_extension(filepath);
     bool is_mp3  = !is_wav && !is_flac && !is_m4a;
 
-    // The 64KB drmp3 read buffer (s_drmp3_pdata) is only used by the MP3 decoder.
-    // Release it for WAV/FLAC/M4A tracks so they reclaim that SRAM — freed here,
-    // up front (before their decoders allocate) so there's no transient
-    // double-allocation peak. An MP3 track re-creates it below / via the drmp3
-    // alloc callback. Always SRAM (hot, random-access) — never PCM_ALLOC/PSRAM.
-    if (!is_mp3 && s_drmp3_pdata) {
-        free(s_drmp3_pdata);
-        s_drmp3_pdata = NULL;
-        s_drmp3_pdata_cap = 0;
-    }
+    // The 64KB drmp3 read buffer (s_drmp3_pdata) and the ~32KB decoder state
+    // (s_mp3_state) are used ONLY by the MP3 decoder. Release both for
+    // WAV/FLAC/M4A tracks so they reclaim that ~96KB — freed here, up front
+    // (before their decoders allocate) so there's no transient double-allocation
+    // peak. ALAC is the reason this matters: it has under 30KB of headroom, so
+    // holding MP3-only state through an ALAC track would sink it. An MP3 track
+    // re-creates both below / via the drmp3 alloc callback, dropping back into
+    // the coalesced hole these leave. Always SRAM (hot, random-access).
+    if (!is_mp3) mp3_release_mp3_only_buffers();
 
     mp3_stream_t *stream = (mp3_stream_t *)calloc(1, sizeof(mp3_stream_t));
     if (!stream) {
@@ -3199,9 +3284,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
 #endif
     if (pcm_first_alloc && s_pcmA && s_pcmB) {
         // RP2350 SRAM heap is 0x20xxxxxx; PSRAM (QMI XIP) is 0x11xxxxxx.
-        bool in_sram = (((uintptr_t)s_pcmA | (uintptr_t)s_pcmB) & 0xFF000000u) == 0x20000000u;
-        printf("[MP3] PCM double-buffer in %s (pcmA=%p pcmB=%p)\n",
-               in_sram ? "SRAM" : "PSRAM", (void *)s_pcmA, (void *)s_pcmB);
+        // Report the two buffers SEPARATELY. The old single OR'd verdict printed
+        // "PSRAM" whenever EITHER buffer spilled, which hid the case that
+        // actually happens: pData(64KB) + pcmA(48KB) fit and pcmB(48KB) doesn't,
+        // so playback alternates SRAM and PSRAM every buffer. That split is the
+        // worst outcome (half the decodes pay the QMI cost, and the I2S DMA is
+        // back on the QMI bus every other period) and it looked identical to
+        // "both in PSRAM" in the log.
+#define PCM_POOL(p) ((((uintptr_t)(p)) & 0xFF000000u) == 0x20000000u ? "SRAM" : "PSRAM")
+        printf("[MP3] PCM double-buffer: pcmA=%p (%s) pcmB=%p (%s)\n",
+               (void *)s_pcmA, PCM_POOL(s_pcmA), (void *)s_pcmB, PCM_POOL(s_pcmB));
+        if (PCM_POOL(s_pcmA) != PCM_POOL(s_pcmB))
+            printf("W [MP3] PCM buffers SPLIT across pools -- decode cost will alternate\n");
+#undef PCM_POOL
     }
 #else
     if (!s_pcmA) s_pcmA = (i2s_sample_t *)PCM_ALLOC(PCM_BUF_MAX * sizeof(i2s_sample_t));
@@ -5568,6 +5663,14 @@ void play_mp3_stream(const char *start_filename) {
     // never enter here, so they keep their dma_buf.
     i2s_release_dma_buf(&i2s_config);
 #endif
+
+    // Claim the big persistent buffers NOW. This is the heap at its emptiest in
+    // the music app: LVGL's buffers have just been freed, the spare GBC frame
+    // buffer is gone, and the 32-bit dma_buf has been released -- and crucially
+    // nothing below has allocated yet. Everything after this point (LVGL objects,
+    // the track list, the playlist prefetch) is small and fragments only the
+    // space ABOVE these blocks. See mp3_reserve_big_buffers().
+    mp3_reserve_big_buffers();
 
     static lv_disp_draw_buf_t draw_buf;
     lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);

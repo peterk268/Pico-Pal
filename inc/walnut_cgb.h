@@ -925,7 +925,16 @@ PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr);
 PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val);
 PGB_HOT void __gb_write16(struct gb_s *gb, uint_fast16_t addr, uint16_t val);
 PGB_HOT void __gb_write32(struct gb_s *gb, uint16_t addr, uint32_t val);
-PGB_HOT void __gb_step_cpu_x(struct gb_s *gb);
+/* NOT PGB_HOT on purpose. This is the legacy Peanut-GB dispatcher, reachable
+ * only from gb_run_frame() -- which nothing calls (main.c runs
+ * gb_run_frame_dualfetch). PGB_HOT is an explicit section attribute, so it
+ * overrides -ffunction-sections and puts EVERY tagged function into one shared
+ * .time_critical.walnut_cgb input section. --gc-sections works at input-section
+ * granularity, so tagging this one drags 16 KB of dead code into SRAM for as
+ * long as any other PGB_HOT function is live. Leaving it untagged lets the
+ * linker drop it entirely (measured: +17 KB of heap back). Same trap applies to
+ * anything else tagged PGB_HOT -- it can never be individually collected. */
+void __gb_step_cpu_x(struct gb_s *gb);
 
 #ifndef WALNUT_GB_HEADER_ONLY
 

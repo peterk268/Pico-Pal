@@ -54,6 +54,39 @@ static tlsf_t _mem_heap = NULL;
 static pool_t _mem_sram_pool = NULL;
 static pool_t _mem_psram_pool = NULL;
 
+// LOCAL CHANGE RP2350-GBC -- the main PSRAM pool is its own TLSF instance, NOT a
+// second pool added to _mem_heap. Re-apply on any re-vendor of sparkfun_pico.
+//
+// Upstream did `tlsf_create_with_pool(SRAM)` + `tlsf_add_pool(PSRAM)`, i.e. one
+// allocator owning both. That is NOT "SRAM first" -- TLSF is good-fit, and it is
+// pool-blind. mapping_search() maps a request to a (fl, sl) size-class bucket and
+// search_suitable_block() takes the FIRST non-empty bucket at or above it, so
+// whichever pool happens to own a block in that bucket wins.
+//
+// Measured on hardware 2026-07-31, with sl_index_count_log2 = 5:
+//   the launcher's malloc(46080) (the 160x144x2 homescreen image) legitimately
+//   spilled to PSRAM -- only 40 KB of SRAM was free at that moment -- and was
+//   then freed. It could not coalesce (the two 1 MB prefetch buffers were
+//   allocated after it and pinned it against the pool start), so it sat as a
+//   46080-byte free block in bucket fl=9/sl=13 for the WHOLE session. Every
+//   later request landing in fl=9 at sl<=13 therefore got PSRAM while SRAM had
+//   125 KB free and an 87 KB hole -- because that 87 KB hole lives in fl=10 and
+//   the search never got that far:
+//        malloc(32280)  s_mp3_state   -> fl=9  sl=0   -> PSRAM
+//        malloc(37672)  drflac state  -> fl=9  sl=5   -> PSRAM
+//        malloc(42536)  drflac state  -> fl=9  sl=10  -> PSRAM
+//        calloc(16384)  ALAC x2       -> fl=8, escalates to fl=9 -> PSRAM
+//        malloc(49152)  pcmA/pcmB     -> fl=9  sl=16  -> SRAM (past sl=13)
+//        malloc(65536)  drmp3 pData   -> fl=10 sl=0   -> SRAM
+//   i.e. one orphaned 45 KB PSRAM block silently put the working state of THREE
+//   codecs into PSRAM. No amount of freeing SRAM fixes that; the bucket is the
+//   bug, not the headroom.
+//
+// Two independent instances make "SRAM first, PSRAM only on genuine exhaustion"
+// an actual guarantee: sfe_mem_malloc() asks the SRAM heap and only falls back
+// once it truly returns NULL. free()/realloc() dispatch on the address.
+static tlsf_t _mem_psram_heap = NULL;
+
 // Dedicated, independent TLSF instance carved off the TOP of PSRAM, served by
 // psram_malloc()/psram_free(). Lets callers force a small allocation into PSRAM
 // (the main wrapped malloc serves small blocks from SRAM and only spills big
@@ -107,6 +140,7 @@ bool sfe_pico_alloc_init(void)
         return true;
 
     _mem_heap = NULL;
+    _mem_psram_heap = NULL;
     _mem_sram_pool = NULL;
     _mem_psram_pool = NULL;
 
@@ -154,7 +188,10 @@ bool sfe_pico_alloc_init(void)
                 _psram_explicit_pool = tlsf_get_pool(_psram_heap);
             }
 #endif
-            _mem_psram_pool = tlsf_add_pool(_mem_heap, (void *)PSRAM_LOCATION, psram_main);
+            // LOCAL CHANGE RP2350-GBC: own TLSF instance, not tlsf_add_pool() on
+            // _mem_heap -- see the _mem_psram_heap comment at the top of the file.
+            _mem_psram_heap = tlsf_create_with_pool((void *)PSRAM_LOCATION, psram_main, 64 * 1024 * 1024);
+            _mem_psram_pool = _mem_psram_heap ? tlsf_get_pool(_mem_psram_heap) : NULL;
         }
     }
     _bInitalized = true;
@@ -163,32 +200,73 @@ bool sfe_pico_alloc_init(void)
 
 // Our allocator interface -- same signature as the stdlib malloc/free/realloc/calloc
 
+// LOCAL CHANGE RP2350-GBC: which instance owns a pointer. On-chip SRAM is
+// 0x20xxxxxx; PSRAM (QMI XIP window) is 0x11xxxxxx. When _bUseHeapPool is false
+// there is no SRAM pool at all -- _mem_heap IS the PSRAM heap and
+// _mem_psram_heap stays NULL -- so the fallthrough is correct there too.
+// Blocks from the separate explicit psram_malloc() heap are freed with
+// psram_free() and never reach here, exactly as before this change.
+static inline tlsf_t sfe_owning_heap(void *ptr)
+{
+    if (_mem_psram_heap && (((uintptr_t)ptr) & 0xFF000000u) != 0x20000000u)
+        return _mem_psram_heap;
+    return _mem_heap;
+}
+
+// SRAM first, PSRAM only once SRAM genuinely cannot satisfy the request. With
+// one shared TLSF this was NOT what happened -- see the _mem_psram_heap comment.
 void *sfe_mem_malloc(size_t size)
 {
     if (!sfe_pico_alloc_init() || !_mem_heap)
         return NULL;
-    return tlsf_malloc(_mem_heap, size);
+    void *ptr = tlsf_malloc(_mem_heap, size);
+    if (!ptr && _mem_psram_heap)
+        ptr = tlsf_malloc(_mem_psram_heap, size);
+    return ptr;
 }
 
 void sfe_mem_free(void *ptr)
 {
-    if (!sfe_pico_alloc_init() || !_mem_heap)
+    if (!sfe_pico_alloc_init() || !_mem_heap || !ptr)
         return;
-    tlsf_free(_mem_heap, ptr);
+    tlsf_free(sfe_owning_heap(ptr), ptr);
 }
 
 void *sfe_mem_realloc(void *ptr, size_t size)
 {
     if (!sfe_pico_alloc_init() || !_mem_heap)
         return NULL;
-    return tlsf_realloc(_mem_heap, ptr, size);
+    if (!ptr)
+        return sfe_mem_malloc(size);
+    if (size == 0)
+    {
+        sfe_mem_free(ptr);
+        return NULL;
+    }
+
+    tlsf_t owner = sfe_owning_heap(ptr);
+    void *p = tlsf_realloc(owner, ptr, size);
+    if (p)
+        return p;
+
+    // The owning instance can't grow it in place and has no block big enough.
+    // Fall back to the OTHER instance by hand -- tlsf_realloc() cannot move a
+    // block across TLSF instances. Copy the smaller of old/new size, then
+    // release the original. Only on failure, so the common path stays in-place.
+    size_t old_size = tlsf_block_size(ptr);
+    void *fresh = sfe_mem_malloc(size);
+    if (!fresh)
+        return NULL; // caller keeps its original block, per realloc() contract
+    memcpy(fresh, ptr, old_size < size ? old_size : size);
+    sfe_mem_free(ptr);
+    return fresh;
 }
 
 void *sfe_mem_calloc(size_t num, size_t size)
 {
     if (!sfe_pico_alloc_init() || !_mem_heap)
         return NULL;
-    void *ptr = tlsf_malloc(_mem_heap, num * size);
+    void *ptr = sfe_mem_malloc(num * size);
     if (ptr)
         memset(ptr, 0, num * size);
     return ptr;
@@ -368,12 +446,73 @@ size_t psram_explicit_used(void)
     return total;
 }
 
+// LOCAL CHANGE RP2350-GBC -- allocation tracing. Re-apply on any re-vendor of
+// sparkfun_pico.
+//
+// Every malloc/calloc/realloc in the firmware funnels through the wrappers
+// below, so this is the ONE place that can see a silent degradation. Two things
+// go wrong here and neither used to say anything:
+//   - a buffer meant for SRAM quietly lands in PSRAM. This allocator is
+//     SRAM-first and spills on its own, so the caller gets a valid pointer and
+//     carries on. For the 32-bit audio path that puts the I2S DMA back on the
+//     QMI bus (white scanlines) and slows every decode into that buffer.
+//   - an allocation fails outright and the caller falls back to a slower path.
+//     The screenshot palette (sd.h) and the PNG staging sink both do exactly
+//     this, so a fragmented heap silently costs 3x file size and 10x write time.
+// Enabled with -DSFE_ALLOC_TRACE=1, mirrored from CMakeLists.txt.
+#ifndef SFE_ALLOC_TRACE
+#define SFE_ALLOC_TRACE 0
+#endif
+
+#if SFE_ALLOC_TRACE
+// Report spills only at/above this size. Sub-KB allocations landing in PSRAM
+// are noise, and the ROM loader deliberately puts a whole MB there.
+#ifndef SFE_ALLOC_TRACE_SPILL_MIN
+#define SFE_ALLOC_TRACE_SPILL_MIN (16u * 1024u)
+#endif
+
+static void sfe_alloc_trace(const char *what, size_t size, void *p)
+{
+    // printf() allocates (stdio buffers), so a report must never be able to
+    // re-enter the allocator's own trace. Deliberately not atomic: dropping a
+    // rare line under a core1 race beats a deadlock inside malloc.
+    static bool in_trace = false;
+    if (in_trace)
+        return;
+
+    // RP2350 SRAM heap is 0x20xxxxxx; PSRAM (QMI XIP) is 0x11xxxxxx.
+    bool failed = (p == NULL && size > 0);
+    bool spilled = (p != NULL && size >= SFE_ALLOC_TRACE_SPILL_MIN &&
+                    ((uintptr_t)p & 0xFF000000u) != 0x20000000u);
+    if (!failed && !spilled)
+        return;
+
+    in_trace = true;
+    // tlsf_walk_pool() is O(blocks), so it runs ONLY on this rare reporting
+    // path -- never per allocation.
+    size_t hole = sfe_mem_sram_max_free_size();
+    size_t sram_free = sfe_mem_sram_size() - sfe_mem_sram_used();
+    if (failed)
+        printf("E [ALLOC] %s(%u) FAILED -- SRAM free %u KB, largest hole %u KB\n", what, (unsigned)size,
+               (unsigned)(sram_free / 1024), (unsigned)(hole / 1024));
+    else
+        printf("W [ALLOC] %s(%u) spilled to PSRAM @%p -- SRAM free %u KB, largest hole %u KB\n", what,
+               (unsigned)size, p, (unsigned)(sram_free / 1024), (unsigned)(hole / 1024));
+    in_trace = false;
+}
+#define SFE_ALLOC_REPORT(what, size, p) sfe_alloc_trace((what), (size), (p))
+#else
+#define SFE_ALLOC_REPORT(what, size, p) ((void)0)
+#endif
+
 // Wrappers for the standard malloc/free/realloc/calloc routines - set the wrapper functions
 // in the cmake file ...
 #if defined(SFE_PICO_ALLOC_WRAP)
 void *__wrap_malloc(size_t size)
 {
-    return sfe_mem_malloc(size);
+    void *p = sfe_mem_malloc(size);
+    SFE_ALLOC_REPORT("malloc", size, p);
+    return p;
 }
 void __wrap_free(void *ptr)
 {
@@ -381,10 +520,14 @@ void __wrap_free(void *ptr)
 }
 void *__wrap_realloc(void *ptr, size_t size)
 {
-    return sfe_mem_realloc(ptr, size);
+    void *p = sfe_mem_realloc(ptr, size);
+    SFE_ALLOC_REPORT("realloc", size, p);
+    return p;
 }
 void *__wrap_calloc(size_t num, size_t size)
 {
-    return sfe_mem_calloc(num, size);
+    void *p = sfe_mem_calloc(num, size);
+    SFE_ALLOC_REPORT("calloc", num * size, p);
+    return p;
 }
 #endif
