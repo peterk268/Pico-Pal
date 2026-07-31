@@ -380,18 +380,6 @@
 #define DEBUG_PSRAM 0
 
 #define WATCHDOG_TIMEOUT_MS 2000
-
-// pause_on_debug argument for every watchdog_enable() in the project.
-//
-// It sets PAUSE_DBG0 | PAUSE_DBG1 | PAUSE_JTAG (see _watchdog_enable in the
-// SDK), which stop the watchdog counting while a core is debug-halted. A core
-// in LOCKUP reads as halted — so with this true, a lockup means the watchdog
-// NEVER fires and the device is dead until you pull power. That is the one
-// state the firmware cannot self-recover from, so it is false by default.
-//
-// Set to true only if you attach an SWD probe: otherwise the watchdog will
-// reset the device ~2s after every breakpoint.
-#define WATCHDOG_PAUSE_ON_DEBUG false
 #define WATCHDOG_STARTUP_TIMEOUT_MS 750
 
 #define LED_PHASE_OUT_PWR_DOWN 0
@@ -449,40 +437,10 @@ void print_memory_usage() {
 //     report stays on UART/screen for debugging. Device must be power-cycled.
 // 0 = after dumping, release the power hold and watchdog_reboot() so a fault
 //     self-recovers instead of bricking into a frozen, can't-power-off state.
-// 1 = park in the handler (feeding the watchdog) instead of rebooting, so the
-// LED beacon latches and you can see the handler was entered. PROVEN 2026-07-30:
-// the handler IS entered — the beacon held. Back to 0 for normal operation.
-//
-// NOTE: whichever value this has, the power hold is released first (below), or
-// parking here leaves PWR_HOLD asserted and the physical switch CANNOT turn the
-// device off — it has to be recovered by disconnecting the battery.
 #define HARDFAULT_HOLD 0
-
-// Diagnostics for "the device just hangs on a crash and the handler seems dead".
-// FAULT_VECTOR_DIAG prints VTOR + the live HardFault vector at boot (is our
-// handler even installed at runtime?). FAULT_LED_BEACON slams the power LED to
-// full as the FIRST thing the handler does — a dependency-free "I got here"
-// that is visible even when the UART, USB and the reboot are all dead. Turn
-// both off once the fault path is proven.
-#define FAULT_VECTOR_DIAG 1
-#define FAULT_LED_BEACON  1
-
-// Release the power hold inside the fault handler.
-//
-// MUST stay 1. PWR_HOLD is OR'd with the physical switch into the 3V3 enable,
-// so while the latch is asserted the switch cannot turn the device off. If the
-// handler parks (HARDFAULT_HOLD=1) or its reboot fails to land, a still-held
-// latch leaves the device stuck ON and unswitchable — recoverable only by
-// disconnecting the battery. That is strictly worse than the case turning it
-// off was meant to avoid.
-#define FAULT_RELEASE_POWER 1
 
 void hardfault_handler_c(uint32_t *sp); // fwd decl (referenced from asm)
 void release_power(void);               // defined in gpio.h (included later)
-void crash_save_arm(void);              // defined in crash_save.h (included later)
-void fault_led_beacon(void);            // defined in leds.h (included later)
-void crash_report_store(uint32_t core, uint32_t pc, uint32_t lr, uint32_t sp,
-                        uint32_t cfsr, uint32_t hfsr, uint32_t bfar);
 
 void __attribute__((naked)) isr_hardfault(void) {
     __asm volatile
@@ -501,44 +459,18 @@ void __attribute__((naked)) isr_hardfault(void) {
 // stdio. printf in a fault context truncates mid-line (the interrupted code can
 // leave stdio's lock/buffer in a bad state), so use uart_putc_raw — no stdio, no
 // locks, no malloc, no PSRAM. Can only fail if the UART hardware itself is dead.
-//
-// BOUNDED writes. uart_putc_raw() spins on `while (!uart_is_writable(uart))`,
-// so if that UART is not draining — wrong clk_peri, pins repurposed, peripheral
-// disabled — the 17th character hangs the fault handler FOREVER. That is not
-// theoretical: it eats the reboot and everything after it, which is exactly the
-// "crashed, no dump, no reboot, had to power-cycle" symptom. Give up on a
-// character rather than take the whole recovery down with it.
-#define FAULT_UART_SPIN 200000u   // ~ms at 340MHz, then abandon the character
-static void fault_putc(char c) {
-    uint32_t guard = FAULT_UART_SPIN;
-    while (!uart_is_writable(uart_default) && guard--) tight_loop_contents();
-    if (guard) uart_get_hw(uart_default)->dr = (uint32_t)c;
-}
-static void fault_puts(const char *s) { while (*s) fault_putc(*s++); }
+static void fault_puts(const char *s) { while (*s) uart_putc_raw(uart_default, *s++); }
 static void fault_hex(uint32_t v) {
     static const char H[] = "0123456789ABCDEF";
-    fault_putc('0'); fault_putc('x');
-    for (int i = 28; i >= 0; i -= 4) fault_putc(H[(v >> i) & 0xF]);
+    uart_putc_raw(uart_default, '0'); uart_putc_raw(uart_default, 'x');
+    for (int i = 28; i >= 0; i -= 4) uart_putc_raw(uart_default, H[(v >> i) & 0xF]);
 }
 
 __attribute__((used, noinline))
 void hardfault_handler_c(uint32_t *sp) {
-    // (1) GUARANTEE the reboot before doing anything that could hang or fault.
-    //     watchdog_update() alone only feeds the existing timer — useless if it
-    //     was paused or never enabled. Re-arming it here with pause_on_debug =
-    //     FALSE means that no matter what happens below (a UART that never
-    //     drains, a second fault, an infinite loop), the device resets within
-    //     a second instead of sitting there needing a power cycle.
-    watchdog_enable(1000, false);
+    watchdog_update();
 
-#if FAULT_LED_BEACON
-    // (1b) Proof-of-life, before anything else can go wrong. Raw PWM writes to
-    //      the power LED: no stdio, no UART, no clocks touched. If the LED does
-    //      NOT go to full on a crash, this handler never executed and the fault
-    //      never vectored here — which points at the vector table or a CPU
-    //      lockup, not at anything below.
-    fault_led_beacon();
-#endif
+    // Cortex-M33 fault status registers (fixed addrs, always safe to read).
     uint32_t cfsr  = *(volatile uint32_t *)0xE000ED28u; // UsageFault:BusFault:MemManage
     uint32_t hfsr  = *(volatile uint32_t *)0xE000ED2Cu; // HardFault status (FORCED bit etc.)
     uint32_t bfar  = *(volatile uint32_t *)0xE000ED38u; // faulting data addr (BusFault)
@@ -549,29 +481,9 @@ void hardfault_handler_c(uint32_t *sp) {
     uint32_t pc = sp_ok ? sp[6] : 0xFFFFFFFFu; // faulting instruction
     uint32_t lr = sp_ok ? sp[5] : 0xFFFFFFFFu;
 
-    // (2) Stash the report in SRAM that survives the reset, and preserve the
-    //     battery save. BOTH happen before any I/O, because I/O is the part
-    //     that can hang. The next boot prints this over USB — the UART dump
-    //     below goes to physical pins (GPIO0), which is invisible if you are
-    //     watching the USB console.
-    crash_report_store(get_core_num(), pc, lr, s, cfsr, hfsr, bfar);
-    crash_save_arm();    // pure SRAM: CRC cart RAM + describe it. ~3ms/32KB.
-    watchdog_update();
-
-    // (2b) Drop the power latch NOW, on every path including HARDFAULT_HOLD.
-    //      PWR_HOLD is OR'd with the physical switch into the 3V3 enable, so
-    //      while it is asserted the switch cannot power the device down. If the
-    //      handler parks or its reboot fails to land, a still-held latch leaves
-    //      the device stuck ON and unswitchable — battery-disconnect territory.
-    //      One register write, and the reboot below does not depend on it.
-#if FAULT_RELEASE_POWER
-    release_power();
-#endif
-
-    // (3) Now the UART dump. Bounded (see fault_putc) so a dead UART costs us
-    //     the report, not the reboot and the save.
+    // PC / BFAR / CFSR first — the three that matter — in case anything still cuts.
     fault_puts("\n[HARDFAULT] core=");
-    fault_putc((char)('0' + (get_core_num() & 1)));
+    uart_putc_raw(uart_default, (char)('0' + (get_core_num() & 1)));
     fault_puts(" PC=");   fault_hex(pc);
     fault_puts(" BFAR="); fault_hex(bfar);
     fault_puts(" CFSR="); fault_hex(cfsr);
@@ -579,19 +491,16 @@ void hardfault_handler_c(uint32_t *sp) {
     fault_puts(" SP=");   fault_hex(s);
     fault_puts(" HFSR="); fault_hex(hfsr);
     fault_puts("\n");
-    {   // bounded drain — uart_default_tx_wait_blocking() spins forever
-        uint32_t guard = FAULT_UART_SPIN;
-        while (!(uart_get_hw(uart_default)->fr & UART_UARTFR_TXFE_BITS) && guard--)
-            tight_loop_contents();
-    }
+    uart_default_tx_wait_blocking();
 
 #if HARDFAULT_HOLD
     // Debug: hold here (feeding the watchdog) so the report stays on screen
     // instead of being lost to a reboot. Power-cycle to recover.
     while (1) { watchdog_update(); }
 #else
-    // Self-recover: reboot. Register-only, safe in a fault context.
-    // (power hold already released above, on every path)
+    // Self-recover: drop the power hold (so a switched-off device can die here)
+    // and reboot. Both are register-only ops, safe in a fault context.
+    release_power();
     watchdog_reboot(0, 0, 0);
     while (1) { tight_loop_contents(); } // wait for the reboot to land
 #endif

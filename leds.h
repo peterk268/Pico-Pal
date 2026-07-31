@@ -69,32 +69,6 @@ void config_led(uint8_t gpio_num, uint16_t duty_cycle, bool is_active_low) {
     pwm_set_enabled(slice_num, true);
 }
 
-#if FAULT_LED_BEACON
-// Proof-of-life for the hard-fault handler. Declared in settings.h (which is
-// included before gpio.h/global.h, so it can't see these constants) and called
-// as the very first thing hardfault_handler_c does. Raw PWM register writes:
-// no stdio, no UART, no clock changes, nothing that can block. If a forced
-// crash does NOT light this, the handler was never entered and the problem is
-// upstream of every line in it.
-// Two independent, opposite-direction signals so neither can be mistaken for
-// the LED's normal state: the LCD backlight goes OFF (screen goes dark — the
-// most obvious thing on the device) and the power LED goes to FULL. Only
-// meaningful when the handler then parks (HARDFAULT_HOLD=1); if it reboots
-// straight after, both are undone within ~15ms and you will see nothing.
-void fault_led_beacon(void) {
-    uint s_pwr = pwm_gpio_to_slice_num(GPIO_PWR_LED);
-    uint c_pwr = pwm_gpio_to_channel(GPIO_PWR_LED);
-    pwm_set_wrap(s_pwr, LED_PWM_WRAP);
-    pwm_set_chan_level(s_pwr, c_pwr, LED_PWM_WRAP);   // power LED -> full
-    pwm_set_enabled(s_pwr, true);
-
-    uint s_lcd = pwm_gpio_to_slice_num(GPIO_LCD_LED);
-    uint c_lcd = pwm_gpio_to_channel(GPIO_LCD_LED);
-    pwm_set_chan_level(s_lcd, c_lcd, 0);              // backlight -> off
-    pwm_set_enabled(s_lcd, true);
-}
-#endif
-
 void deconfig_led(uint8_t gpio_num) {
     uint slice_num = pwm_gpio_to_slice_num(gpio_num);
     pwm_set_enabled(slice_num, false);

@@ -24,7 +24,6 @@
 #include "pico/sleep.h"
 #include "hardware/adc.h"
 #include "hardware/watchdog.h"
-#include "hardware/exception.h"
 #include "pico/scanvideo.h"
 #include "pico/scanvideo/composable_scanline.h"
 #if ENABLE_PSRAM
@@ -65,7 +64,6 @@
 #include "psram.h"
 #endif
 #include "sd.h"
-#include "crash_save.h"
 #include "audio.h"
 #include "rtc.h"
 #include "night_profile.h"
@@ -93,45 +91,14 @@
 
 int main(void)
 {
-	// FIRST statement, before clocks, stdio or anything else.
-	//
-	// A watchdog reset clears WATCHDOG_CTRL, so from the reset until this line
-	// there is NO watchdog running. Anything that hangs in there — a PLL
-	// reconfigure that doesn't lock, a peripheral left mid-transaction by the
-	// previous run, USB stdio init — is unrecoverable: no timer to reset it, and
-	// the fault handler already released the power latch, so the device just
-	// sits dark until the battery is pulled. That window used to cover
-	// set_up_select(), overclock_cpu(), setup_default_uart() and
-	// stdio_init_all(). Arming here shrinks it to nothing.
-	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
-
 	set_up_select();
-	watchdog_update();
 	overclock_cpu(UNDERCLOCK_CPU_IN_NORMAL_EMULATION);
-	watchdog_update();
 
 	/* Initialise USB serial connection for debugging. */
 	setup_default_uart();
 	stdio_init_all();
 
-	// Install the fault handler EXPLICITLY, at runtime.
-	//
-	// Defining a strong isr_hardfault only overrides the weak symbol in the
-	// FLASH vector table. The SDK then relocates the table: runtime_init_
-	// install_ram_vector_table() memcpy's it into RAM and points VTOR there
-	// (needed by irq_set_exclusive_handler, which scanvideo/DMA use). Relying on
-	// that copy to carry our handler is an assumption, and getting it wrong is
-	// catastrophic rather than merely broken: the SDK's DEFAULT isr_hardfault is
-	// `bkpt #0` (crt0.S), and executing BKPT with no debugger attached while
-	// already inside the HardFault handler escalates the core straight into
-	// LOCKUP — no handler, no watchdog reset if it's paused, dead until you
-	// pull power. Exactly the "crash just hangs" symptom.
-	//
-	// exception_set_exclusive_handler writes scb_hw->vtor[n] directly, so after
-	// this line the live table provably holds our handler.
-	exception_set_exclusive_handler(HARDFAULT_EXCEPTION, isr_hardfault);
-
-	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG);
+	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
 	watchdog_update();
 #if ENABLE_PSRAM
 	enable_psram_cs1();
@@ -276,49 +243,6 @@ int main(void)
 	// Start the hardware pedometer counting and resume today's step total from
 	// SD (RTC is set + SD is usable by here). Best-effort: no-op if IMU/SD absent.
 	step_counter_load();
-
-	// Report a fault from the previous boot over normal stdio. The handler's own
-	// dump goes to the physical UART (GPIO0), which is invisible on the USB
-	// console — this is the copy you can actually read.
-	// Boot cause, printed HERE rather than only at main.c's top: the early one
-	// goes out ~2s before the USB console re-enumerates, so it is never captured
-	// and we cannot tell a watchdog reboot from a manual power cycle. This is the
-	// single measurement that says whether the fault handler ran at all.
-	//   wdt_reboot=1 -> the watchdog reset us: the handler (or a hang) rebooted.
-	//   wdt_reboot=0 -> cold boot: you pulled power, so SRAM (and any crash
-	//                   report / armed save) was wiped before we could read it.
-	printf("=== BOOT (wdt_reboot=%d) ===\n", (int)watchdog_caused_reboot());
-
-	crash_report_print();
-
-#if FAULT_VECTOR_DIAG
-	// Is our handler actually the HardFault vector AT RUNTIME? The link-time
-	// table has it, but the SDK relocates the vector table into RAM (needed by
-	// irq_set_exclusive_handler, which scanvideo/DMA use) and points VTOR there.
-	// If those two addresses don't match, isr_hardfault is never reached and a
-	// fault goes straight to whatever the SDK left in that slot — which is why
-	// a crash would hang instead of running our code.
-	{
-		uint32_t vtor = *(volatile uint32_t *)0xE000ED08u;
-		uint32_t hf   = *(volatile uint32_t *)(vtor + 3u * 4u);
-		printf("VTOR=0x%08lX HardFault_vec=0x%08lX ours=0x%08lX %s\n",
-		       (unsigned long)vtor, (unsigned long)hf,
-		       (unsigned long)(uintptr_t)&isr_hardfault,
-		       ((hf & ~1u) == (((uintptr_t)&isr_hardfault) & ~1u)) ? "MATCH" : "*** MISMATCH ***");
-	}
-#endif
-
-#if ENABLE_SDCARD
-	// MARK: - Crash recovery
-	// If the last boot ended in a hard fault mid-game, cart RAM is still sitting
-	// in SRAM (a watchdog reset doesn't clear it) — flush it to the .sav now.
-	// Placed as early as SD allows and BEFORE the audio buffer, framebuffers,
-	// LVGL and the launcher allocate: every allocation between the reset and
-	// this call is a chance for the heap to hand out the old cart-RAM block. The
-	// data CRC makes losing that race safe (the recovery is discarded), but
-	// running early makes losing it rare. No-op on a normal boot.
-	crash_save_recover();
-#endif
 
 	watchdog_update();
 	// SD WILL HANDLE SPI INIT
@@ -727,19 +651,6 @@ restart_rom:
 #endif
 #endif
 
-	// Arm crash recovery for this ROM. Deliberately AFTER the load above: cart
-	// RAM only holds a valid battery save once the .sav has finished loading
-	// into it, and persisting a half-loaded buffer would overwrite a good save
-	// file. Costs nothing during play — it only records what to preserve if the
-	// firmware faults.
-	{
-		size_t crash_sz = 0;
-		gb_get_save_size_s(&gb, &crash_sz);
-		if (crash_sz > 32768) crash_sz = 32768;   // `ram` is a fixed 32KB block
-		if (ram && crash_sz) crash_save_set_target(ram, (uint32_t)crash_sz);
-		else                 crash_save_clear_target();
-	}
-
 	putstdio("\n> ");
 	// resetting led timer because of bug
 #if ENABLE_BAT_MONITORING
@@ -752,7 +663,7 @@ restart_rom:
         printf("Failed to add repeating timer\n");
     }
 
-	watchdog_enable(WATCHDOG_TIMEOUT_MS, WATCHDOG_PAUSE_ON_DEBUG); // 2 second timeout, pause-on-debug = true
+	watchdog_enable(WATCHDOG_TIMEOUT_MS, true); // 2 second timeout, pause-on-debug = true
 #if ENABLE_SAVE_ON_POWER_OFF
 	hold_power(); // keep power on for gameplay
 #endif
@@ -1089,7 +1000,6 @@ restart_rom:
 		if(!gb.direct.joypad_bits.select) {
 #if ENABLE_SOUND
 			if(!gb.direct.joypad_bits.up && prev_joypad_bits.up) {
-				__asm volatile("udf #0");   // TEMP crash test: forces a HardFault
 				/* select + up: increase sound volume */
 				// i2s_increase_volume(&i2s_config);
 				in_game_increase_lcd_brightness();
@@ -1284,12 +1194,6 @@ restart_rom:
 		
 		// To prevent the flicker of a game frame when exiting to rom selector
 		memset(front_fb->data, 0, sizeof(front_fb->data));
-
-		// Disarm crash recovery BEFORE freeing cart RAM: leaving the target set
-		// would point at a freed block, and a later fault (in the launcher, or
-		// in Music) would then CRC whatever reused that memory and write it over
-		// this game's .sav.
-		crash_save_clear_target();
 
 		// Clean up for the ROM selector
 		if (rom) {
