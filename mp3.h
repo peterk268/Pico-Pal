@@ -61,12 +61,31 @@
 // Keep holding A past this to clear the entire play-next queue
 #define A_HOLD_CLEAR_QUEUE_MS    1500
 
-// How long you need to hold before paging instead of 1-by-1
+// How long you need to hold before the list starts auto-scrolling
 #define NAV_PAGE_HOLD_TIME_MS       200   // tweak to taste
-#define NAV_PAGE_REPEAT_INTERVAL_MS 2000   // how often to page while held
 
-// Set to 1 to skip +/-4 fast-paging after hold; always step by 1
-#define NAV_FAST_PAGE_ENABLED       0
+// Auto-repeat pacing for a held UP/DOWN in the track list.
+//
+// This repeat used to fire once per loop pass, which made the scroll speed
+// whatever the loop's cadence happened to be -- and that cadence is anything
+// but steady: the controls block is gated by the I2S deadline reserve (a
+// ~50ms blackout at the tail of every ~128ms buffer period), by the decode
+// that runs inside the remaining window, and by the 1-in-16 48KB SD refill
+// that lands in it. The list therefore moved in bursts and stalls.
+//
+// Pacing the repeat on its own clock at an interval LONGER than that jitter
+// means every scheduled step finds some open window, so the rate is constant
+// regardless of what the decoder is doing. Keep the fast end above the ~50ms
+// reserve for that reason -- below it the pacing stops being the limit and
+// the burst/stall behaviour comes straight back.
+//
+// The optional ramp eases from START down to FAST over RAMP_MS. It is OFF
+// here: full speed from the first repeat. Re-enable it by raising START above
+// FAST and giving RAMP_MS a non-zero duration; setting either back to the
+// no-ramp values compiles the interpolation out again.
+#define NAV_REPEAT_START_INTERVAL_MS  55   // == FAST: no ramp, full speed at once
+#define NAV_REPEAT_FAST_INTERVAL_MS   55   // steady-state scroll rate (~18 rows/s)
+#define NAV_REPEAT_RAMP_MS             0   // 0 = no ramp
 
 // Maximum playlist size and path length
 #define MP3_MAX_TRACKS            4096
@@ -2751,6 +2770,48 @@ static inline int adaptive_seek_step_ms(uint64_t held_ms) {
     return SEEK_STEP_10S;
 }
 
+// Interval between auto-repeat steps for a held UP/DOWN, ramping from
+// NAV_REPEAT_START_INTERVAL_MS down to NAV_REPEAT_FAST_INTERVAL_MS over
+// NAV_REPEAT_RAMP_MS once the hold threshold has been crossed. held_ms is
+// measured from the PRESS, so the ramp is offset by NAV_PAGE_HOLD_TIME_MS.
+//
+// The ramp is #if'd rather than left to a runtime early-out because a
+// NAV_REPEAT_RAMP_MS of 0 would otherwise leave a literal `/ 0` in the source:
+// unreachable at runtime (the t >= RAMP test returns first), but GCC's
+// -Wdiv-by-zero fires on the expression regardless of what guards it.
+static inline uint32_t nav_repeat_interval_ms(uint64_t held_ms)
+{
+#if NAV_REPEAT_RAMP_MS > 0 && NAV_REPEAT_START_INTERVAL_MS > NAV_REPEAT_FAST_INTERVAL_MS
+    if (held_ms <= NAV_PAGE_HOLD_TIME_MS)
+        return NAV_REPEAT_START_INTERVAL_MS;
+
+    uint64_t t = held_ms - NAV_PAGE_HOLD_TIME_MS;
+    if (t >= NAV_REPEAT_RAMP_MS)
+        return NAV_REPEAT_FAST_INTERVAL_MS;
+
+    return NAV_REPEAT_START_INTERVAL_MS -
+           (uint32_t)(((NAV_REPEAT_START_INTERVAL_MS - NAV_REPEAT_FAST_INTERVAL_MS) * t)
+                      / NAV_REPEAT_RAMP_MS);
+#else
+    (void)held_ms;
+    return NAV_REPEAT_FAST_INTERVAL_MS;
+#endif
+}
+
+// Stamp the next auto-repeat deadline after a step. Advances by exactly one
+// interval instead of parking at now_us: a step that fires late (the controls
+// pass it was due on lost its window to the DMA reserve or an SD refill) then
+// still owes the following step immediately, so a blocked window costs phase
+// rather than a whole row -- which is what keeps the AVERAGE rate at the
+// interval even though individual passes are ragged. Clamped to one interval
+// of debt so a long blackout can't bank a burst of catch-up steps.
+static inline void nav_repeat_advance(uint64_t *last_us, uint32_t iv_ms, uint64_t now_us)
+{
+    uint64_t iv_us = (uint64_t)iv_ms * 1000;
+    *last_us += iv_us;
+    if (now_us - *last_us > iv_us) *last_us = now_us;
+}
+
 static inline void mp3_select_relative(int delta,
                                        lv_obj_t *mp3_list_obj,
                                        char (*g_playlist)[MP3_MAX_PATH_LEN],
@@ -4802,20 +4863,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
                         if (held_ms >= NAV_PAGE_HOLD_TIME_MS) {
                             if (!up_held_paging) {
-                                // First time we detect a "hold":
-                                // we already moved -1 on press, so move -(VISIBLE_ITEMS-1)
-                                // to get a total of -VISIBLE_ITEMS from the original.
+                                // Hold detected. One more step here, then the
+                                // paced auto-repeat below takes over.
                                 up_held_paging = true;
                                 mp3_select_relative(-1, mp3_list_obj, g_playlist, g_track_count);
                                 up_last_page_us = now_us;
                             } else {
-                                // Optional auto-repeat paging while held
-                                uint64_t since_last_ms = (now_us - up_last_page_us) / 1000;
-                                if (NAV_FAST_PAGE_ENABLED && since_last_ms >= NAV_PAGE_REPEAT_INTERVAL_MS) {
-                                    mp3_select_relative(-4, mp3_list_obj, g_playlist, g_track_count);
-                                    // up_last_page_us = now_us;
-                                } else {
+                                uint32_t iv_ms = nav_repeat_interval_ms(held_ms);
+                                // Compared in us, not ms: nav_repeat_advance()
+                                // relies on now_us >= *last_us + iv to keep its
+                                // unsigned catch-up subtraction from wrapping.
+                                if (now_us - up_last_page_us >= (uint64_t)iv_ms * 1000) {
                                     mp3_select_relative(-1, mp3_list_obj, g_playlist, g_track_count);
+                                    nav_repeat_advance(&up_last_page_us, iv_ms, now_us);
                                 }
                             }
                         }
@@ -4848,24 +4908,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
                         if (held_ms >= NAV_PAGE_HOLD_TIME_MS) {
                             if (!down_held_paging) {
-                                // First "hold" page:
-                                // already moved +1, so add +(VISIBLE_ITEMS-1)
-                                // -> net +VISIBLE_ITEMS from original.
+                                // Hold detected. One more step here, then the
+                                // paced auto-repeat below takes over.
                                 down_held_paging = true;
-                                // mp3_select_relative(+(VISIBLE_ITEMS - 1),
-                                //                     mp3_list_obj, g_playlist, g_track_count);
                                 mp3_select_relative(+1, mp3_list_obj, g_playlist, g_track_count);
                                 down_last_page_us = now_us;
                             } else {
-                                // Auto-repeat pages while held
-                                uint64_t since_last_ms = (now_us - down_last_page_us) / 1000;
-                                if (NAV_FAST_PAGE_ENABLED && since_last_ms >= NAV_PAGE_REPEAT_INTERVAL_MS) {
-                                    // mp3_select_relative(+VISIBLE_ITEMS,
-                                                        // mp3_list_obj, g_playlist, g_track_count);
-                                    mp3_select_relative(+4, mp3_list_obj, g_playlist, g_track_count);
-                                    // down_last_page_us = now_us;
-                                } else {
+                                uint32_t iv_ms = nav_repeat_interval_ms(held_ms);
+                                if (now_us - down_last_page_us >= (uint64_t)iv_ms * 1000) {
                                     mp3_select_relative(+1, mp3_list_obj, g_playlist, g_track_count);
+                                    nav_repeat_advance(&down_last_page_us, iv_ms, now_us);
                                 }
                             }
                         }
