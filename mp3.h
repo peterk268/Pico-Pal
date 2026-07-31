@@ -956,16 +956,116 @@ void toggle_speakers_if_paused() {
     if (!headphones_present) audio_pause_active ? spk_off() : spk_on();
 }
 
+#define MP3_TL_SEPARATOR "-------------------------------------"
+
+// ── Track-list row recycling ────────────────────────────────────────────────
+// draw_track_list() used to lv_obj_clean() and rebuild every visible row on
+// EVERY scroll step: 9 object destroys + 9 creates + ~40 style setters + two
+// forced lv_obj_update_layout() passes, all churning LVGL's 16 KB lv_mem pool.
+// Measured with MP3_UI_PASS_PROFILE at ~20 ms per keypress inside the controls
+// block -- the single largest component of the music UI's worst-case pass, and
+// on top of that it dirtied the whole list area for the following redraw.
+//
+// Two properties make recycling safe here:
+//   1. The row COUNT is constant for a given track count. The loop emits
+//      `to_show` items plus exactly one wrap separator, and to_show is
+//      base_slots minus that separator -- so the total is always base_slots.
+//   2. The SELECTED row is always slot 0. The window starts at
+//      `start = selected % num_file`, so i==0 is the selected track and the
+//      separator can never land there (raw = start < num_file at i==0).
+// Together: a scroll changes nine label texts and nothing else. Selection
+// styling, widths, long-modes and the ui_list_row_edges() pill all stay put.
+//
+// Row POINTERS are cached rather than fetched by child index, because
+// ui_list_row_edges() adds its own `win` overlay child to the list, so child
+// index != row index. Validity is checked against the list pointer, the child
+// count at build time, and identity of slot 0 -- any external lv_obj_clean()
+// or a rebuilt list zeroes the child count and forces a full rebuild.
+static lv_obj_t *s_tl_rows[VISIBLE_ITEMS];
+static lv_obj_t *s_tl_list      = NULL;
+static uint16_t  s_tl_rows_n    = 0;
+static uint16_t  s_tl_num_file  = 0;
+static uint32_t  s_tl_child_cnt = 0;
+static int       s_tl_sel_slot  = -1;   // slot carrying the selection styling
+
+static void mp3_tl_cache_drop(void)
+{
+    s_tl_list = NULL; s_tl_rows_n = 0; s_tl_num_file = 0; s_tl_child_cnt = 0;
+    s_tl_sel_slot = -1;
+}
+
+// Hold the start of a newly selected name still for this long before the
+// marquee starts moving, and pause the same amount between loops. Without it
+// the name begins sliding immediately and the first characters are gone before
+// you can read them while arrowing through the list. 1000 ms was the first try
+// and read as sluggish -- it also gates the LOOP pause, so it was stalling the
+// wrap as well as the start.
+#define MP3_TL_MARQUEE_PAUSE_MS 500
+
+// Animation TEMPLATE for the selected row's scrolling name. This is LVGL's
+// supported way to put a delay on a scrolling label, and it fixes a second
+// problem for free: lv_label_refr_text() only takes its "keep the old position
+// when the text is updated mid-scrolling" branch when NO template is set. With
+// one, it seeds act_time from the template (negative = start delay) and leaves
+// early_apply set, so every text change snaps the offset back to 0 immediately
+// and then waits. That is precisely the restart the destroy/recreate path used
+// to give us, without the stale-offset flash that lv_anim_del() alone left.
+//
+// MUST be static: lv_obj_set_style_anim() stores a POINTER to it, not a copy.
+static lv_anim_t s_tl_marquee_tmpl;
+static bool      s_tl_marquee_tmpl_ready = false;
+
+static const lv_anim_t *mp3_tl_marquee_template(void)
+{
+    if (!s_tl_marquee_tmpl_ready) {
+        lv_anim_init(&s_tl_marquee_tmpl);
+        lv_anim_set_delay(&s_tl_marquee_tmpl, MP3_TL_MARQUEE_PAUSE_MS);
+        lv_anim_set_repeat_delay(&s_tl_marquee_tmpl, MP3_TL_MARQUEE_PAUSE_MS);
+        s_tl_marquee_tmpl_ready = true;
+    }
+    return &s_tl_marquee_tmpl;
+}
+
+// Style a freshly created row. Separator rows and unselected track rows are
+// styled IDENTICALLY (that is what lets a slot switch between the two on a
+// recycle without touching anything but its text).
+static void mp3_tl_style_row(lv_obj_t *item, bool selected_row)
+{
+    lv_obj_set_style_text_font(item, LV_FONT_DEFAULT, 0);
+    lv_obj_set_style_text_color(item, lv_color_black(), 0);
+    lv_obj_set_style_bg_color(item, lv_color_hex(0xFFFFFF), 0);
+
+    if (selected_row) {
+        lv_obj_set_style_bg_color(item, lv_color_hex(ACCENT_COLOR), LV_PART_MAIN);
+        lv_obj_set_style_text_color(item, lv_color_hex(0xFFFFFF), 0);
+        lv_label_set_long_mode(item, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_obj_set_style_anim_speed(item, 20, 0);
+        // Pause before scrolling, and drive the per-text-change restart. Set
+        // BEFORE the long mode takes effect on later refreshes; the template is
+        // read on every lv_label_refr_text().
+        lv_obj_set_style_anim(item, mp3_tl_marquee_template(), LV_PART_MAIN);
+        // Track list highlights the selection as a rounded pill: all four
+        // corners curved wherever the row sits, not just at the ends of the
+        // list. Passing first+last takes the both-ends branch, which keeps
+        // the bar inside the row so neither end gets clipped square.
+        ui_list_row_edges(item, true, true, lv_color_hex(ACCENT_COLOR));
+    } else {
+        lv_obj_set_width(item, DISP_HOR_RES - 30);
+        lv_label_set_long_mode(item, LV_LABEL_LONG_CLIP);
+    }
+}
+
 void draw_track_list(lv_obj_t *list,
                      char filenames[][256],
                      uint16_t num_file,
                      uint16_t selected,
                      uint16_t page_start)
 {
-    lv_obj_clean(list);
     mp3_clear_track_markers();   // drop the previous overlay markers
 
     if (num_file == 0) {
+        lv_obj_clean(list);
+        mp3_tl_cache_drop();
         return;
     }
 
@@ -986,81 +1086,117 @@ void draw_track_list(lv_obj_t *list,
         to_show -= 1;
     }
 
-    bool inserted_separator = false;
+    // Plan the slots first: -1 = wrap separator, else the playlist index. This
+    // is the original emit order, just recorded instead of drawn, so the same
+    // pass can either create rows or retext existing ones.
+    int      slot[VISIBLE_ITEMS];
+    uint16_t n = 0;
+    bool     inserted_separator = false;
 
-    for (uint16_t i = 0; i < to_show; i++) {
-
+    for (uint16_t i = 0; i < to_show && n < base_slots; i++) {
         uint16_t raw = start + i;
-
         // If we wrap in the middle of the visible window, drop the separator HERE
         if (will_wrap && !inserted_separator && raw >= num_file) {
-            lv_obj_t *sep = lv_list_add_text(list, "-------------------------------------");
-            lv_obj_set_style_text_font(sep, LV_FONT_DEFAULT, 0);
-            lv_obj_set_style_bg_color(sep, lv_color_hex(0xFFFFFF), 0);
-            lv_obj_set_style_text_color(sep, lv_color_black(), 0);
-            lv_obj_set_width(sep, DISP_HOR_RES - 30);
-            lv_label_set_long_mode(sep, LV_LABEL_LONG_CLIP);
-
+            slot[n++] = -1;
             inserted_separator = true;
+            if (n >= base_slots) break;
         }
+        slot[n++] = (int)(raw % num_file);
+    }
+    // Edge case: we *know* the window wraps, but the wrap point landed just
+    // after the last visible item in the loop. Use the reserved slot now and
+    // put the separator at the bottom.
+    if (will_wrap && !inserted_separator && n < base_slots) {
+        slot[n++] = -1;
+    }
 
-        uint16_t idx = raw % num_file;
+    // Which slot carries the selection styling. In practice this is always 0
+    // (the window starts at `selected`), but it is derived rather than assumed:
+    // a caller passing selected >= num_file highlights nothing, exactly as the
+    // pre-recycling code did, and if it ever DOES move we rebuild rather than
+    // silently leave the pill on the wrong row.
+    int sel_slot = -1;
+    for (uint16_t k = 0; k < n; k++) {
+        if (slot[k] >= 0 && slot[k] == (int)selected) { sel_slot = (int)k; break; }
+    }
 
-        // Actual item
-        lv_obj_t *item = lv_list_add_text(
-            list,
-            basename_from_path(filenames[idx])
-        );
+    // Can the existing rows be retexted instead of rebuilt? Only `list` is
+    // dereferenced here -- the cached pointers are compared, never followed, so
+    // a destroyed-and-reallocated list can't turn this into a use-after-free.
+    //
+    // The identity probe is the LAST child, not the first: ui_list_row_edges()
+    // ends with lv_obj_move_background(win) (sd.h), which parks the selection
+    // pill at child index 0. Probing child 0 therefore always compared against
+    // `win` and never matched a row, so this whole cache silently never
+    // engaged -- measured as an unchanged ~20ms ctrl. Rows are appended and
+    // nothing moves them, so the last child is always the last row (and still
+    // is when the pill is skipped entirely, e.g. zero list radius).
+    uint32_t child_cnt = lv_obj_get_child_cnt(list);
+    bool can_recycle = (s_tl_list == list &&
+                        s_tl_rows_n == n &&
+                        s_tl_num_file == num_file &&
+                        s_tl_sel_slot == sel_slot &&
+                        n > 0 &&
+                        child_cnt == s_tl_child_cnt &&
+                        child_cnt > 0 &&
+                        lv_obj_get_child(list, (int32_t)child_cnt - 1) == s_tl_rows[n - 1]);
 
-        lv_obj_set_style_text_font(item, LV_FONT_DEFAULT, 0);
-        lv_obj_set_style_text_color(item, lv_color_black(), 0);
-        lv_obj_set_style_bg_color(item, lv_color_hex(0xFFFFFF), 0);
-
-        if (idx == selected) {
-            lv_obj_set_style_bg_color(item, lv_color_hex(ACCENT_COLOR), LV_PART_MAIN);
-            lv_obj_set_style_text_color(item, lv_color_hex(0xFFFFFF), 0);
-
-            lv_label_set_long_mode(item, LV_LABEL_LONG_SCROLL_CIRCULAR);
-            lv_obj_set_style_anim_speed(item, 20, 0);
-            // Track list highlights the selection as a rounded pill: all four
-            // corners curved wherever the row sits, not just at the ends of the
-            // list. Passing first+last takes the both-ends branch, which keeps
-            // the bar inside the row so neither end gets clipped square.
-            ui_list_row_edges(item, true, true, lv_color_hex(ACCENT_COLOR));
-        } else {
-            lv_obj_set_width(item, DISP_HOR_RES - 30);
-            lv_label_set_long_mode(item, LV_LABEL_LONG_CLIP);
+    if (!can_recycle) {
+        lv_obj_clean(list);
+        mp3_tl_cache_drop();
+        for (uint16_t k = 0; k < n; k++) {
+            const char *txt = (slot[k] < 0) ? MP3_TL_SEPARATOR
+                                            : basename_from_path(filenames[slot[k]]);
+            lv_obj_t *item = lv_list_add_text(list, txt);
+            mp3_tl_style_row(item, (int)k == sel_slot);
+            s_tl_rows[k] = item;
         }
+        s_tl_list      = list;
+        s_tl_rows_n    = n;
+        s_tl_num_file  = num_file;
+        s_tl_sel_slot  = sel_slot;
+        s_tl_child_cnt = lv_obj_get_child_cnt(list);   // rows + the edge overlay
+    } else {
+        for (uint16_t k = 0; k < n; k++) {
+            const char *txt = (slot[k] < 0) ? MP3_TL_SEPARATOR
+                                            : basename_from_path(filenames[slot[k]]);
+            // Skip rows whose text is unchanged. A redraw triggered by something
+            // other than movement (queue toggle, now-playing change) then costs
+            // nothing but the marker pass, and the selected row's marquee is not
+            // needlessly restarted.
+            const char *cur = lv_label_get_text(s_tl_rows[k]);
+            if (cur && strcmp(cur, txt) == 0) continue;
 
-        // Remember rows that need a status marker; drawn as a separate overlay
-        // after layout so we don't touch row styling/indent. On the selected
-        // row the marker goes white to read against the accent highlight,
-        // otherwise accent on the white margin.
-        int8_t qpos = mp3_queue_pos(idx);
+            // Nothing else needed for the selected row's marquee: the anim
+            // template applied in mp3_tl_style_row() makes lv_label_refr_text()
+            // re-seed act_time from the template on every text change, which
+            // both restarts the scroll from the left and re-applies the pause.
+            // (Earlier attempts here -- lv_anim_del(), then a redundant
+            // lv_label_set_long_mode() -- are what the template replaces.)
+            lv_label_set_text(s_tl_rows[k], txt);
+        }
+    }
+
+    // Remember rows that need a status marker; drawn as a separate overlay
+    // after layout so we don't touch row styling/indent. On the selected
+    // row the marker goes white to read against the accent highlight,
+    // otherwise accent on the white margin.
+    for (uint16_t k = 0; k < n; k++) {
+        if (slot[k] < 0) continue;
+        uint16_t idx  = (uint16_t)slot[k];
+        int8_t   qpos = mp3_queue_pos(idx);
         if (idx == g_now_playing_index || qpos >= 0) {
             bool now_playing = (idx == g_now_playing_index);
             lv_color_t mark_color = (idx == selected)
                 ? lv_color_hex(0xFFFFFF)
                 : lv_color_hex(ACCENT_COLOR);
             // Now-playing glyph wins if this row is both playing and queued.
-            mp3_mark_remember(item,
+            mp3_mark_remember(s_tl_rows[k],
                 now_playing ? MP3_NOW_PLAYING_GLYPH : MP3_QUEUE_MARK_STR[qpos],
                 mark_color,
                 now_playing ? MP3_NOW_PLAYING_Y_NUDGE : 0,
                 now_playing);
         }
-    }
-
-    // Edge case: we *know* the window wraps, but the wrap point
-    // landed just after the last visible item in the loop.
-    // Use the reserved slot now and put the separator at the bottom.
-    if (will_wrap && !inserted_separator) {
-        lv_obj_t *sep = lv_list_add_text(list, "-------------------------------------");
-        lv_obj_set_style_text_font(sep, LV_FONT_DEFAULT, 0);
-        lv_obj_set_style_bg_color(sep, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_text_color(sep, lv_color_black(), 0);
-        lv_obj_set_width(sep, DISP_HOR_RES - 30);
-        lv_label_set_long_mode(sep, LV_LABEL_LONG_CLIP);
     }
 
     // Overlay the now-playing / play-next markers in the left margin now that
