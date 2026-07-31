@@ -1301,6 +1301,24 @@ static inline UINT prof_fatfs_read(FIL *f, void *dst, UINT len) {
 #endif
 
 // ===================================================================
+// TEMPORARY DIAGNOSTIC (MP3_UI_PASS_PROFILE, settings.h) — how long one
+// controls+LVGL pass takes, i.e. how long the playback loop goes without
+// servicing the I2S DMA. That is what MP3_UI_RESERVE_US must cover, and it is
+// NOT decode (decode runs earlier in the iteration and cannot be delayed by a
+// late UI pass). DELETE once the reserve is sized.
+// ===================================================================
+#if MP3_UI_PASS_PROFILE
+static uint64_t g_ui_pass_start = 0;   // us, 0 = no pass currently open
+static uint32_t g_ui_lvgl_us   = 0;    // lv_timer_handler() cost inside this pass
+static uint32_t g_ui_spin_us   = 0;    // mp3_np_bg_spin_tick() cost inside this pass
+static uint32_t g_ui_ctrl_us   = 0;    // gate -> start of the LVGL block
+static uint32_t g_uip_n, g_uip_sum, g_uip_max;
+static uint32_t g_uip_lvgl_sum, g_uip_lvgl_max;
+static uint32_t g_uip_spin_sum, g_uip_spin_max;
+static uint32_t g_uip_ctrl_sum, g_uip_ctrl_max;
+#endif
+
+// ===================================================================
 // MP3 direct FatFS read callback (no ring buffer — dr_mp3 buffers
 // internally in DRMP3_DATA_CHUNK_SIZE (32 KB) chunks, same shape as the
 // WAV/FLAC/M4A paths).
@@ -2869,6 +2887,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                            uint32_t resume_position_ms,
                                            int current_track_index) {
 
+#if MP3_UI_PASS_PROFILE
+    // Discard any pass left open when the previous track's loop exited. Without
+    // this the first loop-top of THIS track closes that stale pass and bills it
+    // the whole track transition (~250-310 ms of file open + seek + metadata),
+    // which is real cost but is NOT a UI pass -- it wrecks the window stats.
+    g_ui_pass_start = 0;
+    g_ui_lvgl_us = g_ui_spin_us = g_ui_ctrl_us = 0;
+#endif
     // s_mp3_state / s_pcmA / s_pcmB / PCM_BUF_MAX are now FILE-scope (declared
     // above s_drmp3_pdata) so mp3_reserve_big_buffers() can claim them at app
     // entry, before UI allocation fragments the heap. The on-demand allocations
@@ -3455,6 +3481,48 @@ static play_result_t mp3_play_single_track(const char *filepath,
     // ================================================================
     while (1) {
             watchdog_update();
+#if MP3_UI_PASS_PROFILE
+            // Close out a controls+LVGL pass opened last iteration. Done HERE, at
+            // the loop top, because every iteration reaches it no matter how the
+            // previous one ended -- the controls block is full of continue/goto
+            // paths, so timing "to the end of the LVGL block" would silently miss
+            // exactly the long passes we care about.
+            if (g_ui_pass_start) {
+                uint32_t dur = (uint32_t)(time_us_64() - g_ui_pass_start);
+                g_ui_pass_start = 0;
+                g_uip_n++;
+                g_uip_sum += dur;
+                if (dur > g_uip_max) g_uip_max = dur;
+                g_uip_lvgl_sum += g_ui_lvgl_us;
+                if (g_ui_lvgl_us > g_uip_lvgl_max) g_uip_lvgl_max = g_ui_lvgl_us;
+                g_uip_spin_sum += g_ui_spin_us;
+                if (g_ui_spin_us > g_uip_spin_max) g_uip_spin_max = g_ui_spin_us;
+                g_uip_ctrl_sum += g_ui_ctrl_us;
+                if (g_ui_ctrl_us > g_uip_ctrl_max) g_uip_ctrl_max = g_ui_ctrl_us;
+                g_ui_lvgl_us = g_ui_spin_us = g_ui_ctrl_us = 0;
+                if (g_uip_n >= MP3_UI_PASS_PROFILE_WINDOW) {
+                    // "other" = pass - (ctrl + spin + lvgl): the tail after LVGL
+                    // plus anything the three timers don't cover. If it is large,
+                    // the cost is somewhere none of these look.
+                    uint32_t acc_avg = (g_uip_ctrl_sum + g_uip_spin_sum + g_uip_lvgl_sum) / g_uip_n;
+                    uint32_t pass_avg = g_uip_sum / g_uip_n;
+                    printf("[UIPASS] n=%lu pass avg/max=%lu/%lu | ctrl avg/max=%lu/%lu"
+                           " | spin avg/max=%lu/%lu | lvgl avg/max=%lu/%lu"
+                           " | other avg=%ld us | reserve=%lu us\n",
+                           (unsigned long)g_uip_n,
+                           (unsigned long)pass_avg, (unsigned long)g_uip_max,
+                           (unsigned long)(g_uip_ctrl_sum / g_uip_n), (unsigned long)g_uip_ctrl_max,
+                           (unsigned long)(g_uip_spin_sum / g_uip_n), (unsigned long)g_uip_spin_max,
+                           (unsigned long)(g_uip_lvgl_sum / g_uip_n), (unsigned long)g_uip_lvgl_max,
+                           (long)pass_avg - (long)acc_avg,
+                           (unsigned long)MP3_UI_RESERVE_US);
+                    g_uip_n = g_uip_sum = g_uip_max = 0;
+                    g_uip_lvgl_sum = g_uip_lvgl_max = 0;
+                    g_uip_spin_sum = g_uip_spin_max = 0;
+                    g_uip_ctrl_sum = g_uip_ctrl_max = 0;
+                }
+            }
+#endif
 
 #if ENABLE_HEADSET_BUTTONS
             // Serviced HERE, at the top of the loop, NOT down in the controls
@@ -3866,11 +3934,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
 #endif
             if (bt_urgent ||
                 (!bt_stream_mode &&
-                 now_guard - last_i2s > (PCM_FRAME_COUNT*1000000ULL / track_sample_rate) - 70*1000) ||
+                 now_guard - last_i2s > (PCM_FRAME_COUNT*1000000ULL / track_sample_rate) - MP3_UI_RESERVE_US) ||
                 (!nint_active && now_guard - last_controls_us < 10*1000)) {
                 continue;
             }
             last_controls_us = now_guard;
+#if MP3_UI_PASS_PROFILE
+            g_ui_pass_start = now_guard;   // closed at the loop top next iteration
+#endif
             // ================== BUTTONS + CONTROLS ====================
             read_volume(&i2s_config);
 
@@ -4717,6 +4788,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
         // ==================================================
         static uint64_t last_lvgl_update = 0;
         uint64_t now = time_us_64();
+#if MP3_UI_PASS_PROFILE
+        // Everything from the gate to here is the controls block (buttons, IOX,
+        // volume, now-playing label/bar updates). Stamped rather than accumulated
+        // because it runs once per pass. Stays 0 if the iteration continue'd out
+        // of the controls block before reaching the UI -- those samples are cheap
+        // ones we don't care about, since the worst case always gets this far.
+        if (g_ui_pass_start) g_ui_ctrl_us = (uint32_t)(now - g_ui_pass_start);
+#endif
         uint64_t time_since_last_update = now - last_lvgl_update;
         if (/*time_since_last_update >= 10000 && */!g_mp3_inactive) {   // 10 ms (100 Hz UI updates)
             // printf("%llu us\n", (unsigned long long)time_since_last_update);
@@ -4728,8 +4807,24 @@ static play_result_t mp3_play_single_track(const char *filepath,
             bool clamped = (inc_ms > 300);
             if (clamped) inc_ms = 0;
             lv_tick_inc(inc_ms);
+#if MP3_UI_PASS_PROFILE
+            // Split the UI half three ways. spin_tick mostly INVALIDATES areas
+            // (moving the reel/cogs); the redraw it causes is billed to
+            // lv_timer_handler, so a small spin + large lvgl means "the background
+            // animation is dirtying too much area", which is a different fix from
+            // "spin_tick itself is slow".
+            {
+                uint64_t t_bg = time_us_64();
+                mp3_np_bg_spin_tick();
+                g_ui_spin_us += (uint32_t)(time_us_64() - t_bg);
+                uint64_t t_lv = time_us_64();
+                lv_timer_handler();
+                g_ui_lvgl_us += (uint32_t)(time_us_64() - t_lv);
+            }
+#else
             mp3_np_bg_spin_tick();          // advance Now Playing background (frozen when paused)
             lv_timer_handler();
+#endif
             // Carry the sub-millisecond remainder rather than dropping it. This
             // block can run far more often than once per millisecond (the 10ms
             // controls guard is bypassed whenever IOX_nINT is asserted), and
