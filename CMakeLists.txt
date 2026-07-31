@@ -180,6 +180,15 @@ target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=1)
 # See the table + notes above I2S_INTEGER_LOCKED_CLOCKS in ext/i2s/i2s.c.
 target_compile_definitions(RP2350_GBC PRIVATE I2S_INTEGER_LOCKED_CLOCKS=0)
 
+# 1 = report every allocation that FAILS or that silently spills from SRAM into
+# PSRAM (>=16KB), from inside the malloc wrappers in ext/sparkfun_pico. Both are
+# invisible otherwise: the allocator is SRAM-first and spills on its own, so the
+# caller gets a valid pointer and never learns its buffer went to the slow pool.
+# This is what catches the music PCM double-buffer landing half in PSRAM, or the
+# screenshot palette/staging buffers failing on a fragmented heap. Costs nothing
+# on the success path (the pool walk runs only when a line is printed).
+target_compile_definitions(RP2350_GBC PRIVATE SFE_ALLOC_TRACE=1)
+
 
 # Add the standard library to the build
 target_link_libraries(RP2350_GBC

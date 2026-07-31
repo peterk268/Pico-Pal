@@ -242,10 +242,21 @@
 // cheap place to move SD I/O to. Read frequency and buffer size are the SAME knob
 // in opposite directions, so this is a perceptual tradeoff, not a bug to fix.
 //
-// Not worth re-litigating for SRAM: MP3 already had ~47 KB free, while the tightest
-// codec (ALAC, ~13 KB) frees this buffer anyway and gains nothing. If a future
-// feature genuinely needs MP3-path SRAM, 32 KB / 8 KB is the middle ground
-// (24 KB window, ~1.5 s between reads, ~32 KB reclaimed).
+// 2026-07-31: MOVED TO THE 32/8 MIDDLE GROUND the note below predicted, and for
+// exactly the reason it anticipated -- MP3-path SRAM. At 64 KB this buffer could
+// no longer be placed: by the time it is asked for, pcmA (48 KB) and s_mp3_state
+// (32 KB) have taken the music heap's one big run down to a 55 KB largest hole,
+// so a 64 KB request spilled to PSRAM on every MP3 track (observed as
+// "realloc(65536) spilled to PSRAM", pData:1110BF04). 32 KB fits that hole with
+// room to spare. Note the tradeoff direction is NOT the usual one here: total
+// bytes read is unchanged, so halving the window halves the per-refill BLOCKING
+// TIME (~24 ms -> ~12 ms) while doubling the frequency, and the max-decode
+// number is a per-buffer peak -- the spike should get smaller, not bigger.
+// Ratio is held at 1:4, same as 64/16. If the UI hitch regresses, go back to
+// 64/16 and reclaim the SRAM elsewhere instead (the 12.6 KB of AAC trig tables
+// pinned in .time_critical.data by ext/aac/trigtabs.c is the next candidate).
+// A previous 16/4 attempt WAS worse -- that is 4x the read frequency and a
+// 12 KB window; do not read this change as license to shrink further.
 //
 // Constraints if these are ever changed (from inc/dr_mp3.h) — BOTH must move
 // together, since shrinking CAP alone makes dataSize < MIN true on every call,
@@ -260,10 +271,10 @@
 //     short) and only matters at initial sync / resync, not steady state.
 // Bandwidth is never the limit: 40 KB/s at 320 kbps vs ~2 MB/s at 24 MHz SPI.
 #ifndef DRMP3_DATA_CHUNK_SIZE
-#define DRMP3_DATA_CHUNK_SIZE      (64 * 1024)
+#define DRMP3_DATA_CHUNK_SIZE      (32 * 1024)
 #endif
 #ifndef DRMP3_MIN_DATA_CHUNK_SIZE
-#define DRMP3_MIN_DATA_CHUNK_SIZE  (16 * 1024)
+#define DRMP3_MIN_DATA_CHUNK_SIZE  (8 * 1024)
 #endif
 
 // Max bytes per single f_read on the MP3 path (mp3_fatfs_read, mp3.h). 0 = off.
