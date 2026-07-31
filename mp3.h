@@ -1022,11 +1022,11 @@ void draw_track_list(lv_obj_t *list,
 
             lv_label_set_long_mode(item, LV_LABEL_LONG_SCROLL_CIRCULAR);
             lv_obj_set_style_anim_speed(item, 20, 0);
-            // Curve the top/bottom of the bar at the ends of the track list.
-            // (The window always starts on the selected track, so this lands
-            // next to the wrap separator.)
-            ui_list_row_edges(item, idx == 0, idx == (num_file - 1),
-                              lv_color_hex(ACCENT_COLOR));
+            // Track list highlights the selection as a rounded pill: all four
+            // corners curved wherever the row sits, not just at the ends of the
+            // list. Passing first+last takes the both-ends branch, which keeps
+            // the bar inside the row so neither end gets clipped square.
+            ui_list_row_edges(item, true, true, lv_color_hex(ACCENT_COLOR));
         } else {
             lv_obj_set_width(item, DISP_HOR_RES - 30);
             lv_label_set_long_mode(item, LV_LABEL_LONG_CLIP);
