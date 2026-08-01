@@ -53,6 +53,14 @@ typedef struct {
     mutex_t mutex;
     FATFS fatfs;
     bool mounted;
+    // LOCAL CHANGE RP2350-GBC: sticky "the SPI bus failed during this
+    // transaction" flag. Set by sd_spi_write()/sd_spi_transfer() when
+    // spi_transfer() returns false, cleared by sd_spi_acquire() at the top of
+    // each transaction. Needed because a byte read off a dead bus has no safe
+    // substitute value: 0xFF makes sd_wait_ready() declare the card READY, and
+    // 0x00 makes sd_cmd() read a failed command as R1 success. The flag is the
+    // out-of-band signal those two use instead of guessing from the byte.
+    bool spi_bus_error;
 } sd_card_t;
 
 #define SD_BLOCK_DEVICE_ERROR_NONE 0

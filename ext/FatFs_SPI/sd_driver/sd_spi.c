@@ -73,6 +73,9 @@ void sd_spi_deselect_pulse(sd_card_t *pSD) {
 }
 void sd_spi_acquire(sd_card_t *pSD) {
     sd_spi_lock(pSD);
+    // LOCAL CHANGE RP2350-GBC: fresh transaction, fresh verdict. Anything the
+    // previous one failed on has already been reported and recovered from.
+    pSD->spi_bus_error = false;
     sd_spi_select(pSD);
 }
 
@@ -83,18 +86,30 @@ void sd_spi_release(sd_card_t *pSD) {
 
 bool sd_spi_transfer(sd_card_t *pSD, const uint8_t *tx, uint8_t *rx,
                      size_t length) {
-    return spi_transfer(pSD->spi, tx, rx, length);
+    bool success = spi_transfer(pSD->spi, tx, rx, length);
+    if (!success) pSD->spi_bus_error = true;
+    return success;
 }
 
 uint8_t sd_spi_write(sd_card_t *pSD, const uint8_t value) {
     // TRACE_PRINTF("%s\n", __FUNCTION__);
     uint8_t received = SPI_FILL_CHAR;
 #if 0
-    int num = spi_write_read_blocking(pSD->spi->hw_inst, &value, &received, 1);    
+    int num = spi_write_read_blocking(pSD->spi->hw_inst, &value, &received, 1);
     myASSERT(1 == num);
 #else
-    bool success = spi_transfer(pSD->spi, &value, &received, 1);
-    myASSERT(success);
+    // LOCAL CHANGE RP2350-GBC: was myASSERT(success). my_assert_func() disables
+    // interrupts and spins on bkpt forever, so ONE transient bus error -- even
+    // one every layer above is written to retry -- became an unrecoverable hang
+    // and a watchdog reboot (a boot loop, observed while the launcher was
+    // decoding homescreen/bg.png). Record it on the card instead and let the
+    // existing timeout/retry paths in sd_card.c do their job. `received` is
+    // deliberately left at SPI_FILL_CHAR, but no caller should trust it: the
+    // flag, not the byte, is what says the transfer happened.
+    if (!spi_transfer(pSD->spi, &value, &received, 1)) {
+        pSD->spi_bus_error = true;
+        return SPI_FILL_CHAR;
+    }
 #endif
     return received;
 }

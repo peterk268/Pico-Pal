@@ -54,6 +54,35 @@ void set_spi_dma_irq_channel(bool useChannel1, bool shared) {
     irqShared = shared;
 }
 
+// LOCAL CHANGE RP2350-GBC -- put the bus back in a usable state after a DMA
+// timeout. Re-apply on any re-vendor of no-OS-FatFS-SD-SPI-RPi-Pico.
+//
+// Upstream just `return false`d on timeout and left everything as it was, which
+// made a single transient permanent: the channels stay ARMED, so the next
+// spi_transfer() reconfigures a BUSY channel (undefined) and its
+// dma_start_channel_mask() is a no-op on a channel that is already running.
+// Every subsequent transfer then times out too, and the third one lands in
+// sd_spi_write()'s failure path. That is the two-timeouts-then-death signature
+// seen on hardware 2026-07-31 (boot loop while the launcher decoded
+// homescreen/bg.png).
+static void __not_in_flash_func(spi_recover_after_timeout)(spi_t *pSPI) {
+    // 1) Kill both channels so the next transfer starts from a known-idle state.
+    dma_channel_abort(pSPI->tx_dma);
+    dma_channel_abort(pSPI->rx_dma);
+
+    // 2) An aborted channel can still have a completion IRQ in flight. Drop it
+    //    and zero the semaphore, otherwise a late sem_release() hands the NEXT
+    //    transfer an instant bogus acquire and we return before the data moved.
+    clear_dma_irq_request(pSPI);
+    sem_reset(&pSPI->sem, 0);
+
+    // 3) Drain whatever the SPI block latched mid-transaction. A stale byte left
+    //    in the RX FIFO shifts every following response by one, which surfaces
+    //    much later as "card corruption" rather than as a bus error.
+    spi_hw_t *hw = spi_get_hw(pSPI->hw_inst);
+    while (hw->sr & SPI_SSPSR_RNE_BITS) (void)hw->dr;
+}
+
 // SPI Transfer: Read & Write (simultaneously) on SPI bus
 //   If the data that will be received is not important, pass NULL as rx.
 //   If the data that will be transmitted is not important,
@@ -123,7 +152,28 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
         }
     }
     if (!rc) {
-        DBG_PRINTF("DMA completion wait timed out in %s\n", __FUNCTION__);
+        // LOCAL CHANGE RP2350-GBC: dump enough state to tell the failure modes
+        // apart. A timeout here is NEVER a slow or busy card -- we generate SCK,
+        // so a 1-byte transfer's DMA completes in microseconds regardless of what
+        // the card is doing. It means the SPI block produced no DREQs, or the
+        // channels never ran. Read the line as:
+        //   tx_left == len, sr TFE(0x01) set -> TX channel never ran (stolen,
+        //                                       aborted, or not triggered)
+        //   cr1 SSE bit (0x02) clear         -> somebody disabled spi0 on us --
+        //                                       note spi0 is SHARED with the LCD
+        //                                       (SD_SPI == LCD_SPI in gpio.h)
+        //   tx_left == 0, rx_left > 0        -> shifted out, RX never advanced
+        //   irq=1 with both channels idle    -> the completion IRQ was lost
+        spi_hw_t *hw = spi_get_hw(pSPI->hw_inst);
+        DBG_PRINTF("DMA completion wait timed out in %s: len=%u txb=%d rxb=%d "
+                   "tx_left=%u rx_left=%u sr=0x%02x cr1=0x%02x irq=%d\n",
+                   __FUNCTION__, (unsigned)length,
+                   (int)dma_channel_is_busy(pSPI->tx_dma),
+                   (int)dma_channel_is_busy(pSPI->rx_dma),
+                   (unsigned)dma_channel_hw_addr(pSPI->tx_dma)->transfer_count,
+                   (unsigned)dma_channel_hw_addr(pSPI->rx_dma)->transfer_count,
+                   (unsigned)hw->sr, (unsigned)hw->cr1, (int)pSPI->dma_use_irq);
+        spi_recover_after_timeout(pSPI);
         return false;
     }
     // Shouldn't be necessary:

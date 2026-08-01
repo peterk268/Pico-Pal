@@ -339,6 +339,10 @@ static uint8_t sd_cmd_spi(sd_card_t *pSD, cmdSupported cmd, uint32_t arg) {
     // (NCR), 0 to 8 bytes for SDC
     for (int i = 0; i < 0x10; i++) {
         response = sd_spi_write(pSD, SPI_FILL_CHAR);
+        // LOCAL CHANGE RP2350-GBC: a byte that never came off the bus is not a
+        // response. Without this the loop would eventually see a 0x00 from a
+        // dead bus and report R1 success for a command the card never got.
+        if (pSD->spi_bus_error) return 0xFF;
         // Got the response
         if (!(response & R1_RESPONSE_RECV)) {
             break;
@@ -355,6 +359,14 @@ static bool sd_wait_ready(sd_card_t *pSD, int timeout) {
     absolute_time_t timeout_time = make_timeout_time_ms(timeout);
     do {
         resp = sd_spi_write(pSD, 0xFF);
+        // LOCAL CHANGE RP2350-GBC: this loop reads "anything but 0x00" as the
+        // card releasing DO, i.e. READY -- and sd_spi_write() returns 0xFF when
+        // the bus failed. Bail on the flag so a dead bus can never be mistaken
+        // for a ready card (which would send us straight into a block transfer).
+        if (pSD->spi_bus_error) {
+            DBG_PRINTF("%s: SPI bus error\r\n", __FUNCTION__);
+            return false;
+        }
     } while (resp == 0x00 &&
              0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
 
@@ -783,6 +795,13 @@ static bool sd_wait_token(sd_card_t *pSD, uint8_t token) {
         if (token == sd_spi_write(pSD, SPI_FILL_CHAR)) {
             return true;
         }
+        // LOCAL CHANGE RP2350-GBC: fail fast on a dead bus instead of spinning
+        // out the full 250ms start-token window (which the retry layer above
+        // would then repeat 3x, for 750ms of dog-feeding under a 2s watchdog).
+        if (pSD->spi_bus_error) {
+            DBG_PRINTF("sd_wait_token: SPI bus error\r\n");
+            return false;
+        }
     } while (0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
     DBG_PRINTF("sd_wait_token: timeout\r\n");
     return false;
@@ -806,6 +825,14 @@ static int sd_read_bytes(sd_card_t *pSD, uint8_t *buffer, uint32_t length) {
     // Read the CRC16 checksum for the data block
     crc = (sd_spi_write(pSD, SPI_FILL_CHAR) << 8);
     crc |= sd_spi_write(pSD, SPI_FILL_CHAR);
+
+    // LOCAL CHANGE RP2350-GBC: a byte-at-a-time read off a failed bus fills the
+    // buffer with SPI_FILL_CHAR and, with crc_on false, would return success on
+    // it. The CRC check below only catches this when CRCs are enabled.
+    if (pSD->spi_bus_error) {
+        DBG_PRINTF("%s: SPI bus error\r\n", __FUNCTION__);
+        return SD_BLOCK_DEVICE_ERROR_NO_RESPONSE;
+    }
 
 #if SD_CRC_ENABLED
     if (crc_on) {
