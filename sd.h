@@ -5313,17 +5313,79 @@ static void launcher_free_images(launcher_state_t *st) {
     }
 }
 
-// Wrap a decoded RGB565 buffer in an LVGL image descriptor.
-static lv_img_dsc_t *launcher_wrap_img(uint16_t *pix, int w, int h) {
+// Wrap a decoded RGB565 buffer in an LVGL image descriptor. `alpha` selects
+// RGB565A8 — the SAME colour plane with a w*h alpha plane appended (see
+// launcher_round_icon_corners) — instead of plain opaque TRUE_COLOR.
+static lv_img_dsc_t *launcher_wrap_img(uint16_t *pix, int w, int h, bool alpha) {
     lv_img_dsc_t *dsc = (lv_img_dsc_t *)malloc(sizeof(lv_img_dsc_t));
     if (!dsc) return NULL;
     memset(dsc, 0, sizeof(*dsc));
-    dsc->header.cf = LV_IMG_CF_TRUE_COLOR;
+    dsc->header.cf = alpha ? LV_IMG_CF_RGB565A8 : LV_IMG_CF_TRUE_COLOR;
     dsc->header.w  = (uint32_t)w;
     dsc->header.h  = (uint32_t)h;
-    dsc->data_size = (uint32_t)(w * h * sizeof(lv_color_t));
+    dsc->data_size = (uint32_t)(w * h * (alpha ? sizeof(lv_color_t) + 1
+                                               : sizeof(lv_color_t)));
     dsc->data      = (const uint8_t *)pix;
     return dsc;
+}
+
+// Bake rounded corners into an icon's ALPHA rather than clipping them at draw
+// time.
+//
+// The shipped icons are fully opaque 64x64 squares, so their rounded look came
+// entirely from the object's `clip_corner` style — a radius mask LVGL builds per
+// draw. That mask is tied to the object's box and to the draw path taken, so it
+// is not guaranteed to be in force on every frame of a glide (the icon is
+// zoom-transformed the whole way in), which is why an icon could show square
+// corners while travelling and only "become" rounded once it landed. Corner
+// alpha that lives in the bitmap can't do that: it is the same pixels at every
+// zoom, on every path, and it costs nothing per frame.
+//
+// Converts *pix in place (reallocating) from RGB565 to LVGL's RGB565A8 layout:
+// the colour plane is byte-identical and untouched, with a w*h alpha plane
+// appended. Coverage is 4x4-supersampled so the curve is antialiased like the
+// mask was. Returns false and leaves *pix as valid RGB565 if the alloc fails —
+// the caller then keeps clip_corner as the fallback.
+static bool launcher_round_icon_corners(uint16_t **pix, int w, int h, int radius) {
+    if (!pix || !*pix || w <= 0 || h <= 0 || radius <= 0) return false;
+    if (radius > w / 2) radius = w / 2;
+    if (radius > h / 2) radius = h / 2;
+
+    const size_t cbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
+    const size_t abytes = (size_t)w * (size_t)h;
+    uint8_t *buf = (uint8_t *)malloc(cbytes + abytes);
+    if (!buf) return false;
+    memcpy(buf, *pix, cbytes);
+
+    uint8_t *a = buf + cbytes;
+    memset(a, 0xFF, abytes);            // opaque everywhere but the four corners
+
+    // Only the radius x radius box in each corner can be anything but solid.
+    const int32_t r2 = (int32_t)radius * (int32_t)radius;
+    for (int cy = 0; cy < radius; cy++) {
+        for (int cx = 0; cx < radius; cx++) {
+            // Coverage of this pixel by the quarter-disc centred at (r, r),
+            // sampled at 16 sub-positions.
+            int cover = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                // +0.125 .. +0.875 through the pixel, in 1/8ths to stay integer.
+                int32_t dy = (int32_t)(radius * 8) - (cy * 8 + sy * 2 + 1);
+                for (int sx = 0; sx < 4; sx++) {
+                    int32_t dx = (int32_t)(radius * 8) - (cx * 8 + sx * 2 + 1);
+                    if (dx * dx + dy * dy <= r2 * 64) cover++;
+                }
+            }
+            uint8_t v = (uint8_t)((cover * 255) / 16);
+            a[(size_t)cy * w + cx]                         = v;   // top-left
+            a[(size_t)cy * w + (w - 1 - cx)]               = v;   // top-right
+            a[(size_t)(h - 1 - cy) * w + cx]               = v;   // bottom-left
+            a[(size_t)(h - 1 - cy) * w + (w - 1 - cx)]     = v;   // bottom-right
+        }
+    }
+
+    free(*pix);
+    *pix = (uint16_t *)buf;
+    return true;
 }
 
 // Mean luma (0..255) over a rect of a decoded RGB565 buffer, clamped to the
@@ -5385,7 +5447,7 @@ static bool g_launcher_bg_light = false;
 // lvgl_bg_free_current); on failure `pix` is freed here. Returns true if the
 // background was installed. Shared by the SD bg.png and embedded-default paths.
 static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
-    lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h);
+    lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h, false);
     if (!bdsc) { free(pix); return false; }
     lvgl_bg_free_current();
     if (!g_bg_img) { g_bg_img = lv_img_create(cont); lv_obj_clear_flag(g_bg_img, LV_OBJ_FLAG_SCROLLABLE); }
@@ -5701,11 +5763,21 @@ launcher_app_t run_launcher(void) {
     st->fallback_col[APP_SETTINGS] = 0x607D8B;
 
     // App icons are embedded at build time from the project's images/ folder.
+    // Each gets its corners rounded into its alpha at load time, at the same
+    // radius the slot's clip_corner used to apply, so the icon is rounded in its
+    // own pixels at every zoom instead of only on frames where the draw-time
+    // mask happens to be in force. Costs w*h bytes per icon (~4KB of the
+    // launcher's own, freed with the rest in launcher_free_images).
+    bool icons_rounded_all = true;
     for (int i = 0; i < APP_COUNT; i++) {
         if (!st->icon_data[i] || st->icon_data_len[i] == 0) continue;
         uint16_t *ip = NULL; int iw = 0, ih = 0;
         if (png_load_rgb565_inflate_mem(st->icon_data[i], st->icon_data_len[i], &ip, &iw, &ih)) {
-            lv_img_dsc_t *d = launcher_wrap_img(ip, iw, ih);
+            // Radius scales with the art so a differently-sized icon still
+            // matches the 12px-at-64px corner the UI is drawn around.
+            bool rounded = launcher_round_icon_corners(&ip, iw, ih, (12 * iw) / 64);
+            if (!rounded) icons_rounded_all = false;
+            lv_img_dsc_t *d = launcher_wrap_img(ip, iw, ih, rounded);
             if (d) { st->icon_dsc[i] = d; st->icon_pix[i] = ip; }
             else   { free(ip); }
         }
@@ -5740,7 +5812,14 @@ launcher_app_t run_launcher(void) {
         lv_obj_set_style_border_width(slot[k], 0, 0);
         lv_obj_set_style_pad_all(slot[k], 0, 0);
         lv_obj_set_style_bg_opa(slot[k], LV_OPA_TRANSP, 0);
-        lv_obj_set_style_clip_corner(slot[k], true, 0);  // rounded corners on the PNG
+        // The icons carry their own rounded corners in alpha now, so the
+        // draw-time radius mask is only kept if some icon's bake couldn't
+        // allocate (that one would otherwise show as a hard square). Off
+        // otherwise — the mask was both the source of the square-until-it-lands
+        // corners and a per-frame cost. The colored fallback square doesn't need
+        // it either way: that's the object's own background, and lv_draw_rect
+        // rounds a background by `radius` without any clipping.
+        lv_obj_set_style_clip_corner(slot[k], !icons_rounded_all, 0);
         // Constant parts of the depth cues; the per-frame opacities that drive
         // them live in launcher_cf_layout.
         lv_obj_set_style_img_recolor(slot[k], lv_color_black(), 0);
