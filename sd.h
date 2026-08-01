@@ -2872,6 +2872,216 @@ void update_bottom_bar(lv_obj_t *left, lv_obj_t *right, bool show_settings) {
     }
 }
 
+// ============================================================
+// Page indicator — dots set into the bottom separator
+// ------------------------------------------------------------
+// The bottom bar's top border is the rule that closes off the list. When the
+// list spans more than one page, a gap is cut out of the middle of that rule
+// and one dot per page is set into it, sitting ON the line — the current page
+// filled, the others hollow. The gap is only as wide as the dots need, so a
+// 2-page list gets a small break and a 10-page list a wide one. Nothing is
+// drawn above or below the dots; the rule just stops and picks up again.
+//
+// The rule has to be rebuilt from a pair of 1px rectangles because a style
+// border is drawn along a whole side — there is no way to punch a hole in it.
+// The bar's own top border is switched off for as long as the dots are
+// showing, and handed back when they aren't (single page, or the settings
+// view).
+//
+// Past UI_PAGE_DOTS_MAX the gap stops growing and the dots start scrolling
+// instead: the strip becomes a window onto the full page list that slides to
+// keep the current page centered, with whichever end dot can still scroll drawn
+// faded so it reads as "more beyond here".
+// ============================================================
+#define UI_PAGE_DOTS_MAX    12   // widest strip; beyond this the window slides
+#define UI_PAGE_DOT_SIZE     5   // bitmap is square, this is both w and h
+#define UI_PAGE_DOT_PITCH    7   // dot-to-dot spacing (2px of air between dots)
+#define UI_PAGE_NOTCH_PAD    3   // air between the rule's cut end and a dot
+#define UI_PAGE_END_CAPS     0   // 1 = tick the rule's cut ends up/down
+#define UI_PAGE_CAP_HALF     2   // half-height of an end tick, above and below
+#define UI_PAGE_DOT_OFF_OPA  LV_OPA_70   // an unvisited page
+#define UI_PAGE_DOT_EDGE_OPA LV_OPA_30   // "the strip keeps going this way"
+
+// The dots straddle the rule, so the odd size is deliberate: the middle row of
+// a 5px bitmap lands exactly on the 1px line.
+#define UI_PAGE_DOT_TOP     (-(UI_PAGE_DOT_SIZE / 2))
+
+// 5x5 alpha bitmaps (ALPHA_4BIT: one nibble per pixel, leftmost pixel in the
+// high nibble, rows padded to whole bytes — hence the trailing zero nibble).
+// Alpha-only so the dots take the separator's color from the img_recolor
+// style — the launcher flips that color between black and white depending on
+// whether a backdrop is loaded.
+static const uint8_t ui_page_dot_on_map[] = {   // solid round dot
+    0x0C, 0xFC, 0x00,
+    0xCF, 0xFF, 0xC0,
+    0xFF, 0xFF, 0xF0,
+    0xCF, 0xFF, 0xC0,
+    0x0C, 0xFC, 0x00,
+};
+static const uint8_t ui_page_dot_off_map[] = {  // same circle, hollowed out
+    0x0B, 0xDB, 0x00,
+    0xB8, 0x08, 0xB0,
+    0xD0, 0x00, 0xD0,
+    0xB8, 0x08, 0xB0,
+    0x0B, 0xDB, 0x00,
+};
+static const lv_img_dsc_t ui_page_dot_on = {
+    .header.cf = LV_IMG_CF_ALPHA_4BIT, .header.always_zero = 0,
+    .header.w = UI_PAGE_DOT_SIZE, .header.h = UI_PAGE_DOT_SIZE,
+    .data_size = sizeof(ui_page_dot_on_map), .data = ui_page_dot_on_map,
+};
+static const lv_img_dsc_t ui_page_dot_off = {
+    .header.cf = LV_IMG_CF_ALPHA_4BIT, .header.always_zero = 0,
+    .header.w = UI_PAGE_DOT_SIZE, .header.h = UI_PAGE_DOT_SIZE,
+    .data_size = sizeof(ui_page_dot_off_map), .data = ui_page_dot_off_map,
+};
+
+typedef struct {
+    lv_obj_t  *bar;
+    lv_obj_t  *run_l, *run_r;             // the straight parts of the rule
+    lv_obj_t  *cap_l, *cap_r;             // optional ticks on the cut ends
+    uint16_t   n_dot;                     // dots created = visible window size
+    uint16_t   pages;
+    lv_coord_t ox, oy;                    // bar's outer top-left, in align coords
+    lv_obj_t  *dot[];                     // n_dot entries, sized at alloc time
+} ui_page_dots_t;
+
+// One hairline of the rule. Style-stripped so nothing but the fill draws.
+static lv_obj_t *ui_page_rule(lv_obj_t *parent, lv_color_t c,
+                              lv_coord_t w, lv_coord_t h) {
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, c, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    return o;
+}
+
+// Place a piece by its top-left corner in the bar's OUTER pixel space (0,0 =
+// the corner the border sits on). Alignment is normally measured from the
+// content area, so the bar's border + padding is undone first.
+static void ui_page_place(ui_page_dots_t *pd, lv_obj_t *o,
+                          lv_coord_t x, lv_coord_t y) {
+    lv_obj_align(o, LV_ALIGN_TOP_LEFT, pd->ox + x, pd->oy + y);
+}
+
+static void ui_page_dots_update(ui_page_dots_t *pd, uint16_t page, bool visible);
+
+// `pages` is fixed for the life of the picker (the ROM list can't change under
+// it), so the strip is sized to exactly the dots the window needs and built
+// once, up front. Returns NULL when there is nothing to indicate — every entry
+// point below tolerates that, so the picker just runs without the indicator.
+static ui_page_dots_t *ui_page_dots_create(lv_obj_t *bar, uint16_t pages) {
+    if (!bar || pages < 2) return NULL;   // one page: nothing to indicate
+
+    uint16_t n = (pages < UI_PAGE_DOTS_MAX) ? pages : UI_PAGE_DOTS_MAX;
+    ui_page_dots_t *pd = calloc(1, sizeof(*pd) + n * sizeof(lv_obj_t *));
+    if (!pd) return NULL;   // purely cosmetic; not worth failing the picker over
+    pd->bar   = bar;
+    pd->pages = pages;
+    pd->n_dot = n;
+
+    lv_coord_t bw = lv_obj_get_style_border_width(bar, LV_PART_MAIN);
+    pd->ox = -(lv_obj_get_style_pad_left(bar, LV_PART_MAIN) + bw);
+    pd->oy = -(lv_obj_get_style_pad_top(bar, LV_PART_MAIN)  + bw);
+    // The rule sits out in the bar's padding, which would otherwise read as
+    // scrollable content and let the bar drift.
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    // A dot centered on the rule hangs its top half above the bar's edge, so
+    // the bar has to stop clipping its children. Everything else it holds (the
+    // two hint labels) sits well inside, so nothing else changes.
+    lv_obj_add_flag(bar, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+    lv_color_t c = lv_obj_get_style_border_color(bar, LV_PART_MAIN);
+
+    pd->run_l = ui_page_rule(bar, c, 1, 1);   // real widths come from update()
+    pd->run_r = ui_page_rule(bar, c, 1, 1);
+#if UI_PAGE_END_CAPS
+    pd->cap_l = ui_page_rule(bar, c, 1, 2 * UI_PAGE_CAP_HALF + 1);
+    pd->cap_r = ui_page_rule(bar, c, 1, 2 * UI_PAGE_CAP_HALF + 1);
+#endif
+
+    for (uint16_t i = 0; i < pd->n_dot; i++) {
+        lv_obj_t *d = lv_img_create(bar);
+        lv_img_set_src(d, &ui_page_dot_off);
+        // An alpha-only image is painted in the recolor color, and recolor is
+        // only picked up when its opacity is non-zero.
+        lv_obj_set_style_img_recolor(d, c, 0);
+        lv_obj_set_style_img_recolor_opa(d, LV_OPA_COVER, 0);
+        pd->dot[i] = d;
+    }
+    return pd;
+}
+
+// Drops the bookkeeping. The objects themselves belong to the bar and go when
+// the screen does, so they are deliberately left alone — by the time this is
+// called the picker is on its way out and the bar may already be gone.
+static void ui_page_dots_free(ui_page_dots_t **ppd) {
+    if (!ppd || !*ppd) return;
+    free(*ppd);
+    *ppd = NULL;
+}
+
+// `page` is 0-based. `visible` false parks the whole indicator and restores the
+// bar's plain border (used by the settings view, which isn't paged).
+static void ui_page_dots_update(ui_page_dots_t *pd, uint16_t page, bool visible) {
+    if (!pd || !pd->bar || pd->n_dot == 0) return;
+
+    lv_obj_t *const parts[] = { pd->run_l, pd->run_r, pd->cap_l, pd->cap_r };
+    if (!visible) {
+        for (uint8_t i = 0; i < 4; i++)
+            if (parts[i]) lv_obj_add_flag(parts[i], LV_OBJ_FLAG_HIDDEN);
+        for (uint16_t i = 0; i < pd->n_dot; i++) lv_obj_add_flag(pd->dot[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_border_side(pd->bar, LV_BORDER_SIDE_TOP, 0);
+        return;
+    }
+    for (uint8_t i = 0; i < 4; i++)
+        if (parts[i]) lv_obj_clear_flag(parts[i], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_border_side(pd->bar, LV_BORDER_SIDE_NONE, 0);   // we draw it now
+
+    // The break in the rule: wide enough for the dots plus a little air at each
+    // cut end, centered on the bar.
+    const lv_coord_t span = UI_PAGE_DOT_SIZE + (pd->n_dot - 1) * UI_PAGE_DOT_PITCH;
+    const lv_coord_t gap  = span + 2 * UI_PAGE_NOTCH_PAD;
+    const lv_coord_t xl   = (DISP_HOR_RES - gap) / 2;   // first column of the gap
+    const lv_coord_t xr   = xl + gap;                   // rule picks up again here
+
+    lv_obj_set_size(pd->run_l, xl, 1);
+    ui_page_place(pd, pd->run_l, 0, 0);
+    lv_obj_set_size(pd->run_r, DISP_HOR_RES - xr, 1);
+    ui_page_place(pd, pd->run_r, xr, 0);
+    if (pd->cap_l) ui_page_place(pd, pd->cap_l, xl,     -UI_PAGE_CAP_HALF);
+    if (pd->cap_r) ui_page_place(pd, pd->cap_r, xr - 1, -UI_PAGE_CAP_HALF);
+
+    // More pages than dots: slide the window so the current page stays centered
+    // until the strip runs into one of its ends.
+    uint16_t start = 0;
+    if (pd->pages > pd->n_dot) {
+        int32_t s = (int32_t)page - pd->n_dot / 2;
+        if (s < 0) s = 0;
+        if (s > (int32_t)(pd->pages - pd->n_dot)) s = pd->pages - pd->n_dot;
+        start = (uint16_t)s;
+    }
+
+    for (uint16_t i = 0; i < pd->n_dot; i++) {
+        lv_obj_t *d = pd->dot[i];
+        bool cur = ((uint16_t)(start + i) == page);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_HIDDEN);
+        lv_img_set_src(d, cur ? &ui_page_dot_on : &ui_page_dot_off);
+
+        lv_opa_t opa = cur ? LV_OPA_COVER : UI_PAGE_DOT_OFF_OPA;
+        if (!cur && ((i == 0 && start > 0) ||
+                     (i == pd->n_dot - 1 && (uint32_t)(start + pd->n_dot) < pd->pages))) {
+            opa = UI_PAGE_DOT_EDGE_OPA;
+        }
+        lv_obj_set_style_img_opa(d, opa, 0);
+
+        ui_page_place(pd, d, xl + UI_PAGE_NOTCH_PAD + i * UI_PAGE_DOT_PITCH,
+                      UI_PAGE_DOT_TOP);
+    }
+}
+
 // -------------------------
 // Small helpers
 // -------------------------
@@ -4103,6 +4313,20 @@ void rom_file_selector() {
     lv_obj_t *hint_bar = create_bottom_bar(cont, &hint_left, &hint_right);
     update_bottom_bar(hint_left, hint_right, show_settings);
 
+    // Page dots recessed into the separator above the hint bar. The ROM list is
+    // fixed for this session, so the page count is too — LEFT/RIGHT just move
+    // which dot is filled.
+    uint16_t rom_pages = (g_rom_count > 0)
+        ? (uint16_t)(((uint32_t)g_rom_count + MAX_FILES - 1) / MAX_FILES) : 0;
+#if ROM_PAGE_DOTS_TEST
+    rom_pages = ROM_PAGE_DOTS_TEST;   // see the strip at counts the card lacks
+#endif
+    // Which dot is filled. Normally just num_page; under the test override it
+    // runs ahead of the real ROM pages so the whole strip can be walked.
+    uint16_t dots_page = 0;
+    ui_page_dots_t *page_dots = ui_page_dots_create(hint_bar, rom_pages);
+    ui_page_dots_update(page_dots, dots_page, !show_settings);
+
 
 	// input loop
     bool up = true, down = true, left = true, right = true, a = true, b = true, select = true, start = true;
@@ -4198,6 +4422,7 @@ void rom_file_selector() {
                 draw_rom_list(list, filename, num_file, selected, page_start);
                 update_status_label(status_label);
                 update_bottom_bar(hint_left, hint_right, show_settings);
+                ui_page_dots_update(page_dots, dots_page, !show_settings);
             } else {
                 bool launched = false;
 #if ENABLE_PSRAM && !ROM_FLASH
@@ -4268,8 +4493,14 @@ void rom_file_selector() {
                 selected=0;
                 // lv_label_set_text(title, filename[selected]);
                 page_start = 0;
+#if ROM_PAGE_DOTS_TEST
+                if (dots_page + 1 < rom_pages) dots_page++;
+#else
+                dots_page = num_page;
+#endif
             }
             draw_rom_list(list, filename, num_file, selected, page_start);
+            ui_page_dots_update(page_dots, dots_page, !show_settings);
 
 		}
 		if (!left && prev_left) {
@@ -4278,16 +4509,24 @@ void rom_file_selector() {
                 if (selected_date_value < 1) {
                     selected_date_value = 6;
                 }
-            } else if (num_page > 0) {
-                /* select the previous page */
-                num_page--;
-                num_file=rom_file_selector_display_page(filename,num_page);
-                /* select the first file */
-                selected=0;
-                // lv_label_set_text(title, filename[selected]);
-                page_start = 0;
+            } else {
+                if (num_page > 0) {
+                    /* select the previous page */
+                    num_page--;
+                    num_file=rom_file_selector_display_page(filename,num_page);
+                    /* select the first file */
+                    selected=0;
+                    // lv_label_set_text(title, filename[selected]);
+                    page_start = 0;
+                }
+#if ROM_PAGE_DOTS_TEST
+                if (dots_page > 0) dots_page--;
+#else
+                dots_page = num_page;
+#endif
             }
             draw_rom_list(list, filename, num_file, selected, page_start);
+            ui_page_dots_update(page_dots, dots_page, !show_settings);
 
 		}
 
@@ -4298,6 +4537,7 @@ void rom_file_selector() {
             }
             draw_rom_list(list, filename, num_file, selected, page_start);
             update_bottom_bar(hint_left, hint_right, show_settings);
+            ui_page_dots_update(page_dots, dots_page, !show_settings);
         }
 
 		// Save states for edge detection
@@ -4349,6 +4589,8 @@ void rom_file_selector() {
 		lv_timer_handler();
 		sleep_ms(3);
 	}
+
+    ui_page_dots_free(&page_dots);
 
     // Clear the bg-loaded flag on exit so create_top_bar / create_bottom_bar /
     // draw_rom_list don't carry the rom-selector's bg-styled look into the

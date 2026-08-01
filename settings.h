@@ -4,6 +4,12 @@
 #define ENABLE_SOUND	1
 #define ENABLE_SDCARD	1
 #define ENABLE_ROM_SELECTOR	1
+// Pretend the ROM picker has this many pages, so the page dots in the bottom
+// separator can be seen at counts the card doesn't actually hold. LEFT/RIGHT
+// then walk the dots through all of them (the ROM list still pages over the
+// real files and just stops at its own end). 0 = off, use the real count.
+// Worth a look at 2, 12 (the widest strip) and 13+ (the strip starts sliding).
+#define ROM_PAGE_DOTS_TEST 0
 #define ENABLE_SAVE_ON_POWER_OFF 1
 #define ENABLE_AUTO_SAVE 0
 #define ENABLE_BOOTROM 0
