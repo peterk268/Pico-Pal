@@ -256,7 +256,7 @@ static bool photo_show_current(lv_obj_t *img) {
         lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
         return false;
     }
-    lv_img_dsc_t *dsc = launcher_wrap_img(pix, w, h);
+    lv_img_dsc_t *dsc = launcher_wrap_img(pix, w, h, false);
     if (!dsc) { free(pix); lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN); return false; }
 
     g_photo_pix = pix;
