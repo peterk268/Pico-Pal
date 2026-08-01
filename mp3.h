@@ -2223,10 +2223,25 @@ static inline void mp3_prefetch_consider(const char *dir, const FILINFO *fno) {
     g_track_count++;
 }
 
-// Advance the background scan by up to `budget` directory entries (or perform
-// one of the one-shot phases: mount/init, opendir, sort). Cheap no-op once the
-// scan has finished or failed. Call once per UI loop iteration.
-void mp3_prefetch_step(int budget) {
+// Advance the background scan by up to `budget` directory entries AND/OR until
+// `deadline_us` (0 = no deadline), whichever comes first. Cheap no-op once the
+// scan has finished or failed.
+//
+// The deadline is the interesting one: an entry count is a proxy for time and a
+// bad one, because what a single f_readdir costs swings by an order of magnitude
+// (cached sector vs. a real 512B read vs. one that has to walk the cluster
+// chain). A fixed 32-entry budget therefore hands the launcher frames that vary
+// from ~free to tens of milliseconds, which is exactly the burst/stall pattern
+// the track-list scroll had before it was paced on its own clock. Slicing on
+// wall time instead makes the cost per call flat regardless of what the card
+// does, which is what the caller actually needs to keep an animation smooth.
+//
+// One entry always runs before the deadline is consulted, so a slice can never
+// be so small that the scan stops making progress. The one-shot phases (mount +
+// alloc, opendir, sort) are not divisible: they run whole and return, so at
+// worst a call overruns its slice by one of those -- the sort being the big one
+// (see the caller's animation guard, which is what keeps it off a glide frame).
+static void mp3_prefetch_run(int budget, uint64_t deadline_us) {
     switch (g_pf_phase) {
     case MP3_PF_DONE:
     case MP3_PF_FAILED:
@@ -2275,6 +2290,8 @@ void mp3_prefetch_step(int budget) {
                 return;
             }
             mp3_prefetch_consider(dir, &fno);
+            // Checked AFTER the entry, so every call retires at least one.
+            if (deadline_us && time_us_64() >= deadline_us) return;
         }
         return;     // budget spent; resume next call
     }
@@ -2287,6 +2304,18 @@ void mp3_prefetch_step(int budget) {
         printf("Playlist prefetch done: %d tracks\n", g_track_count);
         return;
     }
+}
+
+// Entry-count form. Used by the synchronous finalize path, where the whole
+// point is to burn through whatever is left as fast as possible.
+void mp3_prefetch_step(int budget) {
+    mp3_prefetch_run(budget, 0);
+}
+
+// Time-sliced form: work for at most `slice_us` of wall clock. This is what the
+// launcher calls per frame -- see the pacing block in run_launcher (sd.h).
+void mp3_prefetch_step_us(uint32_t slice_us) {
+    mp3_prefetch_run(INT32_MAX, time_us_64() + (uint64_t)slice_us);
 }
 
 // True once the background scan has finished (or failed) and no longer owns the

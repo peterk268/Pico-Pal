@@ -2064,10 +2064,11 @@ static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno)
     g_rom_count++;
 }
 
-// Advance the background scan by up to `budget` directory entries (or perform one
-// of the one-shot phases: mount/alloc, opendir, sort). Cheap no-op once finished
-// or failed. Call once per launcher loop iteration.
-void rom_prefetch_step(int budget) {
+// Advance the background scan by up to `budget` directory entries AND/OR until
+// `deadline_us` (0 = no deadline), whichever comes first. Cheap no-op once
+// finished or failed. Same split as the music prefetch — see mp3_prefetch_run()
+// in mp3.h for why the time slice exists and what the one-shot phases do to it.
+static void rom_prefetch_run(int budget, uint64_t deadline_us) {
     switch (g_rpf_phase) {
     case ROM_PF_DONE:
     case ROM_PF_FAILED:
@@ -2118,6 +2119,8 @@ void rom_prefetch_step(int budget) {
                 return;
             }
             rom_prefetch_consider(prefix, &fno);
+            // Checked AFTER the entry, so every call retires at least one.
+            if (deadline_us && time_us_64() >= deadline_us) return;
         }
         return;     // budget spent; resume next call
     }
@@ -2130,6 +2133,17 @@ void rom_prefetch_step(int budget) {
         printf("ROM-list prefetch done: %d ROMs\n", g_rom_count);
         return;
     }
+}
+
+// Entry-count form (synchronous finalize path: retire everything left, fast).
+void rom_prefetch_step(int budget) {
+    rom_prefetch_run(budget, 0);
+}
+
+// Time-sliced form: work for at most `slice_us` of wall clock. What the
+// launcher calls per frame — see the pacing block in run_launcher.
+void rom_prefetch_step_us(uint32_t slice_us) {
+    rom_prefetch_run(INT32_MAX, time_us_64() + (uint64_t)slice_us);
 }
 
 // True once the background scan has finished (or failed) and no longer owns the
@@ -5230,6 +5244,56 @@ void print_sd_free_space(void) {
 #define LAUNCHER_NAV_REPEAT_PERIOD_MS 130
 #endif
 
+// --- Background-scan pacing -------------------------------------------------
+// The home screen builds the playlist AND the ROM list from the card while it
+// idles. Both are SD work on the same core that runs the carousel, so the only
+// question that matters is how much of it is allowed to land inside a frame.
+//
+// It used to be "32 directory entries", which is a proxy for time and a poor
+// one: one f_readdir is anything from a cached hit to a cluster-chain walk, so
+// the frame cost swung wildly and a scan slice could easily land in the middle
+// of a 220ms glide -- the lag you feel when changing app selection while the
+// card is still being scanned. Three things fix that, in order of how much they
+// matter:
+//
+//   1. Nothing runs while something is ANIMATING. A glide (or the pre-launch
+//      fade) owns its frames outright; the scan resumes when the strip settles.
+//   2. What does run is bounded in TIME, not entries (mp3/rom_prefetch_step_us),
+//      and only gets the slack left before the frame deadline -- so it fills the
+//      idle sleep that was there anyway instead of extending the frame.
+//   3. LVGL is ticked by REAL elapsed time (see the loop). With a fixed tick, a
+//      frame that ran long made LVGL's clock lag real time, so the redraw came
+//      late while cf_pos (which reads time_us_64 directly) had already moved --
+//      i.e. the scan didn't just steal time, it desynced the animation.
+//
+// FRAME_TARGET is the cadence the loop paces itself to (it was ~5ms of work +
+// a flat 3ms sleep). SLICE_MAX caps a single slice even when more slack exists,
+// so one call can't monopolise a frame; SLICE_MIN is the floor below which the
+// slack isn't worth a call at all. MAX_STALL is the escape hatch: hold a
+// direction long enough and rule 1 would starve the scan forever, so past this
+// long without progress one SLICE_MIN call goes through regardless.
+#ifndef LAUNCHER_FRAME_TARGET_US
+#define LAUNCHER_FRAME_TARGET_US   8000
+#endif
+#ifndef LAUNCHER_PF_SLICE_MAX_US
+#define LAUNCHER_PF_SLICE_MAX_US   4000
+#endif
+#ifndef LAUNCHER_PF_SLICE_MIN_US
+#define LAUNCHER_PF_SLICE_MIN_US   1000
+#endif
+#ifndef LAUNCHER_PF_MAX_STALL_MS
+#define LAUNCHER_PF_MAX_STALL_MS   750
+#endif
+// 1 = print a summary line every _WINDOW frames (worst frame, worst slice,
+// slices run, how many frames the animation guard skipped). Measure with this
+// before retuning any of the numbers above -- do not guess.
+#ifndef LAUNCHER_PF_PROFILE
+#define LAUNCHER_PF_PROFILE        0
+#endif
+#ifndef LAUNCHER_PF_PROFILE_WINDOW
+#define LAUNCHER_PF_PROFILE_WINDOW 128
+#endif
+
 typedef struct {
     lv_img_dsc_t *icon_dsc[APP_COUNT];
     uint16_t     *icon_pix[APP_COUNT];
@@ -5850,8 +5914,23 @@ launcher_app_t run_launcher(void) {
     // switch-off is handled in software below (which also persists the steps).
     const uint64_t prefetch_start_us = launcher_entry_us + (LAUNCHER_BG_FADE_MS + 60) * 1000ULL;
 
+    // Frame pacing + background-scan state (see the LAUNCHER_PF_* block above).
+    // lv_tick_ref_us is the real-time base LVGL is ticked from; keeping the
+    // sub-millisecond remainder in it means the tick tracks wall clock exactly
+    // instead of drifting a fraction of a ms per frame.
+    uint64_t lv_tick_ref_us  = time_us_64();
+    uint64_t pf_last_run_us  = lv_tick_ref_us;   // last frame a slice actually ran
+    bool     ui_animating    = false;            // set per frame by whatever is moving
+#if LAUNCHER_PF_PROFILE
+    uint32_t pf_frames = 0, pf_slices = 0, pf_skipped = 0;
+    uint32_t pf_worst_frame_us = 0, pf_worst_slice_us = 0;
+#endif
+
     launcher_app_t result = APP_GAMES;
     while (true) {
+        uint64_t frame_start_us = time_us_64();
+        ui_animating = false;
+
         watchdog_update();   // power is latched for the whole launcher session
 
         // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
@@ -5966,6 +6045,9 @@ launcher_app_t run_launcher(void) {
         // place. Nothing is touched once settled, so an idle homescreen redraws
         // nothing at all.
         if (cf_moving) {
+            // The strip is in flight: this frame belongs to the animation, and
+            // the background scans stay off it (LAUNCHER_PF_* block above).
+            ui_animating = true;
             int32_t  target = (int32_t)sel << 8;
             uint32_t el_ms  = (uint32_t)((now_nav - cf_start_us) / 1000ULL);
             if (el_ms >= cf_dur_ms) {
@@ -6001,6 +6083,8 @@ launcher_app_t run_launcher(void) {
                     break;
                 }
                 if (auto_launch_overlay && elapsed >= 2000000ULL) {
+                    // Pre-launch fade is an animation too — same rule.
+                    ui_animating = true;
                     if (lv_obj_has_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN))
                         lv_obj_clear_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN);
                     uint64_t f = elapsed - 2000000ULL;
@@ -6015,34 +6099,94 @@ launcher_app_t run_launcher(void) {
         prev_a = a; prev_start = start;
         prev_up = up; prev_down = down; prev_b = b;
 
-        // Chew through a small slice of the background scans on idle frames
-        // (the session-wide latch + watchdog already cover the SD mount).
-        // TWO lists are prefetched now — the music playlist AND the sorted
-        // ROM list — so picking either Music or Games is instant. They run
-        // SEQUENTIALLY (each owns the single SD mount only while active), in
-        // PRIORITY ORDER: whichever app was used last is built first, so the most
-        // likely pick is ready soonest. The other follows on remaining idle time.
-        // We never block on the "wrong" list: if the user picks an app whose list
-        // is already done, the cleanup below abandons the other mid-flight scan
-        // and launches immediately (see the result handling).
-        bool both_done = mp3_prefetch_done() && rom_prefetch_done();
-        if (time_us_64() >= prefetch_start_us && !both_done) {
-            if (last_used_app == APP_MUSIC) {
-                if (!mp3_prefetch_done())       mp3_prefetch_step(32);
-                else if (!rom_prefetch_done())  rom_prefetch_step(32);
-            } else {
-                if (!rom_prefetch_done())       rom_prefetch_step(32);
-                else if (!mp3_prefetch_done())  mp3_prefetch_step(32);
-            }
-        }
-
         // Mirror the clock/battery/steps text (and its flash fade) onto the
         // shadows before rendering. No-op when there's no picture.
         launcher_shadows_sync();
 
-        lv_tick_inc(5);
+        // Tick LVGL by REAL elapsed time rather than a flat 5ms. The flat tick
+        // made LVGL's clock run slower than the wall clock by whatever the frame
+        // actually cost, so a frame that ran long (a scan slice, a slow card)
+        // pushed the redraw out while cf_pos — computed from time_us_64 straight
+        // above — had already moved on. That desync IS the visible stutter; a
+        // real-time tick keeps the redraw cadence fixed no matter what else the
+        // frame did. The remainder stays in lv_tick_ref_us so nothing is lost.
+        uint64_t ui_start_us = time_us_64();
+        uint32_t tick_ms = (uint32_t)((ui_start_us - lv_tick_ref_us) / 1000ULL);
+        if (tick_ms) {
+            lv_tick_inc(tick_ms);
+            lv_tick_ref_us += (uint64_t)tick_ms * 1000ULL;
+        }
         lv_timer_handler();
-        sleep_ms(3);
+
+        // Chew through a slice of the background scans with the frame's LEFTOVER
+        // time — after the render, so what a slice eats is the idle sleep that
+        // was there anyway instead of time the UI wanted.
+        // TWO lists are prefetched — the music playlist AND the sorted ROM list —
+        // so picking either Music or Games is instant. They run SEQUENTIALLY
+        // (each owns the single SD mount only while active), in PRIORITY ORDER:
+        // whichever app was used last is built first, so the most likely pick is
+        // ready soonest. The other follows on remaining idle time. We never block
+        // on the "wrong" list: if the user picks an app whose list is already
+        // done, the cleanup below abandons the other mid-flight scan and launches
+        // immediately (see the result handling). The session-wide latch +
+        // watchdog already cover the SD mount.
+        const uint64_t frame_end_us = frame_start_us + LAUNCHER_FRAME_TARGET_US;
+        bool both_done = mp3_prefetch_done() && rom_prefetch_done();
+        if (time_us_64() >= prefetch_start_us && !both_done) {
+            uint64_t now_pf = time_us_64();
+            // Overdue = the animation guard has been holding the scan off for
+            // too long (a held direction glides frame after frame). Let one
+            // minimum slice through so a long hold slows the scan, not stops it.
+            bool overdue = (now_pf - pf_last_run_us) >= (LAUNCHER_PF_MAX_STALL_MS * 1000ULL);
+
+            uint32_t slice_us = 0;
+            if (!ui_animating || overdue) {
+                if (now_pf < frame_end_us) slice_us = (uint32_t)(frame_end_us - now_pf);
+                if (slice_us > LAUNCHER_PF_SLICE_MAX_US) slice_us = LAUNCHER_PF_SLICE_MAX_US;
+                // Too little slack to be worth a call — unless we're overdue, in
+                // which case take the floor and accept the small overrun.
+                if (slice_us < LAUNCHER_PF_SLICE_MIN_US)
+                    slice_us = overdue ? LAUNCHER_PF_SLICE_MIN_US : 0;
+            }
+#if LAUNCHER_PF_PROFILE
+            if (!slice_us && ui_animating) pf_skipped++;
+#endif
+            if (slice_us) {
+                if (last_used_app == APP_MUSIC) {
+                    if (!mp3_prefetch_done())       mp3_prefetch_step_us(slice_us);
+                    else if (!rom_prefetch_done())  rom_prefetch_step_us(slice_us);
+                } else {
+                    if (!rom_prefetch_done())       rom_prefetch_step_us(slice_us);
+                    else if (!mp3_prefetch_done())  mp3_prefetch_step_us(slice_us);
+                }
+                pf_last_run_us = time_us_64();
+#if LAUNCHER_PF_PROFILE
+                pf_slices++;
+                uint32_t spent = (uint32_t)(pf_last_run_us - now_pf);
+                if (spent > pf_worst_slice_us) pf_worst_slice_us = spent;
+#endif
+            }
+        }
+
+        // Pace to a fixed cadence: sleep only what's left of the frame, so a
+        // frame that did scan work doesn't ALSO pay the old flat 3ms on top.
+        // A frame that overran (render, or an unsplittable sort) just doesn't
+        // sleep — the real-time tick above already absorbs it.
+        uint64_t frame_now = time_us_64();
+        if (frame_now < frame_end_us) sleep_us(frame_end_us - frame_now);
+        else                          sleep_us(500);   // never spin flat out
+#if LAUNCHER_PF_PROFILE
+        uint32_t frame_us = (uint32_t)(time_us_64() - frame_start_us);
+        if (frame_us > pf_worst_frame_us) pf_worst_frame_us = frame_us;
+        if (++pf_frames >= LAUNCHER_PF_PROFILE_WINDOW) {
+            printf("[LPF] worst frame %lu us, worst slice %lu us, slices %lu, "
+                   "guard-skips %lu\n",
+                   (unsigned long)pf_worst_frame_us, (unsigned long)pf_worst_slice_us,
+                   (unsigned long)pf_slices, (unsigned long)pf_skipped);
+            pf_frames = pf_slices = pf_skipped = 0;
+            pf_worst_frame_us = pf_worst_slice_us = 0;
+        }
+#endif
     }
 
     // Keep the prefetched list the chosen app needs; ABANDON the other one no

@@ -29,7 +29,10 @@ void open_mp3_menu(void);
 // Home-screen playlist prefetch (defined in mp3.h, driven from the launcher in
 // sd.h, which is included earlier). The launcher steps the scan while idle,
 // then keeps it (Music -> instant) or frees it (any other app / shutdown).
+// _step() is the entry-count form (finalize path); _step_us() the time-sliced
+// one the launcher frames call, which is what keeps a scan off the carousel.
 void mp3_prefetch_step(int budget);
+void mp3_prefetch_step_us(uint32_t slice_us);
 bool mp3_prefetch_done(void);
 void mp3_prefetch_discard(void);
 void mp3_prefetch_finalize_for_music(void);
@@ -39,6 +42,7 @@ void mp3_prefetch_finalize_for_music(void);
 // alphabetical list in PSRAM while idle so the picker opens sorted and instant.
 // Forward-declared here because load_cart_rom_file() (earlier in sd.h) frees it.
 void rom_prefetch_step(int budget);
+void rom_prefetch_step_us(uint32_t slice_us);
 bool rom_prefetch_done(void);
 void rom_prefetch_discard(void);
 void rom_prefetch_finalize_for_games(void);
