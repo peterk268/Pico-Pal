@@ -1060,6 +1060,14 @@ void in_game_menu() {
         // Power-cycle the cart: main.c re-runs gb_init/gb_reset on the ROM
         // already in PSRAM. Cart RAM (the live battery save) is deliberately
         // kept, exactly like pulling the power on real hardware.
+        //
+        // Flush cart RAM to the .sav FIRST. Keeping the block in memory is not
+        // enough on its own: the cold-booted game re-reads that SRAM, and a game
+        // that decides the contents are inconsistent will re-initialise them —
+        // and then power-off happily writes those wiped bytes over the .sav.
+        // Committing here means the pre-restart save is on the card before any
+        // of that can happen.
+        in_game_save_game(false);
         g_request_restart_rom = true;
     } else if (requested_action == IG_ACT_SLEEP) {
         // Save + sleep (panel off, 20MHz, WFI until a button) then resume.

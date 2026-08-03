@@ -1023,6 +1023,29 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
     gb->gb_ime  = s->gb_ime;
     gb->gb_halt = s->gb_halt;
 
+    // display.bg_palette / sp_palette are the DECODED form of BGP/OBP0/OBP1 and
+    // are only ever written by __gb_write's 0xFF47..0xFF49 cases. Restoring
+    // hram_io wholesale skips that decode, so a loaded state kept whatever
+    // gb_reset() left behind (BGP=0xFC -> almost everything dark) until the game
+    // next wrote a palette register — the classic "load a DMG save state, colours
+    // are wrong, they fix themselves on the next level" bug. Re-derive them from
+    // the bytes we just restored; no save-state format change needed since
+    // hram_io already carries the registers.
+    gb->display.bg_palette[0] =  gb->hram_io[IO_BGP]        & 0x03;
+    gb->display.bg_palette[1] = (gb->hram_io[IO_BGP]  >> 2) & 0x03;
+    gb->display.bg_palette[2] = (gb->hram_io[IO_BGP]  >> 4) & 0x03;
+    gb->display.bg_palette[3] = (gb->hram_io[IO_BGP]  >> 6) & 0x03;
+
+    gb->display.sp_palette[0] =  gb->hram_io[IO_OBP0]       & 0x03;
+    gb->display.sp_palette[1] = (gb->hram_io[IO_OBP0] >> 2) & 0x03;
+    gb->display.sp_palette[2] = (gb->hram_io[IO_OBP0] >> 4) & 0x03;
+    gb->display.sp_palette[3] = (gb->hram_io[IO_OBP0] >> 6) & 0x03;
+
+    gb->display.sp_palette[4] =  gb->hram_io[IO_OBP1]       & 0x03;
+    gb->display.sp_palette[5] = (gb->hram_io[IO_OBP1] >> 2) & 0x03;
+    gb->display.sp_palette[6] = (gb->hram_io[IO_OBP1] >> 4) & 0x03;
+    gb->display.sp_palette[7] = (gb->hram_io[IO_OBP1] >> 6) & 0x03;
+
 #if WALNUT_FULL_GBC_SUPPORT
     gb->cgb.cgbMode          = s->cgb.cgbMode;
     gb->cgb.doubleSpeed      = s->cgb.doubleSpeed;
