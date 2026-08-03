@@ -4463,6 +4463,16 @@ void rom_file_selector() {
     // the state gets refreshed in main so no need to read iox
     start = gpio_read(IOX_B_START);
 
+    // Same idea for A, opposite intent. The launcher hands off on the A PRESS
+    // edge, so we routinely arrive here with the button still down (or still
+    // chattering, which re-asserts nINT while it's down). Leaving prev_a at the
+    // blanket "released" above would turn that inherited press into a fresh edge
+    // for the loop below and load a ROM before the list is even on screen —
+    // START wants exactly that behaviour, A very much does not. Seeding BOTH
+    // sides from the live pin means a held A is already accounted for: no edge
+    // until the user actually presses it again in here.
+    a = prev_a = gpio_read(IOX_B_A);
+
 	// sleep_ms(3000);
 	print_memory_usage();
 
