@@ -662,6 +662,78 @@ void audio_init(void)
 	last_write_cycle = 0;
 }
 
+/* ---- Save state (accurate engine) --------------------------------------- *
+ * Everything the synthesis needs to resume mid-note. The timed-write queue
+ * (evq/evq_count/last_write_cycle/apu_cycle_base) is deliberately excluded: it
+ * describes register writes belonging to the frame that was in flight when the
+ * state was captured, which cannot be replayed against a different frame, so a
+ * load starts it clean instead. */
+struct apu_snapshot {
+	struct apu_chan chans[4];
+	uint8_t  wave_ram[16];
+	uint8_t  audio_mem[AUDIO_MEM_SIZE];
+	uint8_t  apu_power;
+	uint8_t  master_l;
+	uint8_t  master_r;
+	uint32_t fs_counter;
+	uint8_t  fs_step;
+};
+
+_Static_assert(sizeof(struct apu_snapshot) <= MINIGB_APU_STATE_BYTES,
+	       "APU snapshot outgrew MINIGB_APU_STATE_BYTES; bump it and the "
+	       "save-state version together");
+
+void audio_save_state(minigb_apu_state_t *out)
+{
+	struct apu_snapshot s;
+
+	if (out == NULL)
+		return;
+
+	memset(out, 0, sizeof(*out));
+	memset(&s, 0, sizeof(s));
+
+	memcpy(s.chans,     chans,     sizeof(s.chans));
+	memcpy(s.wave_ram,  wave_ram,  sizeof(s.wave_ram));
+	memcpy(s.audio_mem, audio_mem, sizeof(s.audio_mem));
+	s.apu_power  = apu_power;
+	s.master_l   = master_l;
+	s.master_r   = master_r;
+	s.fs_counter = fs_counter;
+	s.fs_step    = fs_step;
+
+	out->id   = MINIGB_APU_STATE_ID_ACCURATE;
+	out->size = (uint32_t)sizeof(s);
+	memcpy(out->blob, &s, sizeof(s));
+}
+
+bool audio_load_state(const minigb_apu_state_t *in)
+{
+	struct apu_snapshot s;
+
+	if (in == NULL || in->id != MINIGB_APU_STATE_ID_ACCURATE ||
+	    in->size != (uint32_t)sizeof(s))
+		return false;
+
+	memcpy(&s, in->blob, sizeof(s));
+
+	memcpy(chans,     s.chans,     sizeof(chans));
+	memcpy(wave_ram,  s.wave_ram,  sizeof(wave_ram));
+	memcpy(audio_mem, s.audio_mem, sizeof(audio_mem));
+	apu_power  = s.apu_power;
+	master_l   = s.master_l;
+	master_r   = s.master_r;
+	fs_counter = s.fs_counter;
+	fs_step    = s.fs_step;
+
+	/* Start the write queue clean (see the note above the struct). */
+	evq_count        = 0;
+	last_write_cycle = 0;
+	apu_cycle_base   = 0;
+
+	return true;
+}
+
 #else /* !MINIGB_APU_ACCURATE */
 /* ======================================================================== *
  *  Legacy engine (original minigb_apu, per-frame snapshot synthesis)        *
@@ -1259,5 +1331,59 @@ void audio_init(void)
 	}
 }
 
+/* ---- Save state (legacy engine) ----------------------------------------- *
+ * The legacy engine keeps its whole synthesis state in chans[] (which embeds
+ * the length/envelope/sweep counters and the wave sample), audio_mem[] and the
+ * master volumes, so the snapshot is just those three. Tagged with a different
+ * id than the accurate engine's: the two layouts share no fields, and loading
+ * one into the other would drive the channel timers with garbage. */
+struct apu_snapshot {
+	struct chan chans[4];
+	uint8_t     audio_mem[AUDIO_MEM_SIZE];
+	int32_t     vol_l;
+	int32_t     vol_r;
+};
+
+_Static_assert(sizeof(struct apu_snapshot) <= MINIGB_APU_STATE_BYTES,
+	       "APU snapshot outgrew MINIGB_APU_STATE_BYTES; bump it and the "
+	       "save-state version together");
+
+void audio_save_state(minigb_apu_state_t *out)
+{
+	struct apu_snapshot s;
+
+	if (out == NULL)
+		return;
+
+	memset(out, 0, sizeof(*out));
+	memset(&s, 0, sizeof(s));
+
+	memcpy(s.chans,     chans,     sizeof(s.chans));
+	memcpy(s.audio_mem, audio_mem, sizeof(s.audio_mem));
+	s.vol_l = vol_l;
+	s.vol_r = vol_r;
+
+	out->id   = MINIGB_APU_STATE_ID_LEGACY;
+	out->size = (uint32_t)sizeof(s);
+	memcpy(out->blob, &s, sizeof(s));
+}
+
+bool audio_load_state(const minigb_apu_state_t *in)
+{
+	struct apu_snapshot s;
+
+	if (in == NULL || in->id != MINIGB_APU_STATE_ID_LEGACY ||
+	    in->size != (uint32_t)sizeof(s))
+		return false;
+
+	memcpy(&s, in->blob, sizeof(s));
+
+	memcpy(chans,     s.chans,     sizeof(chans));
+	memcpy(audio_mem, s.audio_mem, sizeof(audio_mem));
+	vol_l = s.vol_l;
+	vol_r = s.vol_r;
+
+	return true;
+}
 
 #endif /* MINIGB_APU_ACCURATE */

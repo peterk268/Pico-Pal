@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define AUDIO_SAMPLE_RATE	44100
@@ -53,3 +54,44 @@ void audio_init(void);
  */
 void audio_extend_window(void);
 void audio_reset_window(void);
+
+/**
+ * RP2350-GBC save-state support.
+ *
+ * The APU's synthesis state (channel enables, frequency + envelope + length
+ * timers, sweep shadow, wave RAM, LFSR, frame-sequencer phase) lives entirely
+ * in this file's statics and is NOT reachable through the emulator's hram_io:
+ * reads/writes of 0xFF10..0xFF3F are routed straight to audio_read/audio_write.
+ * A save state that omits it therefore resumes with the PREVIOUS session's
+ * channels still running, and no note re-triggers until the game happens to
+ * write a sound register again. These two calls expose the state as an opaque
+ * blob so the front-end can serialise it alongside the CPU/PPU state.
+ *
+ * The blob is a raw struct copy, so it is only valid for the exact build that
+ * produced it. `id` tags which synthesis engine wrote it (MINIGB_APU_ACCURATE
+ * selects a completely different internal layout), and audio_load_state()
+ * refuses anything it does not recognise rather than loading garbage into the
+ * channel timers.
+ */
+#define MINIGB_APU_STATE_BYTES       512
+
+#define MINIGB_APU_STATE_ID_NONE     0u
+#define MINIGB_APU_STATE_ID_ACCURATE 0x41555041u   /* 'APUA' */
+#define MINIGB_APU_STATE_ID_LEGACY   0x4C555041u   /* 'APUL' */
+
+typedef struct {
+	uint32_t id;                             /* MINIGB_APU_STATE_ID_*        */
+	uint32_t size;                           /* bytes of blob[] in use       */
+	uint8_t  blob[MINIGB_APU_STATE_BYTES];
+} minigb_apu_state_t;
+
+/** Capture the current APU state. Never fails; zero-fills unused blob bytes. */
+void audio_save_state(minigb_apu_state_t *out);
+
+/**
+ * Restore a snapshot taken by audio_save_state(). Returns false (leaving the
+ * APU untouched) if the snapshot is absent, was written by the other synthesis
+ * engine, or does not match this build's layout — callers should fall back to
+ * audio_init() so the APU is at least in a defined state.
+ */
+bool audio_load_state(const minigb_apu_state_t *in);

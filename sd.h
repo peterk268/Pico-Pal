@@ -659,8 +659,12 @@ cleanup:
 #define SAVE_STATE_MAGIC 0x50504753u  // 'PPGS' (PicoPal GB Save) - pick anything
 #endif
 
+// v1 -> v2 appended the APU snapshot (gb_save_state_t::apu) to the END of the
+// payload. Because it is strictly appended, a v1 file's bytes still map onto
+// the front of the current struct, so v1 states remain loadable (see the
+// version handling in read_cart_save_state); they just carry no audio state.
 #ifndef SAVE_STATE_VERSION
-#define SAVE_STATE_VERSION 1u
+#define SAVE_STATE_VERSION 2u
 #endif
 
 typedef struct {
@@ -719,7 +723,23 @@ typedef struct {
         uint16_t dmaDest;
     } cgb;
 #endif
+
+    // --- v2 additions. KEEP APPENDED AT THE END --------------------------
+    // Anything added here must go after every v1 field: the v1 compat path in
+    // read_cart_save_state() works by reading a short payload into the front of
+    // this struct, which only holds while the older layout stays a prefix of
+    // the current one. Inserting a field above instead of appending here will
+    // silently misinterpret every existing .sta.
+    //
+    // The APU keeps its synthesis state in minigb_apu.c statics that hram_io
+    // never sees (0xFF10..0xFF3F route to audio_read/audio_write), so without
+    // this a load leaves the previous session's channels playing.
+    minigb_apu_state_t apu;
 } gb_save_state_t;
+
+// Size of the v1 payload = everything up to the appended v2 block. Used to
+// recognise and accept pre-v2 files.
+#define GB_SAVE_STATE_V1_SIZE ((uint32_t)offsetof(gb_save_state_t, apu))
 
 
 // ------------------------------------------------------------
@@ -833,6 +853,13 @@ void write_cart_save_state(struct gb_s *gb, bool hold_sd_busy, int override_slot
     s->cgb.dmaSize   = gb->cgb.dmaSize;
     s->cgb.dmaSource = gb->cgb.dmaSource;
     s->cgb.dmaDest   = gb->cgb.dmaDest;
+#endif
+
+#if ENABLE_SOUND
+    // Channel timers / envelopes / length counters / wave RAM / LFSR / frame
+    // sequencer phase. Tagged with the synthesis engine that wrote it so the
+    // other engine's build refuses it instead of loading garbage.
+    audio_save_state(&s->apu);
 #endif
     // End build payload
 
@@ -959,15 +986,24 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
         goto cleanup;
     }
 
-    if (hdr.version != SAVE_STATE_VERSION) {
-        printf("E save state version mismatch: file=%lu expected=%u\n",
+    // v2 appended the APU snapshot to the end of the payload, so a v1 file is
+    // still a valid prefix of the current struct: read its shorter payload into
+    // the front and leave the appended block zeroed. Anything older/newer than
+    // the range we know about is refused.
+    if (hdr.version > SAVE_STATE_VERSION || hdr.version == 0) {
+        printf("E save state version unsupported: file=%lu newest known=%u\n",
                (unsigned long)hdr.version, (unsigned)SAVE_STATE_VERSION);
         goto cleanup;
     }
 
-    if (hdr.payload_size != sizeof(gb_save_state_t)) {
-        printf("E save state size mismatch: file=%lu expected=%u\n",
-               (unsigned long)hdr.payload_size, (unsigned)sizeof(gb_save_state_t));
+    const uint32_t expect_size = (hdr.version >= 2u)
+                                     ? (uint32_t)sizeof(gb_save_state_t)
+                                     : GB_SAVE_STATE_V1_SIZE;
+
+    if (hdr.payload_size != expect_size) {
+        printf("E save state size mismatch: file=%lu expected=%lu (v%lu)\n",
+               (unsigned long)hdr.payload_size, (unsigned long)expect_size,
+               (unsigned long)hdr.version);
         goto cleanup;
     }
 
@@ -976,10 +1012,13 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
         printf("E malloc failed for save state (%u bytes)\n", (unsigned)sizeof(*s));
         goto cleanup;
     }
+    // Zero first: on a v1 file the appended block is never read from disk, and
+    // the APU restore below must see an empty (id == 0) snapshot, not heap junk.
+    memset(s, 0, sizeof(*s));
 
     size_t read_total = 0;
-    while (read_total < sizeof(*s)) {
-        UINT chunk = (UINT)(((sizeof(*s) - read_total) > 4096) ? 4096 : (sizeof(*s) - read_total));
+    while (read_total < expect_size) {
+        UINT chunk = (UINT)(((expect_size - read_total) > 4096) ? 4096 : (expect_size - read_total));
         fr = f_read(&fil, ((uint8_t *)s) + read_total, chunk, &br);
         if (fr != FR_OK || br != chunk) {
             break;
@@ -987,13 +1026,14 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
         read_total += br;
         watchdog_update();
     }
-    if (fr != FR_OK || read_total != sizeof(*s)) {
+    if (fr != FR_OK || read_total != expect_size) {
         printf("E f_read(state) error: %s (%d), br=%u\n", FRESULT_str(fr), fr, (unsigned)br);
         goto cleanup;
     }
 
     if (hdr.crc32 != 0) {
-        uint32_t crc = crc32_ieee(s, sizeof(*s));
+        // CRC covers exactly the bytes the file carries, not the zero-padded tail.
+        uint32_t crc = crc32_ieee(s, expect_size);
         if (crc != hdr.crc32) {
             printf("E save state CRC mismatch: file=0x%08lx calc=0x%08lx\n",
                    (unsigned long)hdr.crc32, (unsigned long)crc);
@@ -1071,6 +1111,21 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
     gb->cgb.dmaSize         = s->cgb.dmaSize;
     gb->cgb.dmaSource       = s->cgb.dmaSource;
     gb->cgb.dmaDest         = s->cgb.dmaDest;
+#endif
+
+#if ENABLE_SOUND
+    // No usable snapshot (pre-v2 file, or one written by the other synthesis
+    // engine) -> reset the APU rather than leaving it alone. Leaving it alone
+    // means the channels from before the load keep running: the old track
+    // audibly bleeds through until the game next writes a sound register.
+    // Post-boot defaults are silent-until-written, which is the lesser evil.
+    if (!audio_load_state(&s->apu)) {
+        if (s->apu.id != MINIGB_APU_STATE_ID_NONE) {
+            printf("I save state APU snapshot not usable (id=0x%08lx) - resetting APU\n",
+                   (unsigned long)s->apu.id);
+        }
+        audio_init();
+    }
 #endif
     // ---- END APPLY RESTORE ----
 
