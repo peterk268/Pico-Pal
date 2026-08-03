@@ -2988,7 +2988,11 @@ void update_bottom_bar(lv_obj_t *left, lv_obj_t *right, bool show_settings) {
 #define UI_PAGE_DOTS_MAX    12   // widest strip; beyond this the window slides
 #define UI_PAGE_DOT_SIZE     5   // bitmap is square, this is both w and h
 #define UI_PAGE_DOT_PITCH    7   // dot-to-dot spacing (2px of air between dots)
-#define UI_PAGE_NOTCH_PAD    3   // air between the rule's cut end and a dot
+// Air between the rule's cut end and a dot. The cut ends are rounded, so the
+// corner arc already peels the line away from the dots on its own — this is 0
+// where a square-ended rule wanted 3. Negative tucks the dots in over the
+// hooks; the arc is well clear of them vertically until about -4.
+#define UI_PAGE_NOTCH_PAD    0
 #define UI_PAGE_END_CAPS     0   // 1 = tick the rule's cut ends up/down
 #define UI_PAGE_CAP_HALF     2   // half-height of an end tick, above and below
 #define UI_PAGE_DOT_OFF_OPA  LV_OPA_70   // an unvisited page
@@ -3038,7 +3042,9 @@ typedef struct {
     lv_obj_t  *dot[];                     // n_dot entries, sized at alloc time
 } ui_page_dots_t;
 
-// One hairline of the rule. Style-stripped so nothing but the fill draws.
+#if UI_PAGE_END_CAPS
+// One hairline. Style-stripped so nothing but the fill draws — the end ticks
+// want hard square ends, so they stay plain rectangles.
 static lv_obj_t *ui_page_rule(lv_obj_t *parent, lv_color_t c,
                               lv_coord_t w, lv_coord_t h) {
     lv_obj_t *o = lv_obj_create(parent);
@@ -3047,6 +3053,30 @@ static lv_obj_t *ui_page_rule(lv_obj_t *parent, lv_color_t c,
     lv_obj_set_size(o, w, h);
     lv_obj_set_style_bg_color(o, c, 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    return o;
+}
+#endif
+
+// Half of the rule, drawn the way the TOP bar draws its line: a top border on
+// a rounded box, so the ends taper into the corner arc by themselves instead of
+// being told how far to hold off the screen edge.
+//
+// Two consequences of borrowing the top bar's trick:
+//   - The radius is clamped to half the SHORT side, so a 1px-tall box rounds to
+//     nothing. The box has to be 2*r tall, with a transparent fill, and only its
+//     top border shows.
+//   - Radius is per-object, not per-corner, so the gap-facing end curves down
+//     too — small hooks flanking the dots.
+static lv_obj_t *ui_page_run(lv_obj_t *parent, lv_color_t c, lv_coord_t r) {
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(o, 1, 0);
+    lv_obj_set_style_border_side(o, LV_BORDER_SIDE_TOP, 0);
+    lv_obj_set_style_border_color(o, c, 0);
+    lv_obj_set_style_radius(o, r, 0);
+    lv_obj_set_size(o, 1, 2 * r);   // width comes from update(); height feeds the arc
     return o;
 }
 
@@ -3087,8 +3117,9 @@ static ui_page_dots_t *ui_page_dots_create(lv_obj_t *bar, uint16_t pages) {
 
     lv_color_t c = lv_obj_get_style_border_color(bar, LV_PART_MAIN);
 
-    pd->run_l = ui_page_rule(bar, c, 1, 1);   // real widths come from update()
-    pd->run_r = ui_page_rule(bar, c, 1, 1);
+    lv_coord_t r = lv_obj_get_style_radius(bar, LV_PART_MAIN);
+    pd->run_l = ui_page_run(bar, c, r);       // real widths come from update()
+    pd->run_r = ui_page_run(bar, c, r);
 #if UI_PAGE_END_CAPS
     pd->cap_l = ui_page_rule(bar, c, 1, 2 * UI_PAGE_CAP_HALF + 1);
     pd->cap_r = ui_page_rule(bar, c, 1, 2 * UI_PAGE_CAP_HALF + 1);
@@ -3139,9 +3170,11 @@ static void ui_page_dots_update(ui_page_dots_t *pd, uint16_t page, bool visible)
     const lv_coord_t xl   = (DISP_HOR_RES - gap) / 2;   // first column of the gap
     const lv_coord_t xr   = xl + gap;                   // rule picks up again here
 
-    lv_obj_set_size(pd->run_l, xl, 1);
+    // Each run spans its full half of the bar; the corner radius takes care of
+    // holding the visible line off the screen edge.
+    lv_obj_set_width(pd->run_l, xl);
     ui_page_place(pd, pd->run_l, 0, 0);
-    lv_obj_set_size(pd->run_r, DISP_HOR_RES - xr, 1);
+    lv_obj_set_width(pd->run_r, DISP_HOR_RES - xr);
     ui_page_place(pd, pd->run_r, xr, 0);
     if (pd->cap_l) ui_page_place(pd, pd->cap_l, xl,     -UI_PAGE_CAP_HALF);
     if (pd->cap_r) ui_page_place(pd, pd->cap_r, xr - 1, -UI_PAGE_CAP_HALF);
