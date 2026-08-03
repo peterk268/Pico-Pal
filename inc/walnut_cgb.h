@@ -7988,6 +7988,30 @@ void gb_reset(struct gb_s *gb)
 	gb->cgb.BGPaletteID = 0;
 	gb->cgb.OAMPaletteInc = 0;
 	gb->cgb.BGPaletteInc = 0;
+	/* fixPalette is the RGB565 form of BG/OAMPalette above, normally rebuilt
+	 * one entry at a time by the 0xFF69/0xFF6B writes. Those writes don't
+	 * happen on a reset, so without this it keeps the PREVIOUS session's
+	 * colours: an in-place "Restart Game" re-renders the freshly booted game
+	 * through the old game's palette until it happens to write palette data.
+	 * Rebuild it here, and bump the epoch / dirty mask so the front-end's
+	 * converted-palette cache (see refresh_cgb_palette_cache) can't early-out
+	 * on a stale epoch and keep serving the old colours. */
+	for (int i = 0; i < 0x20; i++)
+	{
+		uint16_t bg  = (uint16_t)((gb->cgb.BGPalette [(i << 1) + 1] << 8) |
+		                           gb->cgb.BGPalette [(i << 1)]);
+		uint16_t oam = (uint16_t)((gb->cgb.OAMPalette[(i << 1) + 1] << 8) |
+		                           gb->cgb.OAMPalette[(i << 1)]);
+#if WALNUT_GB_RGB565_BIGENDIAN
+		gb->cgb.fixPalette[i]        = bgr555_to_rgb565BE_accurate(bg);
+		gb->cgb.fixPalette[0x20 + i] = bgr555_to_rgb565BE_accurate(oam);
+#else
+		gb->cgb.fixPalette[i]        = bgr555_to_rgb565_accurate(bg);
+		gb->cgb.fixPalette[0x20 + i] = bgr555_to_rgb565_accurate(oam);
+#endif
+	}
+	gb->cgb.paletteDirtyMask = ~0ull;
+	gb->cgb.paletteEpoch++;
 	gb->cgb.dmaActive = 1;  // Not active
 	gb->cgb.dmaMode = 0;
 	gb->cgb.dmaSize = 0;
