@@ -3364,9 +3364,27 @@ static play_result_t mp3_play_single_track(const char *filepath,
         printf("%s duration: %u ms (%llu frames @ %u Hz)\n", codec_name,
                g_total_duration_ms, (unsigned long long)m4a->total_frames, m4a->sample_rate);
 
-        // Resume: seek to approximate frame offset if requested.
+        // Resume: seek to the saved position.
+        //
+        // M4A must NOT use the byte-offset ratio the other formats use. An MP4
+        // file is header + mdat, and the header (moov/ilst, cover art) is not
+        // audio, so frame = total_frames * byte / file_size overshoots by
+        // (header/file_size) * (frames remaining) -- a fixed-percentage jump
+        // FORWARD that compounds on every relaunch (tens of seconds per launch
+        // on an art-heavy file). played_frames is an absolute PCM frame counter
+        // for M4A, so the saved position_ms is exact: use it and let
+        // m4a_seek_to_pcm_frame() land on the packet via the sample tables.
+        // The byte ratio stays only as the fallback for pre-existing resume
+        // files written before position_ms was plumbed through.
         if (g_byte_offset > 0 && track_sample_rate > 0 && g_total_duration_ms > 0 && m4a->total_frames > 0) {
-            uint64_t target_frame = m4a->total_frames * g_byte_offset / file_size;
+            uint64_t target_frame = (resume_position_ms > 0)
+                ? ((uint64_t)resume_position_ms * track_sample_rate / 1000u)
+                : (m4a->total_frames * g_byte_offset / file_size);
+            if (target_frame >= m4a->total_frames)
+                target_frame = m4a->total_frames - 1;
+            printf("%s resume: seeking to frame %llu (%u ms)\n", codec_name,
+                   (unsigned long long)target_frame,
+                   (unsigned)(target_frame * 1000 / track_sample_rate));
             if (m4a_seek_to_pcm_frame(m4a, target_frame)) {
                 played_frames = target_frame;
                 g_time_display_base_frames = played_frames;
@@ -6129,7 +6147,9 @@ void play_mp3_stream(const char *start_filename) {
             g_resume.track_index < g_track_count) {
 
         current_index        = g_resume.track_index;
-        resume_position_ms   = g_resume.position_ms * 0;
+        // Consumed ONLY by the M4A resume path (exact PCM-frame seek). MP3 /
+        // WAV / FLAC still resume from g_byte_offset and ignore this.
+        resume_position_ms   = g_resume.position_ms;
         g_byte_offset        = g_resume.byte_offset;
         g_shuffle_enabled    = g_resume.shuffle;
         g_repeat_mode        = (repeat_mode_t)g_resume.repeat_mode;
