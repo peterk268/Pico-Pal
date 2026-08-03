@@ -5188,25 +5188,20 @@ void print_sd_free_space(void) {
 #ifndef LAUNCHER_CF_SIDE_DARK
 #define LAUNCHER_CF_SIDE_DARK  LV_OPA_30   // blend toward black at |d| >= 1
 #endif
-// Soft shadow that grounds the centred icon against the wallpaper. Faded out by
-// |d| = 0.5 — a shadow is drawn on the object's 64x64 box, which only matches
-// the artwork at full zoom, and shadow_opa 0 makes LVGL skip the blur entirely.
-// The offset must be roughly the blur width and the spread negative, or the
-// blur escapes all four sides equally and reads as a glow instead of a shadow:
-// spread pulls the shadow rect inside the icon, offset pushes it down, and the
-// artwork then covers everything but the bottom edge.
-#ifndef LAUNCHER_CF_SHADOW_W
-#define LAUNCHER_CF_SHADOW_W   12
-#endif
-#ifndef LAUNCHER_CF_SHADOW_Y
-#define LAUNCHER_CF_SHADOW_Y   8
-#endif
-#ifndef LAUNCHER_CF_SHADOW_SPREAD
-#define LAUNCHER_CF_SHADOW_SPREAD (-4)
-#endif
-#ifndef LAUNCHER_CF_SHADOW_OPA
-#define LAUNCHER_CF_SHADOW_OPA LV_OPA_40
-#endif
+// The icons deliberately have NO drop shadow. One was tried and removed: a
+// shadow is drawn on the object's BOX by the rect pass, while the artwork is
+// scaled by lv_img_set_zoom, and reconciling the two through a glide never
+// looked right. Two attempts are on record so they aren't repeated —
+//   * shrinking the box to the zoomed artwork (transform_width/height, which
+//     move only the rect part, never the image), so the shadow tracked the
+//     picture at every size;
+//   * ramping its strength across the whole step instead of cutting it at
+//     |d| = 0.5, so an icon was never gliding over unshadowed wallpaper.
+// Both are correct in themselves and neither removed the flash of colour that
+// sweeps under a growing icon, so the shadow is simply gone. Anything that
+// grounds these icons in future wants to live in the icon's own pixels (baked
+// into the PNG's alpha, which scales with the zoom for free), not in a style
+// applied to a box that doesn't match what's drawn.
 #ifndef LAUNCHER_CF_Y
 #define LAUNCHER_CF_Y          -8          // strip's vertical offset from centre
 #endif
@@ -5635,10 +5630,6 @@ static void launcher_cf_layout(int sel, lv_obj_t **slot, int32_t pos) {
                                      (((LV_OPA_COVER - LAUNCHER_CF_SIDE_OPA) * f) >> 8));
         lv_coord_t y    = (lv_coord_t)((LAUNCHER_CF_SIDE_DROP * f) >> 8);
         lv_opa_t   dark = (lv_opa_t)((LAUNCHER_CF_SIDE_DARK * f) >> 8);
-        // Shadow only near the centre, where the object's box still matches the
-        // artwork; gone by |d| = 0.5, which also skips the blur while gliding.
-        lv_opa_t   shad = (f >= 128) ? LV_OPA_TRANSP
-                                     : (lv_opa_t)((LAUNCHER_CF_SHADOW_OPA * (128 - f)) / 128);
 
         launcher_set_hidden(slot[k], false);
         lv_obj_set_style_translate_x(slot[k], x, 0);
@@ -5646,7 +5637,6 @@ static void launcher_cf_layout(int sel, lv_obj_t **slot, int32_t pos) {
         lv_img_set_zoom(slot[k], zoom);
         lv_obj_set_style_opa(slot[k], opa, 0);
         lv_obj_set_style_img_recolor_opa(slot[k], dark, 0);
-        lv_obj_set_style_shadow_opa(slot[k], shad, 0);
     }
 }
 
@@ -5824,11 +5814,7 @@ launcher_app_t run_launcher(void) {
         // them live in launcher_cf_layout.
         lv_obj_set_style_img_recolor(slot[k], lv_color_black(), 0);
         lv_obj_set_style_img_recolor_opa(slot[k], LV_OPA_TRANSP, 0);
-        lv_obj_set_style_shadow_color(slot[k], lv_color_black(), 0);
-        lv_obj_set_style_shadow_width(slot[k], LAUNCHER_CF_SHADOW_W, 0);
-        lv_obj_set_style_shadow_ofs_y(slot[k], LAUNCHER_CF_SHADOW_Y, 0);
-        lv_obj_set_style_shadow_spread(slot[k], LAUNCHER_CF_SHADOW_SPREAD, 0);
-        lv_obj_set_style_shadow_opa(slot[k], LV_OPA_TRANSP, 0);
+        // No shadow here on purpose — see the LAUNCHER_CF_SIDE_* block above.
         lv_obj_align(slot[k], LV_ALIGN_CENTER, 0, LAUNCHER_CF_Y);
         lv_obj_add_flag(slot[k], LV_OBJ_FLAG_HIDDEN);    // laid out below
     }
