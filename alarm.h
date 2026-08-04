@@ -1827,6 +1827,15 @@ void run_alarm_clock(void) {
             }
 
             // ── Peripheral shutdown (mirrors sleep_and_shutdown_peripherals) ──
+#if ENABLE_ESP
+            // This is the LONGEST sleep on the device (potentially all night), so
+            // an ESP left powered here costs more than every other saving on this
+            // path combined. Same hand-down as the game sleep, but WITHOUT
+            // remembering the sink: this wakes into the sunrise, whose alarm sound
+            // goes through the DAC, and handing audio back to BT would park that
+            // DAC in reset -- a silent alarm.
+            bt_link_suspend_ex(false);
+#endif
             shutdown_lcd(true, true);
             decrease_pwr_brightness(MAX_BRIGHTNESS);
             gpio_write(IOX_AUDIO_EN, 0);

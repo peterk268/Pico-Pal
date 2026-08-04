@@ -1023,16 +1023,12 @@ static uint32_t   s_bt_last_status_us = 0;  // last valid MISO status (drives th
 static uint32_t   s_bt_last_txn_us   = 0;   // last audio transaction (lag baseline)
 static uint8_t    s_bt_bad_state     = 0;   // consecutive non-STREAMING state bytes
 
-// Restore local audio output after the BT stream drops (disconnect / stop): re-init
-// the codec, exactly like extreme_powersave_exit(). Shared by bt_audio_service()
-// (GBC/boot, UART-detected) and the Music refill path (MISO-detected). Clears both
-// BT flags.
-//
-// Unchanged from when the hand-off cut the rail: setup_dac() opens with the same
-// P0 R1 soft reset dac_bt_release() left the chip in, so a full re-init is exactly
-// what a reset-parked chip needs and there is no second wake path to keep in sync.
-// (Reset wipes the register file, so EQ/DRC/3D have to be reprogrammed regardless.)
-static inline void bt_stream_dropped(void)
+// Drop every trace of the current streaming session WITHOUT touching the codec.
+// Split out of bt_stream_dropped() because the sleep/power-save hand-down
+// (bt_link_suspend) needs exactly this half: it is on its way to cutting the
+// audio rail, so re-initialising the DAC here would be undone microseconds later
+// and the wake path re-inits it anyway.
+static inline void bt_session_reset(void)
 {
     // Clear the streaming flag FIRST: setup_dac() ends in apply_channel_mode(),
     // which skips the I2C write while it thinks BT still owns the (reset) DAC.
@@ -1046,6 +1042,23 @@ static inline void bt_stream_dropped(void)
     s_bt_free_est      = 0;
     s_bt_last_txn_us   = 0;
     s_bt_bad_state     = 0;
+}
+
+// Restore local audio output after the BT stream drops (disconnect / stop): re-init
+// the codec, exactly like extreme_powersave_exit(). Shared by bt_audio_service()
+// (GBC/boot, UART-detected) and the Music refill path (MISO-detected). Clears both
+// BT flags.
+//
+// Unchanged from when the hand-off cut the rail: setup_dac() opens with the same
+// P0 R1 soft reset dac_bt_release() left the chip in, so a full re-init is exactly
+// what a reset-parked chip needs and there is no second wake path to keep in sync.
+// (Reset wipes the register file, so EQ/DRC/3D have to be reprogrammed regardless.)
+//
+// NOT the sleep path: that one wants the session cleared but the codec left alone
+// (bt_link_suspend -> bt_session_reset), since the rail is about to go down.
+static inline void bt_stream_dropped(void)
+{
+    bt_session_reset();
     // The hand-off no longer touches this pin, but other paths (extreme powersave,
     // in-game menu, boot) do cycle it -- idempotent re-assert on a rare path.
     gpio_write(IOX_AUDIO_EN, 1);
@@ -1054,6 +1067,236 @@ static inline void bt_stream_dropped(void)
     detect_headphones();
     prev_headphones_present = !headphones_present;  // force routing re-eval
     printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
+}
+
+// Hand the audio out over to BT: park the codec in soft reset (the rail stays up
+// -- the volume pot hangs off it) and arm the session state both tees read.
+// Called on every not-streaming -> STREAMING edge, whichever path spotted it:
+// the doorbell (GBC/Music) or the wake-side reconnect below.
+static inline void bt_take_over_audio(void)
+{
+    dac_bt_release();                       // codec into reset, rail (and pot) stay up
+    g_bt_streaming      = true;
+    g_bt_refill_wanted  = true;             // prime the first Music top-up
+    g_bt_ring_paced     = false;            // no ring reading yet -> timer fallback
+    s_bt_free_known     = false;
+    s_bt_bad_state      = 0;
+    s_bt_last_status_us = time_us_32();
+    apply_channel_mode();                   // BT sink is stereo under CH_AUTO
+    printf("[bt] streaming -> DAC in reset, audio to BT\n");
+}
+
+// MARK: - BT across sleep and extreme battery save
+//
+// Every sleep loop and MODE_POWERSAVE share one property: the app stops
+// producing audio. Left alone, the ESP keeps a live A2DP link up over that --
+// radio powered, sink held "connected", ring draining into padded silence -- and
+// on a sleep that lasts hours the ESP is then the single largest consumer on the
+// board while doing nothing at all. So the entry points hand the link DOWN
+// (bt_link_suspend) and the exits bring it back UP (bt_link_resume).
+//
+// The asymmetry is deliberate: suspend is synchronous and bounded (a few hundred
+// ms, and it is on a path that is already tearing the panel and the SD card
+// down), while resume is a STATE MACHINE serviced from the app loops. A cold ESP
+// needs ~500ms before it can answer UART and a sink can take seconds to accept a
+// reconnect; blocking the wake -- or a power-save toggle mid-game -- for that
+// would be worse than the few seconds of speaker audio the async path costs.
+//
+// If the sink never comes back, nothing is stuck: the DAC was re-inited by the
+// wake path and audio simply stays local, exactly as if BT had never connected.
+enum { BT_WAKE_IDLE = 0, BT_WAKE_BOOTING, BT_WAKE_CONNECTING };
+
+static uint8_t  s_bt_saved_mac[6]    = {0};
+static bool     s_bt_have_saved_mac  = false;  // sink to reconnect on wake
+static bool     s_bt_esp_powered_off = false;  // we cut IOX_ESP_EN
+static uint8_t  s_bt_wake_phase      = BT_WAKE_IDLE;
+static uint32_t s_bt_wake_ready_us   = 0;      // ESP boot deadline (no UART before)
+static uint32_t s_bt_wake_give_up_us = 0;      // reconnect window deadline
+static uint32_t s_bt_wake_poll_us    = 0;      // next status poll
+static uint32_t s_bt_wake_retry_us   = 0;      // next re-issued connect
+static uint8_t  s_bt_wake_no_reply   = 0;      // consecutive silent status polls
+
+// Tear the BT link down and (by default) power the ESP32 off. Safe to call from
+// any sleep/power-save entry, including when BT was never connected or the ESP is
+// already down -- it is a no-op then bar the power cut.
+//
+// `remember_sink` = should the wake try to get this sink back? The alarm passes
+// false ON PURPOSE: it wakes into the sunrise, whose alarm sound is played
+// through the DAC, and taking audio back over to BT would park that DAC in reset
+// and silence the alarm. Everything else passes true.
+static inline void bt_link_suspend_ex(bool remember_sink)
+{
+    // A reconnect still in flight is cancelled -- but its sink is NOT forgotten
+    // (below): sleeping again moments after a wake would otherwise drop the device
+    // we were in the middle of getting back, and the ESP may not even be answering
+    // yet to tell us about it.
+    bool reconnect_pending = (s_bt_wake_phase != BT_WAKE_IDLE);
+    s_bt_wake_phase = BT_WAKE_IDLE;
+    if (s_bt_esp_powered_off) return;       // already down (re-entry / nested sleep)
+
+    // Any doorbell edge still unread dies with the link: leaving it set would send
+    // the first post-wake bt_audio_service() into a UART round trip against an ESP
+    // that is still cold-booting, for an event that no longer means anything.
+    g_esp_event_pending = false;
+
+    // Remember the sink BEFORE disconnecting -- the status goes to READY with an
+    // all-zero peer the moment the link drops, so afterwards there is nothing to
+    // reconnect to.
+    watchdog_update();                      // two UART round trips follow
+    esp_link_bt_status_t st;
+    if (!reconnect_pending) s_bt_have_saved_mac = false;
+    if (!remember_sink)     s_bt_have_saved_mac = false;
+    if (esp_link_bt_get_status(&st) &&
+        (st.state == ESP_LINK_BT_CONNECTING ||
+         st.state == ESP_LINK_BT_CONNECTED  ||
+         st.state == ESP_LINK_BT_STREAMING)) {
+        if (remember_sink) {
+            for (int i = 0; i < 6; ++i) {
+                if (st.mac[i]) { s_bt_have_saved_mac = true; break; }
+            }
+            if (s_bt_have_saved_mac) memcpy(s_bt_saved_mac, st.mac, 6);
+        }
+
+        esp_link_bt_disconnect();
+        watchdog_update();
+        // Let the ESP close A2DP properly rather than yanking its power mid-link:
+        // a clean disconnect puts the sink back in its idle/pairable state instead
+        // of leaving it waiting on a device that vanished. Bounded -- a sink that
+        // never answers must not hold the sleep up.
+        for (uint32_t waited = 0; waited < ESP_BT_SUSPEND_WAIT_MS; waited += 50) {
+            sleep_ms(50);
+            watchdog_update();
+            if (esp_link_bt_get_status(&st) && st.state < ESP_LINK_BT_CONNECTING) break;
+        }
+        printf("[bt] suspend: disconnected%s\n",
+               s_bt_have_saved_mac ? " (will retry on wake)" : "");
+    }
+
+    bt_session_reset();   // stop both tees; the DAC is re-inited by the wake path
+
+#if ESP_SLEEP_POWER_DOWN
+    // Cut the ESP's power, then take IOX P16 back from the event line and return
+    // it to its other role: the ESP's GPIO0 BOOT STRAP, an OUTPUT driven high.
+    // Both halves are mandatory --
+    //   - an unpowered ESP stops driving the pin, and a floating IOX INPUT
+    //     chatters. A Port1 input change latches nINT, and NOTHING in the sleep
+    //     loop clears a Port1-sourced latch (it only ever reads Port0), so the
+    //     line would stay low forever: no further falling edge, no button wake.
+    //   - the strap must read HIGH when EN rises again or the ESP boots into the
+    //     ROM UART download loader instead of its app.
+    // Order matters: EN first, so we are never driving the pin against a live ESP
+    // still driving GPIO0. That leaves it floating for the two I2C writes in
+    // between, which is exactly what the latch clear at the end is for.
+    g_esp_event_line_enabled = false;       // esp_event_poll() no-ops while down
+    gpio_write(IOX_ESP_EN, 0);              // ESP32 off
+    gpio_write(IOX_ESP_BOOT, 1);            // strap level into the output register
+    config_iox_port(1, IOX_PORT1_CONFIG);   // ...then bit6 back to OUTPUT
+    iox_clear_port1_latch();                // drop any nINT the float just latched
+    s_bt_esp_powered_off = true;
+#endif
+}
+
+static inline void bt_link_suspend(void) { bt_link_suspend_ex(true); }
+
+// Bring the link back after a sleep / power-save exit. Returns immediately: the
+// ESP boot wait, the event-line handover and the reconnect are all driven by
+// bt_link_service() from the app loops.
+static inline void bt_link_resume(void)
+{
+    if (!s_bt_esp_powered_off && !s_bt_have_saved_mac) return;  // nothing suspended
+
+#if ENABLE_EXTREME_BATTERY_SAVE && ESP_BT_OFF_IN_POWERSAVE
+    // Sleeping and waking while STILL in extreme battery save (the in-game menu
+    // lets you) must not undo the mode's own suspend -- the wake goes straight
+    // back into a mode that produces no audio at all, so there is nothing for a
+    // reconnected sink to play. Stay down; extreme_powersave_exit() calls us again
+    // when the mode really ends.
+    if (run_mode == MODE_POWERSAVE) return;
+#endif
+
+    uint32_t now = time_us_32();
+    if (s_bt_esp_powered_off) {
+        gpio_write(IOX_ESP_EN, 1);          // strap (P16) is already high, driven
+        s_bt_esp_powered_off = false;
+        s_bt_wake_ready_us   = now + ESP_BT_BOOT_MS * 1000u;
+    } else {
+        s_bt_wake_ready_us   = now;
+    }
+    // Armed from HERE, not from the first service call: an app that never services
+    // the wake (the launcher, a menu left open) would otherwise keep it pending
+    // indefinitely and fire a connect hours later, at a sink the user has walked
+    // away from. bt_link_service() re-arms it once the reconnect actually starts.
+    s_bt_wake_give_up_us = s_bt_wake_ready_us + ESP_BT_RESUME_WINDOW_MS * 1000u;
+    s_bt_wake_phase      = BT_WAKE_BOOTING;
+}
+
+// Drive the post-wake bring-up. Called from the app loops (via bt_audio_service()
+// for GBC, and the Music loop); a single compare in the common idle case.
+static inline void bt_link_service(void)
+{
+    if (s_bt_wake_phase == BT_WAKE_IDLE) return;
+
+    uint32_t now = time_us_32();
+
+    // Whole-window expiry, checked in every phase (see bt_link_resume).
+    if ((int32_t)(now - s_bt_wake_give_up_us) >= 0) {
+        printf("[bt] wake: sink did not come back, staying on the speaker\n");
+        s_bt_wake_phase = BT_WAKE_IDLE;
+        return;
+    }
+
+    if ((int32_t)(now - s_bt_wake_ready_us) < 0) return;    // ESP still cold-booting
+
+    if (s_bt_wake_phase == BT_WAKE_BOOTING) {
+        // The ESP app is up, so hand P16 back to it as the event-line doorbell.
+        // Safe against a bus fight: the ESP configures GPIO0 as an output LAZILY,
+        // on its first esp_link_event_signal(), and it signals nothing until we
+        // give it something to do -- which is the connect below.
+        if (!g_esp_event_line_enabled) esp_event_line_enable();
+        g_esp_event_pending = false;
+
+        if (!s_bt_have_saved_mac) { s_bt_wake_phase = BT_WAKE_IDLE; return; }
+
+        printf("[bt] wake: reconnecting to %02x:%02x:%02x:%02x:%02x:%02x\n",
+               s_bt_saved_mac[0], s_bt_saved_mac[1], s_bt_saved_mac[2],
+               s_bt_saved_mac[3], s_bt_saved_mac[4], s_bt_saved_mac[5]);
+        esp_link_bt_connect(s_bt_saved_mac);
+        s_bt_wake_phase      = BT_WAKE_CONNECTING;
+        s_bt_wake_no_reply   = 0;
+        s_bt_wake_poll_us    = now + ESP_BT_RESUME_POLL_MS  * 1000u;
+        s_bt_wake_retry_us   = now + ESP_BT_RESUME_RETRY_MS * 1000u;
+        s_bt_wake_give_up_us = now + ESP_BT_RESUME_WINDOW_MS * 1000u;
+        return;
+    }
+
+    // Poll (slowly -- one UART round trip) until the sink is streaming again.
+    if ((int32_t)(now - s_bt_wake_poll_us) < 0) return;
+    s_bt_wake_poll_us = now + ESP_BT_RESUME_POLL_MS * 1000u;
+
+    esp_link_bt_status_t st;
+    if (esp_link_bt_get_status(&st)) {
+        s_bt_wake_no_reply = 0;
+        if (st.state == ESP_LINK_BT_STREAMING) {
+            bt_take_over_audio();
+            s_bt_wake_phase = BT_WAKE_IDLE;
+            return;
+        }
+        // Fell back to idle: the attempt failed (sink asleep / out of range).
+        // Re-issue, but slowly -- an attempt that is still in flight reports
+        // CONNECTING/CONNECTED and must be left alone.
+        if (st.state <= ESP_LINK_BT_READY && (int32_t)(now - s_bt_wake_retry_us) >= 0) {
+            esp_link_bt_connect(s_bt_saved_mac);
+            s_bt_wake_retry_us = now + ESP_BT_RESUME_RETRY_MS * 1000u;
+        }
+    } else if (++s_bt_wake_no_reply >= 3) {
+        // The ESP itself isn't answering (never booted, link wedged). Every poll
+        // then costs a full UART timeout INSIDE the game loop -- a visible hitch
+        // once a second for the whole window. Three strikes and we stop: there is
+        // nothing on the other end to reconnect to.
+        printf("[bt] wake: ESP not responding, giving up on the reconnect\n");
+        s_bt_wake_phase = BT_WAKE_IDLE;
+    }
+    // The overall give-up is handled at the top, so it applies in every phase.
 }
 
 // MARK: - GBC-over-BT: ring-paced audio out
@@ -1214,18 +1457,17 @@ static inline void gb_bt_audio_push(const int16_t *pcm, uint32_t nframes)
 // Before streaming, a doorbell may be a connect edge -> one UART GET_STATUS.
 static inline void bt_audio_service(void)
 {
+    // Post-sleep / post-power-save bring-up, if one is pending. Must come first:
+    // while the ESP is still cold-booting there is nothing to ask over UART, and
+    // this is what re-arms the doorbell the block below reads.
+    bt_link_service();
+
     if (g_esp_event_pending) {
         g_esp_event_pending = false;            // consume the edge
         if (!g_bt_streaming) {
             esp_link_bt_status_t st;
             if (esp_link_bt_get_status(&st) && st.state == ESP_LINK_BT_STREAMING) {
-                dac_bt_release();               // codec into reset, rail (and pot) stay up
-                g_bt_streaming      = true;
-                g_bt_refill_wanted  = true;     // prime the first Music top-up
-                g_bt_ring_paced     = false;    // no ring reading yet -> timer fallback
-                s_bt_last_status_us = time_us_32();
-                apply_channel_mode();           // BT sink is stereo under CH_AUTO
-                printf("[bt] streaming -> DAC in reset, audio to BT\n");
+                bt_take_over_audio();
             }
         }
     }
@@ -1248,6 +1490,8 @@ static inline void bt_audio_service(void)
 // it's a connect edge: one UART GET_STATUS to take audio over to BT.
 static inline void bt_music_doorbell(void)
 {
+    bt_link_service();          // pending post-sleep bring-up (no-op otherwise)
+
     if (!g_esp_event_pending) return;
     g_esp_event_pending = false;
 
@@ -1256,10 +1500,6 @@ static inline void bt_music_doorbell(void)
     esp_link_bt_status_t st;
     if (!esp_link_bt_get_status(&st)) return;
     if (st.state != ESP_LINK_BT_STREAMING) return;   // still connecting / other
-    dac_bt_release();                                // codec into reset, rail (and pot) stay up
-    g_bt_streaming     = true;
-    g_bt_refill_wanted = true;
-    apply_channel_mode();                            // BT sink is stereo under CH_AUTO
-    printf("[bt] streaming -> DAC in reset, audio to BT\n");
+    bt_take_over_audio();
 }
 #endif // ENABLE_ESP
