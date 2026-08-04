@@ -45,7 +45,7 @@
  * boot for up to ~25s while it scans/connects; set 0 for normal firmware (the BT
  * stack still comes up idle, just no auto self-test). */
 #ifndef ESP_BT_BRINGUP_TEST
-#define ESP_BT_BRINGUP_TEST 0
+#define ESP_BT_BRINGUP_TEST 1
 #endif
 
 /* Music-over-BT refill diagnostics: one line per second on the serial console with
