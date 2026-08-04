@@ -1109,8 +1109,17 @@ void shutdown_lcd(bool button_leds_off, bool shutdown_core1) {
         }
     }
 
-    if (was_on) {
-        bool parked = wait_for_core1_parked(50 * 1000);
+    // Always confirm the park before a core1 RESET, even when the panel is already
+    // off. On the sleep path the SD saves run with hold_sd_busy=true, so by the time
+    // we get here nRST is already low and was_on is false -- which used to skip this
+    // wait entirely and fire multicore_reset_core1() with no synchronization at all.
+    // (SD reads/writes pass shutdown_core1=false and keep the old was_on-only
+    // behaviour: core1 is already parked by the outer call, and at boot -- before
+    // multicore_launch_core1() -- core1_parked is still false, so an unconditional
+    // wait there would burn the full timeout on every early SD op.)
+    bool parked = true;
+    if (was_on || shutdown_core1) {
+        parked = wait_for_core1_parked(50 * 1000);
         if (!parked) {
             printf("W core1 park timeout in shutdown_lcd\n");
         }
@@ -1118,11 +1127,17 @@ void shutdown_lcd(bool button_leds_off, bool shutdown_core1) {
 
     scanvideo_timing_enable(false);
 
-    if (shutdown_core1) {
+    // Only reset core1 once it's confirmed parked. Unparked means it's live inside
+    // scanvideo_begin_scanline_generation(), holding the video spinlock that core0's
+    // feed IRQ needs -- killing it there is the same class of permanently-locked
+    // spinlock the park loop was just fixed for. Sleeping with core1 merely parked
+    // costs some power for one cycle; a stuck spinlock costs the whole session.
+    if (shutdown_core1 && parked) {
         uint32_t ints = save_and_disable_interrupts();
         core1_doorbell_free();
         multicore_fifo_drain();
         multicore_reset_core1();
+        core1_needs_launch = true;
         restore_interrupts(ints);
     }
 }
@@ -1132,30 +1147,43 @@ void start_lcd(bool button_leds_restore, bool start_core1) {
     // the power-on-reset/reconfig (which would blank + re-init it); just restart the video
     // engine and unpark core1 below.
     if (!lcd_keep_alive) {
-        if (lcd_is_on()) return;
+        if (lcd_is_on()) {
+            // Panel is already up, so skip the power-on-reset/reconfig (it would blank
+            // and re-init a live panel). But do NOT bail out before the core1 relaunch
+            // below: if shutdown_lcd() reset core1 while the panel stayed on, returning
+            // here leaves core1 dead for the rest of the session (no scanout, nothing
+            // ever relaunches it). Fall through in that one case to bring core1 back.
+            if (!(start_core1 && core1_needs_launch)) return;
+        } else {
+            // start up core1 and lcd
+            lcd_power_on_reset();
+            init_spi_lcd();
+            gpio_write(IOX_LCD_nCS, 0);
+            lcd_config();
+            gpio_write(IOX_LCD_nCS, 1);
 
-        // start up core1 and lcd
-        lcd_power_on_reset();
-        init_spi_lcd();
-        gpio_write(IOX_LCD_nCS, 0);
-        lcd_config();
-        gpio_write(IOX_LCD_nCS, 1);
-
-        sleep_ms(1);
-        // Give SPI pins back to SPI controller
-        gpio_set_function(GPIO_SPI0_SCK, GPIO_FUNC_SPI);
-        gpio_set_function(GPIO_SPI0_MOSI, GPIO_FUNC_SPI);
-        gpio_set_function(GPIO_SPI0_MISO, GPIO_FUNC_SPI);
+            sleep_ms(1);
+            // Give SPI pins back to SPI controller
+            gpio_set_function(GPIO_SPI0_SCK, GPIO_FUNC_SPI);
+            gpio_set_function(GPIO_SPI0_MOSI, GPIO_FUNC_SPI);
+            gpio_set_function(GPIO_SPI0_MISO, GPIO_FUNC_SPI);
+        }
     }
 
     __atomic_store_n(&core1_parked, false, __ATOMIC_RELEASE);
+
+    // Relaunch only if shutdown_lcd() actually reset core1. If it declined to (park
+    // timeout), core1 is still alive and merely parked on sd_busy -- the
+    // set_sd_busy(false) below is all it needs, and handshaking with a running core1
+    // would hang core0 in multicore_launch_core1().
+    bool will_launch = start_core1 && core1_needs_launch;
 
 #if SCANVIDEO_FEED_IRQ_ON_CORE1
     // core1 owns the feed IRQ. If we're relaunching core1 it restarts the engine
     // itself in main_core1; only restart it from here when core1 stays alive
     // (parked, e.g. display freeze/resume). This timing_enable won't touch the NVIC
     // (the fork's guard hands NVIC ownership to core1), it just restarts the engine.
-    if (!start_core1) scanvideo_timing_enable(true);
+    if (!will_launch) scanvideo_timing_enable(true);
 #else
     scanvideo_timing_enable(true);
 #endif
@@ -1164,8 +1192,10 @@ void start_lcd(bool button_leds_restore, bool start_core1) {
     set_sd_busy(false);
     if (button_leds_restore) increase_button_brightness(saved_button_brightness);
 
-    if (start_core1)
+    if (will_launch) {
+        core1_needs_launch = false;
         multicore_launch_core1(main_core1);
+    }
 }
 
 static inline void imu_sleep(void);
