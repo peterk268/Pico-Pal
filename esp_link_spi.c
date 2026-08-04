@@ -125,14 +125,17 @@ void esp_link_spi_audio_set_mono(bool mono) { s_audio_mono = mono; }
  * `gain_q8` is a Q8 amplitude scale (256 == unity, 0 == silence); applied on the
  * RP side because over BT the DAC (which normally does volume) is powered off.
  *
- * Two callers:
- *   - GBC game audio: esp_link_spi_audio_stream() sends a whole (small) frame's
- *     worth back-to-back in one blocking call; its own blocking i2s_dma_write
- *     paces to 44.1 kHz and keeps the ESP ring full proactively.
- *   - Music-over-BT: esp_link_spi_audio_send_chunk_s32() sends ONE small chunk
- *     (a couple of bursts) per ESP refill doorbell so the playback loop stays
- *     responsive, and hands back the ring free-space + BT state the ESP reported
- *     on MISO so the caller can demand-pace itself and spot disconnects.
+ * Both live callers use the demand-driven chunk form, which hands back the ring
+ * free-space + BT state the ESP reported on MISO so the caller can pace itself
+ * off the real drain and spot disconnects:
+ *   - Music-over-BT: esp_link_spi_audio_send_chunk_s32(), one chunk per ESP
+ *     refill doorbell so the playback loop stays responsive (mp3.h).
+ *   - GBC game audio: esp_link_spi_audio_send_chunk_s16(), one frame's worth per
+ *     emulated frame, with the loop's next deadline derived from the reported
+ *     ring level (gb_bt_audio_push() in audio.h).
+ * esp_link_spi_audio_stream*() are the older fire-and-forget full drains: they
+ * push everything regardless of ring level, so the caller gets no back-pressure
+ * and no state byte. Kept for one-shot/diagnostic use only.
  *
  * Each burst is one atomic, self-contained CS transaction, so the shared spi0 bus
  * is free between bursts (an SD read can slot in) -- no DMA, no bus read-master.
@@ -277,22 +280,22 @@ size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
     return audio_stream_blocking(pcm, nframes, true, channels, gain_q8);
 }
 
-/* Demand-driven chunk send (Music-over-BT): blocking-send `nframes` (proven path,
- * = the GBC-validated tee), and hand back the ring free-space + BT state the ESP
- * reported on MISO. Call it once per refill doorbell with a small nframes so the
- * loop stays responsive between chunks. nframes==0 sends a header-only "peek" to
- * read status without pushing PCM (used to detect disconnect when the current
- * buffer is already drained). *free_out is frames of ring space; *state_out is
- * ESP_LINK_BT_* (from the shared proto). Both default to 0xFFFF/0xFF if the ESP
- * didn't present a valid status this call. */
-size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
-                                         uint8_t channels, uint16_t gain_q8,
-                                         uint16_t *free_out, uint8_t *state_out)
+/* Demand-driven chunk send: blocking-send `nframes` (proven path, = the
+ * GBC-validated tee), and hand back the ring free-space + BT state the ESP
+ * reported on MISO. Call it with a small nframes so the caller's loop stays
+ * responsive between chunks. nframes==0 sends a header-only "peek" to read
+ * status without pushing PCM (used to detect disconnect when there is nothing
+ * to send). *free_out is frames of ring space; *state_out is ESP_LINK_BT_*
+ * (from the shared proto). Both default to 0xFFFF/0xFF if the ESP didn't
+ * present a valid status this call. */
+static size_t audio_send_chunk(const void *pcm, size_t nframes, bool src_is_s32,
+                               uint8_t channels, uint16_t gain_q8,
+                               uint16_t *free_out, uint8_t *state_out)
 {
     if (nframes > 0 && !pcm) nframes = 0;        /* null src -> peek, never deref */
 
     audio_tee_t t = { .pcm = pcm, .nframes = nframes, .sent = 0,
-                      .src_is_s32 = true, .channels = channels ? channels : 2,
+                      .src_is_s32 = src_is_s32, .channels = channels ? channels : 2,
                       .gain_q8 = gain_q8, .active = true, .status_valid = false };
 
     if (tee_scratch_ready()) {
@@ -305,6 +308,24 @@ size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
     if (free_out)  *free_out  = t.status_valid ? t.last_free  : 0xFFFFu;
     if (state_out) *state_out = t.status_valid ? t.last_state : 0xFFu;
     return t.sent;
+}
+
+/* Music-over-BT: int32 (int16<<16), `channels`-packed source. */
+size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
+                                         uint8_t channels, uint16_t gain_q8,
+                                         uint16_t *free_out, uint8_t *state_out)
+{
+    return audio_send_chunk(pcm, nframes, true, channels, gain_q8,
+                            free_out, state_out);
+}
+
+/* GBC-over-BT: int16 stereo interleaved source (the APU's native `stream`). */
+size_t esp_link_spi_audio_send_chunk_s16(const int16_t *pcm, size_t nframes,
+                                         uint16_t gain_q8,
+                                         uint16_t *free_out, uint8_t *state_out)
+{
+    return audio_send_chunk(pcm, nframes, false, 2, gain_q8,
+                            free_out, state_out);
 }
 
 static void hexdump(const char *tag, const uint8_t *b, unsigned n)

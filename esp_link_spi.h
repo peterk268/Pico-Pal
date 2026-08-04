@@ -65,9 +65,14 @@ bool esp_link_spi_bringup_test(void);
  * RP side: over BT the DAC that normally handles volume is powered off, so the
  * volume pot is folded into the PCM here instead.
  *
- *   esp_link_spi_audio_stream     - int16 stereo, interleaved L,R  (GBC).
+ *   esp_link_spi_audio_stream     - int16 stereo, interleaved L,R.
  *   esp_link_spi_audio_stream_s32 - int32 (int16<<16), `channels`-packed; mono
- *                                   (channels==1) is duplicated to L,R  (Music). */
+ *                                   (channels==1) is duplicated to L,R.
+ *
+ * FIRE-AND-FORGET: these push the whole buffer and hand back no ring level and no
+ * BT state, so the caller learns neither how far ahead it is running nor that the
+ * link dropped. Both apps outgrew them -- use the demand-chunk pair below for
+ * anything that streams continuously. Kept for one-shot / diagnostic sends. */
 size_t esp_link_spi_audio_stream(const int16_t *pcm, size_t nframes,
                                  uint16_t gain_q8);
 size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
@@ -79,12 +84,20 @@ size_t esp_link_spi_audio_stream_s32(const int32_t *pcm, size_t nframes,
  * audio.h's apply_channel_mode(). */
 void esp_link_spi_audio_set_mono(bool mono);
 
-/* Music-over-BT demand refill: the ESP rings the doorbell when its ring drains;
- * the RP replies with ONE small chunk per doorbell (proven blocking path) so the
- * loop stays responsive, reading ring-free + BT state back off MISO to pace
- * itself (no timer) and to spot disconnects. nframes==0 = header-only peek. */
+/* Demand refill: send ONE small chunk (proven blocking path) so the caller's loop
+ * stays responsive, reading ring-free + BT state back off MISO to pace itself (no
+ * RP-side timer) and to spot disconnects. nframes==0 = header-only peek, which
+ * still refreshes free/state -- use it to keep watching the link while there is
+ * nothing to send. *free_out/*state_out are 0xFFFF/0xFF if the ESP presented no
+ * valid status this call.
+ *
+ *   _s32 - Music: int32 (int16<<16), `channels`-packed source.
+ *   _s16 - GBC:   int16 stereo interleaved source. */
 size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
                                          uint8_t channels, uint16_t gain_q8,
+                                         uint16_t *free_out, uint8_t *state_out);
+size_t esp_link_spi_audio_send_chunk_s16(const int16_t *pcm, size_t nframes,
+                                         uint16_t gain_q8,
                                          uint16_t *free_out, uint8_t *state_out);
 
 /* Frames per refill chunk. Deliberately == ESP_SPI_AUDIO_MAX_FRAMES so ONE chunk
@@ -121,6 +134,39 @@ size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
 #define ESP_SPI_AUDIO_RESUME_FRAMES 9216u       /* ~209 ms at 44.1k: release */
 #endif
 
+/* ---- GBC-over-BT pacing (gb_bt_audio_push() in audio.h) -------------------
+ * Music decodes ahead and refills on demand, so it only needs a watermark. The
+ * emulator instead produces exactly one buffer per emulated frame, so the ring
+ * level is the ONLY thing that can tell the loop how fast to run: we hold the
+ * fill at this target and sleep off the excess. That makes the ESP's A2DP drain
+ * the metronome (same role the I2S DREQ plays for the DAC).
+ *
+ * TARGET_FILL is the audio latency you accept in exchange for jitter margin --
+ * it is the depth of buffered game audio, on top of whatever the sink's own
+ * jitter buffer adds. Too low and one slow frame (SD save, LCD work) underruns
+ * the ring into a silence pad; too high and sound lags the picture. ~139 ms
+ * matches the music path's URGENT band, and is well under the ~278 ms the ring
+ * sat at when the old fixed-period metronome stuffed it full. */
+#ifndef ESP_SPI_AUDIO_GB_TARGET_FILL
+#define ESP_SPI_AUDIO_GB_TARGET_FILL 6144u      /* ~139 ms at 44.1k */
+#endif
+
+/* Hard ceiling on the pacing sleep for ONE frame. A stale/glitched ring reading
+ * must never be able to stall the emulator (frozen picture + dead buttons), so
+ * the wait is clamped to ~2 frame periods; if we really are that far ahead the
+ * next frame's measurement just asks for the wait again. */
+#ifndef ESP_SPI_AUDIO_GB_MAX_WAIT_US
+#define ESP_SPI_AUDIO_GB_MAX_WAIT_US 34000u     /* ~2 GB frames */
+#endif
+
+/* While BT streams, the ESP reports its state on MISO with every audio
+ * transaction -- that is how a disconnect is caught. When the game stops pushing
+ * audio (battery-save mode, a paused/menu frame) nothing reads MISO, so poke a
+ * header-only peek at least this often to keep watching the link. */
+#ifndef ESP_SPI_AUDIO_GB_PEEK_GAP_US
+#define ESP_SPI_AUDIO_GB_PEEK_GAP_US 300000u    /* 300 ms */
+#endif
+
 /* Even while the guard is engaged, force a controls pass at least this often so
  * buttons stay alive: a decoder that simply cannot keep up must not be able to
  * lock the UI out indefinitely. Bounds worst-case input latency while still
@@ -140,7 +186,12 @@ size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
 #endif
 
 /* ---------------------------------------------------------------------------
- * How Music-over-BT is paced (and why there is no RP-side timer)
+ * How audio-over-BT is paced (and why there is no RP-side timer)
+ *
+ * Applies to BOTH apps: Music (mp3.h) and the emulator (gb_bt_audio_push() in
+ * audio.h). GBC used to be the exception -- it blind-sent every frame and ran the
+ * loop off a fixed-period RP timer -- which is exactly the drift this note exists
+ * to rule out; it now paces off the same reported ring level.
  *
  * The metronome lives on the ESP and always did: Bluedroid's A2DP source runs a
  * media task every BTC_MEDIA_TIME_TICK_MS (30 ms) which works out from its OWN
@@ -158,11 +209,24 @@ size_t esp_link_spi_audio_send_chunk_s32(const int32_t *pcm, size_t nframes,
  * is busy. That one number carries both the real-time drain AND link congestion
  * (a backed-up TxAaQ makes the media task pull fewer frames per tick).
  *
- * Two rules this imposes on callers:
+ * Three rules this imposes on callers:
  *   1. NEVER send more frames than the last reported free space. The ESP silently
  *      DROPS the tail it cannot fit (esp_link_bt_audio_push) -- an over-long chunk
  *      is lost audio that nothing reports.
  *   2. Advance your read cursor by the RETURN VALUE, never by what you offered.
+ *   3. The number is ONE TRANSACTION OLD -- the slave prepares it after servicing
+ *      a transaction and we clock it out on the next. Music sends its chunks
+ *      back-to-back, so nothing drains in between and simply discounting what it
+ *      just sent is enough. A caller whose transactions are far apart (the
+ *      emulator: one per frame) must also add back the drain across that gap, or
+ *      every correction lands a frame late -- a unit-delay feedback loop at gain
+ *      1, which rings instead of settling.
+ *
+ * Also note what the ring level does NOT tell you: it is free SPACE, so it says
+ * how much you may send, not how much latency you are carrying. Sending whenever
+ * there is room walks the fill up to the brim (~278 ms of audio behind the
+ * picture, at the edge where overflow starts dropping tails). A caller that cares
+ * about latency picks a target fill and paces to hold it there.
  *
  * The doorbell is only ever a hint that it is worth looking sooner. It must never
  * be required: esp_link_event_signal() TOGGLES the shared event line and

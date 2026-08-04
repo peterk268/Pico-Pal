@@ -805,6 +805,12 @@ restart_rom:
 		bt_audio_service();
 #endif
 
+#if ENABLE_ESP
+		// Did this iteration hand a buffer to the BT ring? Only then is the
+		// ring-derived deadline this frame's metronome — frames that emit no audio
+		// (turbo's skip frames, battery-save) must fall through to the timer.
+		bool bt_audio_pushed = false;
+#endif
 #if ENABLE_SOUND
 #if ENABLE_EXTREME_BATTERY_SAVE
 		if (run_mode != MODE_POWERSAVE)
@@ -818,10 +824,13 @@ restart_rom:
 				if (g_bt_streaming) {
 					// BT owns the audio: tee this frame's 16-bit PCM to the ESP and
 					// SKIP the DAC path entirely (DAC is powered down, so the 32-bit
-					// widen + i2s DMA would just burn cycles). The loop is kept
-					// paced to real-time by the FPS-limiter metronome at the bottom
-					// of the loop (which i2s_dma_write's drain-wait used to do).
-					esp_link_spi_audio_stream((const int16_t *)stream, AUDIO_SAMPLES, g_bt_gain_q8);
+					// widen + i2s DMA would just burn cycles). The send reads the
+					// ESP ring's free space back off MISO and sets the deadline the
+					// metronome at the bottom of the loop sleeps to -- the ESP's
+					// A2DP drain is the clock, exactly as the I2S DREQ is on the DAC
+					// path. See gb_bt_audio_push() in audio.h.
+					gb_bt_audio_push((const int16_t *)stream, AUDIO_SAMPLES);
+					bt_audio_pushed = true;
 				} else
 #endif
 				{
@@ -1144,15 +1153,45 @@ restart_rom:
 #if FPS_LIMITER_ENABLED
 		ps_pacing = (run_mode == MODE_POWERSAVE);
 #endif
+		static uint32_t next_us = 0;
+
+#if ENABLE_ESP
+		// BT: sleep to the deadline gb_bt_audio_push() derived from the ESP ring's
+		// MEASURED level, not from an RP-side period. The ring is the feedback the
+		// I2S DREQ gives us on the DAC path: too full and this sleeps longer, too
+		// empty and the deadline is already past so the loop free-runs to catch up.
+		// A fixed period can't do that — two crystals with no feedback drift until
+		// the ring pins full (dropped tails) or empty (silence pads), which is what
+		// the old target_us metronome did.
+		//
+		// The test is "streaming audio RECENTLY", not "pushed this frame": turbo's
+		// skip frames emit no audio and must add no wait of their own, because the
+		// audio frame's deadline already covers the whole pair — a second timer
+		// there would stretch the pair past the buffer period and starve the ring.
+		// A path that stops pushing entirely (POWERSAVE, ENABLE_SOUND off) falls
+		// back to the timer so it still gets an FPS cap.
+		static uint32_t bt_last_push_us = 0;
+		if (bt_audio_pushed) bt_last_push_us = time_us_32();
+		bool bt_ring_metronome = bt_pacing && !ps_pacing && g_bt_ring_paced &&
+		                         bt_last_push_us != 0 &&
+		                         (time_us_32() - bt_last_push_us) < 100000u;
+		if (bt_ring_metronome) {
+			next_us = 0;                       // re-seed the timer paths on hand-back
+			if (bt_audio_pushed) {
+				int32_t delta = (int32_t)(g_bt_pace_until_us - time_us_32());
+				if (delta > 0) sleep_us((uint32_t)delta);
+			}
+		} else
+#endif
 		if (ps_pacing || bt_pacing) {
-			static uint32_t next_us = 0;
+			// Fixed-period fallback: POWERSAVE (no audio at all), and the first few
+			// BT frames before the ring has answered once.
 			uint32_t now = time_us_32();
 
 			uint32_t target_us;
 			if (bt_pacing) {
-				// Exact real-time audio period so the BT ring never drifts. Turbo
-				// emits audio every OTHER frame, so halve the per-frame target to
-				// keep turbo fast while the audio outputs still land at 44.1 kHz.
+				// Nominal real-time audio period. Only a holdover until the ring
+				// reports in — it cannot hold sync on its own.
 				uint32_t frame_us =
 					(uint32_t)(1000000ULL * AUDIO_SAMPLES / AUDIO_SAMPLE_RATE);
 				target_us = (run_mode == MODE_TURBO) ? frame_us / 2 : frame_us;

@@ -20,7 +20,7 @@ uint16_t current_volume_level = 0;
 // Q8 amplitude gain (256 == unity, 0 == silence) applied to PCM sent over BT.
 // Over Bluetooth the DAC that normally does volume is powered off, so read_volume()
 // folds the volume pot into this software gain instead. Read by the BT audio tee
-// (esp_link_spi_audio_stream*) in main.c (GBC) and mp3.h (Music). See [[project_bt_audio_plan]].
+// (gb_bt_audio_push() below for GBC, mp3.h for Music). See [[project_bt_audio_plan]].
 volatile uint16_t g_bt_gain_q8 = 256;
 // True while BT audio is streaming: the GBC audio site tees its 16-bit PCM to
 // the ESP over the SPI fat pipe (BT out) and skips the local DAC path. Declared
@@ -1006,23 +1006,22 @@ static inline void dac_bt_release(void)
     dac_i2c_write(0, 0x01, 0x01); // soft reset == RESET pin; drops to low-power defaults
 }
 
-// Service a BT state-change EVENT, then flip DAC power on the streaming edge.
-//
-// EVENT-DRIVEN, not polled: the ESP toggles its GPIO0 (wired to IOX P16 ->
-// trips the IOX nINT) whenever its BT state changes. esp_event_poll() (called
-// from the loop's nINT-service block) edge-detects that and sets
-// g_esp_event_pending. We do the one UART status round-trip ONLY when that flag
-// is set, so there is no ~1 Hz timer poll on the wire. See gpio.h esp_event_*.
-//
-// On the streaming edge:
-//   BT takes over -> dac_bt_release(): codec into soft reset, IOX_AUDIO_EN LEFT UP
-//                    so the pot keeps reading (the I2S PIO/DMA keep clocking too,
-//                    so the GBC loop stays paced).
-//   BT drops      -> RE-INIT the codec (setup_dac) + re-run headphone routing,
-//                    exactly like extreme_powersave_exit().
 // Set by the doorbell when the ESP's BT ring has drained and wants a top-up.
-// Consumed by the Music refill path (mp3.h); irrelevant to the GBC blocking tee.
+// Consumed by the Music refill path (mp3.h); the GBC path pushes one buffer per
+// emulated frame and paces off the reported ring level instead, so it ignores it.
 volatile bool g_bt_refill_wanted = false;
+
+// --- GBC-over-BT ring pacing state (see gb_bt_audio_push below) -------------
+// Declared up here so bt_stream_dropped() can wipe it: everything in it
+// describes ONE streaming session, and carrying a stale ring level into the next
+// connection would cap the first sends at a free space that no longer exists.
+volatile uint32_t g_bt_pace_until_us = 0;   // absolute deadline for the loop metronome
+volatile bool     g_bt_ring_paced    = false; // false => main.c uses its timer fallback
+static uint32_t   s_bt_free_est      = 0;   // ring free space, frames, as last measured
+static bool       s_bt_free_known    = false;
+static uint32_t   s_bt_last_status_us = 0;  // last valid MISO status (drives the peek)
+static uint32_t   s_bt_last_txn_us   = 0;   // last audio transaction (lag baseline)
+static uint8_t    s_bt_bad_state     = 0;   // consecutive non-STREAMING state bytes
 
 // Restore local audio output after the BT stream drops (disconnect / stop): re-init
 // the codec, exactly like extreme_powersave_exit(). Shared by bt_audio_service()
@@ -1039,6 +1038,14 @@ static inline void bt_stream_dropped(void)
     // which skips the I2C write while it thinks BT still owns the (reset) DAC.
     g_bt_streaming     = false;
     g_bt_refill_wanted = false;
+    // Session-scoped pacing state: the next connection starts from a clean slate
+    // (unknown ring level, no deadline, no half-counted bad-state strike).
+    g_bt_ring_paced    = false;
+    g_bt_pace_until_us = 0;
+    s_bt_free_known    = false;
+    s_bt_free_est      = 0;
+    s_bt_last_txn_us   = 0;
+    s_bt_bad_state     = 0;
     // The hand-off no longer touches this pin, but other paths (extreme powersave,
     // in-game menu, boot) do cycle it -- idempotent re-assert on a rare path.
     gpio_write(IOX_AUDIO_EN, 1);
@@ -1049,36 +1056,189 @@ static inline void bt_stream_dropped(void)
     printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
 }
 
-// GBC + boot-reconcile doorbell handler (UART). The GBC tee is proactive (its
-// blocking i2s_dma_write keeps the ESP ring full), so here we only reconcile
-// connect/disconnect. fw 1.19 adds frequent demand-refill doorbells, which for
-// GBC are spurious -> rate-limit the streaming-state UART round-trip so they don't
-// steal loop time (disconnect is rare; ~300 ms detection is fine).
+// MARK: - GBC-over-BT: ring-paced audio out
+//
+// THE METRONOME IS THE ESP, NOT US. On the DAC path the loop is paced by
+// i2s_dma_write's drain-wait: the DREQ pulls samples at a real 44.1 kHz and the
+// emulator can only run as fast as the DMA frees the buffer. Over BT the DAC is
+// powered down, so that clock is gone -- and the ESP's A2DP media task becomes
+// the real consumer, pulling from its 12288-frame ring at true real time off its
+// OWN crystal (see the long note in esp_link_spi.h).
+//
+// The old GBC path ignored that: it blind-sent every frame's PCM and paced the
+// loop from an RP-side timer at the nominal buffer period. Two free-running
+// clocks with no feedback can only diverge -- run a hair fast and the ring pins
+// full, where the ESP silently DROPS every tail we overflow; a hair slow and it
+// drains to empty and the ESP pads silence. Either way it degrades over minutes
+// with nothing reporting it.
+//
+// So do what Music does: the ring's reported free space IS the flow control.
+// Every send reads it back off MISO, and the next frame's deadline is re-derived
+// from that MEASURED level -- it predicts when to run the next frame, it never
+// generates audio timing, so error cannot accumulate.
+//
+// State lives above bt_stream_dropped() so a disconnect can wipe it:
+//   g_bt_pace_until_us  - absolute deadline main.c's metronome sleeps to
+//   g_bt_ring_paced     - have a real reading? if not, main.c uses its timer
+//   s_bt_free_est/known - ring free space, frames
+//   s_bt_last_txn_us    - baseline for undoing the one-transaction status lag
+//   s_bt_last_status_us - drives the keepalive peek
+//   s_bt_bad_state      - consecutive non-STREAMING state bytes
+
+// Fold one MISO status reading into the pacing state. `sent` is what went out in
+// the transaction that produced `f`.
+//
+// THE READING IS ONE TRANSACTION OLD and that lag has to be undone, or the loop
+// oscillates instead of settling. The ESP prepares its status right AFTER
+// servicing a transaction, and we clock it out on the NEXT one -- so `f` is the
+// free space as of the PREVIOUS send, missing both what the sink has drained
+// since and the frames we just pushed. Music can ignore that (its chunks go
+// back-to-back, so nothing drains in between), but here the transactions are a
+// whole frame apart, and feeding that stale level straight into the sleep makes
+// each frame correct for the error of the frame before it: a unit-delay loop at
+// gain 1, which rings forever instead of damping. Extrapolating the drain across
+// the measured gap puts the estimate back in the present, and the correction then
+// settles in a single frame.
+static inline void bt_ring_status_seen(uint16_t f, uint8_t st, uint32_t sent)
+{
+    uint32_t now = time_us_32();
+
+    if (f != 0xFFFFu) {
+        // Drain since the reading was taken: the A2DP media task pulls at the
+        // stream rate off its own clock, so elapsed time IS frames consumed.
+        uint32_t gap_us = s_bt_last_txn_us ? (now - s_bt_last_txn_us) : 0;
+        if (gap_us > ESP_SPI_AUDIO_GB_PEEK_GAP_US)
+            gap_us = ESP_SPI_AUDIO_GB_PEEK_GAP_US;   // long quiet stretch: don't over-credit
+        uint32_t drained  = (uint32_t)((uint64_t)gap_us * AUDIO_SAMPLE_RATE / 1000000ull);
+        uint32_t free_now = (uint32_t)f + drained;
+        free_now = (free_now > sent) ? (free_now - sent) : 0;
+        if (free_now > ESP_SPI_AUDIO_RING_FRAMES) free_now = ESP_SPI_AUDIO_RING_FRAMES;
+
+        s_bt_free_est   = free_now;
+        s_bt_free_known = true;
+
+        uint32_t fill    = ESP_SPI_AUDIO_RING_FRAMES - free_now;
+        uint32_t wait_us = 0;
+        if (fill > ESP_SPI_AUDIO_GB_TARGET_FILL) {
+            // Ahead of the sink: sleep off exactly the surplus, so the ring
+            // settles back onto the target instead of pinning at either end.
+            wait_us = (uint32_t)((uint64_t)(fill - ESP_SPI_AUDIO_GB_TARGET_FILL)
+                                 * 1000000ull / AUDIO_SAMPLE_RATE);
+            if (wait_us > ESP_SPI_AUDIO_GB_MAX_WAIT_US)
+                wait_us = ESP_SPI_AUDIO_GB_MAX_WAIT_US;
+        }
+        // Behind target -> deadline in the past -> the loop free-runs and catches
+        // up on its own. No "borrow": the shortfall is already lost time.
+        g_bt_pace_until_us  = now + wait_us;
+        g_bt_ring_paced     = true;
+        s_bt_last_status_us = now;
+    } else if (s_bt_free_known) {
+        // No status this transaction: assume the frames we sent simply landed, so
+        // we still can't overrun. The next valid reply re-measures from scratch.
+        s_bt_free_est = (s_bt_free_est > sent) ? (s_bt_free_est - sent) : 0;
+    }
+    s_bt_last_txn_us = now;   // every transaction moves the extrapolation baseline
+
+    // Disconnect shows up here, on the state byte the ESP stamps into every audio
+    // reply -- NOT on the doorbell, whose toggle-edge is lossy. One glitched or
+    // stale byte must not tear the path down, so require two in a row.
+    if (st != 0xFFu) {
+        if (st != ESP_LINK_BT_STREAMING) {
+            if (++s_bt_bad_state >= 2) bt_stream_dropped();   // also clears the strike
+        } else {
+            s_bt_bad_state = 0;
+        }
+    }
+}
+
+// Push ONE emulated frame's PCM to the ESP ring and set the loop's next deadline.
+// Called in place of the DAC write while BT owns the audio (main.c). Cheap in the
+// steady state: a frame (~738) fits inside one chunk, so it is ONE CS burst plus
+// a bounded sleep that main.c takes at the bottom of the loop, where the frame's
+// remaining slack (SD autosave, LCD) has already been spent.
+static inline void gb_bt_audio_push(const int16_t *pcm, uint32_t nframes)
+{
+    if (!pcm || nframes == 0) return;
+
+    uint32_t off            = 0;
+    uint32_t wait_budget_us = ESP_SPI_AUDIO_GB_MAX_WAIT_US;
+
+    while (off < nframes) {
+        uint32_t rem = nframes - off;
+        uint32_t nf  = (rem > ESP_SPI_AUDIO_CHUNK_FRAMES) ? ESP_SPI_AUDIO_CHUNK_FRAMES : rem;
+        // NEVER offer more than the ring said it can hold: the ESP drops the tail
+        // it cannot fit and reports nothing, so anything past `free` is lost audio.
+        // Unknown level (first send of a session) offers a full chunk; the reply
+        // corrects us.
+        if (s_bt_free_known && nf > s_bt_free_est) nf = s_bt_free_est;
+
+        if (nf == 0) {
+            // No room at all. This is the back-pressure that paces us -- wait for
+            // the ESP to drain, but never past the budget: a wedged link must not
+            // freeze the game. Whatever is left over is dropped (the ring already
+            // holds a full target's worth, so nothing audible is missing yet).
+            uint32_t need_us = (uint32_t)((uint64_t)rem * 1000000ull / AUDIO_SAMPLE_RATE);
+            if (need_us > wait_budget_us) need_us = wait_budget_us;
+            if (need_us == 0) break;
+            sleep_us(need_us);
+            wait_budget_us -= need_us;
+            // Credit the drain we just waited out rather than spending an SPI
+            // transaction to re-read it; the next send's reply re-measures anyway.
+            s_bt_free_est += (uint32_t)((uint64_t)need_us * AUDIO_SAMPLE_RATE / 1000000ull);
+            continue;
+        }
+
+        uint16_t f = 0xFFFFu; uint8_t st = 0xFFu;
+        size_t sent = esp_link_spi_audio_send_chunk_s16(pcm + (size_t)off * 2, nf,
+                                                        g_bt_gain_q8, &f, &st);
+        off += (uint32_t)sent;
+        bt_ring_status_seen(f, st, (uint32_t)sent);   // updates free_est + deadline
+
+        if (sent == 0) break;        // no progress (link down / scratch alloc failed)
+        if (!g_bt_streaming) break;  // status byte just tore the stream down
+    }
+}
+
+// GBC + boot-reconcile doorbell handler.
+//
+// While streaming, a doorbell is only the ESP asking for a refill, which the GBC
+// path does not need (it pushes every frame) -- so it costs NOTHING here. It used
+// to trigger a UART status round-trip, rate-limited to 300 ms, and that rate limit
+// CONSUMED the edge it skipped: since fw 1.19 rings a doorbell every ~23 ms of
+// drain, the one edge that mattered -- the disconnect -- was almost always the one
+// swallowed, and with the stream down no further doorbells ever came to retry.
+// g_bt_streaming then stayed true forever: DAC parked in reset, game audio gone
+// until reboot. Disconnect now comes off the MISO state byte of every audio
+// transaction (bt_ring_status_seen), the same way Music has always caught it.
+//
+// Before streaming, a doorbell may be a connect edge -> one UART GET_STATUS.
 static inline void bt_audio_service(void)
 {
-    if (!g_esp_event_pending) return;   // event-driven: no doorbell => nothing to do
-    g_esp_event_pending = false;        // consume the edge
-
-    if (g_bt_streaming) {
-        static uint32_t last_check_us = 0;
-        uint32_t now = time_us_32();
-        if (now - last_check_us < 300000u) return;   // skip refill-doorbell spam
-        last_check_us = now;
+    if (g_esp_event_pending) {
+        g_esp_event_pending = false;            // consume the edge
+        if (!g_bt_streaming) {
+            esp_link_bt_status_t st;
+            if (esp_link_bt_get_status(&st) && st.state == ESP_LINK_BT_STREAMING) {
+                dac_bt_release();               // codec into reset, rail (and pot) stay up
+                g_bt_streaming      = true;
+                g_bt_refill_wanted  = true;     // prime the first Music top-up
+                g_bt_ring_paced     = false;    // no ring reading yet -> timer fallback
+                s_bt_last_status_us = time_us_32();
+                apply_channel_mode();           // BT sink is stereo under CH_AUTO
+                printf("[bt] streaming -> DAC in reset, audio to BT\n");
+            }
+        }
     }
 
-    esp_link_bt_status_t st;
-    if (!esp_link_bt_get_status(&st)) return;
-    bool streaming = (st.state == ESP_LINK_BT_STREAMING);
-    if (streaming == g_bt_streaming) return;   // event, but not a streaming edge
-
-    if (streaming) {
-        dac_bt_release();                       // codec into reset, rail (and pot) stay up
-        g_bt_streaming     = true;
-        g_bt_refill_wanted = true;              // prime the first Music top-up
-        apply_channel_mode();                   // BT sink is stereo under CH_AUTO
-        printf("[bt] streaming -> DAC in reset, audio to BT\n");
-    } else {
-        bt_stream_dropped();                    // DAC back on + re-init
+    // Keepalive. The state byte only arrives on audio transactions, and there are
+    // frames that push none (battery-save mode, frame-skip). Poke a header-only
+    // peek so a disconnect during a quiet stretch is still caught.
+    if (g_bt_streaming &&
+        (uint32_t)(time_us_32() - s_bt_last_status_us) >= ESP_SPI_AUDIO_GB_PEEK_GAP_US) {
+        uint16_t f = 0xFFFFu; uint8_t st = 0xFFu;
+        esp_link_spi_audio_send_chunk_s16(NULL, 0, g_bt_gain_q8, &f, &st);
+        s_bt_last_status_us = time_us_32();     // don't spin if the ESP says nothing
+        bt_ring_status_seen(f, st, 0);
     }
 }
 
