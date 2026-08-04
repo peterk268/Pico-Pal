@@ -56,6 +56,56 @@
 #define MP3_BT_REFILL_DEBUG 0
 #endif
 
+/* ---- BT across sleep / power-save (bt_link_suspend/resume in audio.h) ----
+ * Sleep (in-game menu, pocket, idle check-in, alarm) and extreme battery save
+ * both used to leave the ESP32 powered and BT connected: the radio kept burning
+ * power for a stream that had no audio to carry (the sleep loops and power-save
+ * mode generate none), and the sink sat "connected" to a device that had gone
+ * quiet. Both now disconnect BT and cut IOX_ESP_EN on the way down, then re-power
+ * the ESP and reconnect the SAME sink on the way back up.
+ *
+ * 0 = leave the ESP powered across sleep/power-save (BT is still disconnected;
+ * only the power-down and the re-boot wait are skipped). */
+#ifndef ESP_SLEEP_POWER_DOWN
+#define ESP_SLEEP_POWER_DOWN 1
+#endif
+
+/* Suspend BT when EXTREME battery save engages, restore when it exits. Only
+ * meaningful with ENABLE_EXTREME_BATTERY_SAVE, which is what actually stops the
+ * emulator producing audio (main.c skips the whole audio block in MODE_POWERSAVE)
+ * and cuts the audio rail — so the BT link there is a radio streaming silence. */
+#ifndef ESP_BT_OFF_IN_POWERSAVE
+#define ESP_BT_OFF_IN_POWERSAVE 1
+#endif
+
+/* How long to let the ESP finish tearing the A2DP link down before we cut its
+ * power. Bounded: a sink that never acknowledges must not stall the sleep. */
+#ifndef ESP_BT_SUSPEND_WAIT_MS
+#define ESP_BT_SUSPEND_WAIT_MS 400u
+#endif
+
+/* Cold-boot time for the ESP app after IOX_ESP_EN rises (matches the settle in
+ * esp_link_init()). Nothing may talk UART, and P16 may not be handed back as the
+ * event line, before this elapses. Waited out ASYNCHRONOUSLY by bt_link_service()
+ * — the wake itself never blocks on it. */
+#ifndef ESP_BT_BOOT_MS
+#define ESP_BT_BOOT_MS 500u
+#endif
+
+/* Wake-side reconnect: how long to keep trying the remembered sink, how often to
+ * poll its status, and the gap between re-issued connect attempts. Headphones
+ * that went back in a case/out of range simply time out, and audio stays on the
+ * speaker. */
+#ifndef ESP_BT_RESUME_WINDOW_MS
+#define ESP_BT_RESUME_WINDOW_MS 20000u
+#endif
+#ifndef ESP_BT_RESUME_POLL_MS
+#define ESP_BT_RESUME_POLL_MS 1000u
+#endif
+#ifndef ESP_BT_RESUME_RETRY_MS
+#define ESP_BT_RESUME_RETRY_MS 5000u
+#endif
+
 /* DEV convenience: auto-connect a known, ALREADY-BONDED BT sink at boot, skipping
  * discovery entirely so you don't re-pair every flash. Set to the 6-byte MAC of
  * the device (found in the scan log, e.g. "9c:28:b3:af:47:76 'Peter's AirPods'").

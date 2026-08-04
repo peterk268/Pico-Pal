@@ -1208,6 +1208,16 @@ void sleep_and_shutdown_peripherals() {
     // core1 shutdown
     // wfi on core0 for iox or select button
 
+#if ENABLE_ESP
+    // BT first, before core1 is reset and the CPU drops to 20MHz: this does UART
+    // round trips to the ESP and can block a few hundred ms, which belongs at the
+    // top of the teardown rather than in the middle of it. Disconnects the sink,
+    // stops the tee and cuts the ESP's power for the duration -- asleep we produce
+    // no audio, so a live A2DP link is a radio burning current to carry silence.
+    // Remembered and reconnected by wakeup_and_start_peripherals().
+    bt_link_suspend();
+#endif
+
     shutdown_lcd(true, true);
 
     gpio_write(IOX_AUDIO_EN, 0);
@@ -1224,6 +1234,9 @@ void sleep_and_shutdown_peripherals() {
 // Pocket variant: same teardown as sleep_and_shutdown_peripherals(), but sleeps
 // in the pocket loop (wakes on leaving the pocket, not on a button press).
 void sleep_and_shutdown_peripherals_pocket() {
+#if ENABLE_ESP
+    bt_link_suspend();   // see sleep_and_shutdown_peripherals()
+#endif
     shutdown_lcd(true, true);
     gpio_write(IOX_AUDIO_EN, 0);
     hyper_underclock_cpu(true); // goes to 20MHz
@@ -1293,4 +1306,14 @@ void wakeup_and_start_peripherals(bool force_audio_off) {
     // The clock may have crossed the day/night boundary while asleep — apply the
     // correct profile now (instant, no fade, since the screen just came back).
     night_profile_tick(false);
+
+#if ENABLE_ESP
+    // Re-power the ESP and start trying to get the pre-sleep sink back. Returns
+    // immediately (a cold ESP needs ~500ms before it can answer, and a sink can
+    // take seconds to accept): bt_link_service(), called from the app loops, does
+    // the waiting. Until it lands, audio plays through the DAC we just re-inited
+    // above — which is also where it stays if the sink never returns. No-op if
+    // nothing was suspended.
+    bt_link_resume();
+#endif
 }

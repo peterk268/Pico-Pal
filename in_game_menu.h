@@ -436,6 +436,16 @@ static void in_game_next_color_palette(void) {
 static void extreme_powersave_enter(void) {
     powersave_saved_button_brightness = button_led_duty_cycle;
     decrease_button_brightness(MAX_BRIGHTNESS);
+#if ENABLE_ESP && ESP_BT_OFF_IN_POWERSAVE
+    // Same reasoning as the audio rail cut below, one layer out: this is the mode
+    // where main.c skips the entire audio block (see its run_mode guard), so
+    // nothing is produced for the BT ring either. Leaving the link up would keep
+    // the ESP and its radio powered to carry silence — the opposite of what this
+    // mode exists for. Disconnect, remember the sink, power the ESP down;
+    // extreme_powersave_exit() brings it all back. A sleep taken while still in
+    // power-save deliberately leaves it down (see bt_link_resume).
+    bt_link_suspend();
+#endif
     gpio_write(IOX_AUDIO_EN, 0);
 }
 static void extreme_powersave_exit(void) {
@@ -460,6 +470,13 @@ static void extreme_powersave_exit(void) {
     pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_BUTTON_LED),
                       pwm_gpio_to_channel(GPIO_BUTTON_LED),
                       powersave_saved_button_brightness);
+#if ENABLE_ESP && ESP_BT_OFF_IN_POWERSAVE
+    // Re-power the ESP and start reconnecting the sink extreme_powersave_enter()
+    // dropped. Async (see bt_link_resume): a mode toggle must not stall gameplay
+    // for the ESP's ~500ms boot, so the game plays through the DAC re-inited just
+    // above and swaps over to BT when the sink accepts.
+    bt_link_resume();
+#endif
 }
 #endif
 
