@@ -182,6 +182,15 @@ uint8_t fps_skip_counter = 0;
 #endif
 static bool core1_parked = false;
 
+// Set by shutdown_lcd() only when it ACTUALLY reset core1, cleared by start_lcd()
+// when it relaunches. multicore_launch_core1() does not reset core1 itself -- it's a
+// pure FIFO handshake that only completes if core1 is sitting in the bootrom wait
+// loop -- so launching a still-running core1 hangs core0 in
+// multicore_fifo_pop_blocking(). shutdown_lcd() can now decline to reset (see the
+// park-timeout path there), so the two sides have to agree on what happened rather
+// than assume the reset went through.
+static bool core1_needs_launch = false;
+
 // Explicit display freeze (see scanvideo_set_display_enable() in scanvideo.c).
 // When true, render_loop() stops generating scanlines and parks core1; the timing
 // PIO keeps emitting HSYNC/VSYNC/DOTCLK with DE held low, so the DE-mode panel stays
@@ -224,9 +233,24 @@ void __no_inline_not_in_flash_func(render_loop)() {
             //    holds its last frame while core1 + the bus are freed (explicit freeze).
             __atomic_store_n(&core1_parked, true, __ATOMIC_RELEASE);
 
-            // Park until sd_busy / display_frozen clears
-            sleep_ms(1);
-            // this is so much more stable than using wfe here.. 
+            // Park until sd_busy / display_frozen clears.
+            //
+            // MUST stay lock-free: core0 can multicore_reset_core1() at ANY instant
+            // while we sit here (shutdown_lcd(_, true) on the sleep path), and it can
+            // only see the core1_parked flag above -- it has no idea where inside this
+            // branch we actually are. sleep_ms() is NOT safe here: it goes through
+            // sleep_until() -> add_alarm_at() on the SHARED default alarm pool, which
+            // takes a hardware spinlock and mutates the pool's linked list. Getting
+            // reset inside that window leaves the spinlock locked forever (HW spinlocks
+            // have no owner and no auto-release), and core0's very next sleep_ms() --
+            // hyper_underclock_cpu() on the way into sleep -- blocks on it until the
+            // watchdog reboots the board. That was the random "crashes going INTO
+            // pocket sleep after N sleeps": a few-percent dice roll per sleep entry.
+            //
+            // busy_wait_us_32() only polls the timer register, so a reset landing
+            // anywhere in this loop is safe. Same 1ms cadence as before.
+            busy_wait_us_32(1000);
+            // this is so much more stable than using wfe here..
             // wfe just doesn't always wake up for some reason, even with the doorbell.
             __wfi();
 
