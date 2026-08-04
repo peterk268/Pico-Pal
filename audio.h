@@ -524,6 +524,17 @@ void read_volume() {
     static uint64_t next_hp_us  = 0;
     uint64_t now = time_us_64();
 
+    // While BT owns audio the codec is held in SOFT RESET (see dac_bt_release()),
+    // but IOX_AUDIO_EN stays high so its LDO -- and therefore the volume pot -- is
+    // still powered. So: the pot is readable, the chip is not. Everything below
+    // that touches I2C has to be skipped, or it lands on a chip in reset and (via
+    // power_on_drivers()) switches the class-D amp back on behind BT's back.
+#if ENABLE_ESP
+    const bool bt_owns = g_bt_streaming;
+#else
+    const bool bt_owns = false;
+#endif
+
     // Volume reading every 100ms
     if ((int64_t)(now - next_vol_us) >= 0) {
         next_vol_us = now + VOL_POLL_US;
@@ -536,22 +547,14 @@ void read_volume() {
         else if (adc_val > ADC_MAX_CLIP) adc_val = ADC_MAX_CLIP;
 
 #if ENABLE_ESP
-        // Software volume for BT (the DAC that normally does volume is powered off
+        // Software volume for BT (the DAC that normally does volume is in reset
         // while streaming). Linear amplitude map from the same pot the DAC path
-        // reads, so one knob works either way.
-        //
-        // BUT ONLY WHILE THE AUDIO RAIL IS UP. The pot is powered from the rail
-        // IOX_AUDIO_EN gates, so the moment BT takes over and we cut that rail the
-        // ADC reads ~0 -- and this map would then compute gain 0, i.e. multiply
-        // every sample by zero and send digital silence over a perfectly healthy
-        // link. That is exactly what it did: audible until the first read_volume()
-        // after the hand-off, then silence forever. So while streaming, hold the
-        // gain latched at its last rail-up value (see bt_latch_gain_from_pot(),
-        // called just before the rail drops).
-        if (!g_bt_streaming) {
-            uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
-            g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
-        }
+        // reads, so one knob works either way -- and it runs UNCONDITIONALLY,
+        // including while streaming, which is the whole point of leaving the pot's
+        // LDO up: the knob stays live over BT instead of being frozen at whatever
+        // position it happened to be in when the hand-off ran.
+        uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
+        g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
 #endif
 
 #if USE_LINEAR_VOLUME_SCALING
@@ -564,11 +567,17 @@ void read_volume() {
         uint8_t dac_vol = vol_lut[idx];
 #endif
 
-        if (abs((int)dac_vol - (int)current_volume_level) > 1) {
+        // dac_vol is pure arithmetic; only the write is gated.
+        if (!bt_owns && abs((int)dac_vol - (int)current_volume_level) > 1) {
             current_volume_level = dac_vol;
             set_volume(current_volume_level, current_volume_level);
         }
     }
+
+    // Nothing past here is safe with the codec in reset: jack detect reads a block
+    // that reset disabled (so it would report "unplugged" and trip the AUTO routing
+    // writes below), and the mute/driver logic would re-power the amps.
+    if (bt_owns) return;
 
     // Headphone detection every 50ms
     if ((int64_t)(now - next_hp_us) >= 0) {
@@ -725,9 +734,9 @@ void set_3d(uint8_t msb_3d, uint8_t lsb_3d) {
 // mux), so this is one I2C write and costs nothing per sample. Safe to flip
 // while the DAC is running — it's a digital mux ahead of the volume soft-step.
 //
-// Over BT the DAC is powered off entirely, so the same choice has to be made
+// Over BT the codec is parked in soft reset, so the same choice has to be made
 // again in the PCM tee that feeds the ESP (esp_link_spi_audio_set_mono) — and
-// the I2C write has to be skipped, since the codec has no rail.
+// the I2C write has to be skipped, since reset would discard it anyway.
 //
 // AUTO resolves against the live headphone/BT state; read_volume() re-runs this
 // on the insert/remove edge and the BT streaming edges do the same.
@@ -741,7 +750,7 @@ void apply_channel_mode(void) {
     g_mono_audio = mono;
 #if ENABLE_ESP
     esp_link_spi_audio_set_mono(mono);
-    if (g_bt_streaming) return;   // DAC unpowered (IOX_AUDIO_EN low) — don't touch I2C
+    if (g_bt_streaming) return;   // codec parked in soft reset — don't touch I2C
 #endif
     dac_i2c_write(0, 0x3F, mono ? DAC_DATAPATH_MONO : DAC_DATAPATH_STEREO);
 }
@@ -973,18 +982,28 @@ static inline void alternate_eq(void)
 // MARK: - Bluetooth audio DAC hand-off (Phase 2)
 // (g_bt_streaming is declared near the top of this file -- read_volume() needs it.)
 
-// Latch the BT software gain from the volume pot. MUST be called while the audio
-// rail is still up -- the pot is powered from the rail IOX_AUDIO_EN gates, so once
-// we cut it for BT the ADC reads ~0. This is the last honest look at the knob, so
-// the position it was at when BT took over is the volume BT gets. (While streaming
-// the knob is physically unreadable; the sink's own volume still applies.)
-static inline void bt_latch_gain_from_pot(void)
+// Hand the audio path to BT: shut the codec down WITHOUT cutting IOX_AUDIO_EN.
+//
+// That pin is wired to both the audio LDO's enable AND the codec's RESET, and the
+// volume pot is fed from that LDO -- so dropping it took the knob down with the
+// chip, and BT volume had to be latched at its last rail-up value. Keeping the rail
+// up keeps the pot readable, and read_volume() drives g_bt_gain_q8 live instead.
+//
+// The chip goes off over I2C instead. There is no dedicated power-down bit on the
+// TLV320DAC3101 -- P0 R1 D0 is a self-clearing SOFT RESET, the I2C equivalent of
+// strobing the RESET pin, and reset IS the low-power state: the defaults leave the
+// PLL down (R5 D7=0), NDAC/MDAC unpowered (R11/R12 D7=0), both DAC channels off
+// (R63) and the HP drivers and class-D amp powered down (P1 R31/R32). One write,
+// nothing to miss. What survives is the analog reference/AVDD LDO block, which is
+// what stops the HP common-mode collapsing into a thump -- leave it alone.
+//
+// Mute and ramp the drivers down first, or the reset lands mid-signal and pops.
+static inline void dac_bt_release(void)
 {
-    adc_select_input(GPIO_AUD_POT_ADC - 40);
-    uint16_t adc_val = read_adc();
-    if (adc_val > ADC_MAX_CLIP) adc_val = ADC_MAX_CLIP;
-    uint32_t g = ((uint32_t)adc_val * 256u) / ADC_MAX_CLIP;
-    g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
+    mute_dac();
+    power_off_drivers();          // de-pop ramp on the HP driver
+    sleep_ms(20);
+    dac_i2c_write(0, 0x01, 0x01); // soft reset == RESET pin; drops to low-power defaults
 }
 
 // Service a BT state-change EVENT, then flip DAC power on the streaming edge.
@@ -995,28 +1014,36 @@ static inline void bt_latch_gain_from_pot(void)
 // g_esp_event_pending. We do the one UART status round-trip ONLY when that flag
 // is set, so there is no ~1 Hz timer poll on the wire. See gpio.h esp_event_*.
 //
-// IOX_AUDIO_EN fully POWERS the DAC chip (not just a mute), so on the edge:
-//   BT takes over -> cut IOX_AUDIO_EN (DAC off = real power saving; the I2S
-//                    PIO/DMA keep clocking, so the GBC loop stays paced).
-//   BT drops      -> power the DAC back on and RE-INIT it (setup_dac) + re-run
-//                    headphone routing, exactly like extreme_powersave_exit().
+// On the streaming edge:
+//   BT takes over -> dac_bt_release(): codec into soft reset, IOX_AUDIO_EN LEFT UP
+//                    so the pot keeps reading (the I2S PIO/DMA keep clocking too,
+//                    so the GBC loop stays paced).
+//   BT drops      -> RE-INIT the codec (setup_dac) + re-run headphone routing,
+//                    exactly like extreme_powersave_exit().
 // Set by the doorbell when the ESP's BT ring has drained and wants a top-up.
 // Consumed by the Music refill path (mp3.h); irrelevant to the GBC blocking tee.
 volatile bool g_bt_refill_wanted = false;
 
-// Restore local audio output after the BT stream drops (disconnect / stop): power
-// the DAC back on and re-init it, exactly like extreme_powersave_exit(). Shared by
-// bt_audio_service() (GBC/boot, UART-detected) and the Music refill path
-// (MISO-detected). Clears both BT flags.
+// Restore local audio output after the BT stream drops (disconnect / stop): re-init
+// the codec, exactly like extreme_powersave_exit(). Shared by bt_audio_service()
+// (GBC/boot, UART-detected) and the Music refill path (MISO-detected). Clears both
+// BT flags.
+//
+// Unchanged from when the hand-off cut the rail: setup_dac() opens with the same
+// P0 R1 soft reset dac_bt_release() left the chip in, so a full re-init is exactly
+// what a reset-parked chip needs and there is no second wake path to keep in sync.
+// (Reset wipes the register file, so EQ/DRC/3D have to be reprogrammed regardless.)
 static inline void bt_stream_dropped(void)
 {
     // Clear the streaming flag FIRST: setup_dac() ends in apply_channel_mode(),
-    // which skips the I2C write while it thinks BT still owns the (unpowered) DAC.
+    // which skips the I2C write while it thinks BT still owns the (reset) DAC.
     g_bt_streaming     = false;
     g_bt_refill_wanted = false;
-    gpio_write(IOX_AUDIO_EN, 1);            // power DAC back on
+    // The hand-off no longer touches this pin, but other paths (extreme powersave,
+    // in-game menu, boot) do cycle it -- idempotent re-assert on a rare path.
+    gpio_write(IOX_AUDIO_EN, 1);
     sleep_ms(10);                           // LDO settle before DAC I2C
-    setup_dac();                            // re-init (was power-cycled)
+    setup_dac();                            // re-init (was parked in soft reset)
     detect_headphones();
     prev_headphones_present = !headphones_present;  // force routing re-eval
     printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
@@ -1045,12 +1072,11 @@ static inline void bt_audio_service(void)
     if (streaming == g_bt_streaming) return;   // event, but not a streaming edge
 
     if (streaming) {
-        bt_latch_gain_from_pot();               // last look at the knob (rail up)
-        gpio_write(IOX_AUDIO_EN, 0);            // DAC off, BT owns audio
+        dac_bt_release();                       // codec into reset, rail (and pot) stay up
         g_bt_streaming     = true;
         g_bt_refill_wanted = true;              // prime the first Music top-up
         apply_channel_mode();                   // BT sink is stereo under CH_AUTO
-        printf("[bt] streaming -> DAC powered down, audio to BT\n");
+        printf("[bt] streaming -> DAC in reset, audio to BT\n");
     } else {
         bt_stream_dropped();                    // DAC back on + re-init
     }
@@ -1070,11 +1096,10 @@ static inline void bt_music_doorbell(void)
     esp_link_bt_status_t st;
     if (!esp_link_bt_get_status(&st)) return;
     if (st.state != ESP_LINK_BT_STREAMING) return;   // still connecting / other
-    bt_latch_gain_from_pot();                        // last look at the knob (rail up)
-    gpio_write(IOX_AUDIO_EN, 0);
+    dac_bt_release();                                // codec into reset, rail (and pot) stay up
     g_bt_streaming     = true;
     g_bt_refill_wanted = true;
     apply_channel_mode();                            // BT sink is stereo under CH_AUTO
-    printf("[bt] streaming -> DAC powered down, audio to BT\n");
+    printf("[bt] streaming -> DAC in reset, audio to BT\n");
 }
 #endif // ENABLE_ESP
