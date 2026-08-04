@@ -1205,15 +1205,14 @@ static inline void bt_link_resume(void)
 {
     if (!s_bt_esp_powered_off && !s_bt_have_saved_mac) return;  // nothing suspended
 
-#if ENABLE_EXTREME_BATTERY_SAVE && ESP_BT_OFF_IN_POWERSAVE
-    // Sleeping and waking while STILL in extreme battery save (the in-game menu
-    // lets you) must not undo the mode's own suspend -- the wake goes straight
-    // back into a mode that produces no audio at all, so there is nothing for a
-    // reconnected sink to play. Stay down; extreme_powersave_exit() calls us again
-    // when the mode really ends.
-    if (run_mode == MODE_POWERSAVE) return;
-#endif
-
+    // NO run_mode test here, deliberately. "Don't come back up while still in
+    // power-save" is a property of the SLEEP-WAKE caller, not of resuming, and
+    // testing it here silently broke the power-save EXIT: ig_set_mode_normal()
+    // assigns run_mode AFTER calling extreme_powersave_exit(), so the mode still
+    // read MODE_POWERSAVE at the moment we were asked to bring the link back, and
+    // we returned without ever re-powering the ESP. The guard now lives in
+    // wakeup_and_start_peripherals(), which is the only caller that can wake INTO
+    // power-save.
     uint32_t now = time_us_32();
     if (s_bt_esp_powered_off) {
         gpio_write(IOX_ESP_EN, 1);          // strap (P16) is already high, driven
@@ -1235,6 +1234,15 @@ static inline void bt_link_resume(void)
 static inline void bt_link_service(void)
 {
     if (s_bt_wake_phase == BT_WAKE_IDLE) return;
+
+    // Someone else already got there. The doorbell path (bt_audio_service /
+    // bt_music_doorbell) sees the ESP's own STREAMING transition and hands audio
+    // over the instant it lands, which is usually BEFORE this poll's next turn --
+    // and without this the poll then ran bt_take_over_audio() a second time on an
+    // already-live stream: a redundant de-pop ramp + 20ms sleep + I2C at a codec
+    // in reset, and worse, it wiped the ring pacing state mid-stream. (Tell in the
+    // log: two "[bt] streaming -> DAC in reset" lines back to back.)
+    if (g_bt_streaming) { s_bt_wake_phase = BT_WAKE_IDLE; return; }
 
     uint32_t now = time_us_32();
 

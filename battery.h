@@ -1314,6 +1314,14 @@ void wakeup_and_start_peripherals(bool force_audio_off) {
     // the waiting. Until it lands, audio plays through the DAC we just re-inited
     // above — which is also where it stays if the sink never returns. No-op if
     // nothing was suspended.
-    bt_link_resume();
+#if ENABLE_EXTREME_BATTERY_SAVE && ESP_BT_OFF_IN_POWERSAVE
+    // ...unless we are waking straight back INTO extreme battery save (the in-game
+    // menu lets you sleep from it). That mode produces no audio at all, so there
+    // would be nothing for a reconnected sink to play — and its own suspend is
+    // what put the link down. Leave it down; extreme_powersave_exit() resumes it
+    // when the mode really ends.
+    if (run_mode != MODE_POWERSAVE)
+#endif
+        bt_link_resume();
 #endif
 }
