@@ -284,6 +284,24 @@ void esp_link_bt_audio_push(const int16_t *pcm, uint16_t nframes)
     s_ring_w = w;
 }
 
+/* Discard everything currently queued, so a new streaming session never opens
+ * with audio from the previous one.
+ *
+ * The ring is free-running and survives a disconnect: a sink that vanishes
+ * mid-stream (headphones back in their case) leaves up to a full ring -- ~278 ms
+ * -- undrained, and the media task plays exactly that on the NEXT connect,
+ * before any fresh audio can arrive. Heard as a frame of the old track.
+ *
+ * Advances the CONSUMER index to the producer's rather than zeroing both: the
+ * producer (SPI slave task) may still be pushing when the RP2350 has yet to
+ * notice the drop, and `r` only ever moves forward toward `w`, so the SPSC
+ * invariant holds no matter how the two interleave. Zeroing both would race. */
+static void bt_ring_flush(void)
+{
+    s_ring_r = s_ring_w;
+    s_refill_drained = 0;
+}
+
 /* Ring free space in frames (for the MISO flow-control status). */
 uint16_t esp_link_bt_audio_free(void)
 {
@@ -341,6 +359,7 @@ static void bt_a2d_sm(uint16_t event, void *param)
             esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
         } else if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             ESP_LOGI(TAG, "a2dp disconnected");
+            bt_ring_flush();          /* don't carry this session's tail into the next */
             bt_set_state(ESP_LINK_BT_READY);
             portENTER_CRITICAL(&s_lock);
             memset(s_cur_bda, 0, sizeof(s_cur_bda));
@@ -354,6 +373,11 @@ static void bt_a2d_sm(uint16_t event, void *param)
                 esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
             } else if (a2d->media_ctrl_stat.cmd == ESP_A2D_MEDIA_CTRL_START) {
                 ESP_LOGI(TAG, "a2dp streaming");
+                // Belt and braces: the disconnect flush above is the real fix, but
+                // a link that dropped without one (out of range, ESP power cut
+                // mid-stream) never ran it. Safe here -- the RP2350 only starts
+                // pushing once it sees STREAMING, which this line is about to set.
+                bt_ring_flush();
                 bt_set_state(ESP_LINK_BT_STREAMING);
             }
         }

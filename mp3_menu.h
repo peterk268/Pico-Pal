@@ -251,7 +251,7 @@ static int             mp3_menu_count = 0;   // rows actually built (scope-depen
 // FULL scope: 5 top + EQ + 3D + Gain + SpkGain + Output + Channels + Reset +
 // Always-On + Idle Check-In + Pocket + Twist-to-Menu + Background + 3 Night +
 // Time&Battery + Clear Queue.
-#define MP3_MENU_MAX 23
+#define MP3_MENU_MAX 24
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -359,6 +359,13 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Time & Battery ->", IG_ITEM_ACTION, NULL,
         NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
+#if ENABLE_ESP
+    // Live-menu only, same reason as the in-game copy: the screen drives real
+    // connects and the ESP's power, neither of which exists offline.
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Bluetooth ->", IG_ITEM_ACTION, NULL,
+        NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
+#endif
 
     #undef MP3_PUT
     return i;
@@ -757,6 +764,13 @@ void open_mp3_menu(void) {
 #ifdef MP3_BG_RUNTIME_SELECT
             } else if (it->action == IG_ACT_MUSIC_BG) {
                 run_mp3_bg_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
+                mp3_update_hints(it, hint_left, hint_right);
+                b = prev_b = 1;   // swallow the B that exited the sub-screen
+#endif
+#if ENABLE_ESP
+            } else if (it->action == IG_ACT_BLUETOOTH) {
+                run_bt_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
                 draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);
                 b = prev_b = 1;   // swallow the B that exited the sub-screen

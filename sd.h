@@ -1941,6 +1941,9 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
             f_unmount(pSD->pcName);
             step_counter_sample();
             step_counter_save();
+#if ENABLE_ESP
+            bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
             sd_settle_for_power_off();
             release_power();
             sleep_ms(100);
@@ -2836,7 +2839,23 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     // static label ~30x/s during the long resting phase).
     static uint32_t last_opa = 0xFFFF; static bool last_steps = false; static const void *last_lbl = NULL;
     const char *want = steps ? g_status_steps_str : g_status_time_str;
+#if ENABLE_ESP
+    // Bluetooth indicator, shown ONLY on the steps half of the rotation. The
+    // time+battery string is already at the bar's width limit in its worst case
+    // ("12:00  100%"), so a glyph in front of it would push it off; the steps
+    // string is short and has the room. Formatted straight into the label (LVGL
+    // owns that buffer) rather than through a scratch string of our own. U+F293
+    // is in the font's built range, so it renders as the real BT glyph, not a box.
+    static bool last_icon = false;
+    bool icon = steps && g_bt_streaming;
+    if (label != last_lbl || steps != last_steps || icon != last_icon) {
+        if (icon) lv_label_set_text_fmt(label, LV_SYMBOL_BLUETOOTH " %s", want);
+        else      lv_label_set_text(label, want);
+    }
+    last_icon = icon;
+#else
     if (label != last_lbl || steps != last_steps) lv_label_set_text(label, want);
+#endif
     if (label != last_lbl || opa != last_opa)     lv_obj_set_style_text_opa(label, (lv_opa_t)opa, 0);
     last_opa = opa; last_steps = steps; last_lbl = label;
 }
@@ -4495,6 +4514,9 @@ void rom_file_selector() {
 		if (!gpio_read(GPIO_SW_OUT)) {
 			step_counter_sample();
 			step_counter_save();
+#if ENABLE_ESP
+			bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
 			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
 			release_power();
 			// if we reach here, something went wrong
@@ -4517,6 +4539,9 @@ void rom_file_selector() {
 			// Persist today's step total on battery-die too (matches gameplay).
 			step_counter_sample();
 			step_counter_save();
+#if ENABLE_ESP
+			bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
 			sd_settle_for_power_off();
 			release_power(); // Cut power hold
 			sleep_ms(1);
@@ -4548,6 +4573,11 @@ void rom_file_selector() {
 			esp_event_poll();
 #endif
 		}
+#if ENABLE_ESP
+		// Keep a connect in flight moving (boot sweep, or a post-sleep reconnect)
+		// while the user browses ROMs.
+		bt_service_idle();
+#endif
 
 		if (!start && prev_start) {   // just pressed
             if (show_settings) {
@@ -6136,6 +6166,9 @@ launcher_app_t run_launcher(void) {
             // Persist today's step total on battery-die too (matches gameplay).
             step_counter_sample();
             step_counter_save();
+#if ENABLE_ESP
+            bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
             sd_settle_for_power_off();
             release_power();
             sleep_ms(1);
@@ -6160,6 +6193,9 @@ launcher_app_t run_launcher(void) {
             rom_prefetch_discard();
             step_counter_sample();
             step_counter_save();
+#if ENABLE_ESP
+            bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
             sd_settle_for_power_off(); // let the card finish committing before Vcc drops
             release_power();          // switch already off + hold dropped -> Vcc falls
             sleep_ms(100);
@@ -6175,7 +6211,18 @@ launcher_app_t run_launcher(void) {
             a     = gpio_read(IOX_B_A);
             b     = gpio_read(IOX_B_B);
             start = gpio_read(IOX_B_START);
+#if ENABLE_ESP
+            // Clear a Port1-sourced ESP event (BT doorbell) — a Port0 button read
+            // won't, and it would leave nINT stuck asserted at the home screen.
+            esp_event_poll();
+#endif
         }
+#if ENABLE_ESP
+        // Step the boot auto-connect sweep: the home screen is usually where it
+        // lands, and nothing else would advance it to the next paired device (or
+        // power the radio back down when none of them answer).
+        bt_service_idle();
+#endif
 
         // Direction input. The carousel crossfade never blocks here: it is
         // advanced once per loop pass below, so input is always sampled within
@@ -6395,6 +6442,15 @@ launcher_app_t run_launcher(void) {
     } else {
         mp3_prefetch_discard();
         rom_prefetch_discard();
+#if ENABLE_ESP
+        // Games and Music are the only apps that produce audio to send over BT.
+        // Anything else (Alarm, Photos, Steps, G-Meter, Settings) has nothing for
+        // the radio to carry, so give up any auto-connect still sweeping and cut
+        // the ESP's power. The ROM picker is deliberately NOT covered by this: it
+        // is the transit hub between games, and dropping the sink there would cost
+        // a reconnect on the way back in.
+        bt_app_release_esp();
+#endif
     }
     // Drop the session latch + watchdog before handing off; the chosen app
     // re-establishes power-hold + watchdog as it needs (gameplay @ main.c, music

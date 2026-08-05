@@ -129,7 +129,8 @@ typedef enum {
     IG_ACT_GAME_SETTINGS,   // opens the game persistent-prefs sub-screen
     IG_ACT_MUSIC_SETTINGS,  // opens the music persistent-prefs sub-screen
     IG_ACT_MUSIC_BG,        // opens the per-filetype Now Playing background picker
-    IG_ACT_HOTKEYS          // opens the read-only hotkeys reference (Settings app)
+    IG_ACT_HOTKEYS,         // opens the read-only hotkeys reference (Settings app)
+    IG_ACT_BLUETOOTH        // opens the BT device screen (bluetooth.h), all 3 menus
 } ig_menu_action_t;
 
 // Which slice of a menu to build. FULL is the normal live menu (in-game /
@@ -635,7 +636,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 25
+#define IG_MENU_MAX 26
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -721,6 +722,12 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
         night_warmth_inc, night_warmth_dec, night_warmth_inc, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
         "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
+#if ENABLE_ESP
+    // Live-menu only: the screen powers the ESP up/down and drives real connects,
+    // so it has no meaning in the Settings app's offline PREFS slice.
+    if (full) IG_PUT(((ig_menu_item_t){
+        "Bluetooth ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
+#endif
 
     if (full) IG_PUT(((ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE }));
     if (full) IG_PUT(((ig_menu_item_t){ "Exit Game w/o Save", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_NOSAVE }));
@@ -1019,6 +1026,12 @@ void in_game_menu() {
                     run_settings_screen(list, hint_left, hint_right, IG_MENU_ACCENT);
                     draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
                     ig_update_hints(it, hint_left, hint_right);
+#if ENABLE_ESP
+                } else if (it->action == IG_ACT_BLUETOOTH) {
+                    run_bt_screen(list, hint_left, hint_right, IG_MENU_ACCENT);
+                    draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
+                    ig_update_hints(it, hint_left, hint_right);
+#endif
                 } else if (it->action != IG_ACT_NONE) {
                     requested_action = it->action;
                     break;

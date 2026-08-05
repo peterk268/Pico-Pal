@@ -262,6 +262,13 @@ void     step_counter_tick(void);  // fwd decl (defined in step_counter.h); call
 // into these; the flash timer is the sole thing that renders + fades the label.
 char g_status_time_str[32]  = "";   // "3:15PM  85%"
 char g_status_steps_str[24] = "";   // "1234 steps"
+#if ENABLE_ESP
+// True while audio is being streamed to a Bluetooth sink (the DAC is parked in
+// reset and the PCM is teed to the ESP32 instead). Owned by audio.h, but it
+// lives HERE for the same reason the step globals do: the top bar renders a BT
+// indicator from it and sd.h is included earlier. See [[project_bt_audio_plan]].
+volatile bool g_bt_streaming = false;
+#endif
 // Flash cadence (ms). Every PERIOD, the steps fade in, hold, then fade back to
 // time+battery. Quick + frequent by design; all tunable.
 #define STEP_FLASH_PERIOD_MS   10000   // one steps flash this often
