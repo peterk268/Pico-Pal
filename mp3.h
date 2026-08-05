@@ -2973,6 +2973,9 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     // (covers both the switch-off and battery-die routes into this function).
     step_counter_sample();
     step_counter_save();
+#if ENABLE_ESP
+    bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
 
 #if ENABLE_SDCARD
     // Last write is done — let the card finish committing before Vcc drops.
@@ -3872,7 +3875,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     // Disconnect: one glitched or stale status byte must not tear
                     // down the whole BT path, so require two consecutive readings.
                     if (bt_st != 0xFFu && bt_st != ESP_LINK_BT_STREAMING) {
-                        if (++bt_bad_state >= 2) bt_stream_dropped();
+                        if (++bt_bad_state >= 2) {
+                            bt_stream_dropped();   // audio back to the speaker
+                            bt_on_stream_lost();   // ...and decide the radio's fate
+                        }
                     } else if (bt_st != 0xFFu) {
                         bt_bad_state = 0;
                     }
@@ -4409,6 +4415,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         }
                         paused = was_paused;
                         toggle_speakers_if_paused();
+                        // The B that CLOSED the menu must not read as a fresh
+                        // press once we are back: the loop's edge state is frozen
+                        // for the whole modal menu, so a stale "B was up" meets a
+                        // B that is still down (or pressed again) and toggles
+                        // pause. Seeding it as already-pressed suppresses exactly
+                        // that one edge and is a no-op if B is already released.
+                        // Over BT this is not a race but a CERTAINTY: the modal
+                        // menu refills nothing, so the ESP ring is empty on exit
+                        // and the ring-urgent gate defers the first controls pass
+                        // -- the only place prev_btn_* is ever updated -- by up to
+                        // ESP_SPI_AUDIO_GATE_MAX_UI_GAP_US. (Same class of fix as
+                        // the ROM picker's seeded prev_a.)
+                        prev_btn_b = true;
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
@@ -4499,6 +4518,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         }
                         paused = was_paused;
                         toggle_speakers_if_paused();
+                        // The B that CLOSED the menu must not read as a fresh
+                        // press once we are back: the loop's edge state is frozen
+                        // for the whole modal menu, so a stale "B was up" meets a
+                        // B that is still down (or pressed again) and toggles
+                        // pause. Seeding it as already-pressed suppresses exactly
+                        // that one edge and is a no-op if B is already released.
+                        // Over BT this is not a race but a CERTAINTY: the modal
+                        // menu refills nothing, so the ESP ring is empty on exit
+                        // and the ring-urgent gate defers the first controls pass
+                        // -- the only place prev_btn_* is ever updated -- by up to
+                        // ESP_SPI_AUDIO_GATE_MAX_UI_GAP_US. (Same class of fix as
+                        // the ROM picker's seeded prev_a.)
+                        prev_btn_b = true;
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,

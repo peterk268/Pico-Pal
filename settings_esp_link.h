@@ -33,20 +33,22 @@
  * Second channel to the ESP32: RP2350 = master, ESP32 = slave, ~10 MHz on the
  * shared SPI0 bus. Framing lives in esp_link_spi_proto.h; RP2350 side in
  * esp_link_spi.c, ESP side in esp32/components/esp_link_device/esp_link_spi.c.
- * Run the framed ECHO loopback self-test from main() once at boot. Set to 0
- * once the SPI link is trusted. */
+ * Run the framed ECHO loopback self-test + the Phase-A event-line (nINT
+ * doorbell) closed-loop check from main() at boot. Both are pure diagnostics:
+ * esp_link_spi_init() and esp_event_line_enable() are production init and run
+ * either way. Off now that both have been HW-validated -- set to 1 to bisect a
+ * suspected link problem. (ESP_LINK_BRINGUP_TEST above is NOT a test flag in the
+ * same sense: it also carries esp_link_init() and the version-gated firmware
+ * update, so leave that one on.) */
 #ifndef ESP_SPI_BRINGUP_TEST
-#define ESP_SPI_BRINGUP_TEST 1
+#define ESP_SPI_BRINGUP_TEST 0
 #endif
 
-/* Phase 1 Bluetooth self-test from main(): scan -> list -> connect first sink ->
- * poll to streaming, all driven by the RP2350 over the UART link. Needs the ESP
- * built with -DESP_LINK_BT_ENABLE=1 (else BT is OFF and this is skipped). Blocks
- * boot for up to ~25s while it scans/connects; set 0 for normal firmware (the BT
- * stack still comes up idle, just no auto self-test). */
-#ifndef ESP_BT_BRINGUP_TEST
-#define ESP_BT_BRINGUP_TEST 1
-#endif
+/* (The Phase-0/1 Bluetooth serial self-tests -- scan-and-connect-the-first, and
+ * the hardcoded ESP_BT_AUTO_CONNECT_MAC reconnect -- are GONE. Pairing lives in
+ * bt_devices.bin and is driven from the "Bluetooth ->" menu; the boot-time
+ * auto-connect sweep in main.c replaces both, asynchronously. Scanning is the
+ * "Add New Device" screen. See bluetooth.h + [[project_bt_audio_plan]] P4.) */
 
 /* Music-over-BT refill diagnostics: one line per second on the serial console with
  * frames/s actually delivered to the ESP ring, transactions used, and the ring
@@ -92,6 +94,14 @@
 #define ESP_BT_BOOT_MS 500u
 #endif
 
+/* Extra wait, AFTER the app boot above, for the ESP's BT stack (controller +
+ * Bluedroid + A2DP) to leave ESP_LINK_BT_OFF. Only the scan needs it: a
+ * BT_INQUIRY sent before the stack is up is dropped and the screen just shows
+ * nothing found. Polled, so a stack that is already up costs one round trip. */
+#ifndef ESP_BT_STACK_READY_MS
+#define ESP_BT_STACK_READY_MS 4000u
+#endif
+
 /* Wake-side reconnect: how long to keep trying the remembered sink, how often to
  * poll its status, and the gap between re-issued connect attempts. Headphones
  * that went back in a case/out of range simply time out, and audio stays on the
@@ -106,17 +116,46 @@
 #define ESP_BT_RESUME_RETRY_MS 5000u
 #endif
 
-/* DEV convenience: auto-connect a known, ALREADY-BONDED BT sink at boot, skipping
- * discovery entirely so you don't re-pair every flash. Set to the 6-byte MAC of
- * the device (found in the scan log, e.g. "9c:28:b3:af:47:76 'Peter's AirPods'").
- * Leave it commented out to fall back to the scan-based ESP_BT_BRINGUP_TEST.
+/* Grace beyond the window above for a connect the ESP says is STILL IN PROGRESS.
+ * Without it the deadline cancels attempts that were about to succeed: a sink
+ * that was asleep (AirPods in a case) can take well over ten seconds to answer a
+ * page, and the auto-connect sweep's per-device window is deliberately short.
+ * The extension only applies while the ESP reports CONNECTING/CONNECTED, and
+ * this caps it so a half-open link can never hold the radio up indefinitely. */
+#ifndef ESP_BT_CONNECT_GRACE_MS
+#define ESP_BT_CONNECT_GRACE_MS 12000u
+#endif
+
+/* ---- Bluetooth menu / auto-connect timings (bluetooth.h) ----
+ * The boot sweep tries each paired device in turn, preferred slot first, and
+ * powers the ESP back down if none of them answers -- so the per-candidate
+ * window is a power budget, not just a UX delay: three unreachable sinks at the
+ * full ESP_BT_RESUME_WINDOW_MS would keep the radio up for a minute every boot.
+ * A sink that is awake and in range answers a page in a couple of seconds.
  *
- * Prereqs: the device must already be bonded in the ESP's NVS (pair it ONCE via
- * the normal scan/connect flow -- the SSP "Just Works" bond persists across
- * reboots) and be available/awake to accept the reconnect. If it's not around
- * the connect just times out and boot continues. When defined this takes
- * precedence over ESP_BT_BRINGUP_TEST. */
-#define ESP_BT_AUTO_CONNECT_MAC { 0x9c, 0x28, 0xb3, 0xaf, 0x47, 0x76 }  /* Peter's AirPods */
+ * A connect the USER asked for by name gets longer (they are watching it, and
+ * headphones coming out of a case take a moment to start answering). */
+#ifndef ESP_BT_AUTO_TRY_MS
+#define ESP_BT_AUTO_TRY_MS   8000u
+#endif
+#ifndef ESP_BT_MENU_TRY_MS
+#define ESP_BT_MENU_TRY_MS   15000u
+#endif
+/* Inquiry window for "Add New Device" before the scan stops on its own. */
+#ifndef ESP_BT_SCAN_MS
+#define ESP_BT_SCAN_MS       20000u
+#endif
+
+/* When a sink disappears on its own (headphones into a case, out of range) the
+ * link is given ONE sweep to get it back before the ESP is powered down -- brief
+ * drops self-heal, and a reconnect is cheaper than making the user go to the
+ * menu. This is the floor between two such recovery attempts: without it a sink
+ * that connects and drops in a loop would keep the radio hot indefinitely
+ * through the one door that is supposed to turn it off. Past the limit a drop
+ * powers the ESP down instead of retrying. */
+#ifndef ESP_BT_RECOVER_MIN_GAP_MS
+#define ESP_BT_RECOVER_MIN_GAP_MS 15000u
+#endif
 
 /* ---- Brick-proof recovery path: ESP GPIO0 boot strap ----
  * The ENABLE_ESP board frees IOX P16 (was SD_nEN, SD is now hardwired-enabled)
@@ -151,7 +190,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 19   /* 1.19: demand-refill doorbell (ESP rings when its BT ring drains) */
+#define ESP_LINK_FW_EXPECTED_MINOR 20   /* 1.20: flush the BT ring on disconnect/START (no stale audio on reconnect) */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

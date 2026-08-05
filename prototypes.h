@@ -26,6 +26,22 @@ void update_mp3_bottom_bar_left(lv_obj_t *left, const char *text);
 void mp3_apply_now_playing_theme();
 void open_mp3_menu(void);
 
+// Bluetooth device menu + auto-connect sweep (defined in bluetooth.h, which is
+// included late because it needs the shared menu model). Forward-declared here
+// because both are called from earlier headers: the "Bluetooth ->" row is
+// dispatched by in_game_menu.h/mp3_menu.h, and audio.h's per-loop BT service
+// hooks step the sweep.
+void run_bt_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right,
+                   uint32_t accent);
+void bt_auto_service(void);
+void bt_auto_connect_start(void);
+bool bt_auto_connect_enabled(void);
+void bt_devices_load(void);
+void bt_devices_save_if_dirty(void);
+void bt_app_release_esp(void);
+void bt_on_stream_lost(void);
+void bt_service_idle(void);
+
 // Home-screen playlist prefetch (defined in mp3.h, driven from the launcher in
 // sd.h, which is included earlier). The launcher steps the scan while idle,
 // then keeps it (Music -> instant) or frees it (any other app / shutdown).

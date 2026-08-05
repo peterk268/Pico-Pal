@@ -29,7 +29,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    14
+#define SETTINGS_HUB_MAX    15
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
@@ -339,6 +339,11 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Hotkeys ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HOTKEYS }));
+#if ENABLE_ESP
+    // The only place BT is reachable without a game or track running -- pairing a
+    // new sink from the home screen goes through here.
+    SET_PUT(((ig_menu_item_t){ "Bluetooth ->",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
+#endif
 
     #undef SET_PUT
     return i;
@@ -360,6 +365,11 @@ static void settings_save_and_reboot(void) {
                                     pwr_led_duty_cycle, manual_palette_selected,
                                     wash_out_level, last_filename_raw, auto_load_state,
                                     crt_mode, battery_resume_pending, last_used_app, true);
+#if ENABLE_ESP
+    // Must happen BEFORE the reboot: the Bluetooth sub-screen only marks the
+    // store dirty, and a reboot would drop the edit on the floor.
+    bt_devices_save_if_dirty();
+#endif
     watchdog_update();
 
     sleep_ms(20);
@@ -531,6 +541,12 @@ void run_settings_app(void) {
                     run_hotkeys_screen(list, hint_left, hint_right);
                     opened_sub = true;
                     break;
+#if ENABLE_ESP
+                case IG_ACT_BLUETOOTH:
+                    run_bt_screen(list, hint_left, hint_right, SETTINGS_TB_ACCENT);
+                    opened_sub = true;
+                    break;
+#endif
                 default:
                     if (it->press_a) it->press_a();
                     break;

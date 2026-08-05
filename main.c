@@ -73,6 +73,9 @@
 #include "mp3.h"
 #include "imu_dash.h"
 #include "in_game_menu.h"
+// After in_game_menu.h (shared menu model + draw_options_list), sd.h (settings
+// dir + bars) and audio.h (the BT connect engine): the Bluetooth device screen.
+#include "bluetooth.h"
 #include "alarm.h"
 #include "mp3_menu.h"
 // After sd.h (bars + settings screen), in_game_menu.h + mp3_menu.h (shared menu
@@ -318,26 +321,33 @@ int main(void)
 	sd_boot_gate();
 #endif
 
-#if ESP_LINK_ENABLE && ESP_SPI_BRINGUP_TEST
-	// High-speed SPI link shell test. Runs AFTER sd_boot_gate() so the shared
-	// spi0 peripheral is already spi_init()'d by the SD driver (we only re-set
-	// baud/format + toggle IOX_ESP_nCS per transaction). The ESP stays powered
-	// from the UART bring-up above, and its SPI slave task is already armed.
-	// Proves the framed ECHO loopback round-trips over the ~10MHz bus.
+#if ESP_LINK_ENABLE
+	// --- Production init for the fat pipe (NOT a self-test) ---
+	// Runs AFTER sd_boot_gate() so the shared spi0 peripheral is already
+	// spi_init()'d by the SD driver (we only re-set baud/format + toggle
+	// IOX_ESP_nCS per transaction). The ESP stays powered from the UART bring-up
+	// above, and its SPI slave task is already armed.
 	esp_link_spi_init();
+
+#if ESP_SPI_BRINGUP_TEST
+	// Proves the framed ECHO loopback round-trips over the ~10MHz bus.
 	esp_link_spi_bringup_test();
 	// Ask the ESP (over the UART link) what its SPI slave actually saw — the
 	// ESP console is disabled, so this is our only window into the slave side.
 	esp_link_dump_spi_stats();
 	watchdog_update();
+#endif
 
-	// Phase A: ESP->RP2350 event line (nINT doorbell) closed-loop test. ESP
-	// bring-up/flashing is done by now, so P16 (the ESP GPIO0 boot strap) is
-	// free to become a runtime event line. Flip it to INPUT, then ask the ESP
-	// to pulse GPIO0 and confirm the edge arrives as an IOX nINT we can clear by
-	// reading the IOX. Proves the doorbell before any BT feature depends on it.
+	// Hand IOX P16 over from "ESP GPIO0 boot strap" to "runtime event line": ESP
+	// bring-up/flashing is done by now, and every async BT event arrives as a
+	// pulse on it (cleared by reading the IOX). Required in production, not a test.
 	esp_event_line_enable();
 	read_io_expander_states(0);          // drain any pending Port0 nINT source
+	g_esp_event_pending = false;
+
+#if ESP_SPI_BRINGUP_TEST
+	// Phase A closed-loop check of that doorbell: ask the ESP to pulse GPIO0 and
+	// confirm the edge arrives as an IOX nINT we can clear by reading the IOX.
 	bool esp_evt_ok = false;
 	if (esp_link_test_event()) {         // ESP toggles GPIO0, then ACKs
 		for (int i = 0; i < 100; ++i) {  // up to ~100ms for the edge
@@ -355,83 +365,37 @@ int main(void)
 	// Phase 0 RAM gate readout: how much ESP internal heap survives the BT stack
 	// running alongside the SPI slave (one cheap query).
 	uint8_t bt = esp_link_dump_heap();
+	(void)bt;
+#endif /* ESP_SPI_BRINGUP_TEST */
 
-#if ESP_BT_BRINGUP_TEST && defined(ESP_BT_AUTO_CONNECT_MAC)
-	// DEV: skip discovery and reconnect straight to a known, already-bonded sink
-	// (ESP_BT_AUTO_CONNECT_MAC in settings_esp_link.h) so testing doesn't require
-	// re-pairing every flash. Fire the connect, then poll status to streaming
-	// (bounded so a missing/asleep device just times out and boot continues).
-	if (bt != ESP_LINK_BT_OFF && bt != 0xFF) {
-		static const uint8_t auto_mac[6] = ESP_BT_AUTO_CONNECT_MAC;
-		printf("[esp_link] BT: auto-connecting to %02x:%02x:%02x:%02x:%02x:%02x...\n",
-		       auto_mac[0], auto_mac[1], auto_mac[2], auto_mac[3], auto_mac[4], auto_mac[5]);
-		esp_link_bt_connect(auto_mac);
-		esp_link_bt_status_t st;
-		for (int i = 0; i < 10; ++i) {           // up to ~10s to reach streaming
-			sleep_ms(1000);
-			watchdog_update();
-			if (esp_link_bt_get_status(&st)) {
-				printf("[esp_link] BT: status=%u\n", st.state);
-				if (st.state == ESP_LINK_BT_STREAMING) break;
-			}
-		}
-	}
-#elif ESP_BT_BRINGUP_TEST
-	// Phase 1 self-test: drive the whole BT flow from the RP2350 over UART —
-	// scan for sinks, list them, connect the first, then poll status until it is
-	// streaming. Put a BT speaker/headphone in pairing mode to see it connect.
-	// (Set ESP_BT_BRINGUP_TEST=0 to skip; the stack still comes up idle.)
-	if (bt != ESP_LINK_BT_OFF && bt != 0xFF) {
-		printf("[esp_link] BT: scanning for sinks...\n");
-		esp_link_bt_inquiry(true);
-		uint8_t nfound = 0;
-		for (int i = 0; i < 12; ++i) {           // ~4-12s scan window
-			sleep_ms(1000);
-			watchdog_update();
-			nfound = esp_link_bt_found_count();
-			if (nfound && i >= 3) break;         // give it a few s to gather
-		}
-		esp_link_bt_inquiry(false);
-		nfound = esp_link_bt_found_count();
-		printf("[esp_link] BT: %u sink(s) found\n", nfound);
-
-		esp_link_bt_dev_t d;
-		for (uint8_t i = 0; i < nfound; ++i) {
-			if (!esp_link_bt_get_found(i, &d)) continue;
-			char nm[ESP_LINK_BT_NAME_MAX + 1];
-			uint8_t nl = d.name_len > ESP_LINK_BT_NAME_MAX ? ESP_LINK_BT_NAME_MAX : d.name_len;
-			memcpy(nm, d.name, nl); nm[nl] = '\0';
-			printf("[esp_link]   [%u] %02x:%02x:%02x:%02x:%02x:%02x rssi=%d '%s'\n",
-			       i, d.mac[0], d.mac[1], d.mac[2], d.mac[3], d.mac[4], d.mac[5],
-			       d.rssi, nm);
-		}
-
-		if (nfound && esp_link_bt_get_found(0, &d)) {
-			printf("[esp_link] BT: connecting to [0]...\n");
-			esp_link_bt_connect(d.mac);
-			esp_link_bt_status_t st;
-			for (int i = 0; i < 15; ++i) {       // up to ~15s to reach streaming
-				sleep_ms(1000);
-				watchdog_update();
-				if (esp_link_bt_get_status(&st)) {
-					printf("[esp_link] BT: status=%u\n", st.state);
-					if (st.state == ESP_LINK_BT_STREAMING) break;
-				}
-			}
-		}
-	}
-#endif
-	watchdog_update();
 #if ENABLE_ESP
-	// The BT connect above (auto-connect or scan bring-up) may have reached
-	// STREAMING right here at boot — BEFORE any app loop was running
-	// esp_event_poll()/bt_audio_service() to catch the state-change doorbell edge.
-	// With that edge missed, g_bt_streaming would stay false in the music/GBC app,
-	// so the tee never runs and the DAC is never powered down (BT sink silent).
-	// Force a one-shot reconcile: flag a pending event so the first app-loop
-	// bt_audio_service() reads the real ESP state and syncs DAC power +
-	// g_bt_streaming. Harmless no-op if BT never connected.
-	g_esp_event_pending = true;
+	// --- Bluetooth: pairing store + auto-connect ---------------------------
+	// Replaces the Phase-0/1 serial bring-up tests (scan-and-connect-the-first,
+	// and the hardcoded ESP_BT_AUTO_CONNECT_MAC): pairing now lives in
+	// bt_devices.bin and is driven from the "Bluetooth ->" menu (bluetooth.h).
+	//
+	// The sweep is ASYNCHRONOUS -- it hands each candidate to the same connect
+	// engine the sleep/power-save wake uses, and the app loops step it via
+	// bt_audio_service(). Boot is never blocked waiting for headphones that may
+	// be in a case on the other side of the room.
+	bt_devices_load();
+
+	// Only sweep if the ESP actually has a BT stack (one round trip). Without
+	// this a non-BT ESP image would burn the full per-candidate window on every
+	// paired device before giving up.
+	bool bt_stack_up = false;
+	{
+		esp_link_bt_status_t st0;
+		if (esp_link_bt_get_status(&st0) && st0.state != ESP_LINK_BT_OFF)
+			bt_stack_up = true;
+	}
+	if (bt_stack_up) bt_auto_connect_start();
+
+	// THE INVARIANT: the ESP is powered only while it has something to do. If no
+	// sweep started (auto-connect off, nothing paired, no BT stack) the radio goes
+	// straight back down and only a menu action brings it up again.
+	if (!bt_link_busy()) bt_link_power_down();
+	watchdog_update();
 #endif
 #endif
 
@@ -451,12 +415,22 @@ int main(void)
 #if ENABLE_SOUND
 		i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
 #endif
+#if ENABLE_ESP
+		// These shortcuts BYPASS the launcher, so its "no audio for BT here ->
+		// drop the radio" dispatch never runs. Do it by hand for the two non-audio
+		// apps, or a boot auto-connect sweep would keep the ESP up — and the alarm
+		// sound goes through the DAC, which a BT hand-over parks in reset.
+		bt_app_release_esp();
+#endif
 		run_alarm_clock();
 		while (1) { tight_loop_contents(); }
 	}
 	if (!gpio_read(IOX_B_DOWN)) {
 		last_used_app = APP_GMETER;
 		underclock_cpu(true); // 10mA saved
+#if ENABLE_ESP
+		bt_app_release_esp();   // no audio here either — see the Alarm path above
+#endif
 		run_gmeter_dashboard();
 		while (1) { tight_loop_contents(); }
 	}
@@ -717,6 +691,9 @@ restart_rom:
 			// power-off (panel is already down, so the SD write is glitch-safe).
 			step_counter_sample();
 			step_counter_save();
+#if ENABLE_ESP
+			bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
 			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
 #endif
 			release_power(); // turn power off
@@ -772,6 +749,9 @@ restart_rom:
 			// Persist today's step total on battery-die too (panel already down).
 			step_counter_sample();
 			step_counter_save();
+#if ENABLE_ESP
+			bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
 			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
 #endif
 			release_power(); // Cut power hold

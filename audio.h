@@ -22,11 +22,9 @@ uint16_t current_volume_level = 0;
 // folds the volume pot into this software gain instead. Read by the BT audio tee
 // (gb_bt_audio_push() below for GBC, mp3.h for Music). See [[project_bt_audio_plan]].
 volatile uint16_t g_bt_gain_q8 = 256;
-// True while BT audio is streaming: the GBC audio site tees its 16-bit PCM to
-// the ESP over the SPI fat pipe (BT out) and skips the local DAC path. Declared
-// up here (not with the rest of the BT hand-off below) because read_volume()
-// needs it -- see the pot/rail note there.
-volatile bool g_bt_streaming = false;
+// g_bt_streaming ("BT owns the audio path") now lives in global.h -- read_volume()
+// below needs it, and so does the top bar's BT indicator over in sd.h, which is
+// included earlier than this file.
 #endif
 bool is_muted = false;
 bool headphones_present = false;
@@ -1066,6 +1064,16 @@ static inline void bt_stream_dropped(void)
     setup_dac();                            // re-init (was parked in soft reset)
     detect_headphones();
     prev_headphones_present = !headphones_present;  // force routing re-eval
+
+    // The re-init WIPED the register file, digital volume included -- but every
+    // path that maintains volume is CHANGE-driven: read_volume() only writes when
+    // the pot moves more than a step from current_volume_level, and the mute /
+    // driver logic only acts on a transition. So the cached values silently agree
+    // with a chip that no longer holds them, and there is NO AUDIO until the user
+    // happens to turn the wheel. Zeroing the cache forces the next read to write.
+    // (Exactly what extreme_powersave_exit() does after its own setup_dac().)
+    current_volume_level = 0;
+    read_volume();
     printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
 }
 
@@ -1115,6 +1123,12 @@ static uint32_t s_bt_wake_give_up_us = 0;      // reconnect window deadline
 static uint32_t s_bt_wake_poll_us    = 0;      // next status poll
 static uint32_t s_bt_wake_retry_us   = 0;      // next re-issued connect
 static uint8_t  s_bt_wake_no_reply   = 0;      // consecutive silent status polls
+static uint32_t s_bt_wake_hard_us    = 0;      // ceiling on the progress extension
+// How long THIS job may keep trying. The sleep/power-save wake uses the full
+// ESP_BT_RESUME_WINDOW_MS; the Bluetooth menu's auto-connect sweep shortens it
+// per device so three unreachable slots don't hold the radio up for a minute
+// (bt_request_connect_ex). Reset to the default by every plain resume.
+static uint32_t s_bt_wake_window_ms  = ESP_BT_RESUME_WINDOW_MS;
 
 // Tear the BT link down and (by default) power the ESP32 off. Safe to call from
 // any sleep/power-save entry, including when BT was never connected or the ESP is
@@ -1201,7 +1215,7 @@ static inline void bt_link_suspend(void) { bt_link_suspend_ex(true); }
 // Bring the link back after a sleep / power-save exit. Returns immediately: the
 // ESP boot wait, the event-line handover and the reconnect are all driven by
 // bt_link_service() from the app loops.
-static inline void bt_link_resume(void)
+static inline void bt_link_resume_ex(uint32_t window_ms)
 {
     if (!s_bt_esp_powered_off && !s_bt_have_saved_mac) return;  // nothing suspended
 
@@ -1213,6 +1227,8 @@ static inline void bt_link_resume(void)
     // we returned without ever re-powering the ESP. The guard now lives in
     // wakeup_and_start_peripherals(), which is the only caller that can wake INTO
     // power-save.
+    s_bt_wake_window_ms = window_ms ? window_ms : ESP_BT_RESUME_WINDOW_MS;
+
     uint32_t now = time_us_32();
     if (s_bt_esp_powered_off) {
         gpio_write(IOX_ESP_EN, 1);          // strap (P16) is already high, driven
@@ -1225,9 +1241,12 @@ static inline void bt_link_resume(void)
     // the wake (the launcher, a menu left open) would otherwise keep it pending
     // indefinitely and fire a connect hours later, at a sink the user has walked
     // away from. bt_link_service() re-arms it once the reconnect actually starts.
-    s_bt_wake_give_up_us = s_bt_wake_ready_us + ESP_BT_RESUME_WINDOW_MS * 1000u;
+    s_bt_wake_give_up_us = s_bt_wake_ready_us + s_bt_wake_window_ms * 1000u;
+    s_bt_wake_hard_us    = s_bt_wake_give_up_us + ESP_BT_CONNECT_GRACE_MS * 1000u;
     s_bt_wake_phase      = BT_WAKE_BOOTING;
 }
+
+static inline void bt_link_resume(void) { bt_link_resume_ex(ESP_BT_RESUME_WINDOW_MS); }
 
 // Drive the post-wake bring-up. Called from the app loops (via bt_audio_service()
 // for GBC, and the Music loop); a single compare in the common idle case.
@@ -1248,6 +1267,21 @@ static inline void bt_link_service(void)
 
     // Whole-window expiry, checked in every phase (see bt_link_resume).
     if ((int32_t)(now - s_bt_wake_give_up_us) >= 0) {
+        // A connect the ESP says is STILL IN PROGRESS is progress, not failure.
+        // Sinks that were asleep -- AirPods coming out of a case are the normal
+        // case -- routinely need longer than one window to answer a page, and
+        // expiring on the clock alone CANCELS an attempt that was about to
+        // succeed (the tell is "[bt] suspend: disconnected" right after the
+        // give-up: we tore down a live CONNECTING state). Extend while the ESP
+        // reports progress, bounded by a hard ceiling so a sink stuck half-way
+        // can never hold the radio up forever.
+        esp_link_bt_status_t pst;
+        if ((int32_t)(now - s_bt_wake_hard_us) < 0 &&
+            esp_link_bt_get_status(&pst) &&
+            (pst.state == ESP_LINK_BT_CONNECTING || pst.state == ESP_LINK_BT_CONNECTED)) {
+            s_bt_wake_give_up_us = now + ESP_BT_RESUME_POLL_MS * 1000u;
+            return;
+        }
         printf("[bt] wake: sink did not come back, staying on the speaker\n");
         s_bt_wake_phase = BT_WAKE_IDLE;
         return;
@@ -1273,7 +1307,8 @@ static inline void bt_link_service(void)
         s_bt_wake_no_reply   = 0;
         s_bt_wake_poll_us    = now + ESP_BT_RESUME_POLL_MS  * 1000u;
         s_bt_wake_retry_us   = now + ESP_BT_RESUME_RETRY_MS * 1000u;
-        s_bt_wake_give_up_us = now + ESP_BT_RESUME_WINDOW_MS * 1000u;
+        s_bt_wake_give_up_us = now + s_bt_wake_window_ms * 1000u;
+        s_bt_wake_hard_us    = s_bt_wake_give_up_us + ESP_BT_CONNECT_GRACE_MS * 1000u;
         return;
     }
 
@@ -1305,6 +1340,89 @@ static inline void bt_link_service(void)
         s_bt_wake_phase = BT_WAKE_IDLE;
     }
     // The overall give-up is handled at the top, so it applies in every phase.
+}
+
+// MARK: - BT connect engine, as used by the Bluetooth menu
+//
+// The Bluetooth menu (bluetooth.h) drives connects through the SAME state machine
+// the sleep/power-save wake uses -- it already knows how to re-power a cold ESP,
+// wait out its boot, hand P16 back as the event line, retry, and give up. The
+// menu only adds WHICH device and HOW LONG to try.
+//
+// The ESP is powered ON only while it has something to do: a connect job, a scan,
+// or a live link. There is no "Bluetooth is on but idle" state to get stuck in --
+// the radio is the single largest consumer on the board.
+
+// Is a connect job (menu-issued or post-sleep) still in flight?
+static inline bool bt_link_busy(void) { return s_bt_wake_phase != BT_WAKE_IDLE; }
+
+// Is the ESP powered? Every UART call costs a full timeout when it is not, so
+// callers MUST gate their status polls on this.
+static inline bool bt_esp_is_powered(void) { return !s_bt_esp_powered_off; }
+
+// Bring the ESP's power back up and wait out its cold boot, synchronously. Only
+// for the menu paths that need to talk to it RIGHT NOW (the pair scan): the
+// connect job below waits asynchronously instead. Safe/no-op if already powered.
+static inline void bt_esp_power_up_blocking(void)
+{
+    if (!s_bt_esp_powered_off) {
+        if (!g_esp_event_line_enabled) esp_event_line_enable();
+        return;
+    }
+    gpio_write(IOX_ESP_EN, 1);              // strap (P16) already high, driven
+    s_bt_esp_powered_off = false;
+    for (uint32_t waited = 0; waited < ESP_BT_BOOT_MS; waited += 50) {
+        sleep_ms(50);
+        watchdog_update();
+    }
+    // Only now hand P16 back to the ESP as the doorbell: it configures GPIO0 as
+    // an output lazily (first signal), so there is no bus fight against the strap.
+    if (!g_esp_event_line_enabled) esp_event_line_enable();
+    g_esp_event_pending = false;
+
+    // ESP_BT_BOOT_MS only covers the ESP APP booting far enough to answer UART.
+    // The BT stack (controller + Bluedroid + A2DP) finishes coming up AFTER that,
+    // and reports OFF until it does -- an inquiry issued into that window is
+    // simply dropped, which on screen is indistinguishable from "nothing found".
+    // The reconnect path never tripped over this because it re-issues its connect
+    // every few seconds; a scan gets ONE shot, so wait for the stack here.
+    for (uint32_t waited = 0; waited < ESP_BT_STACK_READY_MS; waited += 100) {
+        esp_link_bt_status_t st;
+        if (esp_link_bt_get_status(&st) && st.state != ESP_LINK_BT_OFF) break;
+        sleep_ms(100);
+        watchdog_update();
+    }
+}
+
+// Start a connect attempt at `mac`, powering the ESP up first if it is off.
+// Asynchronous: bt_link_service() (already called from every app loop) drives it
+// and hands audio over on success. `window_ms` = how long to keep trying.
+static inline void bt_request_connect_ex(const uint8_t mac[6], uint32_t window_ms)
+{
+    memcpy(s_bt_saved_mac, mac, 6);
+    s_bt_have_saved_mac = true;
+    s_bt_wake_phase     = BT_WAKE_IDLE;     // supersede any job already running
+    bt_link_resume_ex(window_ms);
+}
+
+static inline void bt_request_connect(const uint8_t mac[6])
+{
+    bt_request_connect_ex(mac, ESP_BT_RESUME_WINDOW_MS);
+}
+
+// Drop the link and power the ESP off: the menu's "Disconnect", the end of a
+// failed auto-connect sweep, and entering an app that has no audio to send.
+//
+// bt_link_suspend_ex() deliberately leaves the codec in reset (its sleep caller
+// is about to cut the rail and the wake re-inits), so a disconnect that stays
+// AWAKE has to bring local audio back itself -- otherwise the speaker is dead
+// until the next reboot. `remember_sink=false`: this is a deliberate teardown,
+// nothing should quietly reconnect afterwards.
+static inline void bt_link_power_down(void)
+{
+    bool was_streaming = g_bt_streaming;
+    bt_link_suspend_ex(false);
+    if (was_streaming) bt_stream_dropped();   // codec back, audio to the speaker
 }
 
 // MARK: - GBC-over-BT: ring-paced audio out
@@ -1395,7 +1513,10 @@ static inline void bt_ring_status_seen(uint16_t f, uint8_t st, uint32_t sent)
     // stale byte must not tear the path down, so require two in a row.
     if (st != 0xFFu) {
         if (st != ESP_LINK_BT_STREAMING) {
-            if (++s_bt_bad_state >= 2) bt_stream_dropped();   // also clears the strike
+            if (++s_bt_bad_state >= 2) {
+                bt_stream_dropped();      // audio back to the speaker (clears the strike)
+                bt_on_stream_lost();      // ...and decide the radio's fate (bluetooth.h)
+            }
         } else {
             s_bt_bad_state = 0;
         }
@@ -1469,6 +1590,7 @@ static inline void bt_audio_service(void)
     // while the ESP is still cold-booting there is nothing to ask over UART, and
     // this is what re-arms the doorbell the block below reads.
     bt_link_service();
+    bt_auto_service();          // step the auto-connect sweep (bluetooth.h)
 
     if (g_esp_event_pending) {
         g_esp_event_pending = false;            // consume the edge
@@ -1499,6 +1621,7 @@ static inline void bt_audio_service(void)
 static inline void bt_music_doorbell(void)
 {
     bt_link_service();          // pending post-sleep bring-up (no-op otherwise)
+    bt_auto_service();          // step the auto-connect sweep (bluetooth.h)
 
     if (!g_esp_event_pending) return;
     g_esp_event_pending = false;
