@@ -5,6 +5,7 @@
 //
 //   Display / Buttons            brightness bars (edit the live day/night profile)
 //   Night Mode / Start / End     the night-profile rows shared with both menus
+//   Bluetooth ->                 the BT sink/pairing screen (ENABLE_ESP only)
 //   Time & Battery ->            opens the existing RTC + battery screen
 //   Game Settings ->             the in-game menu's persistent prefs (MENU_SCOPE_PREFS)
 //   Music Settings ->            the now-playing menu's audio prefs (MENU_SCOPE_PREFS)
@@ -335,15 +336,16 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
     // Reset the Photo Viewer's homescreen picture (revert to the default wallpaper).
     SET_PUT(((ig_menu_item_t){ "Reset Homescreen", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_homescreen, IG_ACT_NONE }));
+#if ENABLE_ESP
+    // The only place BT is reachable without a game or track running -- pairing a
+    // new sink from the home screen goes through here. Kept directly above the
+    // Time & Battery row, the same slot it occupies in every other menu.
+    SET_PUT(((ig_menu_item_t){ "Bluetooth ->",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
+#endif
     SET_PUT(((ig_menu_item_t){ "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
     SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Hotkeys ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HOTKEYS }));
-#if ENABLE_ESP
-    // The only place BT is reachable without a game or track running -- pairing a
-    // new sink from the home screen goes through here.
-    SET_PUT(((ig_menu_item_t){ "Bluetooth ->",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
-#endif
 
     #undef SET_PUT
     return i;

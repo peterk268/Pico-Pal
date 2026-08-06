@@ -720,14 +720,15 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     IG_PUT(((ig_menu_item_t){
         "Night Warmth ", IG_ITEM_SLIDER, ig_get_night_warmth_text,
         night_warmth_inc, night_warmth_dec, night_warmth_inc, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 #if ENABLE_ESP
     // Live-menu only: the screen powers the ESP up/down and drives real connects,
-    // so it has no meaning in the Settings app's offline PREFS slice.
+    // so it has no meaning in the Settings app's offline PREFS slice. Sits directly
+    // above Time & Battery, the same slot it holds in every other menu.
     if (full) IG_PUT(((ig_menu_item_t){
         "Bluetooth ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
 #endif
+    if (full) IG_PUT(((ig_menu_item_t){
+        "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 
     if (full) IG_PUT(((ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE }));
     if (full) IG_PUT(((ig_menu_item_t){ "Exit Game w/o Save", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_NOSAVE }));

@@ -356,16 +356,17 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Night End      ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Time & Battery ->", IG_ITEM_ACTION, NULL,
-        NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 #if ENABLE_ESP
     // Live-menu only, same reason as the in-game copy: the screen drives real
-    // connects and the ESP's power, neither of which exists offline.
+    // connects and the ESP's power, neither of which exists offline. Sits directly
+    // above Time & Battery, the same slot it holds in every other menu.
     if (full) MP3_PUT(((ig_menu_item_t){
         "Bluetooth ->", IG_ITEM_ACTION, NULL,
         NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
 #endif
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Time & Battery ->", IG_ITEM_ACTION, NULL,
+        NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 
     #undef MP3_PUT
     return i;
