@@ -1993,6 +1993,19 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
         }
         total_bytes += br;
 
+#if ROM_LOAD_FAULT_INJECT
+        // See ROM_LOAD_FAULT_INJECT in settings.h. Deliberately leaves
+        // read_failed FALSE and just stops: this is the SILENT truncation, the
+        // shape that used to reach "ROM loaded successfully". The only thing
+        // standing between it and a booted hole is the total_bytes != rom_size
+        // check after the loop -- which is exactly what we're here to test.
+        if (total_bytes >= (uint32_t)((uint64_t)rom_size * ROM_LOAD_FAULT_AT_PCT / 100u)) {
+            printf("W ROM_LOAD_FAULT_INJECT: truncating at %lu of %lu bytes\n",
+                   total_bytes, rom_size);
+            break;
+        }
+#endif
+
         watchdog_update();
         // Power-off outlet mid-load: switch is off, so close the read-only ROM
         // handle, persist the step total (light power-off — the only thing worth
