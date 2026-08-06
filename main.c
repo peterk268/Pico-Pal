@@ -486,7 +486,14 @@ while(true)
 #if ENABLE_SDCARD && ENABLE_ROM_SELECTOR
 	if (battery_resume_pending && last_filename_raw[0] != '\0') {
 		// Battery died mid-game then recharged: bypass picker, jump straight back in.
-		load_cart_rom_file(last_filename_raw, true);
+		// If the ROM doesn't fully load, fall back to the picker instead of running
+		// a truncated buffer -- this path has no UI of its own to report into, and
+		// load_cart_rom_file has already freed `rom` and re-inited the card.
+		if (!load_cart_rom_file(last_filename_raw, true)) {
+			printf("W battery-resume load failed -- falling back to the ROM picker\n");
+			force_auto_load = false;
+			rom_file_selector();
+		}
 	} else {
 		// Picker may set force_auto_load = true if the user presses START there.
 		rom_file_selector();
