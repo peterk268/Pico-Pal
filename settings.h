@@ -450,6 +450,27 @@
 #define ROM_FLASH 0
 #define DEBUG_PSRAM 0
 
+// TEST HOOK -- leave at 0 for any real build.
+//
+// 1 = load_cart_rom_file() always truncates: the read loop stops early as if the
+// card had gone away mid-load, WITHOUT an f_read error. That is the nastier of
+// the two failure shapes -- it used to fall straight through to "ROM loaded
+// successfully" / "COMPLETE" and boot a hole (game audio, black screen, INVALID
+// OPCODE at 007C), because nothing compared total_bytes against rom_size.
+//
+// Exists because the real fault is intermittent and currently not reproducing,
+// so a normal successful load exercises none of the abort path. With this on you
+// should see, on EVERY launch: the "ROM load FAILED: got N of M bytes (short
+// read)" line, sd_bus_recover() taking the card through init, the panel coming
+// back, and the picker sitting there with "SD read failed / A: Retry" -- and
+// Retry hits it again. If instead a game boots, the guard is not working.
+#define ROM_LOAD_FAULT_INJECT 0
+
+// Where the injected truncation lands, as a percentage of the ROM. 50 = stop
+// halfway. Any value 0..99 always fires (the loop reaches it for every ROM
+// size); 100 or more would never trigger and defeats the hook.
+#define ROM_LOAD_FAULT_AT_PCT 50
+
 #define WATCHDOG_TIMEOUT_MS 2000
 #define WATCHDOG_STARTUP_TIMEOUT_MS 750
 
