@@ -1171,16 +1171,29 @@ static inline void bt_link_suspend_ex(bool remember_sink)
             if (s_bt_have_saved_mac) memcpy(s_bt_saved_mac, st.mac, 6);
         }
 
+        // Only an ESTABLISHED link is worth waiting on. A pending CONNECTING
+        // attempt has no A2DP session to close: there is nothing on the sink side
+        // left hanging, and the ESP cannot even leave CONNECTING until its own
+        // page attempt times out -- so waiting there burns the ENTIRE budget,
+        // every time, for nothing. That is the common case at app launch (the
+        // boot auto-connect sweep is still paging a sink that isn't there when the
+        // launcher dispatches a non-audio app), and it is what made every such
+        // launch visibly stall. Abort the page and go.
+        const bool established = (st.state == ESP_LINK_BT_CONNECTED ||
+                                  st.state == ESP_LINK_BT_STREAMING);
         esp_link_bt_disconnect();
         watchdog_update();
         // Let the ESP close A2DP properly rather than yanking its power mid-link:
         // a clean disconnect puts the sink back in its idle/pairable state instead
         // of leaving it waiting on a device that vanished. Bounded -- a sink that
-        // never answers must not hold the sleep up.
-        for (uint32_t waited = 0; waited < ESP_BT_SUSPEND_WAIT_MS; waited += 50) {
+        // never answers must not hold the sleep up. Status is polled BEFORE the
+        // sleep so a link that drops immediately (the usual outcome) costs one
+        // round trip instead of a fixed 50ms.
+        for (uint32_t waited = 0; established && waited < ESP_BT_SUSPEND_WAIT_MS;
+             waited += 50) {
+            if (esp_link_bt_get_status(&st) && st.state < ESP_LINK_BT_CONNECTING) break;
             sleep_ms(50);
             watchdog_update();
-            if (esp_link_bt_get_status(&st) && st.state < ESP_LINK_BT_CONNECTING) break;
         }
         printf("[bt] suspend: disconnected%s\n",
                s_bt_have_saved_mac ? " (will retry on wake)" : "");
