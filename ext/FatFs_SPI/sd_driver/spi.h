@@ -62,6 +62,51 @@ typedef struct {
     mutex_t mutex;    
 } spi_t;
 
+// LOCAL CHANGE RP2350-GBC: per-phase profiling of the block-read path.
+//
+// A 2MB ROM load runs at ~1700 KB/s where the SPI clock alone allows ~2930, i.e.
+// ~120us per 512-byte sector is spent NOT clocking. Two guesses at that gap
+// (DMA-setup cost, XIP fetch) were implemented and measured as noise, so this
+// exists to stop guessing: it attributes the time to token-wait / DMA / CRC /
+// staging-copy so the next change is aimed at something real.
+//
+// Cost when enabled: 4 time_us_32() reads per sector (~1-2ms across a 2MB load),
+// so it does not meaningfully perturb what it measures.
+//
+// RESULT (2026-08-06, 2MB ROM, 4098 blocks, 1205ms, 294us/block):
+//   token=6.6  dma=209.5  crc=19.2  copy=55.9  other=2.9
+// Read that as: the CARD IS NOT THE BOTTLENECK (token is ~nil, it streams CMD18
+// blocks back-to-back) and neither is FatFs (other ~nil). dma=209.5 against a
+// theoretical 170.7us for 512B @24MHz is close to the floor -- the PL022 inserts
+// an idle gap between frames. crc=19.2 is high only because crc16() runs on the
+// caller's PSRAM buffer, so it re-reads all 512 bytes over QMI.
+// The one reclaimable item is copy=55.9 (19% of the load): the spi_rx_bounce ->
+// PSRAM memcpy. It could be hidden almost entirely by doing it with a
+// mem-to-mem DMA into a second alternating bounce buffer, so block N's copy
+// overlaps block N+1's SPI -- worth ~1205ms -> ~975ms (1700 -> ~2100 KB/s).
+// DELIBERATELY NOT DONE: another DMA channel + completion ordering in this
+// driver is real risk, and even perfect would only reach ~2100 KB/s against a
+// ~2400 KB/s ceiling. Not worth destabilizing a path that took a long debugging
+// session to get right. Flip this to 1 to re-measure if that ever changes.
+#ifndef SD_PROFILE
+#define SD_PROFILE 0
+#endif
+
+#if SD_PROFILE
+// Microseconds accumulated since the last sd_prof_reset(), plus a sector count.
+// Not atomic and doesn't need to be: the SD path is core0-only under the bus
+// mutex (see the ESP link doc's bus-arbitration section).
+extern uint32_t sd_prof_token_us;   // sd_wait_token(): waiting for the card's 0xFE
+extern uint32_t sd_prof_dma_us;     // the 512-byte DMA transfer itself
+extern uint32_t sd_prof_crc_us;     // crc16() over each block
+extern uint32_t sd_prof_copy_us;    // spi_rx_bounce -> caller's PSRAM buffer
+extern uint32_t sd_prof_blocks;     // 512-byte blocks read
+void sd_prof_reset(void);
+// Prints the breakdown plus "other" (elapsed minus the sum), which is where any
+// unattributed time hides. `elapsed_ms` is the caller's own wall-clock span.
+void sd_prof_report(const char *what, uint32_t elapsed_ms);
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

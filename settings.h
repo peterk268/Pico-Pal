@@ -475,6 +475,18 @@
 // from here -- it lives in the SD driver as `spi_rx_bounce` (512 bytes, one
 // sector) in ext/FatFs_SPI/sd_driver/spi.c, so it covers every SD read rather
 // than just ROM loads.
+//
+// MEASURED AND REJECTED (2026-08-06), don't redo these without new evidence:
+// pinning crc16()/m_Crc16Table in RAM (568 B of SRAM), and a programmed-I/O fast
+// path for the driver's many 1-byte token/CRC transfers. Together they moved a
+// 2 MB ROM load from 1201 ms to 1194 ms -- noise.
+// NOTE while reading that result: spi_transfer() is ALREADY RAM-resident and
+// always was -- the vendored spi.h declares it __not_in_flash_func -- so XIP
+// fetch of the transfer path was never a factor to begin with.
+// That leaves the ~120 us/sector of non-SPI time unexplained. Prime suspects are
+// the card's own inter-block latency (CMD18 multi-block page fetches, which no
+// host-side change can touch) and the staging memcpy. Use SD_PROFILE in
+// ext/FatFs_SPI/sd_driver/spi.h to find out before optimizing here again.
 
 #define WATCHDOG_TIMEOUT_MS 2000
 #define WATCHDOG_STARTUP_TIMEOUT_MS 750
