@@ -471,6 +471,15 @@
 // size); 100 or more would never trigger and defeats the hook.
 #define ROM_LOAD_FAULT_AT_PCT 50
 
+// SRAM staging buffer for ROM loads. The SD's RX DMA reads into THIS, and the
+// PSRAM store is a memcpy afterwards -- see the long comment at the allocation
+// site in sd.h. Keeps the DMA's write side off the QMI bus, which is what caused
+// the RX FIFO overruns (ror=1) that lost a byte and killed the card mid-load.
+// Must be a multiple of 512 (whole sectors) or FatFs loses the multi-block fast
+// path. 8 KB = 16 sectors per chunk; bigger buys little and risks spilling to
+// PSRAM, which defeats the point (the code detects that and falls back).
+#define ROM_LOAD_BOUNCE_BYTES (8 * 1024)
+
 #define WATCHDOG_TIMEOUT_MS 2000
 #define WATCHDOG_STARTUP_TIMEOUT_MS 750
 
