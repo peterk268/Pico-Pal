@@ -212,6 +212,10 @@ bool my_spi_init(spi_t *pSPI) {
         // Enable SPI at 100 kHz and connect to GPIOs
         spi_init(pSPI->hw_inst, 100 * 1000);
         spi_set_format(pSPI->hw_inst, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+        // LOCAL CHANGE RP2350-GBC: seed the rate sd_spi_acquire() re-claims, so
+        // any transaction issued before sd_init()'s go_low/go_high_frequency
+        // re-takes what was actually programmed here rather than 0.
+        pSPI->claimed_baud = 100 * 1000;
 
         gpio_set_function(pSPI->miso_gpio, GPIO_FUNC_SPI);
         gpio_set_function(pSPI->mosi_gpio, GPIO_FUNC_SPI);

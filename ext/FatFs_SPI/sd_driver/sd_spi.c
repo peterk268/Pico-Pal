@@ -28,12 +28,35 @@ specific language governing permissions and limitations under the License.
 #define TRACE_PRINTF printf  // task_printf
 
 void sd_spi_go_high_frequency(sd_card_t *pSD) {
-    uint actual = spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->baud_rate);
+    pSD->spi->claimed_baud = pSD->spi->baud_rate;
+    uint actual = spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->claimed_baud);
     TRACE_PRINTF("%s: Actual frequency: %lu\n", __FUNCTION__, (long)actual);
 }
 void sd_spi_go_low_frequency(sd_card_t *pSD) {
-    uint actual = spi_set_baudrate(pSD->spi->hw_inst, 400 * 1000); // Actual frequency: 398089
+    pSD->spi->claimed_baud = 400 * 1000; // Actual frequency: 398089
+    uint actual = spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->claimed_baud);
     TRACE_PRINTF("%s: Actual frequency: %lu\n", __FUNCTION__, (long)actual);
+}
+
+// LOCAL CHANGE RP2350-GBC: re-take the bus clock before every SD transaction.
+//
+// spi0 is shared with the LCD and the ESP32 link (SD_SPI == LCD_SPI == ESP_SPI
+// in gpio.h). The SD driver programs its divider exactly ONCE, in sd_init() via
+// sd_spi_go_high_frequency() -- but esp_link_spi.c's esp_spi_claim_format()
+// calls spi_set_baudrate(ESP_SPI_BAUD_HINT) on EVERY ESP transaction and never
+// restores it. So the first BT/ESP round trip silently dropped the card from
+// 24.3MHz to 10MHz for the rest of the session, and the ROM picker now services
+// the BT auto-connect sweep in its browse loop -- i.e. a game launched after
+// browsing loaded its ROM over a 10MHz bus.
+//
+// Re-claiming here (instead of restoring inside the ESP driver) keeps the
+// invariant with the owner of the requirement: any future bus user -- IR, cart
+// dumping -- is covered without having to know the SD's rate. Two register
+// writes, once per transaction, not per byte.
+static void sd_spi_claim_bus(sd_card_t *pSD) {
+    if (pSD->spi->claimed_baud) {
+        spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->claimed_baud);
+    }
 }
 
 static void sd_spi_lock(sd_card_t *pSD) {
@@ -76,6 +99,9 @@ void sd_spi_acquire(sd_card_t *pSD) {
     // LOCAL CHANGE RP2350-GBC: fresh transaction, fresh verdict. Anything the
     // previous one failed on has already been reported and recovered from.
     pSD->spi_bus_error = false;
+    // Before the select, which already clocks a fill byte: take the bus back
+    // from whatever the last user (ESP link) left the divider at.
+    sd_spi_claim_bus(pSD);
     sd_spi_select(pSD);
 }
 
