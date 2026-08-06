@@ -1981,6 +1981,9 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     // Timed so the cost of the driver's SRAM staging (spi_rx_bounce, one memcpy
     // per 512-byte sector) is a measured number rather than an assumption.
     const uint32_t load_start_ms = to_ms_since_boot(get_absolute_time());
+#if SD_PROFILE
+    sd_prof_reset();   // a whole ROM load is the cleanest sample we get
+#endif
 
     uint32_t total_bytes = 0;
     bool read_failed = false;
@@ -2064,6 +2067,9 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
         printf("ROM loaded successfully. Size = %lu bytes (%.2f KB) in %lu ms (%.2f KB/s)\n",
                total_bytes, total_bytes / 1024.0, (unsigned long)ms,
                ms ? (total_bytes / 1024.0) * 1000.0 / (double)ms : 0.0);
+#if SD_PROFILE
+        sd_prof_report("ROM load", ms);
+#endif
     }
 
 #if DEBUG_PSRAM

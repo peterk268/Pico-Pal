@@ -113,6 +113,32 @@ static void __not_in_flash_func(spi_recover_after_timeout)(spi_t *pSPI) {
 //
 // Not re-entrant, and doesn't need to be: every SPI0 user runs on core0 and the
 // SD path holds pSPI->mutex across a transaction (spi_lock/sd_spi_acquire).
+#if SD_PROFILE
+uint32_t sd_prof_token_us, sd_prof_dma_us, sd_prof_crc_us, sd_prof_copy_us;
+uint32_t sd_prof_blocks;
+
+void sd_prof_reset(void) {
+    sd_prof_token_us = sd_prof_dma_us = sd_prof_crc_us = sd_prof_copy_us = 0;
+    sd_prof_blocks = 0;
+}
+
+void sd_prof_report(const char *what, uint32_t elapsed_ms) {
+    const uint32_t n   = sd_prof_blocks ? sd_prof_blocks : 1;
+    const uint32_t sum = sd_prof_token_us + sd_prof_dma_us +
+                         sd_prof_crc_us + sd_prof_copy_us;
+    // Everything the four buckets didn't catch: FatFs, the per-block command
+    // overhead, our own loop. Signed so a mis-measurement shows up as negative
+    // instead of wrapping into a huge positive number.
+    const int32_t other_us = (int32_t)(elapsed_ms * 1000u) - (int32_t)sum;
+    printf("[SDPROF] %s: %lu blocks in %lu ms | per-block us: token=%.1f "
+           "dma=%.1f crc=%.1f copy=%.1f other=%.1f\n",
+           what, (unsigned long)sd_prof_blocks, (unsigned long)elapsed_ms,
+           (double)sd_prof_token_us / n, (double)sd_prof_dma_us / n,
+           (double)sd_prof_crc_us  / n, (double)sd_prof_copy_us / n,
+           (double)other_us / n);
+}
+#endif
+
 #define SPI_RX_BOUNCE_BYTES 512   /* == BLOCK_SIZE_HC, the largest transfer */
 static uint8_t spi_rx_bounce[SPI_RX_BOUNCE_BYTES] __attribute__((aligned(4)));
 
@@ -160,6 +186,13 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
         rx = &dummy;
         channel_config_set_write_increment(&pSPI->rx_dma_cfg, false);
     }
+#if SD_PROFILE
+    // Spans configure + start + completion wait: the whole cost of moving these
+    // bytes, which for a 512-byte block should be ~171us of actual SPI clocking.
+    const uint32_t prof_dma_t0 = time_us_32();
+    if (512 == length) sd_prof_blocks++;
+#endif
+
     // Clear any stale interrupt request.
     clear_dma_irq_request(pSPI);
 
@@ -254,12 +287,22 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     myASSERT(!dma_channel_is_busy(pSPI->tx_dma));
     myASSERT(!dma_channel_is_busy(pSPI->rx_dma));
 
+#if SD_PROFILE
+    sd_prof_dma_us += time_us_32() - prof_dma_t0;
+#endif
+
     // Staged read: hand the bytes to the caller's PSRAM buffer now that the SPI
     // transaction is over. A QMI stall during this copy is harmless -- nothing is
     // arriving on the bus to be dropped. Only on success: after a timeout the
     // staging buffer holds a short/garbage transfer the caller must not see.
     if (rx_dest) {
+#if SD_PROFILE
+        const uint32_t prof_copy_t0 = time_us_32();
+#endif
         memcpy(rx_dest, spi_rx_bounce, length);
+#if SD_PROFILE
+        sd_prof_copy_us += time_us_32() - prof_copy_t0;
+#endif
     }
 
     return true;

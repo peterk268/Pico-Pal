@@ -791,8 +791,18 @@ static bool sd_wait_token(sd_card_t *pSD, uint8_t token) {
 
     const uint32_t timeout = SD_COMMAND_TIMEOUT;  // Wait for start token
     absolute_time_t timeout_time = make_timeout_time_ms(timeout);
+#if SD_PROFILE
+    // LOCAL CHANGE RP2350-GBC: this is the prime suspect for the ~120us/sector
+    // that isn't SPI clocking -- in a CMD18 multi-block stream it's the card
+    // fetching its next page, which nothing on the host side can speed up.
+    const uint32_t prof_tok_t0 = time_us_32();
+#define SD_PROF_TOK_END() (sd_prof_token_us += time_us_32() - prof_tok_t0)
+#else
+#define SD_PROF_TOK_END() ((void)0)
+#endif
     do {
         if (token == sd_spi_write(pSD, SPI_FILL_CHAR)) {
+            SD_PROF_TOK_END();
             return true;
         }
         // LOCAL CHANGE RP2350-GBC: fail fast on a dead bus instead of spinning
@@ -800,12 +810,15 @@ static bool sd_wait_token(sd_card_t *pSD, uint8_t token) {
         // would then repeat 3x, for 750ms of dog-feeding under a 2s watchdog).
         if (pSD->spi_bus_error) {
             DBG_PRINTF("sd_wait_token: SPI bus error\r\n");
+            SD_PROF_TOK_END();
             return false;
         }
     } while (0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
     DBG_PRINTF("sd_wait_token: timeout\r\n");
+    SD_PROF_TOK_END();
     return false;
 }
+#undef SD_PROF_TOK_END
 
 #define SPI_START_BLOCK \
     (0xFE) /*!< For Single Block Read/Write and Multiple Block Read */
@@ -871,7 +884,15 @@ static int sd_read_block(sd_card_t *pSD, uint8_t *buffer, uint32_t length) {
     if (crc_on) {
         uint32_t crc_result;
         // Compute and verify checksum
+#if SD_PROFILE
+        // 512 table lookups per block. Note `buffer` may be PSRAM, so this loop
+        // reads back over QMI -- one reason to measure it rather than assume.
+        const uint32_t prof_crc_t0 = time_us_32();
+#endif
         crc_result = crc16((void *)buffer, length);
+#if SD_PROFILE
+        sd_prof_crc_us += time_us_32() - prof_crc_t0;
+#endif
         if ((uint16_t)crc_result != crc) {
             DBG_PRINTF("%s: Invalid CRC received 0x%" PRIx16
                        " result of computation 0x%" PRIx16 "\r\n",
