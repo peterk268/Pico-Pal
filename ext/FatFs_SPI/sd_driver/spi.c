@@ -13,6 +13,7 @@ specific language governing permissions and limitations under the License.
 */
 
 #include <stdbool.h>
+#include <string.h>   // memcpy (LOCAL CHANGE RP2350-GBC: SRAM rx staging)
 //
 #include "pico/stdlib.h"
 #include "pico/mutex.h"
@@ -88,6 +89,39 @@ static void __not_in_flash_func(spi_recover_after_timeout)(spi_t *pSPI) {
     hw->icr = SPI_SSPICR_RORIC_BITS;
 }
 
+// LOCAL CHANGE RP2350-GBC: SRAM staging buffer for PSRAM read destinations.
+//
+// ROOT CAUSE of the "DMA completion wait timed out ... rx_left=1 ... ror=1"
+// failures (HW-confirmed 2026-08-06): when the caller's rx buffer lives in
+// PSRAM, the RX DMA writes over the QMI bus -- the SAME bus that serves XIP code
+// fetch from flash. While QMI is busy filling a cache line, the DMA's write side
+// stalls. The PL022's RX FIFO is only 8 bytes and at 24.3MHz a byte lands every
+// ~329ns, so ~2.6us of stall overruns the FIFO and loses a byte permanently.
+// That byte desyncs the card mid-multi-block-read and the session cascades into
+// CMD12/CRC/ECC failures.
+//
+// Staging through SRAM makes the destination immune: SRAM is on the main
+// crossbar, not QMI, so no amount of flash traffic can stall the write. The
+// PSRAM store becomes a memcpy issued AFTER the transfer completes, when the bus
+// is idle -- a stall there costs microseconds instead of data.
+//
+// Done HERE rather than at each call site because every SD read in the firmware
+// funnels through sd_read_block() -> sd_spi_transfer(pSD, NULL, buf, 512), so
+// one buffer covers ROM loads, save states, cart RAM, background images, ID3
+// tags -- and anything added later. Only reads need this: a TX underrun just
+// idles the SPI clock, it cannot lose data.
+//
+// Not re-entrant, and doesn't need to be: every SPI0 user runs on core0 and the
+// SD path holds pSPI->mutex across a transaction (spi_lock/sd_spi_acquire).
+#define SPI_RX_BOUNCE_BYTES 512   /* == BLOCK_SIZE_HC, the largest transfer */
+static uint8_t spi_rx_bounce[SPI_RX_BOUNCE_BYTES] __attribute__((aligned(4)));
+
+// RP2350 SRAM is 0x20xxxxxx; PSRAM (the QMI XIP window) is 0x11xxxxxx. Same test
+// the heap tracer uses to spot spills (sfe_pico_alloc.c).
+static inline bool spi_addr_is_sram(const void *p) {
+    return ((uintptr_t)p & 0xFF000000u) == 0x20000000u;
+}
+
 // SPI Transfer: Read & Write (simultaneously) on SPI bus
 //   If the data that will be received is not important, pass NULL as rx.
 //   If the data that will be transmitted is not important,
@@ -97,6 +131,17 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     // myASSERT(512 == length || 1 == length);
     myASSERT(tx || rx);
     // myASSERT(!(tx && rx));
+
+    // Redirect a PSRAM-bound read into the SRAM staging buffer; the real
+    // destination is filled by memcpy once the transfer has completed. Must run
+    // before the rx==NULL substitution below (that dummy is already in SRAM).
+    // A transfer larger than the buffer can't be staged, but none exists today:
+    // block reads are exactly _block_size (512) and command reads are 1 byte.
+    uint8_t *rx_dest = NULL;
+    if (rx && length <= SPI_RX_BOUNCE_BYTES && !spi_addr_is_sram(rx)) {
+        rx_dest = rx;
+        rx      = spi_rx_bounce;
+    }
 
     // tx write increment is already false
     if (tx) {
@@ -208,6 +253,14 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
 
     myASSERT(!dma_channel_is_busy(pSPI->tx_dma));
     myASSERT(!dma_channel_is_busy(pSPI->rx_dma));
+
+    // Staged read: hand the bytes to the caller's PSRAM buffer now that the SPI
+    // transaction is over. A QMI stall during this copy is harmless -- nothing is
+    // arriving on the bus to be dropped. Only on success: after a timeout the
+    // staging buffer holds a short/garbage transfer the caller must not see.
+    if (rx_dest) {
+        memcpy(rx_dest, spi_rx_bounce, length);
+    }
 
     return true;
 }

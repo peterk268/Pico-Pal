@@ -1937,41 +1937,12 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     printf("\nAllocated %u bytes using built-in PSRAM allocator\n", (unsigned)rom_size);
     memory_stats();
 
-    // --- SRAM staging buffer: keeps the SD's RX DMA off the QMI bus ----------
-    //
-    // ROOT CAUSE of the "DMA completion wait timed out ... rx_left=1 ... ror=1"
-    // failures: reading STRAIGHT into `rom` means the SD's RX DMA writes into
-    // PSRAM, and PSRAM shares the QMI bus with XIP code fetch. Whenever QMI is
-    // busy serving a flash cache-line fill, the DMA's write side stalls. The
-    // PL022's RX FIFO is only 8 bytes deep and at 24.3MHz a byte lands every
-    // ~329ns -- so ~2.6us of stall is all it takes to overrun the FIFO and lose
-    // a byte for good. That byte desyncs the card mid-multi-block-read and the
-    // whole session cascades (see sd_bus_recover above).
-    //
-    // Staging through SRAM removes PSRAM from the DMA's critical path entirely:
-    // SRAM is on the main crossbar, not QMI, so no amount of XIP traffic can
-    // stall the write. The PSRAM store becomes a plain memcpy, where a QMI stall
-    // costs microseconds instead of data.
-    //
-    // Preferred over pinning the SD/FatFs code in SRAM: that would only remove
-    // the XIP misses from THIS call path, leaving every flash-resident ISR
-    // (TinyUSB CDC, timers, the ESP UART link) still able to stall the DMA. This
-    // way the destination simply cannot be stalled, whoever else is on the bus.
-    //
-    // Sized to stay a good multi-block read (16 sectors/chunk keeps streaming
-    // fast) while being small enough to land in SRAM -- malloc here is SRAM-first
-    // with PSRAM spill, so we VERIFY the address (SRAM is 0x20xxxxxx) and fall
-    // back to the old direct-to-PSRAM read if it spilled. A spilled buffer would
-    // be pure overhead: same bus, plus a memcpy.
-    uint8_t *bounce = (uint8_t *)malloc(ROM_LOAD_BOUNCE_BYTES);
-    if (bounce && ((uintptr_t)bounce & 0xFF000000u) != 0x20000000u) {
-        printf("W ROM staging buffer spilled to PSRAM @%p -- reading direct\n", bounce);
-        free(bounce);
-        bounce = NULL;
-    }
-    if (!bounce) {
-        printf("W no SRAM staging buffer -- RX DMA writes PSRAM directly (overrun risk)\n");
-    }
+    // NOTE: reading straight into `rom` (PSRAM) is safe. The SRAM staging that
+    // keeps the SD's RX DMA off the QMI bus lives in the DRIVER now -- see the
+    // spi_rx_bounce comment in ext/FatFs_SPI/sd_driver/spi.c. It was briefly done
+    // here instead, but every SD read in the firmware funnels through the same
+    // 512-byte sd_spi_transfer(), so one buffer down there covers save states,
+    // cart RAM, background images and ID3 tags too, and nothing new can miss it.
 #else
     // // Round erase size up to nearest 4 KB
     uint32_t erase_size = (rom_size + ERASE_SIZE - 1) & ~(ERASE_SIZE - 1);
@@ -2007,20 +1978,16 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     hold_power();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
+    // Timed so the cost of the driver's SRAM staging (spi_rx_bounce, one memcpy
+    // per 512-byte sector) is a measured number rather than an assumption.
+    const uint32_t load_start_ms = to_ms_since_boot(get_absolute_time());
+
     uint32_t total_bytes = 0;
     bool read_failed = false;
     while (total_bytes < rom_size) {
         uint32_t remaining = rom_size - total_bytes;
-        uint32_t cap = bounce ? (uint32_t)ROM_LOAD_BOUNCE_BYTES : (uint32_t)BLOCK_SIZE;
-        UINT want = (remaining > cap) ? (UINT)cap : (UINT)remaining;
-        if (bounce) {
-            // Staged: DMA lands in SRAM (immune to QMI stalls), then we copy to
-            // PSRAM ourselves where a stall costs time instead of a lost byte.
-            fr = f_read(&fil, bounce, want, &br);
-            if (fr == FR_OK && br) memcpy(rom + total_bytes, bounce, br);
-        } else {
-            fr = f_read(&fil, rom + total_bytes, want, &br);
-        }
+        UINT want = (remaining > BLOCK_SIZE) ? (UINT)BLOCK_SIZE : (UINT)remaining;
+        fr = f_read(&fil, rom + total_bytes, want, &br);
         if (fr != FR_OK) {
             printf("E f_read error: %s (%d) at offset %lu of %lu\n",
                    FRESULT_str(fr), fr, total_bytes, rom_size);
@@ -2081,7 +2048,6 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
                read_failed ? "read error" : "short read");
         f_close(&fil);
         f_unmount(pSD->pcName);
-        free(bounce);
         free(rom);
         rom = NULL;
         // The lost byte desyncs the card mid-multi-block-read, so everything
@@ -2093,13 +2059,12 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
         return false;
     }
 
-    printf("ROM loaded successfully. Size = %lu bytes (%.2f KB)\n",
-           total_bytes, total_bytes / 1024.0);
-
-    // Give the SRAM back before gameplay: this is the scarce pool, and the whole
-    // ROM is in PSRAM now. (Freed on every failure path above too.)
-    free(bounce);
-    bounce = NULL;
+    {
+        const uint32_t ms = to_ms_since_boot(get_absolute_time()) - load_start_ms;
+        printf("ROM loaded successfully. Size = %lu bytes (%.2f KB) in %lu ms (%.2f KB/s)\n",
+               total_bytes, total_bytes / 1024.0, (unsigned long)ms,
+               ms ? (total_bytes / 1024.0) * 1000.0 / (double)ms : 0.0);
+    }
 
 #if DEBUG_PSRAM
     // --- Verification phase ---
