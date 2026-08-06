@@ -50,7 +50,14 @@ typedef struct {
     dma_channel_config rx_dma_cfg;
     irq_handler_t dma_isr;
     bool dma_use_irq;
-    bool initialized;  
+    // LOCAL CHANGE RP2350-GBC: the clock rate the SD driver believes the bus is
+    // at -- 400kHz during card init, baud_rate after. spi0 is SHARED (SD/LCD/ESP,
+    // see gpio.h), and a foreign user that reprograms the divider does not put it
+    // back, so sd_spi_acquire() re-applies this on every transaction rather than
+    // trusting whatever the last bus user left behind. Set by
+    // sd_spi_go_{low,high}_frequency(); seeded by my_spi_init().
+    uint claimed_baud;
+    bool initialized;
     semaphore_t sem;
     mutex_t mutex;    
 } spi_t;

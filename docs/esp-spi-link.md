@@ -129,8 +129,22 @@ request→response two-step can't be desynced under load.
 ## Bus arbitration (single-core-0, no mutex needed)
 
 SPI0 is **shared** with SD and LCD. The master reconfigures baud/format and
-toggles `IOX_ESP_nCS` per transaction (mirrors the SD driver's per-op
-`spi_set_baudrate`). There is **no bus mutex, and none is needed**: every SPI0
+toggles `IOX_ESP_nCS` per transaction, and **does not restore** what it found.
+
+> This paragraph used to claim the ESP's per-transaction `spi_set_baudrate`
+> "mirrors the SD driver's per-op `spi_set_baudrate`". **That was never true.**
+> The SD driver programmed its divider exactly once, in `sd_init()` via
+> `sd_spi_go_high_frequency()`, so the first ESP round trip dropped the card from
+> 24.3 MHz to `ESP_SPI_BAUD_HINT` (10 MHz) for the rest of the session — and once
+> Phase 4 put the BT auto-connect sweep in the ROM picker's browse loop, every
+> game launched after browsing read its ROM over a 10 MHz bus. Fixed by making
+> the claim real on the SD side: `spi_t.claimed_baud` + `sd_spi_claim_bus()` in
+> `sd_spi_acquire()` re-take the divider before every SD transaction. Any new
+> bus user (IR, cart dumping) is therefore covered without knowing the SD's rate.
+> Format needs no restore today — every user programs 8-bit mode 0 MSB-first —
+> but that is a coincidence, not a guarantee; re-claim it here if it changes.
+
+There is **no bus mutex, and none is needed**: every SPI0
 user runs on **core0** and they therefore serialize naturally —
 - SD reads/writes (FatFs, incl. the Music decoder's continuous reads) — core0,
 - LCD commands (`init_spi_lcd`/`lcd_hold_from_gram` in gpu.h, "core0 only") — core0,
