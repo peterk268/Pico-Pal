@@ -81,6 +81,11 @@ static void __not_in_flash_func(spi_recover_after_timeout)(spi_t *pSPI) {
     //    much later as "card corruption" rather than as a bus error.
     spi_hw_t *hw = spi_get_hw(pSPI->hw_inst);
     while (hw->sr & SPI_SSPSR_RNE_BITS) (void)hw->dr;
+
+    // 4) Clear the sticky overrun latch now that the FIFO is drained. The caller
+    //    has already printed it (ror= in the timeout dump), and leaving it set
+    //    would make the NEXT timeout report an overrun it didn't cause.
+    hw->icr = SPI_SSPICR_RORIC_BITS;
 }
 
 // SPI Transfer: Read & Write (simultaneously) on SPI bus
@@ -162,17 +167,38 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
         //   cr1 SSE bit (0x02) clear         -> somebody disabled spi0 on us --
         //                                       note spi0 is SHARED with the LCD
         //                                       (SD_SPI == LCD_SPI in gpio.h)
-        //   tx_left == 0, rx_left > 0        -> shifted out, RX never advanced
+        //   tx_left == 0, rx_left > 0        -> shifted out, RX never advanced.
+        //                                       Settle it with ris (below): the
+        //                                       byte was either DROPPED or stolen.
         //   irq=1 with both channels idle    -> the completion IRQ was lost
+        //
+        // ris/mis are SSPRIS/SSPMIS -- the raw + masked interrupt status. The
+        // overrun flag lives ONLY there (it is not in SSPSR), which is why the
+        // "rx_left > 0" case was previously undiagnosable:
+        //   ris RORRIS(0x01) set -> RX FIFO OVERRUN: a byte arrived while the
+        //                           FIFO was full, i.e. the RX DMA's write side
+        //                           stalled (PSRAM/QMI contention on a read into
+        //                           a PSRAM buffer). The byte is genuinely gone.
+        //   ris RORRIS clear     -> NOT an overrun: something else consumed the
+        //                           byte out of the RX FIFO (a foreign read of
+        //                           spi0's DR), or the DREQ never landed.
+        // This reading is trustworthy because ROR is sticky but freshly cleared:
+        // sd_spi_select() runs spi_write_blocking() immediately before every
+        // transfer, and the SDK's implementation ends with an SSPICR RORIC write.
+        // So a set ROR here was raised by THIS transfer, not an inherited one.
         spi_hw_t *hw = spi_get_hw(pSPI->hw_inst);
         DBG_PRINTF("DMA completion wait timed out in %s: len=%u txb=%d rxb=%d "
-                   "tx_left=%u rx_left=%u sr=0x%02x cr1=0x%02x irq=%d\n",
+                   "tx_left=%u rx_left=%u sr=0x%02x cr1=0x%02x ris=0x%02x "
+                   "mis=0x%02x ror=%d irq=%d\n",
                    __FUNCTION__, (unsigned)length,
                    (int)dma_channel_is_busy(pSPI->tx_dma),
                    (int)dma_channel_is_busy(pSPI->rx_dma),
                    (unsigned)dma_channel_hw_addr(pSPI->tx_dma)->transfer_count,
                    (unsigned)dma_channel_hw_addr(pSPI->rx_dma)->transfer_count,
-                   (unsigned)hw->sr, (unsigned)hw->cr1, (int)pSPI->dma_use_irq);
+                   (unsigned)hw->sr, (unsigned)hw->cr1,
+                   (unsigned)hw->ris, (unsigned)hw->mis,
+                   (int)!!(hw->ris & SPI_SSPRIS_RORRIS_BITS),
+                   (int)pSPI->dma_use_irq);
         spi_recover_after_timeout(pSPI);
         return false;
     }

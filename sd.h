@@ -1821,15 +1821,66 @@ bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
     return ok;
 }
 
+// Take the CARD through init again after a bus fault.
+//
+// spi_recover_after_timeout() (spi.c) fixes the BUS -- it kills the DMA channels,
+// drops the stale completion IRQ and drains the RX FIFO -- but it deliberately
+// stops there, and nothing re-inits the card. That gap is why one lost byte
+// killed the whole session: the byte desyncs the card mid-multi-block-read, so
+// the CMD12 that ends the read gets no response, and from there every command
+// cascades (CRC errors on CMD13 -> "Card ECC Failed" -> "Card is Locked" ->
+// f_mount failures -> "W SD not idle before power off") until a power cycle.
+//
+// Re-init is the documented cure: CMD0 puts the card back in SPI idle from ANY
+// state, which is exactly what a desynced card needs. Caller must have unmounted
+// first -- FatFs caches the volume, so a stale mount would keep handing out the
+// pre-fault state.
+static bool sd_bus_recover(void) {
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (!pSD) return false;
+
+    printf("I sd_bus_recover: re-initializing the card\n");
+
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        // sd_init() early-outs unless STA_NOINIT is set ("already initialized"),
+        // so the flag has to be re-asserted before EVERY attempt, not just once.
+        pSD->m_Status |= STA_NOINIT;
+        pSD->spi_bus_error = false;
+
+        watchdog_update();          // re-init is CMD0 + ACMD41 polling: not instant
+        int st = sd_init(pSD);      // drops to 400kHz, then back to baud_rate
+        if (!(st & STA_NOINIT)) {
+            printf("I sd_bus_recover: card back after %d attempt(s)\n", attempt);
+            return true;
+        }
+        printf("W sd_bus_recover: attempt %d failed (status 0x%02x)\n", attempt, st);
+        sleep_ms(20);
+    }
+
+    printf("E sd_bus_recover: card did not come back -- power cycle needed\n");
+    return false;
+}
+
 /**
- * Load a .gb rom file in flash from the SD card 
- */ 
+ * Load a .gb rom file in flash from the SD card.
+ *
+ * Returns TRUE only when the WHOLE file reached PSRAM. Every failure path
+ * returns false with `rom` freed + NULL, the file closed and the volume
+ * unmounted, so the caller can recover instead of running a hole.
+ *
+ * Callers MUST check this. It used to be void, and the read loop `break`ed out
+ * on an f_read error and then fell straight through to "ROM loaded successfully"
+ * / "COMPLETE" -- so a single lost byte mid-load booted a TRUNCATED ROM (observed:
+ * 1245184 of 2097152 bytes, then INVALID OPCODE at 007C) and went on to touch the
+ * save files for that corrupted session. A short read is a hard failure, never a
+ * successful load of fewer bytes.
+ */
 #define ERASE_SIZE   (64 * 1024)    // 4 KB minimum erase size (SDK requirement)
 #define PAGE_SIZE    (4 * 1024)    // 4 KB program page
 #define BLOCK_SIZE   (64 * 1024)   // SD read buffer size (big enough but not too big)
 
 
-void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
+bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
 
     // We're committed to this ROM now — the prefetched picker list (if any) is no
@@ -1856,14 +1907,14 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
     if (fr != FR_OK) {
         printf("E f_mount error: %s (%d)\n", FRESULT_str(fr), fr);
-        return;
+        return false;
     }
 
     fr = f_open(&fil, filename, FA_READ);
     if (fr != FR_OK) {
         printf("E f_open(%s) error: %s (%d)\n", filename, FRESULT_str(fr), fr);
         f_unmount(pSD->pcName);
-        return;
+        return false;
     }
 
 	watchdog_disable();
@@ -1877,10 +1928,11 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
 #if ENABLE_PSRAM && !ROM_FLASH
     rom = (uint8_t*) malloc(rom_size);
     if (!rom) {
-        printf("Big block built in allocation failed\n"); 
+        printf("Big block built in allocation failed\n");
         f_close(&fil);
         f_unmount(pSD->pcName);
-        return;
+        watchdog_enable(WATCHDOG_TIMEOUT_MS, true);   // re-arm: we disabled it above
+        return false;
     }
     printf("\nAllocated %u bytes using built-in PSRAM allocator\n", (unsigned)rom_size);
     memory_stats();
@@ -1920,15 +1972,25 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     uint32_t total_bytes = 0;
+    bool read_failed = false;
     while (total_bytes < rom_size) {
         uint32_t remaining = rom_size - total_bytes;
         UINT want = (remaining > BLOCK_SIZE) ? (UINT)BLOCK_SIZE : (UINT)remaining;
         fr = f_read(&fil, rom + total_bytes, want, &br);
         if (fr != FR_OK) {
-            printf("E f_read error: %s (%d)\n", FRESULT_str(fr), fr);
+            printf("E f_read error: %s (%d) at offset %lu of %lu\n",
+                   FRESULT_str(fr), fr, total_bytes, rom_size);
+            read_failed = true;
             break;
         }
-        if (br == 0) break; // EOF
+        // A short chunk before EOF means the file ended early or the layer below
+        // gave up mid-request: either way the ROM has a hole. Only the FINAL
+        // chunk is allowed to be short, and only by landing exactly on rom_size.
+        if (br == 0) {
+            printf("E f_read hit EOF at %lu, expected %lu\n", total_bytes, rom_size);
+            read_failed = true;
+            break;
+        }
         total_bytes += br;
 
         watchdog_update();
@@ -1949,6 +2011,28 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
             sleep_ms(100);
             watchdog_reboot(0, 0, 0);
         }
+    }
+
+    // ABORT on anything less than the whole file. Running a partially-filled
+    // buffer is what turned a single lost byte into "game launches, screen stays
+    // black, INVALID OPCODE" -- and then wrote save files for that session. Free
+    // the buffer so the retry (or the next app) gets its PSRAM back, and leave
+    // the card unmounted; sd_bus_recover() below re-inits it if the bus faulted.
+    if (read_failed || total_bytes != rom_size) {
+        printf("E ROM load FAILED: got %lu of %lu bytes (%s) -- launch aborted\n",
+               total_bytes, rom_size,
+               read_failed ? "read error" : "short read");
+        f_close(&fil);
+        f_unmount(pSD->pcName);
+        free(rom);
+        rom = NULL;
+        // The lost byte desyncs the card mid-multi-block-read, so everything
+        // after this fails (CMD12 no-response -> CRC -> ECC -> mount failures)
+        // until the card is taken through init again.
+        sd_bus_recover();
+        start_lcd(false, false);   // panel + core1 back, so the caller can report
+        watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+        return false;
     }
 
     printf("ROM loaded successfully. Size = %lu bytes (%.2f KB)\n",
@@ -2042,6 +2126,7 @@ void __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
 	watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     printf("I load_cart_rom_file(%s) COMPLETE (%lu bytes written)\n", filename, rom_size);
+    return true;
 }
 
 // True only for ".gb" / ".gbc" (case-insensitive). The f_findfirst "*.gb*" glob
@@ -4595,8 +4680,17 @@ void rom_file_selector() {
                     // START = resume: load the last ROM and force the auto-save
                     // state load (matches power-on hold-START behavior).
                     force_auto_load = true;
-                    load_cart_rom_file(last_filename_raw, true);
-                    launched = true;
+                    // Only "launched" if the WHOLE ROM made it. On a short read
+                    // load_cart_rom_file has already freed the buffer, re-inited
+                    // the card and brought the panel back, so we stay in the
+                    // picker with a message instead of running a hole.
+                    launched = load_cart_rom_file(last_filename_raw, true);
+                    if (!launched) {
+                        force_auto_load = false;   // don't force a state load later
+                        lv_label_set_text(hint_left,  "SD read failed");
+                        lv_label_set_text(hint_right, "A: Retry");
+                        draw_rom_list(list, filename, num_file, selected, page_start);
+                    }
                 }
 #endif
                 if (launched || ROM_FLASH) break;
@@ -4606,8 +4700,12 @@ void rom_file_selector() {
             if (!show_settings) {
                 /* copy the rom from the SD card to flash and start the game */
                 printf("LOADING\n");
-                load_cart_rom_file(filename[selected], true);
-                break;
+                if (load_cart_rom_file(filename[selected], true)) break;
+                // Short/failed read: buffer freed, card re-inited, panel back.
+                // Stay in the picker and say so rather than booting a hole.
+                lv_label_set_text(hint_left,  "SD read failed");
+                lv_label_set_text(hint_right, "A: Retry");
+                draw_rom_list(list, filename, num_file, selected, page_start);
             }
 		}
         if (!b && prev_b) {
