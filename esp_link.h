@@ -89,13 +89,15 @@ bool    esp_link_bt_inquiry(bool start);                       /* start/stop sca
 uint8_t esp_link_bt_found_count(void);                         /* sinks found     */
 bool    esp_link_bt_get_found(uint8_t idx, esp_link_bt_dev_t *out);
 bool    esp_link_bt_connect(const uint8_t mac[6]);
-/* Same, with the reply timeout spelled out. For callers that may be talking to
- * an ESP which is not answering yet, where the default 500ms is a stall rather
- * than patience -- see the wake path in audio.h. */
-bool    esp_link_bt_connect_ex(const uint8_t mac[6], uint32_t timeout_ms);
 bool    esp_link_bt_disconnect(void);
 bool    esp_link_bt_forget(const uint8_t mac[6]);
 bool    esp_link_bt_get_status(esp_link_bt_status_t *out);
+/* Same, with the reply timeout spelled out. This is the ONLY BT command that is
+ * safe to aim at an ESP which may not be up yet: it is answered straight from
+ * the link task with no Bluedroid call behind it, so a short timeout means "not
+ * answering", never "busy starting a connect". Used as the wake path's probe --
+ * see the BOOTING phase in audio.h. */
+bool    esp_link_bt_get_status_ex(esp_link_bt_status_t *out, uint32_t timeout_ms);
 
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it

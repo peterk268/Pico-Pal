@@ -102,18 +102,26 @@
 #define ESP_BT_STACK_READY_MS 4000u
 #endif
 
-/* Reply timeout for the FIRST connect after a wake, when the ESP may still be
- * finishing its boot and simply is not reading its UART yet.
+/* Reply timeout for the wake path's "is the ESP ready for a connect yet?" probe.
  *
- * ESP_BT_BOOT_MS is an estimate, and when it is even slightly short the connect
- * lands in a UART nobody is listening to and blocks for its whole timeout --
- * INSIDE the game loop. Measured on hardware: the default 500ms showed up as one
- * second at FPS 32 right on the "[bt] wake: reconnecting" line. A healthy round
- * trip at 115200 is ~2ms, so 500ms buys nothing here and 100ms is still ample
- * headroom for the ESP's UART task to get scheduled; the retry below is what
- * actually handles a cold ESP. */
-#ifndef ESP_BT_COLD_CONNECT_MS
-#define ESP_BT_COLD_CONNECT_MS 100u
+ * ESP_BT_BOOT_MS is an estimate, and when it is even slightly short the first
+ * thing we send lands in a UART nobody is reading and blocks for its whole
+ * timeout -- INSIDE the game loop. Measured on hardware: firing the connect
+ * straight into that showed up as one second at FPS 32 on the "[bt] wake:
+ * reconnecting" line. A healthy round trip at 115200 is ~2ms, so 100ms is ample
+ * headroom for the ESP's link task to be scheduled while costing a fifth of what
+ * a blown connect timeout does.
+ *
+ * The probe is BT_GET_STATUS and nothing else, deliberately. It is answered
+ * from the link task with no Bluedroid call behind it, so a timeout can only
+ * mean "not answering". Probing with the connect itself does not have that
+ * property: esp_link_bt_connect() runs esp_bt_gap_cancel_discovery() +
+ * esp_a2d_source_connect() first, so a slow reply is indistinguishable from a
+ * dead ESP -- and re-sending on that false negative RESTARTS a page that was
+ * already in flight, which is exactly what audio.h's poll loop is careful not to
+ * do. */
+#ifndef ESP_BT_COLD_PROBE_MS
+#define ESP_BT_COLD_PROBE_MS 100u
 #endif
 
 /* Wake-side reconnect: how long to keep trying the remembered sink, how often to

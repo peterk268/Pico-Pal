@@ -1339,29 +1339,33 @@ static inline void bt_link_service(void)
 
         if (!s_bt_have_saved_mac) { s_bt_wake_phase = BT_WAKE_IDLE; return; }
 
+        // ESP_BT_BOOT_MS is an ESTIMATE of the ESP's cold boot, and being even
+        // slightly short here cost a full 500ms connect timeout inside the game
+        // loop -- one second at FPS 32 on hardware, right on the line below.
+        // Worse, the connect was aimed at an ESP whose BT STACK may still be
+        // coming up (ESP_BT_STACK_READY_MS is 4s against this 500ms), and the
+        // ESP answers those with a flat refusal: esp_link_bt_connect() returns
+        // false immediately while s_bt_state == ESP_LINK_BT_OFF.
+        //
+        // So probe first, and ONLY issue the connect once the ESP is both
+        // answering and out of OFF. One cheap round trip, and it must be
+        // BT_GET_STATUS rather than the connect itself -- see ESP_BT_COLD_PROBE_MS
+        // for why probing with the connect is unsafe (a slow reply reads as a
+        // dead ESP, and re-sending restarts a page already in flight).
+        //
+        // Same shape as the scan path's bt_esp_power_up_blocking() wait, just
+        // asynchronous: a miss re-arms at the poll cadence instead of blocking.
+        esp_link_bt_status_t bst;
+        if (!esp_link_bt_get_status_ex(&bst, ESP_BT_COLD_PROBE_MS) ||
+            bst.state == ESP_LINK_BT_OFF) {
+            s_bt_wake_ready_us = now + ESP_BT_RESUME_POLL_MS * 1000u;
+            return;                 // still BOOTING; the give-up above still bounds this
+        }
+
         printf("[bt] wake: reconnecting to %02x:%02x:%02x:%02x:%02x:%02x\n",
                s_bt_saved_mac[0], s_bt_saved_mac[1], s_bt_saved_mac[2],
                s_bt_saved_mac[3], s_bt_saved_mac[4], s_bt_saved_mac[5]);
-
-        // ESP_BT_BOOT_MS is an ESTIMATE of the ESP's cold boot, and being even
-        // slightly short here used to cost twice:
-        //
-        //   - the connect went into a UART the ESP was not reading yet and
-        //     blocked for its full 500ms default, inside the game loop. On
-        //     hardware that was one second at FPS 32, right on the line above.
-        //   - the result was then DISCARDED and we advanced to CONNECTING
-        //     anyway, holding a connect that was never delivered. Nothing
-        //     re-issues one until s_bt_wake_retry_us, so the sink came back
-        //     ESP_BT_RESUME_RETRY_MS (5s) later than it needed to.
-        //
-        // So: ask with a short timeout, and if the ESP did not answer, stay in
-        // BOOTING and try again at the poll cadence. Each miss now costs
-        // ESP_BT_COLD_CONNECT_MS instead of 500ms, and the connect lands on the
-        // first attempt after the ESP is genuinely up rather than 5s later.
-        if (!esp_link_bt_connect_ex(s_bt_saved_mac, ESP_BT_COLD_CONNECT_MS)) {
-            s_bt_wake_ready_us = now + ESP_BT_RESUME_POLL_MS * 1000u;
-            return;                     // still BOOTING; the give-up above still bounds this
-        }
+        esp_link_bt_connect(s_bt_saved_mac);    // full timeout: the ESP is up now
         s_bt_wake_phase      = BT_WAKE_CONNECTING;
         s_bt_wake_no_reply   = 0;
         s_bt_wake_poll_us    = now + ESP_BT_RESUME_POLL_MS  * 1000u;
@@ -1542,9 +1546,29 @@ static inline void bt_link_release(void)    { bt_link_power_down_ex(false); }
 // the common case -- radio already down -- costs a single bool read.
 static inline void bt_enforce_radio_invariant(void)
 {
-    if (bt_esp_is_powered() && !g_bt_streaming && !bt_link_busy()
-        && !g_bt_scanning && !bt_sweep_running())
-        bt_link_power_down();
+    if (!(bt_esp_is_powered() && !g_bt_streaming && !bt_link_busy()
+          && !g_bt_scanning && !bt_sweep_running()))
+        return;
+
+    // KEEP THE SINK. bt_link_power_down() means "a deliberate teardown, nothing
+    // should quietly reconnect afterwards", so bt_link_suspend_full() drops
+    // s_bt_have_saved_mac -- via BOTH `!remember_sink` and `!reconnect_pending`,
+    // the latter being true here because the phase went IDLE just above us.
+    //
+    // That is right for Disconnect and for launching a silent app. It is WRONG
+    // here: this fires after a reconnect GAVE UP, which is not the user ending
+    // the session. Letting it forget the MAC killed auto-reconnect for the rest
+    // of the session -- the next wake reached the BOOTING phase, found no saved
+    // sink and returned without ever issuing a connect. The pre-invariant code
+    // left the sink intact (it simply never powered down), and every later wake
+    // retried it; that is the behaviour being preserved here.
+    const bool     had_mac = s_bt_have_saved_mac;
+    uint8_t        mac[6];
+    if (had_mac) memcpy(mac, s_bt_saved_mac, 6);
+
+    bt_link_power_down();
+
+    if (had_mac) { memcpy(s_bt_saved_mac, mac, 6); s_bt_have_saved_mac = true; }
 }
 
 // MARK: - GBC-over-BT: ring-paced audio out

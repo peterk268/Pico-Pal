@@ -282,15 +282,10 @@ bool esp_link_bt_get_found(uint8_t idx, esp_link_bt_dev_t *out)
     return true;
 }
 
-bool esp_link_bt_connect_ex(const uint8_t mac[6], uint32_t timeout_ms)
-{
-    return esp_link_xfer(ESP_LINK_CMD_BT_CONNECT, mac, 6,
-                         ESP_LINK_RESP_BT_CONNECT, NULL, 0, NULL, timeout_ms);
-}
-
 bool esp_link_bt_connect(const uint8_t mac[6])
 {
-    return esp_link_bt_connect_ex(mac, 500);
+    return esp_link_xfer(ESP_LINK_CMD_BT_CONNECT, mac, 6,
+                         ESP_LINK_RESP_BT_CONNECT, NULL, 0, NULL, 500);
 }
 
 bool esp_link_bt_disconnect(void)
@@ -305,11 +300,11 @@ bool esp_link_bt_forget(const uint8_t mac[6])
                          ESP_LINK_RESP_BT_FORGET, NULL, 0, NULL, 300);
 }
 
-bool esp_link_bt_get_status(esp_link_bt_status_t *out)
+bool esp_link_bt_get_status_ex(esp_link_bt_status_t *out, uint32_t timeout_ms)
 {
     uint8_t resp[sizeof(esp_link_bt_status_t)], rlen = 0;
     if (!esp_link_xfer(ESP_LINK_CMD_BT_GET_STATUS, NULL, 0,
-                       ESP_LINK_RESP_BT_GET_STATUS, resp, sizeof(resp), &rlen, 300)) {
+                       ESP_LINK_RESP_BT_GET_STATUS, resp, sizeof(resp), &rlen, timeout_ms)) {
         return false;
     }
     if (rlen < sizeof(esp_link_bt_status_t)) {
@@ -317,6 +312,11 @@ bool esp_link_bt_get_status(esp_link_bt_status_t *out)
     }
     if (out) memcpy(out, resp, sizeof(*out));
     return true;
+}
+
+bool esp_link_bt_get_status(esp_link_bt_status_t *out)
+{
+    return esp_link_bt_get_status_ex(out, 300);
 }
 
 uint8_t esp_link_dump_heap(void)
