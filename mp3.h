@@ -1545,8 +1545,17 @@ static void wav_estimate_track_duration(drwav *wav) {
 // ===================================================================
 // FLAC direct FatFS I/O callbacks
 // ===================================================================
+// Set for the duration of any dr_flac seek so the read callback below pets the
+// watchdog. A seek is bounded (a seektable interval, or our own byte resync) but
+// on a file with sparse seekpoints dr_flac can still fall back to decoding a
+// whole seekpoint gap -- thousands of f_reads, seconds of SD time, and the 4 s
+// dog fires mid-seek. Petting here costs nothing and only ever runs inside a
+// seek we already know terminates.
+static volatile bool g_flac_seek_active = false;
+
 static size_t flac_fatfs_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
     FIL *f = (FIL *)pUserData;
+    if (g_flac_seek_active) watchdog_update();
     return (size_t)PROF_READ(f, pBufferOut, (UINT)bytesToRead);
 }
 
@@ -2644,15 +2653,41 @@ static const drflac_allocation_callbacks s_drflac_alloc = {
 
 // Core: ONE f_lseek to target_byte + a short forward resync. Returns the PCM
 // frame landed on, or UINT64_MAX if no valid frame could be found.
+//
+// rangeLo/rangeHi are both pinned to target_byte on purpose. Those are only
+// dr_flac's halving bounds for a FAILED attempt, and with the full file passed
+// in it "recovers" by jumping to the MIDDLE of the file -- landing minutes from
+// where the user asked (observed: a rewind to 188.9 s landing at 111.9 s) after
+// an unbounded rescan. Pinning them makes dr_flac give up after exactly one
+// attempt, and we do the recovery ourselves: step back a chunk and retry, so
+// every attempt stays local and the whole call is bounded by FLAC_RESYNC_TRIES.
+#define FLAC_RESYNC_TRIES       4
+#define FLAC_RESYNC_BACKOFF     65536u   // step back per retry (>> max frame size)
+
 static uint64_t flac_resync_at_byte(drflac *flac, uint64_t target_byte, uint64_t file_size) {
     uint64_t first = flac->firstFLACFramePosInBytes;
-    if (target_byte < first)     target_byte = first;
-    if (target_byte > file_size) target_byte = file_size;
+    g_flac_seek_active = true;
+    uint64_t landed = UINT64_MAX;
+
+    for (int attempt = 0; attempt < FLAC_RESYNC_TRIES; attempt++) {
+        uint64_t tb = target_byte;
+        if (tb < first)       tb = first;
+        if (tb > file_size)   tb = file_size;
+        watchdog_update();
+        uint64_t last = 0;
+        if (drflac__seek_to_approximate_flac_frame_to_byte(flac, tb, tb, tb, &last)) {
+            landed = flac->currentPCMFrame;
+            break;
+        }
+        // Failed here (truncated frame, or we clamped past the last full frame).
+        // Back off toward the start -- never forward, or we'd skip audio.
+        if (tb <= first) break;
+        target_byte = (tb > first + FLAC_RESYNC_BACKOFF) ? tb - FLAC_RESYNC_BACKOFF : first;
+    }
+
     watchdog_update();
-    uint64_t last = 0;
-    bool ok = drflac__seek_to_approximate_flac_frame_to_byte(flac, target_byte, first, file_size, &last);
-    watchdog_update();
-    return ok ? flac->currentPCMFrame : UINT64_MAX;
+    g_flac_seek_active = false;
+    return landed;
 }
 
 // Resume: seek to the exact persisted byte offset. Backs off the read-ahead so
@@ -2709,13 +2744,17 @@ static uint64_t flac_seek_to_frame_by_byte(drflac *flac, uint64_t target_frame, 
                  ? lo_b + (target_frame - lo_f) * (hi_b - lo_b) / (hi_f - lo_f)
                  : lo_b;
     uint64_t target_byte = (est > first + FLAC_READ_AHEAD_BYTES) ? est - FLAC_READ_AHEAD_BYTES : first;
-
-    uint64_t landed = flac_resync_at_byte(flac, target_byte, file_size);
-    if (landed == UINT64_MAX) {                 // rare — fall back to a plain frame seek
-        drflac_seek_to_pcm_frame(flac, target_frame);
-        return flac->currentPCMFrame;
+    // Never aim at the last frame: there's no whole frame left to resync onto, so
+    // the attempt always fails and we burn the retries. Holding FF into the end of
+    // the track just decodes out the tail and ends it normally.
+    if (target_byte + FLAC_RESYNC_BACKOFF > file_size) {
+        target_byte = (file_size > first + FLAC_RESYNC_BACKOFF) ? file_size - FLAC_RESYNC_BACKOFF : first;
     }
-    return landed;
+
+    // UINT64_MAX on failure: the caller holds its current position rather than
+    // taking a plain drflac_seek_to_pcm_frame, whose no-seektable binary search
+    // is the unbounded 10-40 random f_lseek path this whole file exists to avoid.
+    return flac_resync_at_byte(flac, target_byte, file_size);
 }
 
 // ===================================================================
@@ -3293,8 +3332,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                         flac->pSeekpoints != NULL &&
                                         flac->seekpointCount > 0);
             if (have_real_seektable) {
-                // Embedded seektable: dr_flac's own seek is already bounded + fast.
+                // Embedded seektable: dr_flac's own seek is bounded by the seekpoint
+                // interval -- but only once its byte offsets are right (see the ID3
+                // base fix in dr_flac.h), and a sparse table still means decoding a
+                // whole gap, so keep the dog fed across it.
+                g_flac_seek_active = true;
                 reached = drflac_seek_to_pcm_frame(flac, target_frame) ? flac->currentPCMFrame : 0;
+                g_flac_seek_active = false;
             } else {
                 // No seektable: seed a seekpoint AT the saved byte offset so the
                 // seek starts right at the resume point instead of scanning /
@@ -4794,15 +4838,28 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                     // gap). Lands on a real frame near target; use it.
                                     uint64_t landed = flac_seek_to_frame_by_byte(flac,
                                         target_frame, (uint64_t)file_size, flac_seekcache, flac_seekcache_count);
-                                    fill_ready = false;
-                                    played_frames              = landed;
-                                    g_time_display_base_frames = landed;
-                                    g_time_display_offset_ms   = (int64_t)(landed * 1000 / track_sample_rate);
-                                    seek_ok = true;
+                                    // UINT64_MAX = couldn't resync anywhere near the
+                                    // target: hold position rather than jump wildly.
+                                    if (landed != UINT64_MAX) {
+                                        fill_ready = false;
+                                        played_frames              = landed;
+                                        g_time_display_base_frames = landed;
+                                        g_time_display_offset_ms   = (int64_t)(landed * 1000 / track_sample_rate);
+                                        seek_ok = true;
+                                    }
                                 } else {
-                                    bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
-                                                : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
-                                                          : m4a_seek_to_pcm_frame(m4a, target_frame);
+                                    bool seeked;
+                                    if (is_flac) {
+                                        // Embedded seektable: bounded by the seekpoint
+                                        // interval, but a sparse table can still leave
+                                        // dr_flac decoding a whole gap. Pet the dog.
+                                        g_flac_seek_active = true;
+                                        seeked = drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame);
+                                        g_flac_seek_active = false;
+                                    } else {
+                                        seeked = is_wav ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
+                                                        : m4a_seek_to_pcm_frame(m4a, target_frame);
+                                    }
                                     if (seeked) {
                                         fill_ready = false;
                                         played_frames              = target_frame;
@@ -4874,15 +4931,28 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                     // gap). Lands on a real frame near target; use it.
                                     uint64_t landed = flac_seek_to_frame_by_byte(flac,
                                         target_frame, (uint64_t)file_size, flac_seekcache, flac_seekcache_count);
-                                    fill_ready = false;
-                                    played_frames              = landed;
-                                    g_time_display_base_frames = landed;
-                                    g_time_display_offset_ms   = (int64_t)(landed * 1000 / track_sample_rate);
-                                    seek_ok = true;
+                                    // UINT64_MAX = couldn't resync anywhere near the
+                                    // target: hold position rather than jump wildly.
+                                    if (landed != UINT64_MAX) {
+                                        fill_ready = false;
+                                        played_frames              = landed;
+                                        g_time_display_base_frames = landed;
+                                        g_time_display_offset_ms   = (int64_t)(landed * 1000 / track_sample_rate);
+                                        seek_ok = true;
+                                    }
                                 } else {
-                                    bool seeked = is_wav  ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
-                                                : is_flac ? drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame)
-                                                          : m4a_seek_to_pcm_frame(m4a, target_frame);
+                                    bool seeked;
+                                    if (is_flac) {
+                                        // Embedded seektable: bounded by the seekpoint
+                                        // interval, but a sparse table can still leave
+                                        // dr_flac decoding a whole gap. Pet the dog.
+                                        g_flac_seek_active = true;
+                                        seeked = drflac_seek_to_pcm_frame(flac, (drflac_uint64)target_frame);
+                                        g_flac_seek_active = false;
+                                    } else {
+                                        seeked = is_wav ? drwav_seek_to_pcm_frame(wav, (drwav_uint64)target_frame)
+                                                        : m4a_seek_to_pcm_frame(m4a, target_frame);
+                                    }
                                     if (seeked) {
                                         fill_ready = false;
                                         played_frames              = target_frame;
