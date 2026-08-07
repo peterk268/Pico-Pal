@@ -369,7 +369,11 @@ static void settings_save_and_reboot(void) {
                                     crt_mode, battery_resume_pending, last_used_app, true);
 #if ENABLE_ESP
     // Must happen BEFORE the reboot: the Bluetooth sub-screen only marks the
-    // store dirty, and a reboot would drop the edit on the floor.
+    // store dirty, and a reboot would drop the edit on the floor. The link itself
+    // is deliberately NOT handed down here -- the reboot does pull the ESP's rail
+    // (IOX_ESP_EN returns to its default on the way up), but see the note on
+    // bt_devices_save_if_dirty(): an abrupt drop is what makes the next boot
+    // reconnect fast.
     bt_devices_save_if_dirty();
 #endif
     watchdog_update();

@@ -1138,7 +1138,27 @@ static uint32_t s_bt_wake_window_ms  = ESP_BT_RESUME_WINDOW_MS;
 // false ON PURPOSE: it wakes into the sunrise, whose alarm sound is played
 // through the DAC, and taking audio back over to BT would park that DAC in reset
 // and silence the alarm. Everything else passes true.
-static inline void bt_link_suspend_ex(bool remember_sink)
+//
+// `graceful` = tell the sink we are going, or just cut the radio's power under
+// it? TESTED ON HARDWARE, and the intuitive answer is the wrong one for the paths
+// that are LEAVING BT BEHIND. A sink that is told to disconnect treats the session
+// as over and goes idle -- slower page scan, sniff, or not connectable until
+// something wakes it -- and since our model is that WE page THEM
+// (bt_auto_connect_start), that idle state is paid straight out of the next
+// reconnect. A sink whose source simply vanishes does the opposite: it holds the
+// link through its supervision timeout and keeps re-paging the device it lost, so
+// it is still wide awake when we come back for it.
+//
+// So: graceful=true where the LINK ITSELF is what is ending and we keep running
+// afterwards (sleep, power-save, the menu's Disconnect) -- leaving a sink hanging
+// there is a bug, not a trade. graceful=false where the RADIO is going away
+// (launching an app with no audio for it to carry), which is indistinguishable
+// from the power-off case the sink already handles best. Same reasoning as the
+// power-off note in bluetooth.h.
+//
+// graceful=false skips BOTH UART round trips, so it also cannot learn the peer
+// MAC -- it only makes sense with remember_sink=false.
+static inline void bt_link_suspend_full(bool remember_sink, bool graceful)
 {
     // A reconnect still in flight is cancelled -- but its sink is NOT forgotten
     // (below): sleeping again moments after a wake would otherwise drop the device
@@ -1156,11 +1176,11 @@ static inline void bt_link_suspend_ex(bool remember_sink)
     // Remember the sink BEFORE disconnecting -- the status goes to READY with an
     // all-zero peer the moment the link drops, so afterwards there is nothing to
     // reconnect to.
-    watchdog_update();                      // two UART round trips follow
+    watchdog_update();                      // two UART round trips follow (graceful)
     esp_link_bt_status_t st;
     if (!reconnect_pending) s_bt_have_saved_mac = false;
     if (!remember_sink)     s_bt_have_saved_mac = false;
-    if (esp_link_bt_get_status(&st) &&
+    if (graceful && esp_link_bt_get_status(&st) &&
         (st.state == ESP_LINK_BT_CONNECTING ||
          st.state == ESP_LINK_BT_CONNECTED  ||
          st.state == ESP_LINK_BT_STREAMING)) {
@@ -1197,6 +1217,8 @@ static inline void bt_link_suspend_ex(bool remember_sink)
         }
         printf("[bt] suspend: disconnected%s\n",
                s_bt_have_saved_mac ? " (will retry on wake)" : "");
+    } else if (!graceful) {
+        printf("[bt] release: ESP off, sink dropped without a disconnect\n");
     }
 
     bt_session_reset();   // stop both tees; the DAC is re-inited by the wake path
@@ -1223,6 +1245,11 @@ static inline void bt_link_suspend_ex(bool remember_sink)
 #endif
 }
 
+// Sleep / power-save / alarm: the link ends but the device keeps running, so the
+// sink is told properly (see the `graceful` note above).
+static inline void bt_link_suspend_ex(bool remember_sink) {
+    bt_link_suspend_full(remember_sink, true);
+}
 static inline void bt_link_suspend(void) { bt_link_suspend_ex(true); }
 
 // Bring the link back after a sleep / power-save exit. Returns immediately: the
@@ -1426,17 +1453,26 @@ static inline void bt_request_connect(const uint8_t mac[6])
 // Drop the link and power the ESP off: the menu's "Disconnect", the end of a
 // failed auto-connect sweep, and entering an app that has no audio to send.
 //
-// bt_link_suspend_ex() deliberately leaves the codec in reset (its sleep caller
+// bt_link_suspend_full() deliberately leaves the codec in reset (its sleep caller
 // is about to cut the rail and the wake re-inits), so a disconnect that stays
 // AWAKE has to bring local audio back itself -- otherwise the speaker is dead
 // until the next reboot. `remember_sink=false`: this is a deliberate teardown,
 // nothing should quietly reconnect afterwards.
-static inline void bt_link_power_down(void)
+//
+// `graceful=false` (bt_link_release) is for LEAVING BT BEHIND rather than ending
+// a session the user is watching: entering an app with no audio for the radio to
+// carry. Announcing that disconnect puts the sink to sleep and makes the next
+// auto-connect wait for it to wake up, so the radio just goes away instead. See
+// the `graceful` note on bt_link_suspend_full().
+static inline void bt_link_power_down_ex(bool graceful)
 {
     bool was_streaming = g_bt_streaming;
-    bt_link_suspend_ex(false);
+    bt_link_suspend_full(false, graceful);
     if (was_streaming) bt_stream_dropped();   // codec back, audio to the speaker
 }
+
+static inline void bt_link_power_down(void) { bt_link_power_down_ex(true); }
+static inline void bt_link_release(void)    { bt_link_power_down_ex(false); }
 
 // MARK: - GBC-over-BT: ring-paced audio out
 //

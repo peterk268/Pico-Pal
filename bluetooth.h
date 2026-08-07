@@ -336,11 +336,45 @@ void bt_on_stream_lost(void) {
 
 /* Give up on any sweep in progress and drop the radio. Called by the launcher's
  * app dispatch for every app that has no audio to send over BT -- there is
- * nothing for the radio to carry there, so it must not stay up. */
+ * nothing for the radio to carry there, so it must not stay up.
+ *
+ * bt_link_release(), NOT bt_link_power_down(): no disconnect is announced, the
+ * radio simply goes away under the sink. Telling it we are leaving makes it treat
+ * the session as finished and go idle, and the next auto-connect then has to wait
+ * for it to wake up -- observed on hardware, and the same reason the power-off
+ * paths leave the link live (see the note further down). Here the sink sees
+ * exactly what it sees on a power-off: a source that vanished, which it handles
+ * by holding the link out and re-paging us until we come back. It also skips both
+ * UART round trips, so an app launch costs nothing at all. */
 void bt_app_release_esp(void) {
     s_bt_sweep_run = false;
-    if (bt_esp_is_powered()) bt_link_power_down();
+    if (bt_esp_is_powered()) bt_link_release();
 }
+
+/* DEVICE POWER-OFF: we deliberately do NOT disconnect. TESTED ON HARDWARE, and
+ * the result was the opposite of what the tidy version predicts.
+ *
+ * The power-off paths (switch flip, battery die, the Settings save+reboot -- the
+ * reboot pulls the ESP's rail too, IOX_ESP_EN returns to its default on the way
+ * up) save the store and then let the rail collapse with A2DP still live. The
+ * sink is left holding a link to a source that vanished, which LOOKS like the
+ * thing to fix: it holds that link until its supervision timeout, so headphones
+ * won't fall back to a phone and a speaker sits "connected" for a few seconds.
+ *
+ * Handing the link down first was tried and REVERTED -- it made the next power-on
+ * reconnect noticeably worse. Sinks treat an explicit disconnect as "the user
+ * ended this session" and go idle: slower page scan, sniff, or not connectable at
+ * all until something pokes them. An abrupt loss does the opposite -- the sink
+ * holds the link through its timeout and keeps actively re-paging the source it
+ * lost, so it is still wide awake when we come back up. Our whole model is that
+ * WE page THEM (bt_auto_connect_start), so anything that makes the sink less
+ * page-scannable is paid straight out of our reconnect time. The few seconds of a
+ * stale link on the sink cost less than a boot that can't get the sink back.
+ *
+ * This is only true of the rail dropping. Sleep and the deliberate teardowns
+ * (Disconnect, sweep give-up, a non-audio app launch) still disconnect properly
+ * via bt_link_suspend/bt_link_power_down -- those keep running afterwards, so
+ * leaving a sink hanging there would be a bug, not a trade. */
 
 /* Per-pass BT upkeep for the screens that sit BEFORE audio.h in the include
  * order (the launcher + ROM picker live in sd.h, and bt_audio_service() is
