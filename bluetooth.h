@@ -179,6 +179,16 @@ void bt_devices_save_if_dirty(void) {
  * slot, or -1 when all three are taken -- the caller tells the user to remove
  * one rather than silently evicting a device they still use. */
 static int bt_slot_add(const uint8_t mac[6], const char *name, uint8_t name_len) {
+    /* Never persist an all-zero MAC. Nothing on air has one, so it only gets here
+     * from an entry we failed to read off the ESP -- and the damage is permanent
+     * and invisible: it eats one of three slots, shows up as "00:00", and the boot
+     * sweep spends a full ESP_BT_AUTO_TRY_MS of radio paging it every single boot
+     * until the user works out they have to Remove it. The scan loop below already
+     * truncates rather than leaving such a hole; this is the funnel every add goes
+     * through, so it is the cheap place to make the store itself unspoilable. */
+    static const uint8_t bt_mac_zero[6] = {0};
+    if (!mac || bt_mac_eq(mac, bt_mac_zero)) return -1;
+
     int idx = bt_slot_find(mac);
     if (idx < 0) {
         for (int i = 0; i < BT_SLOT_COUNT && idx < 0; ++i)
@@ -519,20 +529,46 @@ static bool bt_ui_pump(uint32_t *last_tick_ms) {
     return gpio_read(GPIO_SW_OUT) && !low_power_shutdown;
 }
 
+/* B during one of the blocking connect waits = "stop trying".
+ *
+ * The engine's window bounds those waits, but only loosely: ESP_BT_MENU_TRY_MS
+ * plus the ESP_BT_CONNECT_GRACE_MS progress extension is a long time to sit with
+ * the controls dead and no way out, and a sink that is simply not coming back
+ * (left at home, flat battery) burns all of it.
+ *
+ * No edge tracking needed: these loops are only ever entered from an A press, so
+ * B is up when they start and any B we see here is a fresh one. The release wait
+ * is not optional though -- the caller's prev_b still says "up", so without it the
+ * very same press is read again as "B: Back" the instant we return and the user
+ * would be thrown out of the screen for cancelling. Same drain idiom the screens
+ * below use, and it bails on power-off rather than spinning. */
+static bool bt_ui_cancel_requested(void) {
+    if (gpio_read(GPIO_IOX_nINT)) return false;   /* nothing latched on the IOX */
+    read_io_expander_states(0);
+    if (gpio_read(IOX_B_B)) return false;         /* ...something other than B moved */
+    do {
+        read_io_expander_states(0);
+        watchdog_update();
+        sleep_ms(5);
+    } while (!gpio_read(IOX_B_B) && gpio_read(GPIO_SW_OUT) && !low_power_shutdown);
+    return true;
+}
+
 /* Drive a connect attempt to its conclusion with the controls locked, as the
  * user asked for: the whole point is that they can see WHICH device is being
- * tried (the grey dot) and cannot start a second attempt on top of it. The
- * engine's own window bounds this -- there is no way to get stuck here. */
+ * tried (the grey dot) and cannot start a second attempt on top of it. B is the
+ * one exception -- it abandons the attempt (see bt_ui_cancel_requested). */
 static void bt_ui_wait_for_connect(lv_obj_t *list, lv_obj_t *hint_left,
                                    lv_obj_t *hint_right, uint32_t accent,
                                    int selected) {
     uint32_t last_tick = to_ms_since_boot(get_absolute_time());
 
     lv_label_set_text(hint_left, "Connecting...");
-    lv_label_set_text(hint_right, "");
+    lv_label_set_text(hint_right, "B: Stop");
 
     while (bt_link_busy() && !g_bt_streaming) {
         bt_link_service();                       /* the state machine's only driver here */
+        if (bt_ui_cancel_requested()) { bt_link_cancel_connect(); break; }
         if (!bt_ui_pump(&last_tick)) break;
     }
 
@@ -621,10 +657,29 @@ static void run_bt_add_screen(lv_obj_t *list, lv_obj_t *hint_left,
             next_poll = now + 700;
             uint8_t n = esp_link_bt_found_count();
             if (n > BT_FOUND_MAX) n = BT_FOUND_MAX;
+            /* The ESP's found list is cumulative and deduped, so while a scan is
+             * running it can only GROW. A count that goes BACKWARDS is therefore
+             * never an emptier list -- it is esp_link_bt_found_count() reporting a
+             * failed UART round trip, which it can only do by returning 0. Acting
+             * on that wipes the rows and resets the cursor for 700ms; worse, if it
+             * lands on the last poll before the scan window closes there IS no
+             * next poll, and a 20s scan that found devices ends on an empty list
+             * reading "Nothing found". Hold the last good count instead. */
+            if (n < found_n) n = found_n;
             if (n != found_n) {
                 found_n = n;
                 for (int i = 0; i < found_n; ++i) {
-                    if (!esp_link_bt_get_found((uint8_t)i, &found[i])) continue;
+                    if (!esp_link_bt_get_found((uint8_t)i, &found[i])) {
+                        /* Skipping the entry would leave a HOLE: found[i] stays
+                         * all-zero and found_items[i] keeps its NULL label, so the
+                         * row draws blank but stays selectable -- and pressing A on
+                         * it pairs MAC 00:00:00:00:00:00 into the store for good.
+                         * The rebuild only runs when the COUNT changes, so nothing
+                         * would ever re-read index i either. Truncate instead: the
+                         * next poll sees a different count and re-reads the lot. */
+                        found_n = i;
+                        break;
+                    }
                     uint8_t nl = found[i].name_len > ESP_LINK_BT_NAME_MAX
                                    ? ESP_LINK_BT_NAME_MAX : found[i].name_len;
                     if (nl) {
@@ -669,16 +724,25 @@ static void run_bt_add_screen(lv_obj_t *list, lv_obj_t *hint_left,
             int slot = bt_slot_add(found[sel].mac, found[sel].name, found[sel].name_len);
             if (slot < 0) {
                 /* Three is the limit by design -- silently evicting a device the
-                 * user still uses would be worse than asking. */
-                lv_label_set_text(hint_left, "Full - remove one first");
+                 * user still uses would be worse than asking. The other way to get
+                 * here is bt_slot_add rejecting a bad MAC, which says something
+                 * quite different, so don't report both as "Full". */
+                lv_label_set_text(hint_left,
+                    bt_slot_count_used() >= BT_SLOT_COUNT ? "Full - remove one first"
+                                                          : "Bad device - rescan");
             } else {
                 bt_devices_mark_dirty();
                 s_bt_ui_connecting_slot = slot;
+                /* The user picked a device by name; a sweep still in flight must
+                 * not dial past it -- or straight back over a cancel. */
+                s_bt_sweep_run = false;
                 bt_request_connect_ex(found[sel].mac, ESP_BT_MENU_TRY_MS);
 
                 lv_label_set_text(hint_left, "Connecting...");
+                lv_label_set_text(hint_right, "B: Stop");
                 while (bt_link_busy() && !g_bt_streaming) {
                     bt_link_service();
+                    if (bt_ui_cancel_requested()) { bt_link_cancel_connect(); break; }
                     if (!bt_ui_pump(&last_tick)) break;
                 }
                 s_bt_ui_connecting_slot = -1;
