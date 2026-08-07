@@ -268,6 +268,12 @@ char g_status_steps_str[24] = "";   // "1234 steps"
 // lives HERE for the same reason the step globals do: the top bar renders a BT
 // indicator from it and sd.h is included earlier. See [[project_bt_audio_plan]].
 volatile bool g_bt_streaming = false;
+// True while an "Add New Device" inquiry is running. The top bar's dim BT glyph
+// is otherwise driven by bt_link_busy(), which means "a CONNECT job is in
+// flight" -- a scan never touches the connect engine's phase, so without this
+// the indicator went dark for the whole search. Owned by bluetooth.h; here for
+// the same include-order reason as g_bt_streaming.
+volatile bool g_bt_scanning = false;
 #endif
 // Flash cadence (ms). Every PERIOD, the steps fade in, hold, then fade back to
 // time+battery. Quick + frequent by design; all tunable.
