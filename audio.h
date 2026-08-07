@@ -1450,6 +1450,34 @@ static inline void bt_request_connect(const uint8_t mac[6])
     bt_request_connect_ex(mac, ESP_BT_RESUME_WINDOW_MS);
 }
 
+// Abandon a connect job that is still in flight -- the Bluetooth menu's B-cancel.
+//
+// The windows are long ON PURPOSE (a sink coming out of a case routinely needs
+// more than one, which is what ESP_BT_CONNECT_GRACE_MS exists for), so the menu's
+// blocking wait can otherwise sit there for ESP_BT_MENU_TRY_MS + the grace with
+// the controls dead and no way out. This is the way out.
+//
+// Two things have to happen beyond dropping the phase:
+//   - TELL THE ESP. A page it has already started runs to its own timeout
+//     regardless of what we stop doing, and until it does, the ESP sits in
+//     CONNECTING -- where the next connect request is ignored and the auto-connect
+//     sweep reads "still busy". esp_link_bt_disconnect() aborts it.
+//   - FORGET THE SINK. s_bt_saved_mac is what a later bt_link_resume() dials, so
+//     leaving it set would have a post-sleep wake quietly reconnect the device the
+//     user just explicitly gave up on.
+//
+// Deliberately does NOT power the ESP down: the caller is still sitting on the
+// Bluetooth screen (which may connect to something else next), and that screen's
+// exit already enforces the "never leave the radio idle" invariant.
+static inline void bt_link_cancel_connect(void)
+{
+    if (s_bt_wake_phase == BT_WAKE_IDLE) return;
+    s_bt_wake_phase     = BT_WAKE_IDLE;
+    s_bt_have_saved_mac = false;
+    if (!s_bt_esp_powered_off) esp_link_bt_disconnect();
+    printf("[bt] connect cancelled\n");
+}
+
 // Drop the link and power the ESP off: the menu's "Disconnect", the end of a
 // failed auto-connect sweep, and entering an app that has no audio to send.
 //
