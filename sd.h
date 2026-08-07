@@ -2964,7 +2964,9 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     // ("12:00  100%"), so a glyph in front of it would push it off; the steps
     // string is short and has the room. Formatted straight into the label (LVGL
     // owns that buffer) rather than through a scratch string of our own. U+F293
-    // is in the font's built range, so it renders as the real BT glyph, not a box.
+    // is in the font's built range, so it renders as the real BT glyph, not a box
+    // -- and that slot is built from FontAwesome's circle-less "bluetooth-b", so
+    // the rune fills the 10px line instead of hiding inside an oval.
     static bool last_icon = false;
     bool icon = steps && g_bt_streaming;
     if (label != last_lbl || steps != last_steps || icon != last_icon) {

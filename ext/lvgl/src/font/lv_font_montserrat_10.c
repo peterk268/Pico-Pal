@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 10 px
  * Bpp: 4
- * Opts: --no-compress --no-prefilter --bpp 4 --size 10 --font Montserrat-Medium.ttf -r 0x20-0x7F,0xA0-0xFF,0x2022 --font FontAwesome5-Solid+Brands+Regular.woff -r 61441,61448,61451,61452,61452,61453,61457,61459,61461,61465,61468,61502,61507,61512,61515,61516,61517,61521,61522,61523,61524,61543,61544,61550,61552,61553,61556,61559,61560,61561,61563,61587,61589,61636,61637,61639,61641,61664,61671,61674,61683,61724,61732,61787,61931,62016,62017,62018,62019,62020,62087,62099,62212,62189,62810,63426,63650 --format lvgl -o lv_font_montserrat_10.c --force-fast-kern-format
+ * Opts: --no-compress --no-prefilter --bpp 4 --size 10 --font Montserrat-Medium.ttf -r 0x20-0x7F,0xA0-0xFF,0x2022 --font FontAwesome5-Solid+Brands+Regular.woff -r 61441,61448,61451,61452,61452,61453,61457,61459,61461,61465,61468,61502,61507,61512,61515,61516,61517,61521,61522,61523,61524,61543,61544,61550,61552,61553,61556,61559,61560,61561,61563,61587,61589,61636,61637,61639,61641,61664,61671,61674,61683,61724,61732,61787,61931,62016,62017,62018,62019,62020,62087,62100=>62099,62212,62189,62810,63426,63650 --format lvgl -o lv_font_montserrat_10.c --force-fast-kern-format
  ******************************************************************************/
 
 #ifdef LV_LVGL_H_INCLUDE_SIMPLE
@@ -23,7 +23,14 @@
  * The fallback also carries the macOS SFM private-use aliases (U+F020-F029);
  * FontAwesome 61473/61478/61479/61480 (REFRESH, MUTE, VOLUME_MID, VOLUME_MAX)
  * are deliberately NOT built here because they collide with that range and,
- * being searched first, would shadow it. They are unused project-wide. */
+ * being searched first, would shadow it. They are unused project-wide.
+ *
+ * Also note the `62100=>62099` remap in the Opts line above: LV_SYMBOL_BLUETOOTH
+ * is U+F293 (62099), FontAwesome's "bluetooth" -- the rune inside a filled
+ * circle. At 10px that circle ate most of the box and left the rune ~5px tall
+ * and mushy. We build FontAwesome's "bluetooth-b" (U+F294, 62100 -- the bare
+ * rune, no surround) at that codepoint instead, so the rune gets the full 10px
+ * and LV_SYMBOL_BLUETOOTH keeps working unchanged at every call site. */
 LV_FONT_DECLARE(lv_font_intl_10);
 
 /*-----------------
@@ -1396,13 +1403,11 @@ static LV_ATTRIBUTE_LARGE_CONST const uint8_t glyph_bitmap[] = {
     0x10, 0x0, 0x0,
 
     /* U+F293 "" */
-    0x0, 0x6b, 0xca, 0x40, 0x0, 0x9f, 0xf6, 0xff,
-    0x40, 0x1f, 0xff, 0x26, 0xfb, 0x4, 0xf6, 0xb4,
-    0x6b, 0xf0, 0x6f, 0xf4, 0x6, 0xff, 0x6, 0xff,
-    0x90, 0xbf, 0xf0, 0x5f, 0x95, 0x34, 0xcf, 0x2,
-    0xfb, 0xf3, 0x4d, 0xc0, 0xc, 0xff, 0x3d, 0xf7,
-    0x0, 0x1b, 0xfe, 0xf9, 0x0, 0x0, 0x0, 0x10,
-    0x0, 0x0,
+    0x0, 0x3, 0x0, 0x0, 0xf, 0x30, 0x2, 0xe,
+    0xc2, 0x1d, 0x4d, 0x79, 0x2, 0xdf, 0xb0, 0x0,
+    0x7f, 0x40, 0x5, 0xce, 0xd3, 0x1c, 0x1d, 0x7a,
+    0x0, 0xf, 0xb0, 0x0, 0xb, 0x0, 0x0, 0x0,
+    0x0,
 
     /* U+F2ED "" */
     0x12, 0x3b, 0xca, 0x22, 0x1f, 0xff, 0xff, 0xff,
@@ -1697,12 +1702,12 @@ static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc[] = {
     {.bitmap_index = 6059, .adv_w = 200, .box_w = 13, .box_h = 7, .ofs_x = 0, .ofs_y = 0},
     {.bitmap_index = 6105, .adv_w = 200, .box_w = 13, .box_h = 7, .ofs_x = 0, .ofs_y = 0},
     {.bitmap_index = 6151, .adv_w = 200, .box_w = 13, .box_h = 9, .ofs_x = 0, .ofs_y = -1},
-    {.bitmap_index = 6210, .adv_w = 140, .box_w = 9, .box_h = 11, .ofs_x = 0, .ofs_y = -2},
-    {.bitmap_index = 6260, .adv_w = 140, .box_w = 9, .box_h = 11, .ofs_x = 0, .ofs_y = -2},
-    {.bitmap_index = 6310, .adv_w = 160, .box_w = 11, .box_h = 11, .ofs_x = -1, .ofs_y = -2},
-    {.bitmap_index = 6371, .adv_w = 200, .box_w = 13, .box_h = 8, .ofs_x = 0, .ofs_y = 0},
-    {.bitmap_index = 6423, .adv_w = 120, .box_w = 8, .box_h = 11, .ofs_x = 0, .ofs_y = -2},
-    {.bitmap_index = 6467, .adv_w = 161, .box_w = 11, .box_h = 7, .ofs_x = 0, .ofs_y = 0}
+    {.bitmap_index = 6210, .adv_w = 100, .box_w = 6, .box_h = 11, .ofs_x = 0, .ofs_y = -2},
+    {.bitmap_index = 6243, .adv_w = 140, .box_w = 9, .box_h = 11, .ofs_x = 0, .ofs_y = -2},
+    {.bitmap_index = 6293, .adv_w = 160, .box_w = 11, .box_h = 11, .ofs_x = -1, .ofs_y = -2},
+    {.bitmap_index = 6354, .adv_w = 200, .box_w = 13, .box_h = 8, .ofs_x = 0, .ofs_y = 0},
+    {.bitmap_index = 6406, .adv_w = 120, .box_w = 8, .box_h = 11, .ofs_x = 0, .ofs_y = -2},
+    {.bitmap_index = 6450, .adv_w = 161, .box_w = 11, .box_h = 7, .ofs_x = 0, .ofs_y = 0}
 };
 
 /*---------------------
