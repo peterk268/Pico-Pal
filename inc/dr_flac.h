@@ -6267,6 +6267,12 @@ typedef struct
     drflac_uint64 totalPCMFrameCount;
     drflac_uint16 maxBlockSizeInPCMFrames;
     drflac_uint64 runningFilePos;
+    /* [LOCAL DELTA] File offset of the "fLaC" marker == the size of any leading
+       ID3v2 tag. Upstream forgets this when it computes firstFLACFramePosInBytes
+       (it hardcodes 42), so on an ID3-tagged FLAC every byte offset dr_flac
+       derives -- seektable targets included -- is short by the tag size and
+       seeking degrades into a whole-file scan. See the note at firstFramePos. */
+    drflac_uint64 id3BasePos;
     drflac_bool32 hasStreamInfoBlock;
     drflac_bool32 hasMetadataBlocks;
     drflac_bs bs;                           /* <-- A bit streamer is required for loading data during initialization. */
@@ -6424,13 +6430,14 @@ static void drflac__free_from_callbacks(void* p, const drflac_allocation_callbac
 }
 
 
-static drflac_bool32 drflac__read_and_decode_metadata(drflac_read_proc onRead, drflac_seek_proc onSeek, drflac_tell_proc onTell, drflac_meta_proc onMeta, void* pUserData, void* pUserDataMD, drflac_uint64* pFirstFramePos, drflac_uint64* pSeektablePos, drflac_uint32* pSeekpointCount, drflac_allocation_callbacks* pAllocationCallbacks)
+static drflac_bool32 drflac__read_and_decode_metadata(drflac_read_proc onRead, drflac_seek_proc onSeek, drflac_tell_proc onTell, drflac_meta_proc onMeta, void* pUserData, void* pUserDataMD, drflac_uint64 basePos, drflac_uint64* pFirstFramePos, drflac_uint64* pSeektablePos, drflac_uint32* pSeekpointCount, drflac_allocation_callbacks* pAllocationCallbacks)
 {
     /*
     We want to keep track of the byte position in the stream of the seektable. At the time of calling this function we know that
-    we'll be sitting on byte 42.
+    we'll be sitting on byte 42 -- [LOCAL DELTA] relative to the "fLaC" marker, which basePos locates in the file (nonzero only
+    when a leading ID3v2 tag was skipped). Upstream hardcodes 42 and so reports file offsets that are short by the tag size.
     */
-    drflac_uint64 runningFilePos = 42;
+    drflac_uint64 runningFilePos = basePos + 42;
     drflac_uint64 seektablePos   = 0;
     drflac_uint32 seektableSize  = 0;
 
@@ -7937,6 +7944,10 @@ static drflac_bool32 drflac__init_private(drflac_init_info* pInit, drflac_read_p
         }
     }
 
+    /* [LOCAL DELTA] runningFilePos now counts the ID3v2 tag plus the 4-byte
+       marker we just consumed; the marker itself starts 4 bytes back. */
+    pInit->id3BasePos = pInit->runningFilePos - 4;
+
     if (id[0] == 'f' && id[1] == 'L' && id[2] == 'a' && id[3] == 'C') {
         return drflac__init_private__native(pInit, onRead, onSeek, onMeta, pUserData, pUserDataMD, relaxed);
     }
@@ -7990,6 +8001,7 @@ static drflac* drflac_open_with_metadata_private(drflac_read_proc onRead, drflac
     drflac_oggbs* pOggbs = NULL;
 #endif
     drflac_uint64 firstFramePos;
+    drflac_uint64 metadataBasePos;   /* [LOCAL DELTA] see below */
     drflac_uint64 seektablePos;
     drflac_uint32 seekpointCount;
     drflac_allocation_callbacks allocationCallbacks;
@@ -8069,7 +8081,10 @@ static drflac* drflac_open_with_metadata_private(drflac_read_proc onRead, drflac
     consist of only a single heap allocation. To this, the size of the seek table needs to be known, which we determine when reading
     and decoding the metadata.
     */
-    firstFramePos  = 42;   /* <-- We know we are at byte 42 at this point. */
+    /* [LOCAL DELTA] byte 42 of the FLAC stream, which a leading ID3v2 tag pushes
+       forward in the file. Ogg keeps its own position space -- leave it at 42. */
+    metadataBasePos = (init.container == drflac_container_native) ? init.id3BasePos : 0;
+    firstFramePos  = metadataBasePos + 42;   /* <-- We know we are at byte 42 at this point. */
     seektablePos   = 0;
     seekpointCount = 0;
     if (init.hasMetadataBlocks) {
@@ -8087,7 +8102,7 @@ static drflac* drflac_open_with_metadata_private(drflac_read_proc onRead, drflac
         }
 #endif
 
-        if (!drflac__read_and_decode_metadata(onReadOverride, onSeekOverride, onTellOverride, onMeta, pUserDataOverride, pUserDataMD, &firstFramePos, &seektablePos, &seekpointCount, &allocationCallbacks)) {
+        if (!drflac__read_and_decode_metadata(onReadOverride, onSeekOverride, onTellOverride, onMeta, pUserDataOverride, pUserDataMD, metadataBasePos, &firstFramePos, &seektablePos, &seekpointCount, &allocationCallbacks)) {
         #ifndef DR_FLAC_NO_OGG
             drflac__free_from_callbacks(pOggbs, &allocationCallbacks);
         #endif
