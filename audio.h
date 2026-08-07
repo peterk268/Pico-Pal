@@ -1342,7 +1342,26 @@ static inline void bt_link_service(void)
         printf("[bt] wake: reconnecting to %02x:%02x:%02x:%02x:%02x:%02x\n",
                s_bt_saved_mac[0], s_bt_saved_mac[1], s_bt_saved_mac[2],
                s_bt_saved_mac[3], s_bt_saved_mac[4], s_bt_saved_mac[5]);
-        esp_link_bt_connect(s_bt_saved_mac);
+
+        // ESP_BT_BOOT_MS is an ESTIMATE of the ESP's cold boot, and being even
+        // slightly short here used to cost twice:
+        //
+        //   - the connect went into a UART the ESP was not reading yet and
+        //     blocked for its full 500ms default, inside the game loop. On
+        //     hardware that was one second at FPS 32, right on the line above.
+        //   - the result was then DISCARDED and we advanced to CONNECTING
+        //     anyway, holding a connect that was never delivered. Nothing
+        //     re-issues one until s_bt_wake_retry_us, so the sink came back
+        //     ESP_BT_RESUME_RETRY_MS (5s) later than it needed to.
+        //
+        // So: ask with a short timeout, and if the ESP did not answer, stay in
+        // BOOTING and try again at the poll cadence. Each miss now costs
+        // ESP_BT_COLD_CONNECT_MS instead of 500ms, and the connect lands on the
+        // first attempt after the ESP is genuinely up rather than 5s later.
+        if (!esp_link_bt_connect_ex(s_bt_saved_mac, ESP_BT_COLD_CONNECT_MS)) {
+            s_bt_wake_ready_us = now + ESP_BT_RESUME_POLL_MS * 1000u;
+            return;                     // still BOOTING; the give-up above still bounds this
+        }
         s_bt_wake_phase      = BT_WAKE_CONNECTING;
         s_bt_wake_no_reply   = 0;
         s_bt_wake_poll_us    = now + ESP_BT_RESUME_POLL_MS  * 1000u;

@@ -102,6 +102,20 @@
 #define ESP_BT_STACK_READY_MS 4000u
 #endif
 
+/* Reply timeout for the FIRST connect after a wake, when the ESP may still be
+ * finishing its boot and simply is not reading its UART yet.
+ *
+ * ESP_BT_BOOT_MS is an estimate, and when it is even slightly short the connect
+ * lands in a UART nobody is listening to and blocks for its whole timeout --
+ * INSIDE the game loop. Measured on hardware: the default 500ms showed up as one
+ * second at FPS 32 right on the "[bt] wake: reconnecting" line. A healthy round
+ * trip at 115200 is ~2ms, so 500ms buys nothing here and 100ms is still ample
+ * headroom for the ESP's UART task to get scheduled; the retry below is what
+ * actually handles a cold ESP. */
+#ifndef ESP_BT_COLD_CONNECT_MS
+#define ESP_BT_COLD_CONNECT_MS 100u
+#endif
+
 /* Wake-side reconnect: how long to keep trying the remembered sink, how often to
  * poll its status, and the gap between re-issued connect attempts. Headphones
  * that went back in a case/out of range simply time out, and audio stays on the

@@ -282,10 +282,15 @@ bool esp_link_bt_get_found(uint8_t idx, esp_link_bt_dev_t *out)
     return true;
 }
 
-bool esp_link_bt_connect(const uint8_t mac[6])
+bool esp_link_bt_connect_ex(const uint8_t mac[6], uint32_t timeout_ms)
 {
     return esp_link_xfer(ESP_LINK_CMD_BT_CONNECT, mac, 6,
-                         ESP_LINK_RESP_BT_CONNECT, NULL, 0, NULL, 500);
+                         ESP_LINK_RESP_BT_CONNECT, NULL, 0, NULL, timeout_ms);
+}
+
+bool esp_link_bt_connect(const uint8_t mac[6])
+{
+    return esp_link_bt_connect_ex(mac, 500);
 }
 
 bool esp_link_bt_disconnect(void)
