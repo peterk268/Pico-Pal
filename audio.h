@@ -1502,6 +1502,32 @@ static inline void bt_link_power_down_ex(bool graceful)
 static inline void bt_link_power_down(void) { bt_link_power_down_ex(true); }
 static inline void bt_link_release(void)    { bt_link_power_down_ex(false); }
 
+// THE INVARIANT, re-checked from the app loops: the ESP is powered only while it
+// has a job.
+//
+// Every DELIBERATE teardown enforces this at its own exit -- the sweep giving up
+// (bt_auto_service), the BT screens closing, a non-audio app launch, the boot
+// dispatch in main.c. A connect that simply GAVE UP had no such exit:
+// bt_link_service() drops the phase to IDLE without touching power, and
+// bt_auto_service() only powers down when it owns a sweep. So a reconnect that
+// failed OUTSIDE a sweep -- the sleep / power-save resume with the sink sitting
+// in its case, which is the ordinary way that ends, not an edge case -- left the
+// radio up with no link and no job for the rest of the session, until the next
+// app dispatch or a trip through the BT menu.
+//
+// Called AFTER bt_link_service() + bt_auto_service() have both had their turn,
+// so it cannot race the sweep re-arming for its next candidate (the phase is IDLE
+// in between those two calls by design).
+//
+// Same predicate the Bluetooth screen's exit uses, plus the scan flag. Ordered so
+// the common case -- radio already down -- costs a single bool read.
+static inline void bt_enforce_radio_invariant(void)
+{
+    if (bt_esp_is_powered() && !g_bt_streaming && !bt_link_busy()
+        && !g_bt_scanning && !bt_sweep_running())
+        bt_link_power_down();
+}
+
 // MARK: - GBC-over-BT: ring-paced audio out
 //
 // THE METRONOME IS THE ESP, NOT US. On the DAC path the loop is paced by
@@ -1668,6 +1694,7 @@ static inline void bt_audio_service(void)
     // this is what re-arms the doorbell the block below reads.
     bt_link_service();
     bt_auto_service();          // step the auto-connect sweep (bluetooth.h)
+    bt_enforce_radio_invariant();   // a give-up must not leave the radio up
 
     if (g_esp_event_pending) {
         g_esp_event_pending = false;            // consume the edge
@@ -1699,6 +1726,7 @@ static inline void bt_music_doorbell(void)
 {
     bt_link_service();          // pending post-sleep bring-up (no-op otherwise)
     bt_auto_service();          // step the auto-connect sweep (bluetooth.h)
+    bt_enforce_radio_invariant();   // a give-up must not leave the radio up
 
     if (!g_esp_event_pending) return;
     g_esp_event_pending = false;
