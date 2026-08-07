@@ -625,6 +625,11 @@ static void run_bt_add_screen(lv_obj_t *list, lv_obj_t *hint_left,
     uint32_t scan_started = to_ms_since_boot(get_absolute_time());
     uint32_t next_poll    = 0;
     bool     scanning     = true;
+    /* Mirrors `scanning` for the top bar's dim BT glyph -- the menu overlay's
+     * status label is still on screen behind this list, and its flash timer runs
+     * off the lv_timer_handler() in bt_ui_pump(). Kept in step at every site
+     * that flips `scanning`, and cleared unconditionally on the way out. */
+    g_bt_scanning = true;
 
     bool a = 1, b = 1, up = 1, down = 1;
     bool pa = 1, pb = 1, pu = 1, pd = 1;
@@ -702,7 +707,7 @@ static void run_bt_add_screen(lv_obj_t *list, lv_obj_t *hint_left,
 
             if (now - scan_started >= ESP_BT_SCAN_MS) {
                 esp_link_bt_inquiry(false);
-                scanning = false;
+                scanning = false; g_bt_scanning = false;
                 lv_label_set_text(hint_left, found_n ? "A: Pair" : "Nothing found");
             }
         }
@@ -719,7 +724,7 @@ static void run_bt_add_screen(lv_obj_t *list, lv_obj_t *hint_left,
         }
 
         if (ae && found_n > 0 && sel < found_n) {
-            if (scanning) { esp_link_bt_inquiry(false); scanning = false; }
+            if (scanning) { esp_link_bt_inquiry(false); scanning = false; g_bt_scanning = false; }
 
             int slot = bt_slot_add(found[sel].mac, found[sel].name, found[sel].name_len);
             if (slot < 0) {
@@ -758,6 +763,7 @@ static void run_bt_add_screen(lv_obj_t *list, lv_obj_t *hint_left,
     }
 
     if (scanning) esp_link_bt_inquiry(false);
+    g_bt_scanning = false;      /* every exit, including the B-back break */
 
     /* Leave the radio exactly as we found it unless it earned its keep. */
     if (!connected && !g_bt_streaming && !bt_link_busy() && !was_powered)

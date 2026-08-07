@@ -2912,6 +2912,15 @@ static void status_flash_del_cb(lv_event_t *e) {
     if (t) lv_timer_del(t);
 }
 
+#if ENABLE_ESP
+// "Is a connect job still in flight?" -- the status bar greys its BT glyph while
+// one is. It is a static inline in audio.h, which main.c includes AFTER this
+// file, so declare it here: a static declaration may legally precede its
+// definition in the same translation unit, and that keeps the bar reading the
+// connect engine's real phase instead of mirroring it into another global.
+static inline bool bt_link_busy(void);
+#endif
+
 // Sole renderer of the right-hand status label: shows time+battery, and once a
 // step reading exists, briefly fades the step count in on the STEP_FLASH_*
 // schedule. Phase is wall-clock based (stateless, every bar agrees). Text is
@@ -2966,12 +2975,37 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     // owns that buffer) rather than through a scratch string of our own. U+F293
     // is in the font's built range, so it renders as the real BT glyph, not a box
     // -- and that slot is built from FontAwesome's circle-less "bluetooth-b", so
-    // the rune fills the 10px line instead of hiding inside an oval.
-    static bool last_icon = false;
-    bool icon = steps && g_bt_streaming;
+    // the rune fills the 10px line instead of hiding inside an oval. The gap
+    // after it is two spaces, matching the one g_status_time_str puts between the
+    // clock and the battery percent.
+    //
+    // Three states, not two:
+    //   ON  - a live stream: glyph in the bar's own text colour.
+    //   DIM - the radio is working but nothing is playing yet: a connect job in
+    //         flight (bt_link_busy() -- the power-up auto-connect sweep, or a
+    //         connect issued from the BT menu), or an "Add New Device" inquiry
+    //         (g_bt_scanning). The two are separate flags because a scan never
+    //         touches the connect engine's phase, so bt_link_busy() alone left
+    //         the glyph dark for the whole search. Greyed through the label's
+    //         recolor markup, which the bar enables for exactly this.
+    //         0x808080 reads as dimmed against BOTH bar_text choices -- 0x202020
+    //         on the plain bar, 0xFFFFFF over a wallpaper.
+    //   NONE - radio idle: no glyph at all.
+    // Nothing in either status string contains '#', so enabling recolor on this
+    // label cannot eat part of the time/steps text.
+    enum { BT_ICON_NONE = 0, BT_ICON_DIM, BT_ICON_ON };
+    static int last_icon = BT_ICON_NONE;
+    int icon = !steps                              ? BT_ICON_NONE
+             : g_bt_streaming                      ? BT_ICON_ON
+             : (bt_link_busy() || g_bt_scanning)   ? BT_ICON_DIM
+                                                   : BT_ICON_NONE;
     if (label != last_lbl || steps != last_steps || icon != last_icon) {
-        if (icon) lv_label_set_text_fmt(label, LV_SYMBOL_BLUETOOTH " %s", want);
-        else      lv_label_set_text(label, want);
+        if (icon == BT_ICON_ON)
+            lv_label_set_text_fmt(label, LV_SYMBOL_BLUETOOTH "  %s", want);
+        else if (icon == BT_ICON_DIM)
+            lv_label_set_text_fmt(label, "#808080 " LV_SYMBOL_BLUETOOTH "#  %s", want);
+        else
+            lv_label_set_text(label, want);
     }
     last_icon = icon;
 #else
@@ -3018,6 +3052,12 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     lv_obj_set_style_text_font(status_label, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(status_label, bar_text, 0);
     lv_obj_align(status_label, LV_ALIGN_RIGHT_MID, -5, 0);
+#if ENABLE_ESP
+    // Lets status_flash_timer_cb grey JUST the BT glyph with #808080 ...# markup
+    // while a connect is in flight, without touching the label-wide text colour
+    // the step/time fade animates through.
+    lv_label_set_recolor(status_label, true);
+#endif
     lv_label_set_text(status_label, g_status_time_str);   // immediate populate
 
     // Own fade timer, auto-deleted with the bar (LV_EVENT_DELETE).
@@ -5815,6 +5855,39 @@ typedef struct {
 static launcher_shadow_t *g_lsh   = NULL;
 static uint8_t            g_lsh_n = 0;
 
+// Copy `src` to `dst` with LVGL's recolor commands removed, mirroring exactly
+// what lv_draw_label does with LV_TEXT_FLAG_RECOLOR: "#RRGGBB " opens a run and
+// the next "#" closes it, both markers invisible, and "##" is a literal '#'.
+//
+// A shadow must never carry the markup through. It is a plain label -- nobody
+// turns recolor on for it -- so a mirrored "#808080 <bt>#  1234 steps" drew the
+// hex ITSELF, in the shadow's opposite colour, 1px off under the real text. That
+// was the black hex next to the Bluetooth glyph on the homescreen.
+//
+// Stripping rather than enabling recolor on the shadow is deliberate: recolor
+// would paint the shadow's glyph the SAME grey as the foreground's, collapsing
+// the light/dark contrast pair that the shadow exists to provide.
+//
+// Byte-oriented on purpose: no UTF-8 continuation byte can be '#' or ' ', so
+// multi-byte glyphs inside a coloured run pass through untouched.
+static void launcher_strip_recolor(const char *src, char *dst, size_t dst_sz) {
+    enum { RC_WAIT, RC_PAR, RC_IN } st = RC_WAIT;
+    size_t o = 0;
+    for (const char *s = src; *s && o + 1 < dst_sz; s++) {
+        if (*s == '#') {
+            if (st == RC_WAIT)     { st = RC_PAR; continue; }  // opening marker
+            else if (st == RC_PAR) { st = RC_WAIT; }           // "##" -> literal '#'
+            else                   { st = RC_WAIT; continue; } // closing marker
+        }
+        if (st == RC_PAR) {                 // inside "RRGGBB ", all invisible
+            if (*s == ' ') st = RC_IN;      // the space ends the parameter
+            continue;
+        }
+        dst[o++] = *s;
+    }
+    dst[o] = '\0';
+}
+
 // Mirror one pair: text, position, fade opacity and hidden state. Colours are
 // re-picked whenever the text changes, because a label that grew, shrank or is
 // centred/right-aligned now sits over a different patch of picture.
@@ -5824,7 +5897,17 @@ static void launcher_shadow_refresh(launcher_shadow_t *p, bool force) {
     if (force || strncmp(txt, p->last, LAUNCHER_SHADOW_TXT - 1) != 0) {
         strncpy(p->last, txt, LAUNCHER_SHADOW_TXT - 1);
         p->last[LAUNCHER_SHADOW_TXT - 1] = '\0';
-        lv_label_set_text(p->sh, txt);
+        // Compare on the RAW text above (that is what the foreground holds), but
+        // mirror the stripped form, so the shadow shows the same glyphs the
+        // foreground actually draws -- and is the same width, so the position
+        // sampling below still lines the two up.
+        if (lv_label_get_recolor(p->fg)) {
+            char plain[LAUNCHER_SHADOW_TXT];
+            launcher_strip_recolor(txt, plain, sizeof plain);
+            lv_label_set_text(p->sh, plain);
+        } else {
+            lv_label_set_text(p->sh, txt);
+        }
         lv_obj_update_layout(p->fg);            // settle coords before sampling
         bool light;
         lv_obj_set_style_text_color(p->fg, launcher_fg_over_bg(p->fg, &light), 0);
