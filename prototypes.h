@@ -36,6 +36,7 @@ void run_bt_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right,
 void bt_auto_service(void);
 void bt_auto_connect_start(void);
 bool bt_auto_connect_enabled(void);
+bool bt_sweep_running(void);
 void bt_devices_load(void);
 void bt_devices_save_if_dirty(void);
 void bt_app_release_esp(void);

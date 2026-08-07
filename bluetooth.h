@@ -235,6 +235,11 @@ static uint8_t s_bt_sweep_pos  = 0;   /* next candidate to try */
 
 bool bt_auto_connect_enabled(void) { return g_bt_dev.auto_connect != 0; }
 
+/* "The sweep owns the radio." Distinct from bt_link_busy(): between two
+ * candidates the sweep holds the ESP up with no connect in flight. Exported so
+ * audio.h's radio invariant can tell that apart from "nothing has a job". */
+bool bt_sweep_running(void) { return s_bt_sweep_run; }
+
 /* Build the candidate order: preferred slot first, then the rest in slot order. */
 static void bt_sweep_build_order(void) {
     s_bt_sweep_n = 0;
