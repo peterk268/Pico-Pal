@@ -240,6 +240,14 @@ bool g_idle_checkin = false;
 bool g_pocket_detect = false;
 #define GAME_POCKET_SLEEP_US     (2ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
 
+// Home-screen app visibility. Bit N (N = launcher_app_t) set = that app is
+// HIDDEN from the launcher carousel. Settings is never hideable — it is the only
+// way back to this screen, so hiding it would strand the user — and the Hide Apps
+// editor doesn't offer a row for it. Default 0 = every app shown. Persisted in
+// system.bin (its own byte; see system_settings_t.hidden_apps). Declared here
+// rather than next to launcher_app_t because global.h is included before sd.h.
+uint8_t g_hidden_apps = 0;
+
 // Gyro "twist-flick" menu gesture (IMU). When ON, a quick wrist-twist of the
 // device opens the in-game menu / MP3 menu — an alternative to SELECT+START.
 // Default OFF (persisted in system.bin idle_flags byte).
