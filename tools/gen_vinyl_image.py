@@ -58,9 +58,9 @@ GROOVE_DEPTH = 8.0              # peak-to-trough groove shading (modest = readab
 GROOVE_FREQ = 130.0             # concentric groove count across the radius
 LABEL_RGB   = (249, 248, 251)   # near-white center label ("white center")
 LABEL_RING_RGB = (0, 148, 225)  # accent ring (ACCENT_COLOR 0x0094E1)
-SHEEN_GAIN  = 24.0              # rotating 2-lobe specular highlight (the spin cue)
-SHEEN_POW   = 6.0               # tighter = more defined sheen lobes
-GLOSS_GAIN  = 14.0              # static top-left gloss (lighting, doesn't rotate)
+SHEEN_GAIN  = 12.0              # rotating 2-lobe specular highlight (the spin cue)
+SHEEN_POW   = 2.5               # LOWER = broader, softer lobes (higher = a hard streak)
+GLOSS_GAIN  = 10.0              # static top-left gloss (lighting, doesn't rotate)
 GLOSS_ANGLE = 125.0
 RIM_EDGE_DIM = 0.86             # 1px contour so the pale rim keeps a silhouette
 
