@@ -47,10 +47,14 @@ DYE_PALE    = (236, 247, 252)   # thinnest dye (nearly the white background)
 DYE_DEEP    = (140, 196, 226)   # thickest dye pool
 DYE_EDGE    = 0.55              # how much the dye thins out at the rim (0..1)
 DYE_CORE    = 0.92              # dye density just outside the label
-SWIRL_GAIN  = 0.30              # marbled pour-streak strength (dye density)
-SWIRL_TWIST_A = 4.0             # stroke sweep per unit radius (field A)
-SWIRL_TWIST_B = -6.4            # oppositely-swept second field = marbling
-GROOVE_DEPTH = 8.0             # peak-to-trough groove shading (modest = readable)
+SWIRL_LOBES = 2.0               # fundamental lobe count; MUST stay EVEN -- every
+                                # harmonic below is a multiple of it, and only even
+                                # harmonics keep the swirl 2-fold symmetric (which
+                                # is what lets N frames over 180 deg loop seamlessly)
+SWIRL_GAIN  = 0.18              # marbled pour-streak strength (dye density)
+SWIRL_TWIST_A = 2.6             # stroke sweep per unit radius (field A)
+SWIRL_TWIST_B = -3.4            # oppositely-swept second field = marbling
+GROOVE_DEPTH = 8.0              # peak-to-trough groove shading (modest = readable)
 GROOVE_FREQ = 130.0             # concentric groove count across the radius
 LABEL_RGB   = (249, 248, 251)   # near-white center label ("white center")
 LABEL_RING_RGB = (0, 148, 225)  # accent ring (ACCENT_COLOR 0x0094E1)
@@ -104,10 +108,9 @@ def render(size, rot=0.0):
     # 2-fold symmetric), swept by radius so the streaks curve like brush strokes
     a = np.radians(theta - rot) + SWIRL_TWIST_A * r
     b = np.radians(theta - rot) + SWIRL_TWIST_B * r * r
-    swirl = (0.62 * np.sin(4.0 * a + 1.3) +
-             0.30 * np.sin(6.0 * b + 1.1) +
-             0.14 * np.sin(12.0 * a + 2.2) +
-             0.07 * np.sin(20.0 * b + 3.3))
+    swirl = (0.70 * np.sin(1.0 * SWIRL_LOBES * a + 1.3) +
+             0.26 * np.sin(2.0 * SWIRL_LOBES * b + 1.1) +
+             0.10 * np.sin(4.0 * SWIRL_LOBES * a + 2.2))
     # the pour is thinnest at the rim, so let the streaks fade out there too
     dens = np.clip(dens + SWIRL_GAIN * swirl * (1.0 - 0.45 * t), 0.0, 1.0)
 
