@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Renders the Now Playing spinning-VINYL artwork (blue colored-vinyl record with
-# concentric grooves, a white center label, and a glossy sheen) as PRE-ROTATED
-# frames and emits them as embedded LVGL images:
+# Renders the Now Playing spinning-VINYL artwork (translucent colored-vinyl record
+# with a swirled dye, concentric grooves, a white center label, and a glossy
+# sheen) as PRE-ROTATED frames and emits them as embedded LVGL images:
 #
 #   vinyl_disc_img.h             N x RGB565 frames (LV_IMG_CF_TRUE_COLOR, swap=0)
 #   images/vinyl_disc_preview.png   4x preview of frame 0
@@ -14,9 +14,10 @@
 # revolution. Baked onto white (the Now Playing screen bg) like the CD.
 #
 # Vinyl is normally black, but the Now Playing metadata text is dark and overlays
-# the disc, so this is a deliberately LIGHT "blue colored-vinyl" pressing: light
-# enough (luminance ~190) that the existing 0x202020 text stays readable with no
-# text-color change, while grooves + white label + tonearm still read as a record.
+# the disc, so this is a deliberately LIGHT TRANSLUCENT colored-vinyl pressing --
+# a swirled dye that runs palest at the rim -- light enough that the existing
+# 0x202020 text stays readable with no text-color change, while grooves + white
+# label + tonearm still read as a record.
 #
 # The tonearm is NOT part of these frames (it doesn't spin) — see gen_vinyl_tonearm.
 #
@@ -36,16 +37,28 @@ R_GROOVE_OUT = 0.965  # grooved area outer edge
                       # 0.965..1.0 = smooth outer rim
 
 # ---------------- look tuning ----------------
-VINYL_RGB   = (180, 196, 224)   # base blue vinyl (light: dark text stays readable)
-RIM_RGB     = (150, 166, 198)   # slightly deeper blue at the outer rim
-GROOVE_DEPTH = 14.0             # peak-to-trough groove shading (keep modest = readable)
+# Translucent "colored-vinyl" pressing rather than a flat paint fill: the dye is
+# poured into the puck, so its DENSITY swirls -- pale (the white page showing
+# through) where the dye ran thin, saturated where it pooled -- and the pressing
+# thins toward the rim, which makes the OUTER EDGE the lightest part of the disc.
+# The swirl field is 2-fold symmetric in theta and rotates with the sheen, so the
+# frames-over-180-degrees loop still reads as one revolution.
+DYE_PALE    = (236, 247, 252)   # thinnest dye (nearly the white background)
+DYE_DEEP    = (140, 196, 226)   # thickest dye pool
+DYE_EDGE    = 0.55              # how much the dye thins out at the rim (0..1)
+DYE_CORE    = 0.92              # dye density just outside the label
+SWIRL_GAIN  = 0.30              # marbled pour-streak strength (dye density)
+SWIRL_TWIST_A = 4.0             # stroke sweep per unit radius (field A)
+SWIRL_TWIST_B = -6.4            # oppositely-swept second field = marbling
+GROOVE_DEPTH = 8.0             # peak-to-trough groove shading (modest = readable)
 GROOVE_FREQ = 130.0             # concentric groove count across the radius
 LABEL_RGB   = (249, 248, 251)   # near-white center label ("white center")
 LABEL_RING_RGB = (0, 148, 225)  # accent ring (ACCENT_COLOR 0x0094E1)
-SHEEN_GAIN  = 30.0              # rotating 2-lobe specular highlight (the spin cue)
+SHEEN_GAIN  = 24.0              # rotating 2-lobe specular highlight (the spin cue)
 SHEEN_POW   = 6.0               # tighter = more defined sheen lobes
-GLOSS_GAIN  = 18.0              # static top-left gloss (lighting, doesn't rotate)
+GLOSS_GAIN  = 14.0              # static top-left gloss (lighting, doesn't rotate)
 GLOSS_ANGLE = 125.0
+RIM_EDGE_DIM = 0.86             # 1px contour so the pale rim keeps a silhouette
 
 SS = 4  # supersampling factor (box-filter downsample = anti-aliasing)
 
@@ -83,20 +96,37 @@ def render(size, rot=0.0):
     r = np.sqrt(x * x + y * y) / rad          # 0..1 of disc radius
     theta = np.degrees(np.arctan2(y, x))      # -180..180 (static features)
 
-    # --- base vinyl with concentric grooves ---
-    base = np.array(VINYL_RGB, float)
-    # deepen slightly toward the rim
-    rim_mix = np.clip((r - 0.55) / 0.45, 0.0, 1.0)[..., None]
-    lum_rgb = base * (1 - rim_mix) + np.array(RIM_RGB, float) * rim_mix
-    # fine concentric grooves (radial sinusoid), only in the grooved band
+    # --- translucent dye: density swirls, and thins out toward the rim ---
+    # radial dye profile: dense just outside the label, thinning to the edge
+    t = np.clip((r - R_GROOVE_IN) / (1.0 - R_GROOVE_IN), 0.0, 1.0)
+    dens = DYE_CORE - DYE_EDGE * t ** 1.5
+    # marbled pour: two oppositely-swept streak fields (even harmonics only =
+    # 2-fold symmetric), swept by radius so the streaks curve like brush strokes
+    a = np.radians(theta - rot) + SWIRL_TWIST_A * r
+    b = np.radians(theta - rot) + SWIRL_TWIST_B * r * r
+    swirl = (0.62 * np.sin(4.0 * a + 1.3) +
+             0.30 * np.sin(6.0 * b + 1.1) +
+             0.14 * np.sin(12.0 * a + 2.2) +
+             0.07 * np.sin(20.0 * b + 3.3))
+    # the pour is thinnest at the rim, so let the streaks fade out there too
+    dens = np.clip(dens + SWIRL_GAIN * swirl * (1.0 - 0.45 * t), 0.0, 1.0)
+
+    pale = np.array(DYE_PALE, float)
+    deep = np.array(DYE_DEEP, float)
+    lum_rgb = pale + (deep - pale) * dens[..., None]
+
+    # --- fine concentric grooves (radial sinusoid), only in the grooved band ---
     groove_band = np.clip((r - R_GROOVE_IN) / 0.03, 0.0, 1.0) * \
                   np.clip((R_GROOVE_OUT - r) / 0.03, 0.0, 1.0)
     grooves = np.sin(r * GROOVE_FREQ * np.pi) * 0.5 * GROOVE_DEPTH * groove_band
     lum_rgb = lum_rgb + grooves[..., None]
 
     # --- rotating 2-lobe specular sheen (the visible spin cue) ---
+    # carried all the way out over the smooth rim, unlike the grooves
+    disc_band = np.clip((r - R_LABEL_RNG) / 0.04, 0.0, 1.0) * \
+                np.clip((1.0 - r) / 0.03, 0.0, 1.0)
     sheen = SHEEN_GAIN * np.maximum(0.0, np.cos(np.radians(2.0 * (theta - rot)))) ** SHEEN_POW
-    lum_rgb = lum_rgb + (sheen * groove_band)[..., None]
+    lum_rgb = lum_rgb + (sheen * disc_band)[..., None]
     # --- static broad top gloss (fixed lighting) ---
     gloss = GLOSS_GAIN * np.maximum(0.0, np.cos(np.radians(theta - GLOSS_ANGLE))) ** 2
     lum_rgb = lum_rgb + (gloss * np.clip(1.0 - r, 0, 1))[..., None]
@@ -107,8 +137,6 @@ def render(size, rot=0.0):
     out = np.full_like(rgb, 255.0)                   # white page
     m = r < 1.0
     out[m] = rgb[m]
-    band = (r >= R_GROOVE_OUT) & (r < 1.0)           # smooth outer rim
-    out[band] = np.array(RIM_RGB, float)
     band = r < R_LABEL_RNG                            # accent ring
     out[band] = np.array(LABEL_RING_RGB, float)
     band = r < R_LABEL                                # white label
@@ -119,7 +147,7 @@ def render(size, rot=0.0):
     # thin darker delimiters at ring boundaries (≈1 final px)
     px = SS / rad
     for edge, dim in ((R_HOLE, 0.85), (R_LABEL, 0.90),
-                      (R_GROOVE_OUT, 0.92), (1.0 - 0.5 * px, 0.92)):
+                      (R_GROOVE_OUT, 0.94), (1.0 - 0.5 * px, RIM_EDGE_DIM)):
         band = np.abs(r - edge) < (0.5 * px)
         out[band] *= dim
 
