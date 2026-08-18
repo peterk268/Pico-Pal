@@ -155,6 +155,22 @@ static alarm_sound_mode_t g_alarm_sound_mode = ALARM_SOUND_AT_WAKE;
 // tuning the display curve). The ramp never goes below it — under this point
 // it dims by scaling the RGB fill instead, which has far more room to spare.
 #define ALARM_BL_FLOOR          35
+
+// ── On-screen clock ──────────────────────────────────────────────
+// Shown from the first second of the ramp so the time is readable without
+// reaching for a phone — which would mean a face full of blue light at 5am,
+// the exact thing this whole app exists to avoid.
+// Only Montserrat 10 is compiled in (lv_conf.h) and a 10px clock is useless
+// from across a dark room, so the blitter scales glyphs by an integer factor:
+// 3x costs nothing in flash where a second font would cost tens of KB.
+#define ALARM_CLOCK_SCALE   3
+#define ALARM_CLOCK_Y       44      // top of the scaled clock line
+#define ALARM_GREET_Y       84      // greeting sits below it, unscaled
+#define ALARM_GREET_TEXT    "Good morning"
+// Widest case "10:30 PM" is 138px of 160 at 3x. Y values are tuned against the
+// rendered INK (digits don't fill the line box), which lands on rows 50..94 —
+// centre 72, exactly the screen centre.
+#define ALARM_CLOCK_RTC_SYNC_US  30000000ull
 // Warm amber for UI text / sleep screen
 #define ALARM_COLOR_AMBER    0xFF8C00u
 // Color for selected field
@@ -1059,6 +1075,95 @@ static uint32_t alarm_emitted(rgb_t col, uint16_t duty) {
     return (uint32_t)duty * alarm_luma255(col.r, col.g, col.b);
 }
 
+// ── Framebuffer text ──────────────────────────────────────────────
+// The sunrise paints the screen with a direct fill rather than through LVGL, so
+// the clock is blitted straight into lvgl_fb on top of it. Going via LVGL would
+// mean invalidating and redrawing the whole screen on every ramp step, inside a
+// loop that also has to keep a DMA audio buffer fed; this is a few thousand
+// blended pixels at 5Hz instead.
+//
+// Glyphs are 4bpp antialiased and bit-packed CONTINUOUSLY across rows — LVGL
+// sizes the buffer as ceil(box_w*box_h*bpp/8), with no per-row padding — and
+// the font is built --no-compress, so lv_font_get_glyph_bitmap hands back the
+// raw packed data with no decode step.
+
+static void alarm_fb_blend(int x, int y, rgb_t col, uint8_t a) {
+    if (a == 0 || x < 0 || y < 0 || x >= LCD_WIDTH || y >= LCD_HEIGHT) return;
+    uint16_t px = lvgl_fb[y][x];
+    uint32_t br = (uint32_t)((px >> 11) & 0x1Fu) << 3;
+    uint32_t bg = (uint32_t)((px >> 5)  & 0x3Fu) << 2;
+    uint32_t bb = (uint32_t)( px        & 0x1Fu) << 3;
+    uint32_t ia = 255u - (uint32_t)a;
+    uint32_t r  = ((uint32_t)col.r * a + br * ia) / 255u;
+    uint32_t g  = ((uint32_t)col.g * a + bg * ia) / 255u;
+    uint32_t b  = ((uint32_t)col.b * a + bb * ia) / 255u;
+    lvgl_fb[y][x] = (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+}
+
+// adv_w from lv_font_get_glyph_dsc is already whole pixels with kerning applied.
+static int alarm_fb_text_width(const lv_font_t *font, const char *txt, int scale) {
+    int w = 0;
+    for (const char *p = txt; *p; p++) {
+        lv_font_glyph_dsc_t g;
+        if (lv_font_get_glyph_dsc(font, &g, (uint32_t)(uint8_t)*p,
+                                  (uint32_t)(uint8_t)p[1]))
+            w += (int)g.adv_w;
+    }
+    return w * scale;
+}
+
+// Draws `txt` horizontally centred; `y` is the TOP of the (scaled) line.
+static void alarm_fb_text(const lv_font_t *font, const char *txt,
+                          int y, int scale, rgb_t col) {
+    int pen  = (LCD_WIDTH - alarm_fb_text_width(font, txt, scale)) / 2;
+    int base = (int)font->line_height - (int)font->base_line;   // baseline within the line
+    for (const char *p = txt; *p; p++) {
+        lv_font_glyph_dsc_t g;
+        if (!lv_font_get_glyph_dsc(font, &g, (uint32_t)(uint8_t)*p,
+                                   (uint32_t)(uint8_t)p[1])) continue;
+        const uint8_t *bmp = lv_font_get_glyph_bitmap(font, (uint32_t)(uint8_t)*p);
+        if (bmp && g.box_w && g.box_h) {
+            int gx = pen + (int)g.ofs_x * scale;
+            int gy = y + (base - (int)g.box_h - (int)g.ofs_y) * scale;
+            for (int by = 0; by < (int)g.box_h; by++) {
+                for (int bx = 0; bx < (int)g.box_w; bx++) {
+                    uint32_t bit = (uint32_t)(by * (int)g.box_w + bx) * 4u;
+                    uint8_t  v   = (uint8_t)((bmp[bit >> 3] >> (4u - (bit & 7u))) & 0x0Fu);
+                    if (!v) continue;
+                    uint8_t a = (uint8_t)(v * 17u);            // 0..15 -> 0..255
+                    for (int sy = 0; sy < scale; sy++)
+                        for (int sx = 0; sx < scale; sx++)
+                            alarm_fb_blend(gx + bx * scale + sx,
+                                           gy + by * scale + sy, col, a);
+                }
+            }
+        }
+        pen += (int)g.adv_w * scale;
+    }
+}
+
+// Text colour tracks the background rather than being fixed black or white.
+// Fixed black would be invisible through the ember minutes, when the fill is
+// barely above zero — and the clock was asked for at EVERY point of the ramp.
+// Fixed white would make a glowing clock the brightest object on a screen whose
+// entire job is to stay dim until dawn, and white is the worst case for dark
+// adaptation. So: black once the background can carry it, and otherwise the
+// background's own hue lifted to a readable level — which in the early phase
+// means a dim red clock, the traditional bedside colour, for the same reason.
+static rgb_t alarm_clock_text_color(rgb_t bg) {
+    uint32_t l = alarm_luma255(bg.r, bg.g, bg.b);
+    if (l >= 90u) { rgb_t k = { 0x00, 0x00, 0x00 }; return k; }
+    if (l < 6u)   { rgb_t k = { 0x60, 0x0C, 0x00 }; return k; }  // fill has no hue yet
+    uint32_t want = l + 70u;
+    if (want > 255u) want = 255u;
+    uint32_t sc = (want * 256u) / l;                             // >= 256
+    rgb_t k;
+    uint32_t r = ((uint32_t)bg.r * sc) >> 8; k.r = (uint8_t)(r > 255u ? 255u : r);
+    uint32_t g = ((uint32_t)bg.g * sc) >> 8; k.g = (uint8_t)(g > 255u ? 255u : g);
+    uint32_t b = ((uint32_t)bg.b * sc) >> 8; k.b = (uint8_t)(b > 255u ? 255u : b);
+    return k;
+}
+
 // Past the alarm time the fill drifts from the ramp's warm white toward a
 // daylight white. Eyes are open by now, so this is where the short wavelengths
 // finally do useful work instead of being filtered out by an eyelid.
@@ -1228,6 +1333,11 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     uint16_t last_duty    = 0;
     bool     have_last    = false;
 
+    // Correction applied to the derived clock, in minutes, from the periodic
+    // RTC re-read below. Normally 0.
+    int clock_adj_min = 0;
+    absolute_time_t last_rtc_sync = get_absolute_time();
+
     // Power-off point, T+20 — but never less than 5 min from wherever we came
     // in, so a late resume still gets some light instead of an instant blackout.
     int auto_off_at = window_s + ALARM_AUTO_OFF_S;
@@ -1279,6 +1389,31 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
             prev_released = !pressed;
         }
 
+        // ── Wall clock for the on-screen readout ──────────────────
+        // Derived from the ramp position — the window ends exactly at the alarm
+        // time — so the common case costs no I2C at all in a loop that is also
+        // feeding audio. A bounded RTC re-read every 30s corrects it, which also
+        // repairs the case where the RTC was unreadable at entry and elapsed_s
+        // therefore started from a guess.
+        int derived_min = ((int)alarm_h * 60 + (int)alarm_m)
+                        - (window_s / 60) + (cur_s / 60);
+        derived_min %= 1440; if (derived_min < 0) derived_min += 1440;
+
+        if ((uint64_t)absolute_time_diff_us(last_rtc_sync, get_absolute_time())
+                >= ALARM_CLOCK_RTC_SYNC_US) {
+            last_rtc_sync = get_absolute_time();
+            rtc_time_t rt;
+            if (mcp7940n_get_time_to(RTC_I2C_PORT, &rt, 50000u)) {
+                int diff = ((int)rt.hours * 60 + (int)rt.minutes) - derived_min;
+                if (diff >  720) diff -= 1440;      // shortest way round the dial
+                if (diff < -720) diff += 1440;
+                clock_adj_min = diff;
+            }
+        }
+
+        int clock_min = (derived_min + clock_adj_min) % 1440;
+        if (clock_min < 0) clock_min += 1440;
+
         // ── Light: one ramp across the whole window ────────────────
         {
             rgb_t    col;
@@ -1306,6 +1441,22 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
             }
 
             alarm_fill_screen_rgb(col.r, col.g, col.b);
+
+            // Clock + greeting on top of the ramp, at every point of it. The
+            // fill rewrites the whole framebuffer each iteration, so these are
+            // redrawn each time too.
+            {
+                char ts[12];
+                int  h24 = clock_min / 60;
+                int  h12 = h24 % 12; if (h12 == 0) h12 = 12;
+                snprintf(ts, sizeof ts, "%d:%02d %s", h12, clock_min % 60,
+                         h24 >= 12 ? "PM" : "AM");
+                rgb_t tc = alarm_clock_text_color(col);
+                alarm_fb_text(LV_FONT_DEFAULT, ts, ALARM_CLOCK_Y,
+                              ALARM_CLOCK_SCALE, tc);
+                alarm_fb_text(LV_FONT_DEFAULT, ALARM_GREET_TEXT, ALARM_GREET_Y, 1, tc);
+            }
+
             if (lcd_led_duty_cycle != duty) {
                 lcd_led_duty_cycle = duty;
                 adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
