@@ -4958,6 +4958,13 @@ typedef enum {
     APP_COUNT    = 7
 } launcher_app_t;
 
+// Display names, keyed by the enum above. Shared so the launcher carousel and
+// the Settings app's "Hide Apps" rows can never drift apart — add an app to the
+// enum and both screens pick the name up from here.
+static const char *const launcher_app_names[APP_COUNT] = {
+    "Games", "Music", "Alarm", "Photos", "Steps", "G-Meter", "Settings"
+};
+
 typedef struct {
     uint32_t magic;
     // Brightness fields hold a LEVEL INDEX (resolution-independent), not a raw duty,
@@ -5013,6 +5020,12 @@ typedef struct {
 #define SETTINGS_IDLE_ENABLED   0x01
 #define SETTINGS_POCKET_ENABLED 0x02   // g_pocket_detect (IMU pocket detection)
 #define SETTINGS_TWISTMENU_ENABLED 0x04  // g_imu_menu_gesture (twist-to-menu gesture)
+    // Home-screen app visibility bitmask (g_hidden_apps): bit N = launcher_app_t
+    // N is HIDDEN. Lands in the 284-byte layout's TRAILING PADDING, so sizeof
+    // doesn't move and no new tolerant-read tier is needed: existing files wrote
+    // this byte as 0 (the struct is always zero-initialised before it's filled),
+    // which reads back as "nothing hidden" — exactly the default.
+    uint8_t hidden_apps;
 } system_settings_t;
 // Lock the layout: must be strictly larger than the pre-offset 280-byte file so
 // read_system_settings()'s has_disp size check can default legacy files instead
@@ -5112,6 +5125,9 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .idle_flags = (uint8_t)((g_idle_checkin ? SETTINGS_IDLE_ENABLED : 0) |
                                 (g_pocket_detect ? SETTINGS_POCKET_ENABLED : 0) |
                                 (g_imu_menu_gesture ? SETTINGS_TWISTMENU_ENABLED : 0)),
+        // Settings can never be hidden (see g_hidden_apps) — mask its bit off on
+        // the way out so a stale/garbage file can't persist an unreachable state.
+        .hidden_apps = (uint8_t)(g_hidden_apps & ~(1u << APP_SETTINGS)),
     };
     strncpy(s.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
     s.last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
@@ -5184,6 +5200,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
         s.top_padding = TOP_PADDING;
         s.always_on   = 0;
         s.idle_flags  = 0;
+        s.hidden_apps = 0;   // every app shown
     } else {
         if (s.top_padding > TOP_PADDING_MAX) s.top_padding = TOP_PADDING;
     }
@@ -5243,6 +5260,11 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_idle_checkin        = (s.idle_flags & SETTINGS_IDLE_ENABLED) != 0;
     g_pocket_detect       = (s.idle_flags & SETTINGS_POCKET_ENABLED) != 0;
     g_imu_menu_gesture    = (s.idle_flags & SETTINGS_TWISTMENU_ENABLED) != 0;
+    // Clamp to real apps and force Settings visible: the launcher walks this mask
+    // to build its carousel, so a bit for an app that no longer exists (or for
+    // Settings itself) would hide a slot the user can't get back.
+    s.hidden_apps        &= (uint8_t)(((1u << APP_COUNT) - 1) & ~(1u << APP_SETTINGS));
+    g_hidden_apps         = s.hidden_apps;
 
     // Normalize the struct's brightness fields to the index format so g_saved_settings
     // matches what a fresh make_system_settings() produces (no spurious migration save
@@ -5324,6 +5346,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->top_padding        == b->top_padding &&
            a->always_on          == b->always_on &&
            a->idle_flags         == b->idle_flags &&
+           a->hidden_apps        == b->hidden_apps &&
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
@@ -5622,6 +5645,14 @@ typedef struct {
     const char *label[APP_COUNT];
     const char *hint[APP_COUNT];
     uint32_t fallback_col[APP_COUNT];
+    // Carousel order: vis[0..vis_n-1] maps a STRIP POSITION to the app enum that
+    // sits there, skipping whatever the user hid (g_hidden_apps). Everything the
+    // strip does — selection, glide, bounds — works in positions; the app enum is
+    // only recovered through this table (at draw time and when returning the
+    // pick), so hiding an app really does remove it from the carousel rather than
+    // leaving a gap. Settings is always present, so vis_n >= 1.
+    uint8_t vis[APP_COUNT];
+    int     vis_n;
 } launcher_state_t;
 
 static void launcher_free_images(launcher_state_t *st) {
@@ -5962,8 +5993,9 @@ static void launcher_set_hidden(lv_obj_t *o, bool hide) {
 // picture — each app stays where the strip says it should be.
 static void launcher_cf_assign(launcher_state_t *st, int sel, lv_obj_t **slot) {
     for (int k = 0; k < LAUNCHER_CF_SLOTS; k++) {
-        int idx = sel - (LAUNCHER_CF_SLOTS / 2) + k;
-        if (idx < 0 || idx >= APP_COUNT) { lv_img_set_src(slot[k], NULL); continue; }
+        int pos = sel - (LAUNCHER_CF_SLOTS / 2) + k;
+        if (pos < 0 || pos >= st->vis_n) { lv_img_set_src(slot[k], NULL); continue; }
+        int idx = st->vis[pos];
         if (st->icon_dsc[idx]) {
             lv_img_set_src(slot[k], st->icon_dsc[idx]);
             lv_obj_set_style_bg_opa(slot[k], LV_OPA_TRANSP, 0);
@@ -5982,10 +6014,10 @@ static void launcher_cf_assign(launcher_state_t *st, int sel, lv_obj_t **slot) {
 // An app at distance d from centre sits at d * SPACING px, scaled and faded
 // from full at d = 0 to SIDE_ZOOM/SIDE_OPA at |d| >= 1. Beyond |d| = 2 it is
 // off both screen edges and gets hidden so it costs nothing to draw.
-static void launcher_cf_layout(int sel, lv_obj_t **slot, int32_t pos) {
+static void launcher_cf_layout(int sel, int vis_n, lv_obj_t **slot, int32_t pos) {
     for (int k = 0; k < LAUNCHER_CF_SLOTS; k++) {
         int idx = sel - (LAUNCHER_CF_SLOTS / 2) + k;
-        if (idx < 0 || idx >= APP_COUNT) { launcher_set_hidden(slot[k], true); continue; }
+        if (idx < 0 || idx >= vis_n) { launcher_set_hidden(slot[k], true); continue; }
 
         int32_t d  = ((int32_t)idx << 8) - pos;      // 8.8 app units from centre
         int32_t ad = (d < 0) ? -d : d;
@@ -6014,8 +6046,9 @@ static void launcher_cf_layout(int sel, lv_obj_t **slot, int32_t pos) {
 static void launcher_show(launcher_state_t *st, int sel, lv_obj_t **slot,
                           lv_obj_t *name_lbl, lv_obj_t *hint_lbl) {
     launcher_cf_assign(st, sel, slot);
-    lv_label_set_text(name_lbl, st->label[sel]);
-    lv_label_set_text(hint_lbl, st->hint[sel]);
+    int app = st->vis[sel];
+    lv_label_set_text(name_lbl, st->label[app]);
+    lv_label_set_text(hint_lbl, st->hint[app]);
 
     // New name/hint state -> re-mirror the shadows in the same pass, so the
     // next render never shows the old text ghosting behind the new one.
@@ -6104,13 +6137,25 @@ launcher_app_t run_launcher(void) {
     st->icon_data_len[APP_SETTINGS] = launcher_icon_settings_png_len;
 #endif
 
-    st->label[APP_GAMES]    = "Games";    st->hint[APP_GAMES]    = "Play a game";
-    st->label[APP_MUSIC]    = "Music";    st->hint[APP_MUSIC]    = "Listen to music";
-    st->label[APP_ALARM]    = "Alarm";    st->hint[APP_ALARM]    = "Go to bed";
-    st->label[APP_PHOTOS]   = "Photos";   st->hint[APP_PHOTOS]   = "View your pics";
-    st->label[APP_STEPS]    = "Steps";    st->hint[APP_STEPS]    = "Take a walk";
-    st->label[APP_GMETER]   = "G-Meter";  st->hint[APP_GMETER]   = "Drive your car";
-    st->label[APP_SETTINGS] = "Settings"; st->hint[APP_SETTINGS] = "Perfect your Pal";
+    // Names come from the shared table so the Settings app's "Hide Apps" rows
+    // and this carousel always show the same word for an app.
+    for (int i = 0; i < APP_COUNT; i++) st->label[i] = launcher_app_names[i];
+    st->hint[APP_GAMES]    = "Play a game";
+    st->hint[APP_MUSIC]    = "Listen to music";
+    st->hint[APP_ALARM]    = "Go to bed";
+    st->hint[APP_PHOTOS]   = "View your pics";
+    st->hint[APP_STEPS]    = "Take a walk";
+    st->hint[APP_GMETER]   = "Drive your car";
+    st->hint[APP_SETTINGS] = "Perfect your Pal";
+
+    // Build the carousel order: every app the user hasn't hidden, in enum order.
+    // Settings is forced in regardless — it owns the editor that un-hides the
+    // others, so it must always be reachable.
+    st->vis_n = 0;
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (i != APP_SETTINGS && (g_hidden_apps & (1u << i))) continue;
+        st->vis[st->vis_n++] = (uint8_t)i;
+    }
 
     st->fallback_col[APP_GAMES]    = 0x3070D0;
     st->fallback_col[APP_MUSIC]    = 0x30A050;
@@ -6195,7 +6240,10 @@ launcher_app_t run_launcher(void) {
     // Overlay that fades in over the pre-selected icon during the 1s before
     // auto-launch to telegraph that something is about to happen. Only created
     // when Music or Games is pre-selected — otherwise auto-launch can't fire.
-    bool auto_launch_eligible = (last_used_app == APP_MUSIC || last_used_app == APP_GAMES);
+    // A hidden app is never pre-selected, so it can never auto-launch either —
+    // check that here too rather than building an overlay that can't fire.
+    bool auto_launch_eligible = (last_used_app == APP_MUSIC || last_used_app == APP_GAMES) &&
+                                !(g_hidden_apps & (1u << last_used_app));
     lv_obj_t *auto_launch_overlay = NULL;
     if (auto_launch_eligible) {
         auto_launch_overlay = lv_obj_create(cont);
@@ -6211,10 +6259,16 @@ launcher_app_t run_launcher(void) {
         lv_obj_move_foreground(auto_launch_overlay);
     }
 
-    int sel = last_used_app;
-    if (sel < 0 || sel >= APP_COUNT) sel = APP_GAMES;
+    // sel is a POSITION on the strip, not an app enum. Start on the last-used app
+    // if it's still visible; if the user hid it since, fall back to Games, and to
+    // position 0 (whatever that is now) if Games is hidden too.
+    int sel = 0;
+    for (int i = 0; i < st->vis_n; i++) {
+        if (st->vis[i] == last_used_app) { sel = i; break; }
+        if (st->vis[i] == APP_GAMES)     { sel = i; }   // fallback, keep looking
+    }
     launcher_show(st, sel, slot, name_lbl, hint_left);
-    launcher_cf_layout(sel, slot, (int32_t)sel << 8);   // strip at rest, centred
+    launcher_cf_layout(sel, st->vis_n, slot, (int32_t)sel << 8);   // strip at rest, centred
 
     // Reveal the white theme immediately: flush it once before touching the SD
     // card so the async backlight ramp fades in over the UI (white + centered
@@ -6467,7 +6521,7 @@ launcher_app_t run_launcher(void) {
             }
         }
         // Don't run off either end (a hold at the last app just sits there).
-        if ((nav < 0 && sel <= 0) || (nav > 0 && sel >= APP_COUNT - 1)) nav = 0;
+        if ((nav < 0 && sel <= 0) || (nav > 0 && sel >= st->vis_n - 1)) nav = 0;
 
         if (nav) {
             sel += nav;
@@ -6488,7 +6542,7 @@ launcher_app_t run_launcher(void) {
             // Re-place immediately: the slots now point at different apps, so
             // their positions must follow in the same pass or the strip renders
             // one frame of new icons at old positions.
-            launcher_cf_layout(sel, slot, cf_pos);
+            launcher_cf_layout(sel, st->vis_n, slot, cf_pos);
         }
 
         // Advance the glide from elapsed time, ease-out so it decelerates into
@@ -6509,11 +6563,11 @@ launcher_app_t run_launcher(void) {
                 uint32_t e   = 256u - ((inv * inv) >> 8);       // ease-out quadratic
                 cf_pos = cf_from + (int32_t)(((int64_t)(target - cf_from) * (int32_t)e) >> 8);
             }
-            launcher_cf_layout(sel, slot, cf_pos);
+            launcher_cf_layout(sel, st->vis_n, slot, cf_pos);
         }
 
         if ((!a && prev_a) || (!start && prev_start)) {
-            result = (launcher_app_t)sel;
+            result = (launcher_app_t)st->vis[sel];
             break;
         }
 
@@ -6526,7 +6580,7 @@ launcher_app_t run_launcher(void) {
                     lv_obj_add_flag(auto_launch_overlay, LV_OBJ_FLAG_HIDDEN);
                     lv_obj_set_style_bg_opa(auto_launch_overlay, LV_OPA_TRANSP, 0);
                 }
-            } else if (auto_launch_eligible && sel == last_used_app) {
+            } else if (auto_launch_eligible && st->vis[sel] == last_used_app) {
                 uint64_t elapsed = time_us_64() - launcher_entry_us;
                 if (elapsed >= auto_launch_us) {
                     result = (launcher_app_t)last_used_app;
