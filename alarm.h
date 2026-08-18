@@ -13,11 +13,18 @@
 // Wake: wakeup_and_start_peripherals() (reused verbatim), then
 //       alarm_lvgl_init() to take over the display.
 //
-// Sunrise (15-min window before alarm, all phases compound):
-//   0–7 min   LCD color deep-red→amber→warm-white→turquoise + backlight ramp
-//   7–10 min  button LED ramp
-//   10–15 min ambient audio from /alarm/dawn.mp3 on SD (Core 0, DMA-paced)
-//   15 min+   sustain until power-off
+// Sunrise (user-set window before the alarm; default 30 min):
+//   One continuous gamma ramp over the WHOLE window, landing at full
+//   brightness exactly at the alarm time:
+//     deep red -> orange -> amber -> warm white -> neutral white,
+//   then drifting slightly cool for 5 min past the alarm time.
+//   Brightness is driven as backlight x RGB-fill together, so the two
+//   stop cancelling each other; below the backlight driver's minimum
+//   pulse the fill alone carries the dimming.
+//   Button LEDs join for the last quarter, capped below the LCD peak.
+//   Sound is a BACKSTOP, not the alarm - see alarm_sound_mode_t.
+//   Any button dismisses the sound (the light ramp continues); the
+//   whole thing powers off 20 min after the alarm time regardless.
 // ================================================================
 
 // ── Constants ───────────────────────────────────────────────────
@@ -34,7 +41,9 @@
 #define ALARM_PCM_FREE(p)   free(p)
 #endif
 
-#define ALARM_MAGIC          0xA1A4C10Du
+// Bumped when alarm_settings_t grew window_idx/sound_mode: an older file is
+// rejected (wrong magic AND wrong size) and the defaults below apply.
+#define ALARM_MAGIC          0xA1A4C10Eu
 #define ALARM_AUDIO_DIR      "/alarm"
 #define ALARM_AUDIO_FILE     "/alarm/dawn.mp3"
 #define ALARM_README_PATH    "/alarm/README.txt"
@@ -50,11 +59,18 @@ static const char ALARM_README_TEXT[] =
     "Drop your own audio into this /alarm folder.\r\n"
     "Supported formats: .mp3, .wav, .flac\r\n"
     "\r\n"
-    "1) SUNRISE SOUND - plays as the screen brightens\r\n"
-    "   near your wake time:\r\n"
+    "1) WAKE SOUND - the BACKSTOP for when the light\r\n"
+    "   alone did not wake you:\r\n"
     "       /alarm/dawn.mp3\r\n"
     "   If dawn.mp3 is missing, the FIRST audio file\r\n"
     "   found in this folder is used instead.\r\n"
+    "   The Sound setting on the alarm screen picks\r\n"
+    "   when, or whether, it plays:\r\n"
+    "     Off     - light only, no sound ever\r\n"
+    "     At wake - silent until your alarm time,\r\n"
+    "               then fades in  (default)\r\n"
+    "     Early   - fades in before your alarm time\r\n"
+    "   Any button stops the sound; the light stays.\r\n"
     "\r\n"
     "2) SLEEP SOUND - optional white noise that plays\r\n"
     "   as you fall asleep, for the minutes set on the\r\n"
@@ -62,32 +78,108 @@ static const char ALARM_README_TEXT[] =
     "       /alarm/whitenoise.mp3   (or .wav / .flac)\r\n"
     "\r\n"
     "Tip: gentle, seamless-looping tracks work best.\r\n"
+    "Point the screen at your pillow, ~30cm away -\r\n"
+    "placement matters more than any other setting.\r\n"
     "On the alarm screen: SELECT = help, START = set.\r\n";
 
 #define ALARM_DEBUG 0
+
+// ── Dawn window ────────────────────────────────
+// How long the light ramps for before the alarm time. A user setting (the
+// "Sunrise" row) rather than a fixed constant. 30 min is both the commercial
+// default (Philips wake-up lights) and what the dawn-simulation literature
+// uses — the effective exposure is the last ~30 min of habitual sleep.
+#define ALARM_WINDOW_OPT_COUNT   4
+#define ALARM_WINDOW_DEFAULT_IDX 2               // -> 30 min
+#define ALARM_WINDOW_DEFAULT_MIN 30
+static const uint8_t ALARM_WINDOW_OPTS[ALARM_WINDOW_OPT_COUNT] = { 15, 20, 30, 45 };
+
+// Live window length in minutes. Seeded from the SD settings on the normal
+// path and from battery-backed RTC SRAM on the crash-resume path, so a resumed
+// alarm ramps for the same length as the one that was armed.
 #if ALARM_DEBUG
-// Dawn starts this many minutes before the alarm time
-#define ALARM_DAWN_WINDOW_MIN  4
-
-// Phase durations in seconds (from start of dawn window)
-#define ALARM_PHASE1_END_S   (2  * 60)  // 420s: LCD color + backlight
-#define ALARM_PHASE2_END_S   (3 * 60)  // 600s: button LEDs added
-#define ALARM_PHASE3_END_S   (4 * 60)  // 900s: audio added (= alarm time)
-#else 
-// Dawn starts this many minutes before the alarm time
-#define ALARM_DAWN_WINDOW_MIN  15
-
-// Phase durations in seconds (from start of dawn window)
-#define ALARM_PHASE1_END_S   (7  * 60)  // 420s: LCD color + backlight
-#define ALARM_PHASE2_END_S   (10 * 60)  // 600s: button LEDs added
-#define ALARM_PHASE3_END_S   (15 * 60)  // 900s: audio added (= alarm time)
+static uint8_t g_alarm_window_min = 4;           // short window: testable in one sitting
+#else
+static uint8_t g_alarm_window_min = ALARM_WINDOW_DEFAULT_MIN;
 #endif
+
+static uint8_t alarm_window_idx_to_min(uint8_t idx) {
+    if (idx >= ALARM_WINDOW_OPT_COUNT) idx = ALARM_WINDOW_DEFAULT_IDX;
+    return ALARM_WINDOW_OPTS[idx];
+}
+
+static uint8_t alarm_window_min_to_idx(uint8_t mins) {
+    for (uint8_t i = 0; i < ALARM_WINDOW_OPT_COUNT; i++)
+        if (ALARM_WINDOW_OPTS[i] == mins) return i;
+    return ALARM_WINDOW_DEFAULT_IDX;
+}
+
+// ── Wake sound policy ─────────────────────────
+// The light is the alarm; sound is the fallback for when it didn't work. The
+// default keeps the entire ramp silent so the body can surface on its own, and
+// only fades sound in once the alarm time has passed with nothing pressed.
+typedef enum {
+    ALARM_SOUND_OFF = 0,      // light only, no sound ever
+    ALARM_SOUND_AT_WAKE,      // silent ramp; fades in starting AT the alarm time
+    ALARM_SOUND_EARLY,        // fades in over the last minutes BEFORE the alarm
+    ALARM_SOUND_MODE_COUNT
+} alarm_sound_mode_t;
+
+static alarm_sound_mode_t g_alarm_sound_mode = ALARM_SOUND_AT_WAKE;
+
+// AT_WAKE: seconds from the alarm time to full volume. A swell, not a jolt —
+// but it does go to full: an alarm you slept through has to escalate.
+#define ALARM_SOUND_FADE_S      90
+// EARLY: how long before the alarm time sound starts (and its fade length),
+// capped to a third of the window so a short window isn't mostly noise.
+#define ALARM_SOUND_EARLY_MAX_S 300
+
+// Everything powers off this long after the alarm time if no button is ever
+// pressed. Without it, light-only mode holds a lit panel until the pack is flat.
+#define ALARM_AUTO_OFF_S        (20 * 60)
+
+// Colour keeps drifting cooler for this long past the alarm time. Short
+// wavelengths are the alerting ones but the closed eyelid is a red-pass filter
+// (~0.3% blue vs ~5.6% red transmission), so blue only earns its place once the
+// eyes are actually open — i.e. here, and not one second earlier.
+#define ALARM_POSTWAKE_COOL_S   (5 * 60)
+
+// Button LEDs join for the last quarter of the ramp (t on the 0..255 scale),
+// capped well below the LCD peak: undiffused point sources at parity with the
+// panel read as glare, not daylight. A lit button also says "press me".
+#define ALARM_BTN_LED_START_T   191
+#define ALARM_BTN_LED_PEAK_PCT  45
+
+// Backlight duty under this lands on the driver's minimum-pulse floor, where
+// every level collapses into one indistinguishable glow (learned the hard way
+// tuning the display curve). The ramp never goes below it — under this point
+// it dims by scaling the RGB fill instead, which has far more room to spare.
+#define ALARM_BL_FLOOR          35
 // Warm amber for UI text / sleep screen
 #define ALARM_COLOR_AMBER    0xFF8C00u
 // Color for selected field
 #define ALARM_COLOR_SELECT   0x33CC66u
 // Color for unselected fields
 #define ALARM_COLOR_DIM      0x666666u
+// Separator rules, and the red a value turns when its sound file is missing
+// (same red the SELECT help overlay uses for "Missing").
+#define ALARM_COLOR_RULE     0x3A2A10u
+#define ALARM_COLOR_MISSING  0xE85050u
+
+// ── Screen layout (160x144, everything at Montserrat 10) ─────────
+// Deliberately one non-scrolling screen: this gets used half-asleep in the
+// dark, so every field is visible at once and nothing is behind a scroll.
+// The old title and "Wake Up At:" caption were dropped to make room; "Sunrise"
+// as the window row's name puts the word back on screen.
+#define ALARM_ROW_PAD_X   8
+#define ALARM_Y_NOW       2
+#define ALARM_Y_TIME      18
+#define ALARM_Y_RULE1     34
+#define ALARM_Y_ROW0      40
+#define ALARM_ROW_STEP    15
+#define ALARM_Y_RULE2     101
+#define ALARM_Y_HINT1     114
+#define ALARM_Y_HINT2     127
 // Max brightness presets for LEDs during alarm
 #define ALARM_BRIGHTNESS_LOW    650u    // 16-bit duty scale (0..MAX_BRIGHTNESS)
 #define ALARM_BRIGHTNESS_MEDIUM 2900u
@@ -110,6 +202,8 @@ typedef struct {
     uint8_t  minute;                // 0-59
     uint8_t  brightness_preset;     // 0=Low, 1=Med, 2=High
     uint8_t  sleep_sound_minutes;   // 0=Off, 5..60 in 5-min steps
+    uint8_t  window_idx;            // index into ALARM_WINDOW_OPTS (dawn length)
+    uint8_t  sound_mode;            // alarm_sound_mode_t
 } alarm_settings_t;
 
 typedef enum {
@@ -119,14 +213,32 @@ typedef enum {
     ALARM_BRIGHTNESS_PRESET_COUNT
 } alarm_brightness_preset_t;
 
+// L/R walks these in the order they appear on screen, top to bottom.
 typedef enum {
     ALARM_FIELD_HOUR = 0,
     ALARM_FIELD_MINUTE,
     ALARM_FIELD_AMPM,
-    ALARM_FIELD_SLEEP_SOUND,
+    ALARM_FIELD_WINDOW,
+    ALARM_FIELD_SOUND,
     ALARM_FIELD_BRIGHTNESS,
+    ALARM_FIELD_SLEEP_SOUND,
     ALARM_FIELD_COUNT
 } alarm_field_t;
+
+// The wake time is three fields on ONE LINE; the settings are stacked rows. So
+// the cursor follows the layout: L/R walks the time, U/D walks the rows, and
+// whichever axis is left over edits the value. Advancing off the end of one
+// region lands in the next, so it's still a single loop through every field —
+// only the button that advances you changes, and it always points the way the
+// eye is already going.
+#define ALARM_FIELD_IS_TIME(f) ((f) <= ALARM_FIELD_AMPM)
+
+static alarm_field_t alarm_field_step(alarm_field_t f, int dir) {
+    int n = (int)f + dir;
+    if (n < 0) n = ALARM_FIELD_COUNT - 1;
+    if (n >= ALARM_FIELD_COUNT) n = 0;
+    return (alarm_field_t)n;
+}
 
 // ── Globals ───────────────────────────────────────────────────────
 
@@ -146,6 +258,10 @@ static bool alarm_load(alarm_settings_t *out) {
     out->magic  = 0;
     out->hour   = 0xFF;  // sentinel: not set
     out->minute = 0;
+    // Defaults for a missing file. An older file fails BOTH the magic and the
+    // size check below, so it lands here too rather than loading short garbage.
+    out->window_idx = ALARM_WINDOW_DEFAULT_IDX;
+    out->sound_mode = (uint8_t)ALARM_SOUND_AT_WAKE;
 
     FATFS *fs = (FATFS *)calloc(1, sizeof(FATFS));
     FIL   *f  = (FIL *)calloc(1, sizeof(FIL));
@@ -358,27 +474,77 @@ static const char* brightness_preset_name(alarm_brightness_preset_t preset) {
     }
 }
 
+// Short enough for the right-hand value column at Montserrat 10.
+static const char* alarm_sound_mode_name(alarm_sound_mode_t m) {
+    switch (m) {
+        case ALARM_SOUND_OFF:     return "Off";
+        case ALARM_SOUND_AT_WAKE: return "At wake";
+        case ALARM_SOUND_EARLY:   return "Early";
+        default:                  return "?";
+    }
+}
+
 typedef struct {
+    lv_obj_t *cur_time_lbl;
     lv_obj_t *hour_lbl;
     lv_obj_t *min_lbl;
     lv_obj_t *ampm_lbl;
-    lv_obj_t *brightness_lbl;
-    lv_obj_t *sleep_sound_lbl;
-    lv_obj_t *cur_time_lbl;
+    // Each settings row is a name/value PAIR — name left-aligned, value
+    // right-aligned — rather than one padded string. The font is proportional,
+    // so a "%-10s" value column visibly drifts from row to row.
+    lv_obj_t *window_name, *window_val;
+    lv_obj_t *sound_name,  *sound_val;
+    lv_obj_t *bright_name, *bright_val;
+    lv_obj_t *sleep_name,  *sleep_val;
 } alarm_ui_t;
 
-// Sleep Sound label text. When a duration is set but no whitenoise.* file was
-// found, flag "(no file)" so the user learns nothing will play (shortened
-// "Sleep:" prefix keeps it within the 160px screen width). SELECT opens the
-// help overlay that explains where the file goes.
-static void alarm_set_sleep_sound_label(lv_obj_t *lbl, uint8_t minutes) {
-    if (minutes == 0)
-        lv_label_set_text(lbl, "Sleep Sound: Off");
-    else if (!g_alarm_has_sleep)
-        lv_label_set_text_fmt(lbl, "Sleep: %u min (no file)", minutes);
-    else
-        lv_label_set_text_fmt(lbl, "Sleep Sound: %u min", minutes);
+// One settings row: name at the left margin, value at the right.
+static void alarm_make_row(lv_obj_t *scr, int y, const char *name,
+                           lv_obj_t **name_lbl, lv_obj_t **val_lbl) {
+    *name_lbl = lv_label_create(scr);
+    lv_label_set_text(*name_lbl, name);
+    lv_obj_align(*name_lbl, LV_ALIGN_TOP_LEFT, ALARM_ROW_PAD_X, y);
+    *val_lbl = lv_label_create(scr);
+    lv_obj_align(*val_lbl, LV_ALIGN_TOP_RIGHT, -ALARM_ROW_PAD_X, y);
 }
+
+// Thin separator. remove_style_all first: the default theme would draw this as
+// a padded, bordered panel rather than a 1px rule.
+static void alarm_make_rule(lv_obj_t *scr, int y) {
+    lv_obj_t *r = lv_obj_create(scr);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, DISP_HOR_RES - 2 * ALARM_ROW_PAD_X, 1);
+    lv_obj_set_style_bg_color(r, lv_color_hex(ALARM_COLOR_RULE), 0);
+    lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+    lv_obj_align(r, LV_ALIGN_TOP_MID, 0, y);
+}
+
+static void alarm_row_color(lv_obj_t *a, lv_obj_t *b, bool selected) {
+    lv_color_t c = lv_color_hex(selected ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER);
+    lv_obj_set_style_text_color(a, c, 0);
+    lv_obj_set_style_text_color(b, c, 0);
+}
+
+// Value text for the Sleep Sound row. A missing whitenoise.* is flagged by
+// turning the value RED rather than appending "(no file)": the suffix no longer
+// fits the row now that the name lives in its own left-hand column. The SELECT
+// overlay names the missing file; this is just the pointer to it.
+static void alarm_set_sleep_value(lv_obj_t *val, uint8_t minutes) {
+    if (minutes == 0) lv_label_set_text(val, "Off");
+    else              lv_label_set_text_fmt(val, "%u min", minutes);
+}
+
+// Same treatment for the wake sound: picking "At wake" with no dawn.mp3 on the
+// card is exactly the mistake worth catching before you go to sleep.
+static bool alarm_sound_row_missing(void) {
+    return (g_alarm_sound_mode != ALARM_SOUND_OFF) && !g_alarm_has_sunrise;
+}
+static bool alarm_sleep_row_missing(uint8_t minutes) {
+    return (minutes > 0) && !g_alarm_has_sleep;
+}
+
+static void alarm_update_ui_fields(alarm_ui_t *ui, const alarm_settings_t *s,
+                                   alarm_field_t field, const rtc_time_t *now);
 
 static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
                                    alarm_field_t field,
@@ -391,84 +557,52 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_clean(scr);
 
-    // Title
-    lv_obj_t *title = lv_label_create(scr);
-    lv_label_set_text(title, "SUNRISE ALARM");
-    lv_obj_set_style_text_color(title, lv_color_hex(ALARM_COLOR_AMBER), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
-
-    // Current RTC time (read-only)
+    // Current RTC time, dim — reference, not a control.
     ui.cur_time_lbl = lv_label_create(scr);
-    if (now) {
-        lv_label_set_text_fmt(ui.cur_time_lbl, "Now: %02u:%02u %s",
-            to_12h(now->hours), now->minutes,
-            is_pm(now->hours) ? "PM" : "AM");
-    } else {
-        lv_label_set_text(ui.cur_time_lbl, "Now: --:-- --");
-    }
     lv_obj_set_style_text_color(ui.cur_time_lbl, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(ui.cur_time_lbl, LV_ALIGN_TOP_MID, 0, 30);
+    lv_obj_align(ui.cur_time_lbl, LV_ALIGN_TOP_MID, 0, ALARM_Y_NOW);
 
-    // Separator
-    lv_obj_t *sep = lv_label_create(scr);
-    lv_label_set_text(sep, "Wake Up At:");
-    lv_obj_set_style_text_color(sep, lv_color_hex(ALARM_COLOR_AMBER), 0);
-    lv_obj_align(sep, LV_ALIGN_CENTER, 0, -28);
-
-    // Hour field
+    // Wake time: three separately selectable fields on one line.
     ui.hour_lbl = lv_label_create(scr);
-    if (s->hour == 0xFF) lv_label_set_text(ui.hour_lbl, "--");
-    else lv_label_set_text_fmt(ui.hour_lbl, "%02u", to_12h(s->hour));
-    lv_obj_set_style_text_color(ui.hour_lbl,
-        lv_color_hex(field == ALARM_FIELD_HOUR ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.hour_lbl, LV_ALIGN_CENTER, -28, 0);
+    lv_obj_align(ui.hour_lbl, LV_ALIGN_TOP_MID, -28, ALARM_Y_TIME);
 
-    // Colon
     lv_obj_t *colon = lv_label_create(scr);
     lv_label_set_text(colon, ":");
     lv_obj_set_style_text_color(colon, lv_color_hex(ALARM_COLOR_AMBER), 0);
-    lv_obj_align(colon, LV_ALIGN_CENTER, -8, 0);
+    lv_obj_align(colon, LV_ALIGN_TOP_MID, -8, ALARM_Y_TIME);
 
-    // Minute field
     ui.min_lbl = lv_label_create(scr);
-    if (s->hour == 0xFF) lv_label_set_text(ui.min_lbl, "--");
-    else lv_label_set_text_fmt(ui.min_lbl, "%02u", s->minute);
-    lv_obj_set_style_text_color(ui.min_lbl,
-        lv_color_hex(field == ALARM_FIELD_MINUTE ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.min_lbl, LV_ALIGN_CENTER, 8, 0);
+    lv_obj_align(ui.min_lbl, LV_ALIGN_TOP_MID, 8, ALARM_Y_TIME);
 
-    // AM/PM field
     ui.ampm_lbl = lv_label_create(scr);
-    if (s->hour == 0xFF) lv_label_set_text(ui.ampm_lbl, "--");
-    else lv_label_set_text(ui.ampm_lbl, is_pm(s->hour) ? "PM" : "AM");
-    lv_obj_set_style_text_color(ui.ampm_lbl,
-        lv_color_hex(field == ALARM_FIELD_AMPM ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.ampm_lbl, LV_ALIGN_CENTER, 32, 0);
+    lv_obj_align(ui.ampm_lbl, LV_ALIGN_TOP_MID, 32, ALARM_Y_TIME);
 
-    // Sleep sound duration field
-    ui.sleep_sound_lbl = lv_label_create(scr);
-    alarm_set_sleep_sound_label(ui.sleep_sound_lbl, s->sleep_sound_minutes);
-    lv_obj_set_style_text_color(ui.sleep_sound_lbl,
-        lv_color_hex(field == ALARM_FIELD_SLEEP_SOUND ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.sleep_sound_lbl, LV_ALIGN_CENTER, 0, 22);
+    alarm_make_rule(scr, ALARM_Y_RULE1);
 
-    // Brightness field
-    ui.brightness_lbl = lv_label_create(scr);
-    lv_label_set_text_fmt(ui.brightness_lbl, "Brightness: %s",
-        brightness_preset_name(g_alarm_brightness_preset));
-    lv_obj_set_style_text_color(ui.brightness_lbl,
-        lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_align(ui.brightness_lbl, LV_ALIGN_CENTER, 0, 36);
+    // Settings rows, in the same order L/R walks them.
+    alarm_make_row(scr, ALARM_Y_ROW0 + 0 * ALARM_ROW_STEP, "Sunrise",
+                   &ui.window_name, &ui.window_val);
+    alarm_make_row(scr, ALARM_Y_ROW0 + 1 * ALARM_ROW_STEP, "Sound",
+                   &ui.sound_name, &ui.sound_val);
+    alarm_make_row(scr, ALARM_Y_ROW0 + 2 * ALARM_ROW_STEP, "Brightness",
+                   &ui.bright_name, &ui.bright_val);
+    alarm_make_row(scr, ALARM_Y_ROW0 + 3 * ALARM_ROW_STEP, "Sleep Sound",
+                   &ui.sleep_name, &ui.sleep_val);
+
+    alarm_make_rule(scr, ALARM_Y_RULE2);
 
     lv_obj_t *hint2 = lv_label_create(scr);
     lv_label_set_text(hint2, "START: set alarm & sleep");
     lv_obj_set_style_text_color(hint2, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(hint2, LV_ALIGN_BOTTOM_MID, 0, -15);
+    lv_obj_align(hint2, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT1);
 
     lv_obj_t *hint3 = lv_label_create(scr);
     lv_label_set_text(hint3, "SELECT: sound help");
     lv_obj_set_style_text_color(hint3, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(hint3, LV_ALIGN_BOTTOM_MID, 0, -3);
+    lv_obj_align(hint3, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT2);
+
+    // All text + colour lives in one place so create and update can't drift.
+    alarm_update_ui_fields(&ui, s, field, now);
 
     lv_tick_inc(1);
     lv_timer_handler();
@@ -492,26 +626,36 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
         lv_label_set_text(ui->ampm_lbl, is_pm(s->hour) ? "PM" : "AM");
     }
 
-    lv_label_set_text_fmt(ui->brightness_lbl, "Brightness: %s",
-        brightness_preset_name(g_alarm_brightness_preset));
-
-    alarm_set_sleep_sound_label(ui->sleep_sound_lbl, s->sleep_sound_minutes);
+    lv_label_set_text_fmt(ui->window_val, "%u min", g_alarm_window_min);
+    lv_label_set_text(ui->sound_val, alarm_sound_mode_name(g_alarm_sound_mode));
+    lv_label_set_text(ui->bright_val, brightness_preset_name(g_alarm_brightness_preset));
+    alarm_set_sleep_value(ui->sleep_val, s->sleep_sound_minutes);
 
     lv_obj_set_style_text_color(ui->hour_lbl,
         lv_color_hex(field == ALARM_FIELD_HOUR   ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_set_style_text_color(ui->min_lbl,
-        lv_color_hex(field == ALARM_FIELD_MINUTE  ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+        lv_color_hex(field == ALARM_FIELD_MINUTE ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
     lv_obj_set_style_text_color(ui->ampm_lbl,
-        lv_color_hex(field == ALARM_FIELD_AMPM    ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_set_style_text_color(ui->brightness_lbl,
-        lv_color_hex(field == ALARM_FIELD_BRIGHTNESS ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_set_style_text_color(ui->sleep_sound_lbl,
-        lv_color_hex(field == ALARM_FIELD_SLEEP_SOUND ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+        lv_color_hex(field == ALARM_FIELD_AMPM   ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+
+    alarm_row_color(ui->window_name, ui->window_val, field == ALARM_FIELD_WINDOW);
+    alarm_row_color(ui->sound_name,  ui->sound_val,  field == ALARM_FIELD_SOUND);
+    alarm_row_color(ui->bright_name, ui->bright_val, field == ALARM_FIELD_BRIGHTNESS);
+    alarm_row_color(ui->sleep_name,  ui->sleep_val,  field == ALARM_FIELD_SLEEP_SOUND);
+
+    // Applied AFTER the selection colours so a missing sound file still reads as
+    // missing on the row you happen to be sitting on.
+    if (alarm_sound_row_missing())
+        lv_obj_set_style_text_color(ui->sound_val, lv_color_hex(ALARM_COLOR_MISSING), 0);
+    if (alarm_sleep_row_missing(s->sleep_sound_minutes))
+        lv_obj_set_style_text_color(ui->sleep_val, lv_color_hex(ALARM_COLOR_MISSING), 0);
 
     if (now && ui->cur_time_lbl) {
         lv_label_set_text_fmt(ui->cur_time_lbl, "Now: %02u:%02u %s",
             to_12h(now->hours), now->minutes,
             is_pm(now->hours) ? "PM" : "AM");
+    } else if (ui->cur_time_lbl) {
+        lv_label_set_text(ui->cur_time_lbl, "Now: --:-- --");
     }
 }
 
@@ -570,7 +714,7 @@ static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t a
 // so the boot path can resume it (see alarm_resume_if_pending). The flag is
 // cleared on a clean switch-off (= user intent: don't resume) and once the alarm
 // actually fires, so it never lingers.
-#define ALARM_ARM_MAGIC          0x5Au
+#define ALARM_ARM_MAGIC          0x5Bu   // bumped: struct gained the 3 fields below
 #define ALARM_ARM_SRAM_OFFSET    0u
 #define ALARM_RESUME_GRACE_MIN   30  // still resume up to this many min past target
 #define ALARM_RESUME_MAX_RETRIES 2   // cap crash/brownout re-fires so a dying battery
@@ -583,6 +727,12 @@ typedef struct __attribute__((packed)) {
     uint8_t  minute;        // target minute
     uint32_t target_epoch;  // absolute fire time (mktime at arm) — gates resume
     uint8_t  retries;       // resume attempts so far (0 on a fresh arm)
+    // A resumed sunrise has no SD settings to read (the card isn't mounted on
+    // that path), so the three knobs that shape the ramp ride along here. Left
+    // out, a crash-resume would silently revert to the compiled-in defaults.
+    uint8_t  window_min;        // dawn window length, minutes
+    uint8_t  sound_mode;        // alarm_sound_mode_t
+    uint8_t  brightness_preset; // alarm_brightness_preset_t
     uint8_t  checksum;      // XOR of the preceding bytes
 } alarm_arm_state_t;
 
@@ -611,6 +761,9 @@ static void alarm_arm_persist(uint8_t hour, uint8_t minute, uint32_t target_epoc
     s.hour = hour;
     s.minute = minute;
     s.target_epoch = target_epoch;
+    s.window_min        = g_alarm_window_min;
+    s.sound_mode        = (uint8_t)g_alarm_sound_mode;
+    s.brightness_preset = (uint8_t)g_alarm_brightness_preset;
     s.checksum = alarm_arm_checksum(&s);
     mcp7940n_sram_write(RTC_I2C_PORT, ALARM_ARM_SRAM_OFFSET, (const uint8_t *)&s, sizeof(s));
 }
@@ -638,7 +791,16 @@ static bool alarm_arm_load(alarm_arm_state_t *out) {
         return false;
     if (out->magic != ALARM_ARM_MAGIC) return false;
     if (out->armed != 1) return false;
-    return out->checksum == alarm_arm_checksum(out);
+    if (out->checksum != alarm_arm_checksum(out)) return false;
+    // Normalise the ride-along settings before anything divides by them. The
+    // checksum is already verified, so this only ever rewrites a value that was
+    // written by an older/odd build, never a corrupt read.
+    out->window_min = alarm_window_idx_to_min(alarm_window_min_to_idx(out->window_min));
+    if (out->sound_mode >= ALARM_SOUND_MODE_COUNT)
+        out->sound_mode = (uint8_t)ALARM_SOUND_AT_WAKE;
+    if (out->brightness_preset >= ALARM_BRIGHTNESS_PRESET_COUNT)
+        out->brightness_preset = (uint8_t)ALARM_BRIGHTNESS_PRESET_MEDIUM;
+    return true;
 }
 
 // ── Alarm Sleep Loop ──────────────────────────────────────────────
@@ -691,7 +853,7 @@ static void alarm_disarm_and_poweroff(void) {
 static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
                              int mins_until_at_arm, absolute_time_t armed_at) {
     bool have_deadline = (mins_until_at_arm >= 0);
-    int  secs_to_window = (mins_until_at_arm - ALARM_DAWN_WINDOW_MIN) * 60;
+    int  secs_to_window = (mins_until_at_arm - (int)g_alarm_window_min) * 60;
     if (secs_to_window < 0) secs_to_window = 0;
 
     hold_power();
@@ -738,7 +900,7 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
                 int mins = alarm_minutes_until(&now, alarm_h, alarm_m);
                 printf("Alarm: %d min until wake (mono %llds/%ds)\n",
                        mins, (long long)elapsed_s, secs_to_window);
-                if (mins <= ALARM_DAWN_WINDOW_MIN) break;
+                if (mins <= (int)g_alarm_window_min) break;
             }
         }
     }
@@ -767,30 +929,146 @@ static rgb_t alarm_lerp_color(uint8_t a_r, uint8_t a_g, uint8_t a_b,
     return out;
 }
 
-// Color waypoints:
-//   deep-red   (0x3D,0x00,0x00)  at t=0.00
-//   amber      (0xFF,0x8C,0x00)  at t=0.33
-//   warm-white (0xFF,0xF0,0xE0)  at t=0.66
-//   turquoise  (0x40,0xE0,0xD0)  at t=1.00
+// ── Dawn curve ────────────────────────────────────────────────────
+// One continuous ramp across the whole window. Two things the old three-phase
+// version got wrong, both fixed here:
 //
-// t_frac: 0-255 maps to [0,1]
-static rgb_t alarm_sunrise_color(uint8_t t_frac) {
-    if (t_frac < 85) {
-        // segment 0→1: deep-red → amber  (0..84 → 0..255)
-        uint8_t f = (uint8_t)(((uint16_t)t_frac * 255u) / 84u);
-        return alarm_lerp_color(0x3D, 0x00, 0x00,
-                                0xFF, 0x8C, 0x00, f);
-    } else if (t_frac < 170) {
-        // segment 1→2: amber → warm-white  (85..169 → 0..255)
-        uint8_t f = (uint8_t)(((uint16_t)(t_frac - 85u) * 255u) / 84u);
-        return alarm_lerp_color(0xFF, 0x8C, 0x00,
-                                0xFF, 0xF0, 0xE0, f);
-    } else {
-        // segment 2→3: warm-white → turquoise  (170..255 → 0..255)
-        uint8_t f = (uint8_t)(((uint16_t)(t_frac - 170u) * 255u) / 85u);
-        return alarm_lerp_color(0xFF, 0xF0, 0xE0,
-                                0x40, 0xE0, 0xD0, f);
+//  1. It ramped DUTY linearly. Perceived brightness goes roughly as
+//     duty^(1/2.2), so a linear duty ramp spends half its perceptual range in
+//     the first ~11% of the window — to a dark-adapted eye that reads as a
+//     light switch, not a dawn. Everything below is specified in *perceived*
+//     output and gamma-mapped on the way out.
+//
+//  2. It ramped the backlight and the RGB fill independently, but emitted
+//     light is the PRODUCT of the two — (duty/MAX) x luma(fill) — so the early
+//     minutes came out far darker than intended and the late ones abrupt. Here
+//     one target output is split between them, and that split is also what
+//     lets us go dimmer than the backlight driver can resolve: once duty hits
+//     ALARM_BL_FLOOR we hold it there and keep dimming with the fill, which in
+//     RGB565 still has 32 steps of red underneath.
+
+// (i/16)^2.2 in Q16 — the perceptual->linear map.
+static const uint32_t ALARM_GAMMA22_Q16[17] = {
+        0,   147,   676,  1648,  3104,  5065,  7575, 10634, 14269,
+    18479, 23303, 28737, 34808, 41511, 48858, 56867, 65536
+};
+
+static uint32_t alarm_gamma22_q16(uint8_t out) {
+    uint32_t i = (uint32_t)out >> 4;          // segment 0..15
+    uint32_t f = (uint32_t)out & 0x0Fu;       // position within it
+    uint32_t a = ALARM_GAMMA22_Q16[i];
+    uint32_t b = ALARM_GAMMA22_Q16[i + 1];
+    return a + (((b - a) * f) >> 4);
+}
+
+// Waypoints carry HUE at full code value plus the perceived output at that
+// point. Brightness lives entirely in `out`, which leaves the fill its whole
+// 0..255 range for sub-floor dimming. Real dawn runs red -> orange -> amber ->
+// warm white; it does not pass through turquoise, and cyan is precisely the
+// band a closed eyelid blocks (~0.3% transmission vs ~5.6% for red), so
+// nothing blue appears until after the alarm time — see alarm_postwake_color.
+typedef struct { uint8_t t, r, g, b, out; } alarm_dawn_wp_t;
+
+static const alarm_dawn_wp_t ALARM_DAWN_WP[] = {
+    {   0, 0xFF, 0x14, 0x00,   0 },   //   0%  ember, still effectively black
+    {  51, 0xFF, 0x28, 0x00,   6 },   //  20%  deep red, barely present
+    { 115, 0xFF, 0x64, 0x0A,  30 },   //  45%  orange
+    { 179, 0xFF, 0xA0, 0x40,  92 },   //  70%  amber
+    { 230, 0xFF, 0xDC, 0xA5, 190 },   //  90%  warm white
+    { 255, 0xFF, 0xF2, 0xE4, 255 },   // 100%  neutral white, at the alarm time
+};
+#define ALARM_DAWN_WP_COUNT (sizeof(ALARM_DAWN_WP) / sizeof(ALARM_DAWN_WP[0]))
+
+// RGB565 is what the panel actually shows, so every luminance decision below is
+// made on the SNAPPED fill. Deriving duty from the unsnapped one is what made
+// the ember visibly dip: the two disagree most exactly where light is scarcest.
+static rgb_t alarm_snap565(rgb_t c) {
+    c.r = (uint8_t)(c.r & 0xF8u);
+    c.g = (uint8_t)(c.g & 0xFCu);
+    c.b = (uint8_t)(c.b & 0xF8u);
+    return c;
+}
+
+// Rec.709 relative luminance of a fill, 0..255. May be 0 (callers guard).
+static uint32_t alarm_luma255(uint8_t r, uint8_t g, uint8_t b) {
+    return (2126u * (uint32_t)r + 7152u * (uint32_t)g + 722u * (uint32_t)b) / 10000u;
+}
+
+// Resolve the ramp at t (0..255) for a given peak duty: hands back the fill to
+// paint and the backlight duty to drive.
+static void alarm_dawn_point(uint8_t t, uint16_t peak_duty,
+                             rgb_t *col, uint16_t *duty)
+{
+    // Segment containing t, clamped so `b` is always a valid next waypoint.
+    size_t i = 0;
+    while (i < ALARM_DAWN_WP_COUNT - 2 && t >= ALARM_DAWN_WP[i + 1].t) i++;
+    const alarm_dawn_wp_t *a = &ALARM_DAWN_WP[i];
+    const alarm_dawn_wp_t *b = &ALARM_DAWN_WP[i + 1];
+    uint32_t span = (uint32_t)(b->t - a->t);
+    uint8_t  f    = span ? (uint8_t)(((uint32_t)(t - a->t) * 255u) / span) : 255u;
+
+    rgb_t c = alarm_lerp_color(a->r, a->g, a->b, b->r, b->g, b->b, f);
+    // Rounded /255 rather than >>8 so the top of the ramp lands on exactly 255
+    // (and therefore exactly peak_duty) instead of one short.
+    uint32_t out = ((uint32_t)a->out * (255u - f) + (uint32_t)b->out * f + 127u) / 255u;
+    if (out > 255u) out = 255u;
+
+    //   emitted = (duty / MAX_BRIGHTNESS) * (luma / 255)
+    //   target  = (peak_duty / MAX_BRIGHTNESS) * gamma(out)
+    // Work in the (duty x luma255) product, the one currency that survives the
+    // split between backlight and fill.
+    uint32_t light_q16 = alarm_gamma22_q16((uint8_t)out);
+    uint32_t P = (uint32_t)(((uint64_t)peak_duty * (uint64_t)light_q16 * 255ull) >> 16);
+
+    rgb_t    q      = alarm_snap565(c);
+    uint32_t luma_q = alarm_luma255(q.r, q.g, q.b);
+    uint32_t d      = luma_q ? (P / luma_q) : 0u;
+
+    if (d < (uint32_t)ALARM_BL_FLOOR) {
+        // Ember: pin the backlight at the floor and let the fill carry the rest.
+        // Driven from the TARGET LUMA (which is monotone in P) rather than from
+        // a scale factor: the hue itself brightens as t advances, so a
+        // scale-based ember dips, and the moment red falls under one 565 step
+        // the panel drops to black outright. Picks the dimmest lattice point
+        // that still fits, so the result is a monotone ladder.
+        uint32_t want = P / (uint32_t)ALARM_BL_FLOOR;   // fill luminance needed
+        rgb_t    best = { 0, 0, 0 };
+        for (uint32_t sc = 256u; sc-- > 0u; ) {
+            rgb_t cand;
+            cand.r = (uint8_t)(((uint32_t)c.r * sc) >> 8);
+            cand.g = (uint8_t)(((uint32_t)c.g * sc) >> 8);
+            cand.b = (uint8_t)(((uint32_t)c.b * sc) >> 8);
+            cand = alarm_snap565(cand);
+            if (alarm_luma255(cand.r, cand.g, cand.b) <= want) { best = cand; break; }
+        }
+        q = best;
+        d = (uint32_t)ALARM_BL_FLOOR;
+    } else if (d > (uint32_t)peak_duty) {
+        d = peak_duty;
     }
+
+    *col  = q;
+    *duty = (uint16_t)d;
+}
+
+// Emitted light of a resolved ramp point, in the same (duty x luma255) units
+// alarm_dawn_point targets. The sunrise loop ratchets on this so the light can
+// never step backwards: a sunrise that dims, even for one frame, reads as a
+// flicker rather than as dawn.
+static uint32_t alarm_emitted(rgb_t col, uint16_t duty) {
+    return (uint32_t)duty * alarm_luma255(col.r, col.g, col.b);
+}
+
+// Past the alarm time the fill drifts from the ramp's warm white toward a
+// daylight white. Eyes are open by now, so this is where the short wavelengths
+// finally do useful work instead of being filtered out by an eyelid.
+static rgb_t alarm_postwake_color(int secs_past) {
+    const alarm_dawn_wp_t *end = &ALARM_DAWN_WP[ALARM_DAWN_WP_COUNT - 1];
+    rgb_t cool = { 0xE8, 0xF0, 0xFF };
+    if (secs_past <= 0) return (rgb_t){ end->r, end->g, end->b };
+    if (secs_past >= ALARM_POSTWAKE_COOL_S) return cool;
+    uint8_t f = (uint8_t)(((uint32_t)secs_past * 255u) / (uint32_t)ALARM_POSTWAKE_COOL_S);
+    return alarm_lerp_color(end->r, end->g, end->b, cool.r, cool.g, cool.b, f);
 }
 
 // ── Audio: find first alarm audio file ───────────────────────────
@@ -840,33 +1118,43 @@ done:
 // ── Sunrise Sequence ─────────────────────────────────────────────
 
 static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
-    // Determine how many seconds into the dawn window we already are
-    // (in case sleep tick fired late).
+    // Window length in seconds. Clamped: g_alarm_window_min arrives from SD
+    // settings or from RTC SRAM, and a zero would divide by zero below.
+    int window_s = (int)g_alarm_window_min * 60;
+    if (window_s < 60) window_s = ALARM_WINDOW_DEFAULT_MIN * 60;
+
+    // How far into the dawn window we already are — the sleep tick can fire
+    // late, and a crash-resume can land anywhere inside the window.
     int elapsed_s = 0;
     {
         rtc_time_t now;
         if (mcp7940n_get_time(RTC_I2C_PORT, &now)) {
+            // alarm_minutes_until() counts FORWARD to the next occurrence, so a
+            // time already past the alarm comes back as ~1439, not as negative.
+            // Clamping that to zero (as this used to) restarted the entire ramp
+            // from black — a crash-resume landing after the alarm time would
+            // have replayed a full 30-minute sunrise, 30 minutes late.
             int mins_left = alarm_minutes_until(&now, alarm_h, alarm_m);
-            // elapsed = how far into the 15-min window we are
-            int elapsed_min = ALARM_DAWN_WINDOW_MIN - mins_left;
-            if (elapsed_min < 0)  elapsed_min = 0;
-            if (elapsed_min > ALARM_DAWN_WINDOW_MIN) elapsed_min = ALARM_DAWN_WINDOW_MIN;
+            int elapsed_min;
+            if (mins_left > 720) {
+                elapsed_min = (int)g_alarm_window_min + (1440 - mins_left);  // past wake
+            } else {
+                elapsed_min = (int)g_alarm_window_min - mins_left;
+                if (elapsed_min < 0) elapsed_min = 0;
+            }
             elapsed_s = elapsed_min * 60;
         }
     }
 
-    // Absolute start of the dawn window in seconds-of-day
-    // We track elapsed using RTC polling every ~200ms during non-audio phases,
-    // and naturally via DMA blocking during audio phase.
+    // cur_s below is measured from the START of the window, so cur_s == window_s
+    // is exactly the alarm time and anything past it is "after wake". Tracked
+    // off the monotonic timer: ~200ms per iteration in the quiet phases, paced
+    // by the blocking DMA write once audio is running.
     absolute_time_t phase_start = get_absolute_time();
 
-    // We need a local function to get current elapsed seconds:
-    // elapsed_s_now = elapsed_s + (us_since(phase_start) / 1e6)
-    // Use int arithmetic to avoid floating point.
-
     // ── Setup display ───────────────────────────────────────────
-    // alarm_lvgl_init() has already been called by the caller.
-    // Set backlight to 0 first (we ramp it up in phase 1).
+    // alarm_lvgl_init() has already been called by the caller. Start fully
+    // dark; the ramp owns the backlight from here on.
     lcd_led_duty_cycle = 0;
     adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
     button_led_duty_cycle = 0;
@@ -901,7 +1189,49 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     sd_card_t *pSD = sd_get_by_num(0);
 
     // ── Main sunrise loop ────────────────────────────────────────
-    uint16_t max_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
+    // The preset sets the PEAK only. The ramp always starts at the backlight
+    // driver's floor regardless, so the first minutes look identical on Low,
+    // Medium and High and only the destination differs.
+    const uint16_t peak_duty = brightness_preset_to_value(g_alarm_brightness_preset);
+    const uint16_t btn_peak  = (uint16_t)(((uint32_t)peak_duty * ALARM_BTN_LED_PEAK_PCT) / 100u);
+
+    // When sound may start, relative to the window start, and how long it takes
+    // to reach full. EARLY lands on full exactly at the alarm time; AT_WAKE
+    // starts there and swells over the following 90s.
+    int sound_start_s, sound_fade_s;
+    if (g_alarm_sound_mode == ALARM_SOUND_EARLY) {
+        int lead = window_s / 3;
+        if (lead > ALARM_SOUND_EARLY_MAX_S) lead = ALARM_SOUND_EARLY_MAX_S;
+        if (lead < 1) lead = 1;
+        sound_start_s = window_s - lead;
+        sound_fade_s  = lead;
+    } else {
+        sound_start_s = window_s;                 // AT_WAKE (unused when OFF)
+        sound_fade_s  = ALARM_SOUND_FADE_S;
+    }
+    const bool sound_enabled = (g_alarm_sound_mode != ALARM_SOUND_OFF);
+
+    // Any button means "I'm awake". It silences the sound but deliberately does
+    // NOT stop the ramp — you asked to be woken by a sunrise, so you get the
+    // whole sunrise; it just stops nagging. Seeded from the first read so a
+    // button still held from the resume-cancel prompt can't count as a press
+    // whose release we never observed.
+    bool dismissed     = false;
+    bool btn_seeded    = false;
+    bool prev_released = true;
+
+    // Ratchet: emitted light may never step down. alarm_dawn_point is monotone
+    // in exact arithmetic, but the RGB565 lattice it has to land on is not, and
+    // one dark frame reads as a flicker rather than as dawn.
+    uint32_t last_emitted = 0;
+    rgb_t    last_col     = { 0, 0, 0 };
+    uint16_t last_duty    = 0;
+    bool     have_last    = false;
+
+    // Power-off point, T+20 — but never less than 5 min from wherever we came
+    // in, so a late resume still gets some light instead of an instant blackout.
+    int auto_off_at = window_s + ALARM_AUTO_OFF_S;
+    if (auto_off_at < elapsed_s + 300) auto_off_at = elapsed_s + 300;
 
     while (true) {
         watchdog_update();
@@ -914,53 +1244,103 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
             break;
         }
 
-
-        // Compute current elapsed seconds in dawn window
+        // Compute current elapsed seconds from the start of the dawn window.
         int64_t us_elapsed = absolute_time_diff_us(phase_start, get_absolute_time());
         int cur_s = elapsed_s + (int)(us_elapsed / 1000000LL);
         if (cur_s < 0) cur_s = 0;
 
-        // ── Phase 1: LCD color + backlight (0-420s) ────────────────
+        // Hard stop well past the alarm time. Light-only mode has no other exit:
+        // without this, an alarm you slept through holds a lit panel (and the
+        // audio path) until the pack is flat. The floor matters for a late
+        // crash-resume: the resume grace (30 min) outlasts this cutoff (20 min),
+        // so without it such a boot would power straight back off, looking to
+        // the user like the device died rather than like a missed alarm.
+        if (cur_s >= auto_off_at) {
+            printf("Alarm: auto-off at %ds (wake was %ds)\n", cur_s, window_s);
+            break;
+        }
+
+        // ── Dismiss ("I'm awake") ─────────────────────────────────
+        // Polled at whatever rate the loop runs (5Hz quiet, ~7Hz while the
+        // blocking DMA write paces us) — ample for a deliberate press, and the
+        // only way out of the alarm that isn't the power switch.
         {
-            // t_frac: 0-255 over first 420s
-            uint32_t t_frac;
-            if (cur_s >= ALARM_PHASE1_END_S) {
-                t_frac = 255;
-            } else {
-                t_frac = (uint32_t)(((uint64_t)cur_s * 255u) / ALARM_PHASE1_END_S);
+            if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+            bool pressed = !gpio_read(IOX_B_START) || !gpio_read(IOX_B_A)    ||
+                           !gpio_read(IOX_B_B)     || !gpio_read(IOX_B_UP)   ||
+                           !gpio_read(IOX_B_DOWN)  || !gpio_read(IOX_B_LEFT) ||
+                           !gpio_read(IOX_B_RIGHT) || !gpio_read(GPIO_B_SELECT);
+            if (!btn_seeded) {
+                btn_seeded = true;              // whatever is held now doesn't count
+            } else if (pressed && prev_released && !dismissed) {
+                dismissed = true;               // falling edge only
+                printf("Alarm: dismissed at %ds (window %ds)\n", cur_s, window_s);
             }
-            rgb_t col = alarm_sunrise_color((uint8_t)t_frac);
+            prev_released = !pressed;
+        }
+
+        // ── Light: one ramp across the whole window ────────────────
+        {
+            rgb_t    col;
+            uint16_t duty;
+            if (cur_s < window_s) {
+                uint8_t t = (uint8_t)(((uint64_t)cur_s * 255ull) / (uint64_t)window_s);
+                alarm_dawn_point(t, peak_duty, &col, &duty);
+
+                // Ratchet applies to the RAMP only.
+                uint32_t emitted = alarm_emitted(col, duty);
+                if (have_last && emitted < last_emitted) {
+                    col = last_col; duty = last_duty;
+                } else {
+                    last_emitted = emitted;
+                    last_col = col; last_duty = duty;
+                    have_last = true;
+                }
+            } else {
+                // Past the alarm time: hold the peak and let the white drift
+                // cool. Deliberately NOT ratcheted — daylight white is very
+                // slightly less luminous than the warm white it comes from, and
+                // the ratchet would freeze the drift on its first step.
+                col  = alarm_snap565(alarm_postwake_color(cur_s - window_s));
+                duty = peak_duty;
+            }
+
             alarm_fill_screen_rgb(col.r, col.g, col.b);
-
-            // Backlight: ramp to brightness over phase 1, then hold
-            uint16_t target_bl = (cur_s >= ALARM_PHASE1_END_S)
-                ? max_brightness
-                : (uint16_t)(((uint32_t)cur_s * max_brightness) / ALARM_PHASE1_END_S);
-            if (lcd_led_duty_cycle < target_bl) {
-                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, LED_SCALE, true, false);
+            if (lcd_led_duty_cycle != duty) {
+                lcd_led_duty_cycle = duty;
+                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
             }
         }
 
-        // ── Phase 2: Button LEDs (420-600s) ───────────────────────
-        if (cur_s >= ALARM_PHASE1_END_S) {
-            uint16_t target_bl;
-            if (cur_s >= ALARM_PHASE2_END_S) {
-                target_bl = max_brightness;
+        // ── Button LEDs: last quarter only, capped ────────────────
+        // Late and well below the LCD peak on purpose: they're undiffused point
+        // sources, so at parity with the panel they read as glare rather than
+        // daylight. A lit button is also the hint that pressing one dismisses.
+        // The PWR LED stays dark throughout — a lone indicator dot by the
+        // switch, all glare and no useful illuminance.
+        {
+            uint16_t btn_target = 0;
+            if (cur_s >= window_s) {
+                btn_target = btn_peak;
             } else {
-                int phase2_s = cur_s - ALARM_PHASE1_END_S;
-                int phase2_dur = ALARM_PHASE2_END_S - ALARM_PHASE1_END_S;
-                target_bl = (uint16_t)(((uint32_t)phase2_s * max_brightness) / (uint32_t)phase2_dur);
+                uint8_t t = (uint8_t)(((uint64_t)cur_s * 255ull) / (uint64_t)window_s);
+                if (t >= ALARM_BTN_LED_START_T) {
+                    uint8_t bt = (uint8_t)(((uint32_t)(t - ALARM_BTN_LED_START_T) * 255u) /
+                                           (uint32_t)(255u - ALARM_BTN_LED_START_T));
+                    btn_target = (uint16_t)(((uint64_t)btn_peak *
+                                             (uint64_t)alarm_gamma22_q16(bt)) >> 16);
+                }
             }
-            if (button_led_duty_cycle < target_bl) {
-                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, LED_SCALE, true, false);
-            }
-            if (pwr_led_duty_cycle < target_bl) {
-                adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, LED_SCALE, true, false);
+            if (button_led_duty_cycle < btn_target) {
+                button_led_duty_cycle = btn_target;
+                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
             }
         }
 
-        // ── Phase 3: Audio (600-900s) ─────────────────────────────
-        if (cur_s >= ALARM_PHASE2_END_S) {
+        // ── Sound: the backstop, not the alarm ────────────────────
+        // Skipped entirely when the mode is OFF or the user already dismissed,
+        // so light-only mode never even mounts the card.
+        if (sound_enabled && !dismissed && cur_s >= sound_start_s) {
             if (!audio_open && !audio_available) {
                 if (!fs_audio || !audio_path) {
                     audio_open = true;
@@ -1050,11 +1430,15 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                            (((uintptr_t)pcm_buf & 0xFF000000u) == 0x20000000u) ? "SRAM" : "PSRAM");
                     print_mem_stats();
                 }
-                // Ramp volume over phase 3
-                int phase3_s = cur_s - ALARM_PHASE2_END_S;
-                int phase3_dur = ALARM_PHASE3_END_S - ALARM_PHASE2_END_S;
-                if (phase3_s > phase3_dur) phase3_s = phase3_dur;
-                uint8_t vol = (uint8_t)(((uint32_t)phase3_s * DAC_MAX_VOL_SPK) / (uint32_t)phase3_dur);
+                // Fade in over sound_fade_s, always ending at DAC_MAX_VOL_SPK.
+                // The volume knob is deliberately NOT consulted: this only ever
+                // plays because the light didn't wake you, so it has to be able
+                // to — same reason a phone alarm ignores the media volume.
+                int fade_s = cur_s - sound_start_s;
+                if (fade_s < 0) fade_s = 0;
+                if (fade_s > sound_fade_s) fade_s = sound_fade_s;
+                uint8_t vol = (uint8_t)(((uint32_t)fade_s * DAC_MAX_VOL_SPK) /
+                                        (uint32_t)sound_fade_s);
                 if (vol != current_volume_level) {
                     current_volume_level = vol;
                     set_volume(vol, vol);
@@ -1170,26 +1554,21 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
             }
         }
 
-        // Phase 4: sustain — ensure everything is at max
-        if (cur_s >= ALARM_PHASE3_END_S) {
-            if (lcd_led_duty_cycle < max_brightness)
-                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 1, true, false);
-            if (button_led_duty_cycle < max_brightness)
-                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 1, true, false);
-            if (pwr_led_duty_cycle < max_brightness)
-                adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 1, true, false);
-            if (audio_available && current_volume_level < DAC_MAX_VOL_SPK) {
-                current_volume_level = DAC_MAX_VOL_SPK;
-                set_volume(DAC_MAX_VOL_SPK, DAC_MAX_VOL_SPK);
-            }
+        // Dismissed mid-playback: drop the DAC now. The decoder is left open
+        // (teardown happens on the way out) but simply stops being fed, so the
+        // loop falls back to the quiet 200ms cadence below.
+        if (dismissed && current_volume_level != 0) {
+            current_volume_level = 0;
+            set_volume(0, 0);
         }
 
         // Non-audio phases: sleep 200ms between updates
         sleep_ms(200);
     }
 
-    // ── Power-switch shutdown path ────────────────────────────────
-    // Reached when the user flips GPIO_SW_OUT off during any sunrise phase. Vcc
+    // ── Shutdown path ─────────────────────────────────────────────
+    // Reached three ways: the user flipped GPIO_SW_OUT off, the T+20 auto-off
+    // fired, or battery monitoring bailed out. In every case Vcc
     // is about to drop, so don't bother freeing structs / uninit-ing decoders —
     // disarm (intentional off → don't resume), stop the watchdog, fade the DAC so
     // we don't pop, unmount the SD, let the card finish its FTL commit, drop latch.
@@ -1523,7 +1902,7 @@ static void alarm_show_help_overlay(void) {
         "#FFB020 SOUND FILES#\n"
         "Put audio in /alarm\n"
         "\n"
-        "Sunrise: dawn.mp3\n"
+        "Wake: dawn.mp3\n"
         "  %s\n"
         "Sleep: whitenoise\n"
         "  %s\n"
@@ -1584,14 +1963,22 @@ void run_alarm_clock(void) {
     alarm_settings_t alarm = {0};
     bool loaded = alarm_load(&alarm);  // hour=0xFF if never set
     if (loaded) {
-        // Restore persisted brightness preset (validate enum range)
+        // Restore persisted settings (validating every enum range: these also
+        // reach the sunrise through RTC SRAM, where a bad value would divide).
         if (alarm.brightness_preset < ALARM_BRIGHTNESS_PRESET_COUNT) {
             g_alarm_brightness_preset = (alarm_brightness_preset_t)alarm.brightness_preset;
+        }
+        g_alarm_window_min = alarm_window_idx_to_min(alarm.window_idx);
+        if (alarm.sound_mode < ALARM_SOUND_MODE_COUNT) {
+            g_alarm_sound_mode = (alarm_sound_mode_t)alarm.sound_mode;
         }
     } else {
         // First-run defaults — alarm.hour stays 0xFF; user must still set a time
         alarm.brightness_preset   = (uint8_t)g_alarm_brightness_preset;  // MEDIUM
         alarm.sleep_sound_minutes = 30;
+        alarm.window_idx          = ALARM_WINDOW_DEFAULT_IDX;            // 30 min
+        alarm.sound_mode          = (uint8_t)g_alarm_sound_mode;         // AT_WAKE
+        g_alarm_window_min        = alarm_window_idx_to_min(alarm.window_idx);
     }
 
     // Scan /alarm for the sunrise + sleep sounds (drives the inline "(no file)"
@@ -1673,15 +2060,28 @@ void run_alarm_clock(void) {
 
         bool changed = false;
 
-        // Edge: only act on the falling edge (just pressed)
-        if (!btn_left && prev_left) {
-            field = (alarm_field_t)((field + ALARM_FIELD_COUNT - 1) % ALARM_FIELD_COUNT);
+        // Edge: only act on the falling edge (just pressed). Which axis moves
+        // the cursor and which one edits depends on the region — see
+        // ALARM_FIELD_IS_TIME. On the settings rows Left/Right decrease and
+        // increase, which is the way those rows read.
+        int nav = 0, delta = 0;
+        {
+            bool on_time = ALARM_FIELD_IS_TIME(field);
+            if (!btn_left && prev_left) {
+                if (on_time) nav = -1; else delta = -1;
+            } else if (!btn_right && prev_right) {
+                if (on_time) nav = +1; else delta = +1;
+            } else if (!btn_up && prev_up) {
+                if (on_time) delta = +1; else nav = -1;
+            } else if (!btn_down && prev_down) {
+                if (on_time) delta = -1; else nav = +1;
+            }
+        }
+
+        if (nav != 0) {
+            field = alarm_field_step(field, nav);
             changed = true;
-        } else if (!btn_right && prev_right) {
-            field = (alarm_field_t)((field + 1) % ALARM_FIELD_COUNT);
-            changed = true;
-        } else if ((!btn_up && prev_up) || (!btn_down && prev_down)) {
-            int delta = (!btn_up && prev_up) ? 1 : -1;
+        } else if (delta != 0) {
             // Ensure we have a valid starting point
             if (alarm.hour == 0xFF) {
                 disp_hour = 7; disp_min = 0; disp_pm = false;
@@ -1706,6 +2106,20 @@ void run_alarm_clock(void) {
                 case ALARM_FIELD_AMPM:
                     disp_pm = !disp_pm;
                     break;
+                case ALARM_FIELD_WINDOW: {
+                    int w = (int)alarm_window_min_to_idx(g_alarm_window_min) + delta;
+                    if (w < 0) w = ALARM_WINDOW_OPT_COUNT - 1;
+                    if (w >= ALARM_WINDOW_OPT_COUNT) w = 0;
+                    g_alarm_window_min = alarm_window_idx_to_min((uint8_t)w);
+                    break;
+                }
+                case ALARM_FIELD_SOUND: {
+                    int m = (int)g_alarm_sound_mode + delta;
+                    if (m < 0) m = ALARM_SOUND_MODE_COUNT - 1;
+                    if (m >= ALARM_SOUND_MODE_COUNT) m = 0;
+                    g_alarm_sound_mode = (alarm_sound_mode_t)m;
+                    break;
+                }
                 case ALARM_FIELD_BRIGHTNESS: {
                     int p = (int)g_alarm_brightness_preset + delta;
                     if (p < 0) p = ALARM_BRIGHTNESS_PRESET_COUNT - 1;
@@ -1741,7 +2155,10 @@ void run_alarm_clock(void) {
         if (field == ALARM_FIELD_BRIGHTNESS && (prev_field != ALARM_FIELD_BRIGHTNESS || changed)) {
             uint16_t preview_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
             lcd_led_duty_cycle = preview_brightness;
-            button_led_duty_cycle = preview_brightness;
+            // Buttons preview at the CAPPED level the sunrise actually drives
+            // them to, not the LCD peak — otherwise the preview overstates them.
+            button_led_duty_cycle =
+                (uint16_t)(((uint32_t)preview_brightness * ALARM_BTN_LED_PEAK_PCT) / 100u);
             adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
             adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
         }
@@ -1776,6 +2193,8 @@ void run_alarm_clock(void) {
 
             // Sync persisted-only fields from globals before write
             alarm.brightness_preset = (uint8_t)g_alarm_brightness_preset;
+            alarm.window_idx        = alarm_window_min_to_idx(g_alarm_window_min);
+            alarm.sound_mode        = (uint8_t)g_alarm_sound_mode;
 
             // Save alarm (holds power during SD write)
             alarm_save(&alarm);
@@ -1818,7 +2237,7 @@ void run_alarm_clock(void) {
             // slips past — wrap alarm_minutes_until() to ~24h and miss entirely.
             uint8_t ss_min = alarm.sleep_sound_minutes;
             if (mins_until_arm >= 0) {
-                int room = mins_until_arm - ALARM_DAWN_WINDOW_MIN;
+                int room = mins_until_arm - (int)g_alarm_window_min;
                 if (room < 0) room = 0;
                 if (ss_min > room) ss_min = (uint8_t)room;
             }
@@ -1905,7 +2324,7 @@ static int alarm_resume_decide(const alarm_arm_state_t *s, const rtc_time_t *now
 
     if (mins_until) *mins_until = alarm_minutes_until(now, s->hour, s->minute);
 
-    int dawn_s  = ALARM_DAWN_WINDOW_MIN  * 60;
+    int dawn_s  = (int)s->window_min * 60;   // the window this alarm was armed with
     int grace_s = ALARM_RESUME_GRACE_MIN * 60;
 
     if (delta < -grace_s) return -1;   // target passed > grace ago → missed, discard
@@ -1961,6 +2380,13 @@ static bool alarm_resume_prompt_cancelled(const alarm_arm_state_t *s) {
 void alarm_resume_if_pending(void) {
     alarm_arm_state_t s;
     if (!alarm_arm_load(&s)) return;   // nothing armed → normal boot
+
+    // Restore the settings this alarm was ARMED with. The SD card isn't mounted
+    // on this path, so battery-backed RTC SRAM is the only source; without this
+    // a resumed alarm silently ramps on the compiled-in defaults instead.
+    g_alarm_window_min        = s.window_min;
+    g_alarm_sound_mode        = (alarm_sound_mode_t)s.sound_mode;
+    g_alarm_brightness_preset = (alarm_brightness_preset_t)s.brightness_preset;
 
     rtc_time_t now;
     if (!mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
