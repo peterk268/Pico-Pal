@@ -1227,6 +1227,10 @@ typedef struct {
     char title[96];
     char artist[96];
     char album[96];
+    // Appended for the Albums/Artists library (music_lib.h): raw TRCK/TPOS text
+    // ("3", "3/12"). Playback ignores these; only the library parses them.
+    char track[8];
+    char disc[8];
 } mp3_tags_t;
 
 mp3_tags_t *g_mp3_tags = NULL;
@@ -1406,12 +1410,20 @@ static void parse_id3v2(const uint8_t *raw, size_t raw_sz, mp3_tags_t *out) {
             if (out->artist[0] == '\0') copy_text_frame(out->artist, sizeof(out->artist), payload, fsz);
         } else if (strcmp(id, "TALB") == 0) {
             if (out->album[0] == '\0') copy_text_frame(out->album, sizeof(out->album), payload, fsz);
+        } else if (strcmp(id, "TRCK") == 0) {
+            if (out->track[0] == '\0') copy_text_frame(out->track, sizeof(out->track), payload, fsz);
+        } else if (strcmp(id, "TPOS") == 0) {
+            if (out->disc[0] == '\0') copy_text_frame(out->disc, sizeof(out->disc), payload, fsz);
         }
 
         off += fsz;
 
-        // Early exit if we got everything
-        if (out->title[0] && out->artist[0] && out->album[0]) break;
+        // Early exit if we got everything. track/disc are in the test so a file
+        // that lists TRCK after TALB still yields one; the cost of missing the
+        // early exit is a few more iterations over an in-RAM buffer (the loop
+        // steps frame by frame, not byte by byte), not another SD read.
+        if (out->title[0] && out->artist[0] && out->album[0] &&
+            out->track[0] && out->disc[0]) break;
     }
 }
 
@@ -2173,6 +2185,11 @@ static void mp3_build_playlist(void) {
            (unsigned long long)(t_sort_us / 1000ULL),
            g_track_count);
 }
+
+// The Albums/Artists metadata library. Included HERE, not from main.c: it needs
+// g_playlist / g_track_crt / parse_id3v2 / mp3_name_cmp / basename_from_path,
+// all of which are defined above this point in this file.
+#include "music_lib.h"
 
 // ===================================================================
 // Background playlist prefetch (home-screen preload)
@@ -6620,6 +6637,12 @@ void play_mp3_stream(const char *start_filename) {
             "Copy MP3, WAV or FLAC files to the SD card root or the music folder, then power back on.");
         mp3_message_idle_loop();
     }
+
+#if MUSIC_LIB_SELFTEST
+    // Phase-1 bench hook: build + dump the Albums/Artists library. Blocks for a
+    // full scan on first run, so MUSIC_LIB_SELFTEST must be 0 for normal use.
+    lib_selftest();
+#endif
 
     // Choose initial track index
     static uint32_t resume_position_ms = 0;
