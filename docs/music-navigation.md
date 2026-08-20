@@ -9,19 +9,57 @@ Status: **plan approved, implementation not started.**
 
 | Phase | State | Notes |
 |---|---|---|
-| 1 — `music_lib.h`: tag readers, filename parser, group build, DB load/save | not started | |
+| 1 — `music_lib.h`: tag readers, filename parser, group build, DB load/save | **DONE — hardware-validated 2026-08-20** | Self-test defines are back to 0. `MUSIC_LIB_SELFTEST 1` rebuilds+dumps the library at music launch; `MUSIC_LIB_SELFTEST_FORCE_RESCAN 1` alongside it bypasses the cache so scan+save runs every boot. Additive change in mp3.h: `track`/`disc` on `mp3_tags_t` + TRCK/TPOS in `parse_id3v2`. |
 | 2 — `draw_row_list` refactor, view state, Back rows | not started | |
 | 3 — playback context, `g_ctx_pos`, shuffle over context | not started | |
 | 4 — `Navigation` + `Rescan Library` menu rows, progress screen | not started | |
 | 5 — resume v3, shuffle v3, boot restore | not started | |
 | 6 — build + hardware validation | not started | |
 
-Nothing here is hardware-validated yet. Update this table as phases land, and
+Update this table as phases land, and
 record anything deliberately deferred or discovered on-device — a fresh session
 should be able to read this file top to bottom and know exactly where to resume.
 
 **Resuming in a new session:** read this whole document, §8 first — it holds the
 findings that override the naive approach, and the plan is wrong without them.
+
+### Phase 1 notes (2026-08-20)
+
+- Interning normalizes (trims + case-folds) **before** hashing and comparing.
+  A host test caught `"Drake"` vs `"DRAKE  "` creating two artist groups —
+  ID3 pads text frames with spaces often enough for that to be routine.
+- `lib_scan_step()` walks a forward-only cursor, not a rescan-from-zero search,
+  so driving it in small budgets is O(n) total rather than O(n²/budget).
+- Group ids are stable (the cache file references them); display order lives in
+  a separate derived `g_lib_order[]`, which is what pins "Unknown …" last.
+- Measured library footprint at init: **156 KB** of the 384 KB explicit PSRAM
+  pool, which reads 0 used beforehand.
+- Not implemented on purpose: WAV `LIST`/`INFO` tags (WAVs effectively never
+  carry them, and playback shows the filename too).
+- **First on-hardware run found one bug:** `lib_cache_save()` copied the
+  `hold_sd_busy=true` convention from the power-off savers and so tore the LCD
+  down without restarting it. It only reproduced on the boot that actually wrote
+  the cache. Fixed by dropping the teardown — see finding G.
+- Real-card numbers (116 tracks, mixed MP3/FLAC): full scan **5.0 s** (~43 ms
+  per file), cache load **19-31 ms** with zero file reads, 84 artists /
+  25 albums, string pool 1771 / 65536 bytes, library 156 KB of the 384 KB PSRAM
+  pool. Extrapolated to a full 4096-track card: ~3 min for the one-time scan,
+  which is why it must never run at boot (finding D) and needs the progress
+  screen + switch-off poll (finding F).
+- **Validated on hardware 2026-08-20:** cache round-trip (scan → save → reload
+  with 0 file reads), two consecutive forced full rescans each ending in a clean
+  power-off, tags read correctly from MP3/FLAC, multi-disc ordering
+  (Céline Dion 1.1 → 2.6 → untagged), UTF-8/Arabic filenames intact, and the
+  filename parser carrying tagless files (Backstreet Boys grouped 5 tracks with
+  only 1 tagged).
+
+**Known cosmetic quirks in the real data, not bugs:**
+
+- Albums is a long list of 1-track entries on a singles-heavy card. Phase 2
+  should decide whether to hide single-track albums or show a per-row count.
+- Files named `Title - Artist.mp3` (reversed) parse backwards — `All I Have To
+  Give` and `Can't Decide` land in the artist list. Unfixable in code without
+  guessing; tagging those files corrects it.
 
 ---
 
@@ -519,8 +557,18 @@ auto-swap are all suppressed for the duration.
 Write to `music_db.tmp`, then `f_rename()` over the real file, so an interrupted
 write can never leave a half-valid DB (the magic/version check would catch most
 of it; the rename makes it structural). Chunked writes with a watchdog pet per
-chunk, wrapped in the `shutdown_lcd(false,false)` / `start_lcd()` pattern that
-every other SD write in the music path uses.
+chunk.
+
+**Corrected on hardware (2026-08-20): no `shutdown_lcd()`/`start_lcd()` wrap.**
+The plan originally said to use the teardown "that every other SD write in the
+music path uses". That was wrong twice over. Every teardown call site in this
+codebase passes `hold_sd_busy=true`, meaning it is on a power-off path that
+deliberately never restarts the LCD — so copying the pattern mid-session parked
+the video engine for the rest of the session and the watchdog rebooted a few
+seconds later. And restarting it instead would mean doing a shutdown/start pair
+mid-session, which is what `display_freeze()` does and is known-unstable. The
+teardown is only cosmetic (it suppresses the core1 render XIP-thrash glitch), so
+the write simply doesn't take it; by phase 4 it runs under the progress screen.
 
 ### H. Resume-file versioning
 
