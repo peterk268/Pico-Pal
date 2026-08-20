@@ -72,8 +72,12 @@ static void mp3_get_spk_gain_text(char *out, size_t sz) {
 // ================================================================
 
 static void mp3_toggle_shuffle(void) {
+    // Same two lines the START handler in mp3.h runs -- the order itself is
+    // rebuilt at the playlist level on the next track change, not here. The
+    // printf matches START's so both routes can be counted on the UART.
     g_shuffle_enabled       = !g_shuffle_enabled;
     g_shuffle_needs_rebuild = true;
+    printf("Shuffle: %s (menu)\n", g_shuffle_enabled ? "ON" : "OFF");
 }
 
 static void mp3_repeat_inc(void) {
@@ -640,6 +644,35 @@ void run_mp3_bg_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right
 #endif // MP3_BG_RUNTIME_SELECT
 
 // ================================================================
+// Sub-screen playback hold
+// ================================================================
+// run_settings_screen / run_mp3_bg_screen / run_bt_screen are their own
+// blocking loops and do NOT service the audio pump, so they keep exactly the
+// behaviour the whole menu used to have: hold playback for as long as they are
+// up, then restore the caller's pause state on the way out. Only the top-level
+// menu below plays through. Restoring from the CAPTURED state (not an
+// unconditional unpause) is what stops a sub-screen from resuming a track the
+// user had deliberately paused.
+typedef struct { bool was_paused; } mp3_menu_hold_t;
+
+static mp3_menu_hold_t mp3_menu_hold_audio(void) {
+    mp3_menu_hold_t h;
+    h.was_paused = paused;
+    if (!paused) {
+        paused = true;
+        toggle_speakers_if_paused();
+    }
+    return h;
+}
+
+static void mp3_menu_release_audio(mp3_menu_hold_t h) {
+    if (!h.was_paused && paused) {
+        paused = false;
+        toggle_speakers_if_paused();
+    }
+}
+
+// ================================================================
 // Main menu function — called from mp3.h on START+SELECT
 // LVGL is already initialized; uses overlay container, no deinit/reinit.
 // ================================================================
@@ -689,10 +722,35 @@ void open_mp3_menu(void) {
     static uint64_t last_tick = 0;
     last_tick = time_us_64();
 
+    // Redraws are gated by the audio budget (see mp3_ui_budget_ok), so an input
+    // handled during a tight window has to remember that the list still owes a
+    // repaint rather than dropping it. lv_work_pending is the wider "something
+    // is waiting to be drawn" flag the budget guard uses to decide whether
+    // forcing a pass through is worth an audio chunk -- it covers the top-bar
+    // clock/battery refresh as well as the list itself.
+    bool redraw_pending  = false;
+    bool lv_work_pending = true;   // the initial draw above still owes a flush
+
     // ================================================================
     // Input loop
+    //
+    // Music keeps playing underneath this menu: every pass services
+    // mp3_ui_audio_service() BEFORE any UI work, and the LVGL half runs only
+    // when mp3_ui_budget_ok() says there is room before the next refill --
+    // the same reserve the playback loop gives its own controls pass. Both are
+    // no-ops when nothing is playing, so the menu behaves as it always did if
+    // it is ever opened with no track open.
     // ================================================================
     while (true) {
+
+        // ---- AUDIO FIRST, every pass, before anything else ----
+        mp3_pump_result_t pump = mp3_ui_audio_service();
+        if (pump == MP3_PUMP_END) {
+            // Track ended. Close so the player can advance the playlist; the
+            // caller in mp3.h picks this up and leaves via END_PLAYBACK.
+            g_mp3_ui_track_ended = true;
+            break;
+        }
 
         // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
         // always consume it to tick the top-bar clock (RTC read), and only run
@@ -703,6 +761,7 @@ void open_mp3_menu(void) {
             process_bat_percent();
 #endif
             update_status_label(status_label);
+            lv_work_pending = true;
         }
 
         bool iox_nint = gpio_read(GPIO_IOX_nINT);
@@ -714,6 +773,18 @@ void open_mp3_menu(void) {
             down  = gpio_read(IOX_B_DOWN);
             left  = gpio_read(IOX_B_LEFT);
             right = gpio_read(IOX_B_RIGHT);
+
+            // nINT is shared across both IOX ports and only a READ clears it, so
+            // a Port1-sourced interrupt survives the Port0 read above and leaves
+            // the line asserted forever. Harmless when this loop idled at 5 ms a
+            // pass; now that it spins for the audio pump it would mean a ~200 us
+            // I2C transaction EVERY pass, which is enough to starve the decode.
+            // Same service the playback loop does after its own button read.
+#if ENABLE_ESP
+            esp_event_poll();
+#else
+            if (!gpio_read(GPIO_IOX_nINT)) iox_clear_port1_latch();
+#endif
         }
 
         // B, power switch, or low battery → exit
@@ -758,22 +829,31 @@ void open_mp3_menu(void) {
         if (a_edge) {
             // Time & Battery → sub-screen: hand off the same list widget
             if (it->action == IG_ACT_TIME_BATTERY) {
+                mp3_menu_hold_t hold = mp3_menu_hold_audio();
                 run_settings_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
                 // Restore the menu into the same list and reset hints
                 draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);
+                lv_work_pending = true;
+                mp3_menu_release_audio(hold);   // redraw first, then let audio back in
 #ifdef MP3_BG_RUNTIME_SELECT
             } else if (it->action == IG_ACT_MUSIC_BG) {
+                mp3_menu_hold_t hold = mp3_menu_hold_audio();
                 run_mp3_bg_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
                 draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);
+                lv_work_pending = true;
+                mp3_menu_release_audio(hold);
                 b = prev_b = 1;   // swallow the B that exited the sub-screen
 #endif
 #if ENABLE_ESP
             } else if (it->action == IG_ACT_BLUETOOTH) {
+                mp3_menu_hold_t hold = mp3_menu_hold_audio();
                 run_bt_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
                 draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
                 mp3_update_hints(it, hint_left, hint_right);
+                lv_work_pending = true;
+                mp3_menu_release_audio(hold);
                 b = prev_b = 1;   // swallow the B that exited the sub-screen
 #endif
             } else if (it->press_a) {
@@ -781,29 +861,99 @@ void open_mp3_menu(void) {
             }
         }
 
-        // Redraw on any input change
-        if (up_edge || down_edge || left_edge || right_edge || a_edge) {
-            draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
-            mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
-        }
+        // Note the redraw rather than doing it here: the LVGL half below runs
+        // only when the audio budget allows, and an input handled inside a tight
+        // window must still repaint once there is room.
+        if (up_edge || down_edge || left_edge || right_edge || a_edge)
+            redraw_pending = lv_work_pending = true;
 
         prev_up=up; prev_down=down; prev_left=left; prev_right=right;
         prev_a=a; prev_b=b;
 
-        uint64_t now = time_us_64();
-        uint64_t dt_ms = (now - last_tick) / 1000;
-        last_tick = now;
+        // The controls above can be expensive -- Clear Queue writes the SD card,
+        // Sort re-sorts the playlist, EQ / Audio Output reload DAC registers --
+        // so give the pump another pass before spending anything on LVGL.
+        pump = mp3_ui_audio_service();
+        if (pump == MP3_PUMP_END) {
+            g_mp3_ui_track_ended = true;
+            break;
+        }
 
-        lv_tick_inc((uint32_t)dt_ms);
-        lv_timer_handler();
+        // Keep LVGL's clock on real time. Sub-millisecond remainders are CARRIED,
+        // not dropped: without the old 5 ms sleep this loop runs far faster than
+        // 1 kHz, and parking last_tick at `now` every pass would hand
+        // lv_tick_inc() a steady 0 and stall the UI clock. Same fix, same reason,
+        // as the playback loop's last_lvgl_update carry.
+        uint64_t now        = time_us_64();
+        uint64_t elapsed_us = now - last_tick;
+        uint32_t dt_ms      = (uint32_t)(elapsed_us / 1000);
+        if (dt_ms) {
+            lv_tick_inc(dt_ms);
+            last_tick = now - (elapsed_us % 1000);
+        }
+
+        // LVGL only when there is room before the next refill. MP3_PUMP_YIELD
+        // means the decoder just fell behind and the playback loop would have
+        // `continue`d past its own UI -- so do the same here.
+        if (pump != MP3_PUMP_YIELD && mp3_ui_budget_ok(lv_work_pending)) {
+            // Audio plays under this menu now, so the volume pot and the
+            // headphone-jack detect have to keep working. Self-paced to 100 ms
+            // internally; sits inside the budget gate for the same reason the
+            // playback loop puts it at the top of its gated controls pass.
+            read_volume(&i2s_config);
+
+            if (redraw_pending) {
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
+                mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
+                redraw_pending = false;
+            }
+            lv_timer_handler();
+
+            // lv_timer_handler() only RENDERS when LVGL's own refresh timer is
+            // due (LV_DISP_DEF_REFR_PERIOD, 60 ms). Gating it against the audio
+            // budget as well means a keypress had to wait for that 60 ms timer
+            // and this gate's ~40 ms open window to coincide -- three unrelated
+            // periods beating against each other (plus the flush's vblank wait),
+            // which is what made menu input feel laggy and, worse, INCONSISTENT.
+            // Force the refresh instead: we are already inside the gate, so the
+            // reserve guarantees there is room for it. Cheap when nothing is
+            // dirty (_lv_disp_refr_timer early-outs on inv_p == 0).
+            if (lv_work_pending) {
+                lv_refr_now(NULL);
+                lv_work_pending = false;
+            }
+        }
 
         watchdog_update();
-        sleep_ms(5);
+        // Was sleep_ms(5). With a track running underneath, five idle
+        // milliseconds are five the pump cannot use, so match the playback
+        // loop's sleep_us(10); keep the old pacing when nothing is playing.
+        if (g_mp3_audio_ctx) sleep_us(10);
+        else                 sleep_ms(5);
         tight_loop_contents();
     }
 
     // Remove overlay — existing MP3 LVGL objects become visible again
     lv_obj_del(overlay);
     mp3_menu_items_free();
-    sleep_ms(20);
+
+    // Was sleep_ms(20). Same settle, but service audio across it so closing the
+    // menu doesn't cost the refill a fifth of a buffer period.
+    //
+    // NOT when we are leaving because the track ENDED: the context is still live
+    // (it is only cleared at END_PLAYBACK) but the stream is at EOF, so pumping
+    // it here just re-runs the replay path and books a phantom underrun against
+    // replayed_chunk_count -- the counter printed at the end of every track.
+    if (!g_mp3_audio_ctx || g_mp3_ui_track_ended) {
+        sleep_ms(20);
+    } else {
+        uint64_t settle_start = time_us_64();
+        while (time_us_64() - settle_start < 20000) {
+            if (mp3_ui_audio_service() == MP3_PUMP_END) {
+                g_mp3_ui_track_ended = true;
+                break;
+            }
+            tight_loop_contents();
+        }
+    }
 }

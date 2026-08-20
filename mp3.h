@@ -3150,6 +3150,578 @@ typedef enum {
     PLAY_RESULT_SELECTED
 } play_result_t;
 
+// ===================================================================
+// AUDIO PUMP  --  the MP3 app's audio service, callable from a modal UI
+// ===================================================================
+// This is the BT ring refill + I2S DMA feed/rotate + decode section that used
+// to live inline in mp3_play_single_track()'s main loop, lifted out VERBATIM so
+// a blocking UI loop (the MP3 menu overlay) can keep the player fed instead of
+// having to pause the track for as long as it is up. Nothing about the audio
+// path changed in the move: same order, same guards, same statics.
+//
+// The state it mutates still lives as ordinary locals of mp3_play_single_track;
+// the context below holds POINTERS to them, so the other ~1500 lines of that
+// function (seek, save/shutdown, time display, controls) are untouched and keep
+// reading and writing the exact same variables they always did.
+//
+// Callers must honour the return value the way the inline code's control flow
+// did -- MP3_PUMP_YIELD was a `continue`, MP3_PUMP_END was a `goto END_PLAYBACK`
+// with ->result already set.
+typedef enum {
+    MP3_PUMP_OK = 0,   // nothing special: carry on to controls / UI
+    MP3_PUMP_YIELD,    // was `continue`: skip UI this pass, let decode catch up
+    MP3_PUMP_END       // was `goto END_PLAYBACK`: track over, ->result is set
+} mp3_pump_result_t;
+
+typedef struct {
+    // ---- fixed for the whole track (never reassigned inside the loop) ----
+    mp3_stream_t *stream;
+    drwav        *wav;
+    drflac       *flac;
+    m4a_t        *m4a;
+    drmp3        *mp3;
+    bool          is_wav;
+    bool          is_flac;
+    bool          is_m4a;
+    uint32_t      track_sample_rate;
+    uint8_t       channels;
+    drflac_seekpoint *flac_seekcache;
+
+    // ---- live loop state: pointers to mp3_play_single_track()'s locals ----
+    i2s_sample_t **buf_play;
+    i2s_sample_t **buf_decoding;
+    bool          *fill_ready;
+    uint64_t      *played_frames;
+    uint32_t      *replayed_chunk_count;
+    uint32_t      *flac_seekcache_count;
+    bool          *next_track_requested;
+    play_result_t *result;
+
+#if ENABLE_ESP && USE_I2S_32BIT
+    uint32_t *bt_send_off;
+    uint32_t *bt_next_ask_us;
+    uint16_t *bt_free_est;
+    bool     *bt_free_known;
+    uint8_t  *bt_bad_state;
+    uint32_t *bt_rs_phase;
+    uint32_t *bt_play_frames;
+    uint32_t *bt_decoded_frames;
+#endif
+} mp3_audio_ctx_t;
+
+// Was `static uint64_t last_i2s` inside the playback loop -- same single
+// instance, same zero-init, same persistence across tracks; it just has to be
+// reachable from both the pump and the UI-budget guard that reads it.
+static uint64_t g_mp3_last_i2s = 0;
+
+// Set for as long as a track is open (see mp3_play_single_track); NULL means
+// nothing is playing and the pump must not be called.
+static mp3_audio_ctx_t *g_mp3_audio_ctx = NULL;
+
+static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
+    // Aliases, so the body below is a byte-for-byte copy of what used to be
+    // inline. The read-only ones are real locals (the compiler keeps them in
+    // registers exactly as before); the mutable ones are macros onto the
+    // caller's variables so every write lands where it always did.
+    mp3_stream_t *const stream            = ctx->stream;
+    drwav        *const wav               = ctx->wav;
+    drflac       *const flac              = ctx->flac;
+    m4a_t        *const m4a               = ctx->m4a;
+    drmp3        *const mp3               = ctx->mp3;
+    const bool          is_wav            = ctx->is_wav;
+    const bool          is_flac           = ctx->is_flac;
+    const bool          is_m4a            = ctx->is_m4a;
+    const uint32_t      track_sample_rate = ctx->track_sample_rate;
+    const uint8_t       channels          = ctx->channels;
+    drflac_seekpoint *const flac_seekcache = ctx->flac_seekcache;
+    (void)stream; (void)wav; (void)flac; (void)m4a; (void)mp3;
+    (void)track_sample_rate; (void)channels; (void)flac_seekcache;
+
+    #define last_i2s              g_mp3_last_i2s
+    #define buf_play              (*ctx->buf_play)
+    #define buf_decoding          (*ctx->buf_decoding)
+    #define fill_ready            (*ctx->fill_ready)
+    #define played_frames         (*ctx->played_frames)
+    #define replayed_chunk_count  (*ctx->replayed_chunk_count)
+    #define flac_seekcache_count  (*ctx->flac_seekcache_count)
+    #define next_track_requested  (*ctx->next_track_requested)
+    #define result                (*ctx->result)
+#if ENABLE_ESP && USE_I2S_32BIT
+    #define bt_send_off           (*ctx->bt_send_off)
+    #define bt_next_ask_us        (*ctx->bt_next_ask_us)
+    #define bt_free_est           (*ctx->bt_free_est)
+    #define bt_free_known         (*ctx->bt_free_known)
+    #define bt_bad_state          (*ctx->bt_bad_state)
+    #define bt_rs_phase           (*ctx->bt_rs_phase)
+    #define bt_play_frames        (*ctx->bt_play_frames)
+    #define bt_decoded_frames     (*ctx->bt_decoded_frames)
+#endif
+
+    // Same dispatch the playback loop uses; redefined here because that one is
+    // declared further down the file, inside mp3_play_single_track.
+#if USE_I2S_32BIT
+#define DECODE_FRAMES(dst) \
+    (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
+     : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
+     : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s32(m4a,  PCM_FRAME_COUNT, (int32_t *)(dst)) \
+               : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst)))
+#else
+#define DECODE_FRAMES(dst) \
+    (is_wav  ? (uint64_t)drwav_read_pcm_frames_s16(wav,   PCM_FRAME_COUNT, (dst)) \
+     : is_flac ? (uint64_t)drflac_read_pcm_frames_s16(flac, PCM_FRAME_COUNT, (drflac_int16 *)(dst)) \
+     : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s16(m4a,  PCM_FRAME_COUNT, (int16_t *)(dst)) \
+               : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst)))
+#endif
+
+    // ---- BEGIN verbatim body (was mp3_play_single_track's loop) ----
+#if ENABLE_ESP
+            // Event-driven (ESP doorbell): on a connect edge take audio over to BT
+            // (DAC off); while streaming, a doorbell is the ESP asking for a ring
+            // refill -> it just sets g_bt_refill_wanted (no UART). Serviced by
+            // esp_event_poll() in the controls block. See [[project_bt_audio_plan]].
+            bt_music_doorbell();
+#endif
+#if ENABLE_ESP && USE_I2S_32BIT
+            // Demand refill: when the ESP asked (doorbell) and we're streaming,
+            // send ONE chunk (proven blocking path, ~6.6 ms) of the current buffer
+            // to the ESP ring, reading ring-free + BT state back off MISO to pace
+            // the top-up (no timer) and to catch a disconnect. Self-limits: sends
+            // until MISO shows the ring topped up (free <= TARGET) then clears the
+            // flag; the next doorbell re-arms it. Gaps to silence while paused.
+            // Refill paced ONLY by the ESP's ring level -- no RP-side timer. The
+            // ESP's A2DP media task is the metronome (it drains the ring at true
+            // real time off its own clock, exactly as the I2S DREQ did for the
+            // DAC); we just keep the ring fed and let the free-space it reports on
+            // MISO push back, the same shape as i2s_dma_write_direct_non_blocking()
+            // returning false when the DMA is busy. See esp_link_spi.h.
+            if (g_bt_streaming && !paused) {
+                // Doorbell = "worth looking now" hint ONLY. Never required: its
+                // toggle-edge is lossy, and everything below re-derives its own
+                // schedule from measured free space.
+                if (g_bt_refill_wanted) {
+                    g_bt_refill_wanted = false;
+                    bt_next_ask_us     = time_us_32();
+                }
+                // Normally ONE chunk per pass, so each blocking burst is ~3.3ms and
+                // the UI stays smooth. But that caps delivery at chunk*passes/sec,
+                // and a UI-bound loop (LVGL redraw + SD reads while scrolling the
+                // track list) drops to ~28 passes/sec = ~28k frames/s against the
+                // 44.1k we owe -- the ring drains to empty and the ESP pads silence.
+                // So when the ring is behind, audio wins: keep sending inside this
+                // pass until it's comfortable again.
+                for (uint32_t chunk = 0; chunk < ESP_SPI_AUDIO_MAX_CHUNKS_PER_PASS; ++chunk) {
+                    uint32_t rem = (bt_send_off < bt_play_frames)
+                                 ? (bt_play_frames - bt_send_off) : 0;
+                    if (!rem) break;                       // buffer done; rotate below
+                    if ((int32_t)(time_us_32() - bt_next_ask_us) < 0) break;  // no room yet
+
+                    uint32_t nf = rem > ESP_SPI_AUDIO_CHUNK_FRAMES
+                                ? ESP_SPI_AUDIO_CHUNK_FRAMES : rem;
+                    // Never offer more than the ring said it can hold: the ESP
+                    // DROPS the tail it can't fit and reports nothing, so anything
+                    // past `free` is silently lost audio. nf==0 still clocks a tiny
+                    // header-only peek, which refreshes free/state for us.
+                    if (bt_free_known && nf > bt_free_est) nf = bt_free_est;
+
+                    uint16_t bt_free = 0xFFFFu; uint8_t bt_st = 0xFFu;
+                    size_t sent = esp_link_spi_audio_send_chunk_s32(
+                        (const int32_t *)buf_play + (size_t)bt_send_off * channels,
+                        nf, channels, g_bt_gain_q8, &bt_free, &bt_st);
+                    bt_send_off += sent;      // ONLY what actually went out
+
+                    if (bt_free != 0xFFFFu) {
+                        // Reported level lags one transaction, so discount what we
+                        // just added to approximate the level right now.
+                        uint32_t f = (bt_free > sent) ? (bt_free - (uint32_t)sent) : 0;
+                        bt_free_est   = (uint16_t)f;
+                        bt_free_known = true;
+                        if (f >= ESP_SPI_AUDIO_CHUNK_FRAMES) {
+                            bt_next_ask_us = time_us_32();     // room now: keep going
+                        } else {
+                            // Not enough room for a full chunk, so don't spend an
+                            // SPI transaction until it has drained enough. Derived
+                            // from the measured level and re-derived on EVERY
+                            // transaction, so error cannot accumulate: this predicts
+                            // when to next READ the ring, it does not generate audio
+                            // timing (that's what made the old metronome drift).
+                            uint32_t need = ESP_SPI_AUDIO_CHUNK_FRAMES - f;
+                            uint32_t rate = track_sample_rate ? track_sample_rate : 44100;
+                            bt_next_ask_us = time_us_32()
+                                           + (uint32_t)((uint64_t)need * 1000000ull / rate);
+                        }
+                    } else {
+                        bt_next_ask_us = time_us_32() + 2000;  // no status; retry soon
+                    }
+
+                    // Disconnect: one glitched or stale status byte must not tear
+                    // down the whole BT path, so require two consecutive readings.
+                    if (bt_st != 0xFFu && bt_st != ESP_LINK_BT_STREAMING) {
+                        if (++bt_bad_state >= 2) {
+                            bt_stream_dropped();   // audio back to the speaker
+                            bt_on_stream_lost();   // ...and decide the radio's fate
+                        }
+                    } else if (bt_st != 0xFFu) {
+                        bt_bad_state = 0;
+                    }
+#if MP3_BT_REFILL_DEBUG
+                    {
+                        static uint32_t d_last = 0, d_sent = 0, d_txn = 0;
+                        static int32_t  d_peak = 0;
+                        d_sent += (uint32_t)sent; d_txn++;
+                        // Peak |sample| of what we just shipped, taken from the
+                        // SOURCE (pre-gain) so it separates "the buffer is silent"
+                        // from "the gain zeroed it" from "the data was fine and the
+                        // problem is downstream on the ESP/BT side".
+                        {
+                            const int32_t *sp = (const int32_t *)buf_play
+                                              + (size_t)(bt_send_off - sent) * channels;
+                            for (size_t i = 0; i < (size_t)sent * channels; ++i) {
+                                int32_t v = sp[i] >> 16;
+                                if (v < 0) v = -v;
+                                if (v > d_peak) d_peak = v;
+                            }
+                        }
+                        uint32_t d_now = time_us_32();
+                        if (d_now - d_last > 1000000u) {
+                            // Healthy == f/s tracking the sample rate, gain near 256,
+                            // peak in the thousands (int16 full scale is 32767).
+                            printf("[bt] %lu f/s over %lu txn, free=%u st=%u off=%lu "
+                                   "gain=%u peak=%ld mono=%d\n",
+                                   (unsigned long)d_sent, (unsigned long)d_txn,
+                                   (unsigned)bt_free, (unsigned)bt_st,
+                                   (unsigned long)bt_send_off,
+                                   (unsigned)g_bt_gain_q8, (long)d_peak,
+                                   (int)g_mono_audio);
+                            d_last = d_now; d_sent = 0; d_txn = 0; d_peak = 0;
+                        }
+                    }
+#endif
+                    // Keep burst-filling until the ring is back up to the RESUME
+                    // watermark (not merely out of the urgent band) so one episode
+                    // fully recovers; then hand the loop back to the UI and return
+                    // to one chunk per pass.
+                    if (!bt_free_known || bt_free_est <=
+                        (ESP_SPI_AUDIO_RING_FRAMES - ESP_SPI_AUDIO_RESUME_FRAMES))
+                        break;
+                }
+            }
+#endif
+
+            uint64_t i2s_now = time_us_64();
+
+            bool rotate_audio_buffers = false;
+            bool replay_previous_chunk = false;
+            bool dma_accepted;
+
+#if ENABLE_ESP && USE_I2S_32BIT
+            if (g_bt_streaming) {
+                // BT owns the audio: DAC off, I2S DMA idle, NO timer. The ESP's
+                // refill doorbell paces everything; sending happens in the demand
+                // refill block at the loop top. Here we only "consume" -- rotate to
+                // the next decoded buffer once the current one has been fully
+                // streamed to the ESP (bt_send_off) AND the next is decoded. The
+                // shared swap block below then resets bt_send_off. Demand-driven
+                // decode => no drift. See [[project_bt_audio_plan]].
+                dma_accepted = (!paused && bt_send_off >= bt_play_frames && fill_ready);
+                if (dma_accepted) {
+                    rotate_audio_buffers = true;
+                }
+            } else
+#endif
+            {
+                if (paused) {
+                    dma_accepted = i2s_dma_write_silence_non_blocking(&i2s_config);
+                } else {
+                    const i2s_sample_t *dma_src;
+                    if (fill_ready) {
+                        dma_src = buf_decoding;
+                        rotate_audio_buffers = true;
+                    } else {
+                        // Decoder fell behind: replay last known-good audio.
+                        dma_src = buf_play;
+                        replay_previous_chunk = true;
+                    }
+#if USE_I2S_32BIT
+                    dma_accepted = i2s_dma_write_direct_non_blocking(&i2s_config, dma_src); // zero-copy from PSRAM
+#else
+                    dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
+#endif
+                }
+            }
+
+            if (dma_accepted) {
+                if (rotate_audio_buffers) {
+                    // DMA accepted buf_decoding; swap so old buf_play becomes new decode target.
+                    i2s_sample_t *old = buf_play;
+                    buf_play     = buf_decoding;
+                    buf_decoding = old;
+
+                    fill_ready = false;  // decode again on next loop
+#if ENABLE_ESP && USE_I2S_32BIT
+                    bt_send_off    = 0;  // new buffer -> stream it from the start
+                    bt_play_frames = bt_decoded_frames;   // ride along with the swap
+#endif
+                }
+                last_i2s = i2s_now;
+
+                if (replay_previous_chunk) {
+                    replayed_chunk_count++;
+                    // Skip UI work this iteration so the next decode catches up.
+                    return MP3_PUMP_YIELD;
+                }
+            }
+
+            // Decode into buf_decoding only when we actually need another chunk.
+            if (!fill_ready && !paused) {
+#if MP3_IO_PROFILE
+                g_prof_io_us = 0; g_prof_io_bytes = 0; g_prof_io_count = 0;
+#endif
+                uint64_t decode_start = time_us_64();
+                uint64_t frames = DECODE_FRAMES(buf_decoding);
+                uint64_t decode_us = time_us_64() - decode_start;
+                // Track max decode time per format for diagnostics
+                static uint64_t max_decode_us = 0;
+                if (decode_us > max_decode_us) {
+                    max_decode_us = decode_us;
+                    const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
+                    printf("  [%s max decode: %llu us (budget: 70ms)]\n", fmt, decode_us);
+                }
+#if MP3_IO_PROFILE
+                // Windowed decode/IO split. decode_us INCLUDES g_prof_io_us (the
+                // reads happen inside DECODE_FRAMES), so cpu = decode - io.
+                {
+                    static uint32_t w_n, w_reads;
+                    static uint32_t w_dec_sum, w_dec_max, w_io_sum, w_io_max, w_bytes;
+                    static uint32_t w_dec_min = 0xFFFFFFFFu, w_cpu_max;
+                    uint32_t d  = (uint32_t)decode_us;
+                    uint32_t io = g_prof_io_us;
+                    uint32_t cpu = (d > io) ? (d - io) : 0;
+                    w_n++; w_reads += g_prof_io_count; w_bytes += g_prof_io_bytes;
+                    w_dec_sum += d; w_io_sum += io;
+                    if (d   > w_dec_max) w_dec_max = d;
+                    if (d   < w_dec_min) w_dec_min = d;
+                    if (io  > w_io_max)  w_io_max  = io;
+                    if (cpu > w_cpu_max) w_cpu_max = cpu;
+                    if (w_n >= MP3_IO_PROFILE_WINDOW) {
+                        const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
+                        printf("[PROF %s] n=%lu dec avg/min/max=%lu/%lu/%lu us | io avg/max=%lu/%lu us"
+                               " | cpu max=%lu us | reads=%lu (%lu B)\n",
+                               fmt, (unsigned long)w_n,
+                               (unsigned long)(w_dec_sum / w_n), (unsigned long)w_dec_min,
+                               (unsigned long)w_dec_max,
+                               (unsigned long)(w_io_sum / w_n), (unsigned long)w_io_max,
+                               (unsigned long)w_cpu_max,
+                               (unsigned long)w_reads, (unsigned long)w_bytes);
+                        w_n = w_reads = w_dec_sum = w_dec_max = w_io_sum = w_io_max = 0;
+                        w_bytes = w_cpu_max = 0; w_dec_min = 0xFFFFFFFFu;
+                    }
+                }
+#endif
+
+                if (frames > 0) {
+                    played_frames += frames;
+                    mp3_zero_pcm_tail(buf_decoding, frames, PCM_FRAME_COUNT, channels);
+#if ENABLE_ESP && USE_I2S_32BIT
+                    // Resample this buffer down to 44.1k for the BT tee (the ESP's
+                    // A2DP source is fixed at 44100 -- see the helper). AFTER the
+                    // played_frames accounting above, which must stay in the
+                    // track's own rate so the time display / seek stay correct.
+                    // Only the BT tee consumes a resampled buffer: while streaming
+                    // the DAC is powered down and the I2S path is skipped entirely.
+                    bt_decoded_frames = (g_bt_streaming && track_sample_rate > 44100u)
+                        ? mp3_resample_to_44100_inplace(buf_decoding, PCM_FRAME_COUNT,
+                              track_sample_rate, channels, &bt_rs_phase)
+                        : PCM_FRAME_COUNT;
+#endif
+
+                    // Record a seekpoint every ~10 seconds for FLAC files without a seektable.
+                    // f_tell is up to FLAC_READ_AHEAD_BYTES ahead of the actual decode position;
+                    // we subtract that to ensure the stored offset is before the true frame boundary
+                    // so the binary search can always find the frame by scanning forward.
+                    if (is_flac && flac_seekcache && flac_seekcache_count < FLAC_SEEK_CACHE_ENTRIES) {
+                        drflac_uint64 next_sp = flac_seekcache[flac_seekcache_count - 1].firstPCMFrame
+                                                + FLAC_SEEK_INTERVAL_FRAMES;
+                        if (played_frames >= next_sp) {
+                            uint64_t fp = (uint64_t)f_tell(&stream->file);
+                            drflac_uint64 off = (fp > flac->firstFLACFramePosInBytes + FLAC_READ_AHEAD_BYTES)
+                                                ? (drflac_uint64)(fp - flac->firstFLACFramePosInBytes - FLAC_READ_AHEAD_BYTES)
+                                                : 0;
+                            flac_seekcache[flac_seekcache_count].firstPCMFrame  = played_frames;
+                            flac_seekcache[flac_seekcache_count].flacFrameOffset = off;
+                            flac_seekcache[flac_seekcache_count].pcmFrameCount  =
+                                flac->maxBlockSizeInPCMFrames ? flac->maxBlockSizeInPCMFrames : 4096;
+                            flac_seekcache_count++;
+                            flac->seekpointCount = flac_seekcache_count;
+                        }
+                    }
+                }
+
+                // With direct blocking SD reads, a 0-frame decode means true EOF
+                // for every format (no transient ring-empty underrun anymore).
+                bool at_eof = (frames == 0);
+
+                if (frames == 0) {
+                    if (at_eof) {
+                        // Handle repeat logic
+                        if (g_repeat_mode == REPEAT_OFF) {
+                            printf("EOF reached (no repeat) -> next track\n");
+                            next_track_requested = true;
+                            result = PLAY_RESULT_NEXT;
+                            return MP3_PUMP_END;
+                        }
+
+                        // Restart same track
+                        printf("EOF reached -> restarting track (repeat)\n");
+                        if (is_wav) {
+                            drwav_seek_to_pcm_frame(wav, 0);
+                        } else if (is_flac) {
+                            drflac_seek_to_pcm_frame(flac, 0);
+                        } else if (is_m4a) {
+                            m4a_seek_to_pcm_frame(m4a, 0);
+                        } else {
+                            // Skip the ID3v2 tag like the initial open so drmp3_init
+                            // starts on audio frames (and doesn't re-read the whole
+                            // tag, artwork included, through the shared allocator).
+                            mp3_skip_id3v2(&stream->file, stream);
+                            stream->eof = false;
+                            drmp3_uninit(mp3);
+                            memset(mp3, 0, sizeof(drmp3));
+                            if (!drmp3_init(mp3, mp3_fatfs_read,
+                                            NULL, NULL, drmp3_on_meta, stream, &s_drmp3_alloc)) {
+                                printf("E drmp3_init after repeat\n");
+                                result = PLAY_RESULT_NEXT;
+                                return MP3_PUMP_END;
+                            }
+                        }
+
+                        // REPEAT_ONE: do only one extra loop, then OFF
+                        if (g_repeat_mode == REPEAT_ONE) {
+                            g_repeat_mode = REPEAT_OFF;
+                            update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
+                            printf("Repeat ONE complete -> Repeat OFF\n");
+                        }
+
+                        fill_ready = false;
+                        // Reset seek correction: time restarts from 0
+                        g_time_display_base_frames = played_frames;
+                        g_time_display_offset_ms   = 0;
+                        return MP3_PUMP_YIELD;
+                    }
+                    // Not EOF but no frames – try again next cycle
+                } else {
+                    fill_ready = true;
+                }
+            }
+    // ---- END verbatim body ----
+
+#undef DECODE_FRAMES
+#undef last_i2s
+#undef buf_play
+#undef buf_decoding
+#undef fill_ready
+#undef played_frames
+#undef replayed_chunk_count
+#undef flac_seekcache_count
+#undef next_track_requested
+#undef result
+#if ENABLE_ESP && USE_I2S_32BIT
+#undef bt_send_off
+#undef bt_next_ask_us
+#undef bt_free_est
+#undef bt_free_known
+#undef bt_bad_state
+#undef bt_rs_phase
+#undef bt_play_frames
+#undef bt_decoded_frames
+#endif
+    return MP3_PUMP_OK;
+}
+
+// ===================================================================
+// Modal-UI audio service  (used by the MP3 menu overlay)
+// ===================================================================
+// A blocking UI loop can call these to keep the player fed instead of having to
+// pause the track for as long as it is up. Both are no-ops / permissive when
+// nothing is playing, so they are safe to call from screens that the in-game
+// menu also uses.
+
+// Set by the pump-driven UI when the track ENDED while a modal screen was up:
+// the screen closes itself and mp3_play_single_track advances the playlist
+// (the pump has already set `result` / `next_track_requested`).
+static bool g_mp3_ui_track_ended = false;
+
+// One audio pass. Handle the return exactly like the playback loop does:
+// MP3_PUMP_YIELD -> skip this pass's UI work, MP3_PUMP_END -> close the screen.
+static inline mp3_pump_result_t mp3_ui_audio_service(void) {
+    if (!g_mp3_audio_ctx) return MP3_PUMP_OK;
+    return mp3_audio_pump(g_mp3_audio_ctx);
+}
+
+// Never leave a modal screen visually frozen. The wired guard below is a hard
+// deadline, and a slow codec can legitimately hold it shut pass after pass:
+// FLAC's worst case is ~112 ms of a ~139 ms buffer, which leaves no ungated
+// window at all. That is fine for the playback loop and useless for a menu you
+// are trying to read, so a pass is forced through if none has happened in this
+// long. It costs at worst one replayed chunk, which the pump already handles.
+#ifndef MP3_MENU_UI_MAX_GAP_US
+#define MP3_MENU_UI_MAX_GAP_US (250 * 1000)
+#endif
+
+// True while the UI may spend time on LVGL without threatening the next refill.
+// Deliberately a SEPARATE copy of the playback loop's controls guard rather than
+// a shared helper: the two never run at the same time, and keeping them apart
+// means adding the menu could not perturb the guard the audio loop depends on.
+//
+// Pass `ui_work_pending` = "there is something to draw". The escape hatch above
+// only spends audio budget when that is true, so a menu sitting idle under a
+// heavy codec costs the decoder nothing at all.
+static inline bool mp3_ui_budget_ok(bool ui_work_pending) {
+    const mp3_audio_ctx_t *c = g_mp3_audio_ctx;
+    if (!c) return true;                    // nothing playing: no deadline to protect
+
+    static uint64_t last_ui_us  = 0;
+    uint32_t        max_gap_us  = MP3_MENU_UI_MAX_GAP_US;
+    bool            gated       = false;
+
+#if ENABLE_ESP && USE_I2S_32BIT
+    if (g_bt_streaming) {
+        // Over BT the deadline isn't a time, it's how much audio the ESP still
+        // has in hand. Latched with hysteresis, same watermarks as the loop:
+        // engage below URGENT, release only once fill is back to RESUME.
+        static bool ui_gated = false;
+        max_gap_us = ESP_SPI_AUDIO_GATE_MAX_UI_GAP_US;   // the loop's tuned value
+        if (*c->bt_free_known) {
+            uint32_t fill = (*c->bt_free_est < ESP_SPI_AUDIO_RING_FRAMES)
+                          ? (ESP_SPI_AUDIO_RING_FRAMES - *c->bt_free_est) : 0;
+            if (!ui_gated) {
+                if (fill < ESP_SPI_AUDIO_URGENT_FRAMES) ui_gated = true;
+            } else if (fill >= ESP_SPI_AUDIO_RESUME_FRAMES) {
+                ui_gated = false;
+            }
+            gated = ui_gated;
+        } else {
+            ui_gated = false;
+        }
+    } else
+#endif
+    {
+        // Wired: protect the I2S refill deadline. Identical window to the one
+        // the playback loop gives its own controls pass. (The rate guard keeps
+        // the subtraction from wrapping on a buffer period shorter than the
+        // reserve, which -- like the loop's unsigned wrap -- means "never gate".)
+        uint32_t rate = c->track_sample_rate ? c->track_sample_rate : 44100u;
+        uint64_t period_us = (uint64_t)PCM_FRAME_COUNT * 1000000ULL / rate;
+        if (period_us > MP3_UI_RESERVE_US)
+            gated = (time_us_64() - g_mp3_last_i2s) > (period_us - MP3_UI_RESERVE_US);
+    }
+
+    uint64_t now = time_us_64();
+    if (gated && ui_work_pending && (now - last_ui_us) > max_gap_us)
+        gated = false;                       // escape hatch: don't freeze the screen
+    if (!gated) last_ui_us = now;
+    return !gated;
+}
+
 // Non-blocking MP3 playback for a single file
 static play_result_t mp3_play_single_track(const char *filepath,
                                            uint32_t resume_position_ms,
@@ -3768,6 +4340,46 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool checkin_swallow  = false;
 
     // ================================================================
+    // Audio-pump context. Pointers to the locals above, NOT copies -- the
+    // pump mutates the very same variables the rest of this function reads,
+    // exactly as when its body was inline. Published as g_mp3_audio_ctx so a
+    // modal UI loop (the MP3 menu overlay) can service audio too; cleared at
+    // END_PLAYBACK, which every exit from the loop below passes through.
+    // ================================================================
+    mp3_audio_ctx_t audio_ctx = {
+        .stream               = stream,
+        .wav                  = wav,
+        .flac                 = flac,
+        .m4a                  = m4a,
+        .mp3                  = mp3,
+        .is_wav               = is_wav,
+        .is_flac              = is_flac,
+        .is_m4a               = is_m4a,
+        .track_sample_rate    = track_sample_rate,
+        .channels             = channels,
+        .flac_seekcache       = flac_seekcache,
+        .buf_play             = &buf_play,
+        .buf_decoding         = &buf_decoding,
+        .fill_ready           = &fill_ready,
+        .played_frames        = &played_frames,
+        .replayed_chunk_count = &replayed_chunk_count,
+        .flac_seekcache_count = &flac_seekcache_count,
+        .next_track_requested = &next_track_requested,
+        .result               = &result,
+#if ENABLE_ESP && USE_I2S_32BIT
+        .bt_send_off          = &bt_send_off,
+        .bt_next_ask_us       = &bt_next_ask_us,
+        .bt_free_est          = &bt_free_est,
+        .bt_free_known        = &bt_free_known,
+        .bt_bad_state         = &bt_bad_state,
+        .bt_rs_phase          = &bt_rs_phase,
+        .bt_play_frames       = &bt_play_frames,
+        .bt_decoded_frames    = &bt_decoded_frames,
+#endif
+    };
+    g_mp3_audio_ctx = &audio_ctx;
+
+    // ================================================================
     // MAIN PLAYBACK LOOP
     // ================================================================
     while (1) {
@@ -3837,344 +4449,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 watchdog_reboot(0, 0, 0); // Force reboot
             }
 
-#if ENABLE_ESP
-            // Event-driven (ESP doorbell): on a connect edge take audio over to BT
-            // (DAC off); while streaming, a doorbell is the ESP asking for a ring
-            // refill -> it just sets g_bt_refill_wanted (no UART). Serviced by
-            // esp_event_poll() in the controls block. See [[project_bt_audio_plan]].
-            bt_music_doorbell();
-#endif
-#if ENABLE_ESP && USE_I2S_32BIT
-            // Demand refill: when the ESP asked (doorbell) and we're streaming,
-            // send ONE chunk (proven blocking path, ~6.6 ms) of the current buffer
-            // to the ESP ring, reading ring-free + BT state back off MISO to pace
-            // the top-up (no timer) and to catch a disconnect. Self-limits: sends
-            // until MISO shows the ring topped up (free <= TARGET) then clears the
-            // flag; the next doorbell re-arms it. Gaps to silence while paused.
-            // Refill paced ONLY by the ESP's ring level -- no RP-side timer. The
-            // ESP's A2DP media task is the metronome (it drains the ring at true
-            // real time off its own clock, exactly as the I2S DREQ did for the
-            // DAC); we just keep the ring fed and let the free-space it reports on
-            // MISO push back, the same shape as i2s_dma_write_direct_non_blocking()
-            // returning false when the DMA is busy. See esp_link_spi.h.
-            if (g_bt_streaming && !paused) {
-                // Doorbell = "worth looking now" hint ONLY. Never required: its
-                // toggle-edge is lossy, and everything below re-derives its own
-                // schedule from measured free space.
-                if (g_bt_refill_wanted) {
-                    g_bt_refill_wanted = false;
-                    bt_next_ask_us     = time_us_32();
-                }
-                // Normally ONE chunk per pass, so each blocking burst is ~3.3ms and
-                // the UI stays smooth. But that caps delivery at chunk*passes/sec,
-                // and a UI-bound loop (LVGL redraw + SD reads while scrolling the
-                // track list) drops to ~28 passes/sec = ~28k frames/s against the
-                // 44.1k we owe -- the ring drains to empty and the ESP pads silence.
-                // So when the ring is behind, audio wins: keep sending inside this
-                // pass until it's comfortable again.
-                for (uint32_t chunk = 0; chunk < ESP_SPI_AUDIO_MAX_CHUNKS_PER_PASS; ++chunk) {
-                    uint32_t rem = (bt_send_off < bt_play_frames)
-                                 ? (bt_play_frames - bt_send_off) : 0;
-                    if (!rem) break;                       // buffer done; rotate below
-                    if ((int32_t)(time_us_32() - bt_next_ask_us) < 0) break;  // no room yet
-
-                    uint32_t nf = rem > ESP_SPI_AUDIO_CHUNK_FRAMES
-                                ? ESP_SPI_AUDIO_CHUNK_FRAMES : rem;
-                    // Never offer more than the ring said it can hold: the ESP
-                    // DROPS the tail it can't fit and reports nothing, so anything
-                    // past `free` is silently lost audio. nf==0 still clocks a tiny
-                    // header-only peek, which refreshes free/state for us.
-                    if (bt_free_known && nf > bt_free_est) nf = bt_free_est;
-
-                    uint16_t bt_free = 0xFFFFu; uint8_t bt_st = 0xFFu;
-                    size_t sent = esp_link_spi_audio_send_chunk_s32(
-                        (const int32_t *)buf_play + (size_t)bt_send_off * channels,
-                        nf, channels, g_bt_gain_q8, &bt_free, &bt_st);
-                    bt_send_off += sent;      // ONLY what actually went out
-
-                    if (bt_free != 0xFFFFu) {
-                        // Reported level lags one transaction, so discount what we
-                        // just added to approximate the level right now.
-                        uint32_t f = (bt_free > sent) ? (bt_free - (uint32_t)sent) : 0;
-                        bt_free_est   = (uint16_t)f;
-                        bt_free_known = true;
-                        if (f >= ESP_SPI_AUDIO_CHUNK_FRAMES) {
-                            bt_next_ask_us = time_us_32();     // room now: keep going
-                        } else {
-                            // Not enough room for a full chunk, so don't spend an
-                            // SPI transaction until it has drained enough. Derived
-                            // from the measured level and re-derived on EVERY
-                            // transaction, so error cannot accumulate: this predicts
-                            // when to next READ the ring, it does not generate audio
-                            // timing (that's what made the old metronome drift).
-                            uint32_t need = ESP_SPI_AUDIO_CHUNK_FRAMES - f;
-                            uint32_t rate = track_sample_rate ? track_sample_rate : 44100;
-                            bt_next_ask_us = time_us_32()
-                                           + (uint32_t)((uint64_t)need * 1000000ull / rate);
-                        }
-                    } else {
-                        bt_next_ask_us = time_us_32() + 2000;  // no status; retry soon
-                    }
-
-                    // Disconnect: one glitched or stale status byte must not tear
-                    // down the whole BT path, so require two consecutive readings.
-                    if (bt_st != 0xFFu && bt_st != ESP_LINK_BT_STREAMING) {
-                        if (++bt_bad_state >= 2) {
-                            bt_stream_dropped();   // audio back to the speaker
-                            bt_on_stream_lost();   // ...and decide the radio's fate
-                        }
-                    } else if (bt_st != 0xFFu) {
-                        bt_bad_state = 0;
-                    }
-#if MP3_BT_REFILL_DEBUG
-                    {
-                        static uint32_t d_last = 0, d_sent = 0, d_txn = 0;
-                        static int32_t  d_peak = 0;
-                        d_sent += (uint32_t)sent; d_txn++;
-                        // Peak |sample| of what we just shipped, taken from the
-                        // SOURCE (pre-gain) so it separates "the buffer is silent"
-                        // from "the gain zeroed it" from "the data was fine and the
-                        // problem is downstream on the ESP/BT side".
-                        {
-                            const int32_t *sp = (const int32_t *)buf_play
-                                              + (size_t)(bt_send_off - sent) * channels;
-                            for (size_t i = 0; i < (size_t)sent * channels; ++i) {
-                                int32_t v = sp[i] >> 16;
-                                if (v < 0) v = -v;
-                                if (v > d_peak) d_peak = v;
-                            }
-                        }
-                        uint32_t d_now = time_us_32();
-                        if (d_now - d_last > 1000000u) {
-                            // Healthy == f/s tracking the sample rate, gain near 256,
-                            // peak in the thousands (int16 full scale is 32767).
-                            printf("[bt] %lu f/s over %lu txn, free=%u st=%u off=%lu "
-                                   "gain=%u peak=%ld mono=%d\n",
-                                   (unsigned long)d_sent, (unsigned long)d_txn,
-                                   (unsigned)bt_free, (unsigned)bt_st,
-                                   (unsigned long)bt_send_off,
-                                   (unsigned)g_bt_gain_q8, (long)d_peak,
-                                   (int)g_mono_audio);
-                            d_last = d_now; d_sent = 0; d_txn = 0; d_peak = 0;
-                        }
-                    }
-#endif
-                    // Keep burst-filling until the ring is back up to the RESUME
-                    // watermark (not merely out of the urgent band) so one episode
-                    // fully recovers; then hand the loop back to the UI and return
-                    // to one chunk per pass.
-                    if (!bt_free_known || bt_free_est <=
-                        (ESP_SPI_AUDIO_RING_FRAMES - ESP_SPI_AUDIO_RESUME_FRAMES))
-                        break;
-                }
-            }
-#endif
-
-            static uint64_t last_i2s = 0;
-            uint64_t i2s_now = time_us_64();
-
-            bool rotate_audio_buffers = false;
-            bool replay_previous_chunk = false;
-            bool dma_accepted;
-
-#if ENABLE_ESP && USE_I2S_32BIT
-            if (g_bt_streaming) {
-                // BT owns the audio: DAC off, I2S DMA idle, NO timer. The ESP's
-                // refill doorbell paces everything; sending happens in the demand
-                // refill block at the loop top. Here we only "consume" -- rotate to
-                // the next decoded buffer once the current one has been fully
-                // streamed to the ESP (bt_send_off) AND the next is decoded. The
-                // shared swap block below then resets bt_send_off. Demand-driven
-                // decode => no drift. See [[project_bt_audio_plan]].
-                dma_accepted = (!paused && bt_send_off >= bt_play_frames && fill_ready);
-                if (dma_accepted) {
-                    rotate_audio_buffers = true;
-                }
-            } else
-#endif
-            {
-                if (paused) {
-                    dma_accepted = i2s_dma_write_silence_non_blocking(&i2s_config);
-                } else {
-                    const i2s_sample_t *dma_src;
-                    if (fill_ready) {
-                        dma_src = buf_decoding;
-                        rotate_audio_buffers = true;
-                    } else {
-                        // Decoder fell behind: replay last known-good audio.
-                        dma_src = buf_play;
-                        replay_previous_chunk = true;
-                    }
-#if USE_I2S_32BIT
-                    dma_accepted = i2s_dma_write_direct_non_blocking(&i2s_config, dma_src); // zero-copy from PSRAM
-#else
-                    dma_accepted = i2s_dma_write_non_blocking(&i2s_config, dma_src);
-#endif
-                }
-            }
-
-            if (dma_accepted) {
-                if (rotate_audio_buffers) {
-                    // DMA accepted buf_decoding; swap so old buf_play becomes new decode target.
-                    i2s_sample_t *old = buf_play;
-                    buf_play     = buf_decoding;
-                    buf_decoding = old;
-
-                    fill_ready = false;  // decode again on next loop
-#if ENABLE_ESP && USE_I2S_32BIT
-                    bt_send_off    = 0;  // new buffer -> stream it from the start
-                    bt_play_frames = bt_decoded_frames;   // ride along with the swap
-#endif
-                }
-                last_i2s = i2s_now;
-
-                if (replay_previous_chunk) {
-                    replayed_chunk_count++;
-                    // Skip UI work this iteration so the next decode catches up.
-                    continue;
-                }
-            }
-
-            // Decode into buf_decoding only when we actually need another chunk.
-            if (!fill_ready && !paused) {
-#if MP3_IO_PROFILE
-                g_prof_io_us = 0; g_prof_io_bytes = 0; g_prof_io_count = 0;
-#endif
-                uint64_t decode_start = time_us_64();
-                uint64_t frames = DECODE_FRAMES(buf_decoding);
-                uint64_t decode_us = time_us_64() - decode_start;
-                // Track max decode time per format for diagnostics
-                static uint64_t max_decode_us = 0;
-                if (decode_us > max_decode_us) {
-                    max_decode_us = decode_us;
-                    const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
-                    printf("  [%s max decode: %llu us (budget: 70ms)]\n", fmt, decode_us);
-                }
-#if MP3_IO_PROFILE
-                // Windowed decode/IO split. decode_us INCLUDES g_prof_io_us (the
-                // reads happen inside DECODE_FRAMES), so cpu = decode - io.
-                {
-                    static uint32_t w_n, w_reads;
-                    static uint32_t w_dec_sum, w_dec_max, w_io_sum, w_io_max, w_bytes;
-                    static uint32_t w_dec_min = 0xFFFFFFFFu, w_cpu_max;
-                    uint32_t d  = (uint32_t)decode_us;
-                    uint32_t io = g_prof_io_us;
-                    uint32_t cpu = (d > io) ? (d - io) : 0;
-                    w_n++; w_reads += g_prof_io_count; w_bytes += g_prof_io_bytes;
-                    w_dec_sum += d; w_io_sum += io;
-                    if (d   > w_dec_max) w_dec_max = d;
-                    if (d   < w_dec_min) w_dec_min = d;
-                    if (io  > w_io_max)  w_io_max  = io;
-                    if (cpu > w_cpu_max) w_cpu_max = cpu;
-                    if (w_n >= MP3_IO_PROFILE_WINDOW) {
-                        const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
-                        printf("[PROF %s] n=%lu dec avg/min/max=%lu/%lu/%lu us | io avg/max=%lu/%lu us"
-                               " | cpu max=%lu us | reads=%lu (%lu B)\n",
-                               fmt, (unsigned long)w_n,
-                               (unsigned long)(w_dec_sum / w_n), (unsigned long)w_dec_min,
-                               (unsigned long)w_dec_max,
-                               (unsigned long)(w_io_sum / w_n), (unsigned long)w_io_max,
-                               (unsigned long)w_cpu_max,
-                               (unsigned long)w_reads, (unsigned long)w_bytes);
-                        w_n = w_reads = w_dec_sum = w_dec_max = w_io_sum = w_io_max = 0;
-                        w_bytes = w_cpu_max = 0; w_dec_min = 0xFFFFFFFFu;
-                    }
-                }
-#endif
-
-                if (frames > 0) {
-                    played_frames += frames;
-                    mp3_zero_pcm_tail(buf_decoding, frames, PCM_FRAME_COUNT, channels);
-#if ENABLE_ESP && USE_I2S_32BIT
-                    // Resample this buffer down to 44.1k for the BT tee (the ESP's
-                    // A2DP source is fixed at 44100 -- see the helper). AFTER the
-                    // played_frames accounting above, which must stay in the
-                    // track's own rate so the time display / seek stay correct.
-                    // Only the BT tee consumes a resampled buffer: while streaming
-                    // the DAC is powered down and the I2S path is skipped entirely.
-                    bt_decoded_frames = (g_bt_streaming && track_sample_rate > 44100u)
-                        ? mp3_resample_to_44100_inplace(buf_decoding, PCM_FRAME_COUNT,
-                              track_sample_rate, channels, &bt_rs_phase)
-                        : PCM_FRAME_COUNT;
-#endif
-
-                    // Record a seekpoint every ~10 seconds for FLAC files without a seektable.
-                    // f_tell is up to FLAC_READ_AHEAD_BYTES ahead of the actual decode position;
-                    // we subtract that to ensure the stored offset is before the true frame boundary
-                    // so the binary search can always find the frame by scanning forward.
-                    if (is_flac && flac_seekcache && flac_seekcache_count < FLAC_SEEK_CACHE_ENTRIES) {
-                        drflac_uint64 next_sp = flac_seekcache[flac_seekcache_count - 1].firstPCMFrame
-                                                + FLAC_SEEK_INTERVAL_FRAMES;
-                        if (played_frames >= next_sp) {
-                            uint64_t fp = (uint64_t)f_tell(&stream->file);
-                            drflac_uint64 off = (fp > flac->firstFLACFramePosInBytes + FLAC_READ_AHEAD_BYTES)
-                                                ? (drflac_uint64)(fp - flac->firstFLACFramePosInBytes - FLAC_READ_AHEAD_BYTES)
-                                                : 0;
-                            flac_seekcache[flac_seekcache_count].firstPCMFrame  = played_frames;
-                            flac_seekcache[flac_seekcache_count].flacFrameOffset = off;
-                            flac_seekcache[flac_seekcache_count].pcmFrameCount  =
-                                flac->maxBlockSizeInPCMFrames ? flac->maxBlockSizeInPCMFrames : 4096;
-                            flac_seekcache_count++;
-                            flac->seekpointCount = flac_seekcache_count;
-                        }
-                    }
-                }
-
-                // With direct blocking SD reads, a 0-frame decode means true EOF
-                // for every format (no transient ring-empty underrun anymore).
-                bool at_eof = (frames == 0);
-
-                if (frames == 0) {
-                    if (at_eof) {
-                        // Handle repeat logic
-                        if (g_repeat_mode == REPEAT_OFF) {
-                            printf("EOF reached (no repeat) -> next track\n");
-                            next_track_requested = true;
-                            result = PLAY_RESULT_NEXT;
-                            goto END_PLAYBACK;
-                        }
-
-                        // Restart same track
-                        printf("EOF reached -> restarting track (repeat)\n");
-                        if (is_wav) {
-                            drwav_seek_to_pcm_frame(wav, 0);
-                        } else if (is_flac) {
-                            drflac_seek_to_pcm_frame(flac, 0);
-                        } else if (is_m4a) {
-                            m4a_seek_to_pcm_frame(m4a, 0);
-                        } else {
-                            // Skip the ID3v2 tag like the initial open so drmp3_init
-                            // starts on audio frames (and doesn't re-read the whole
-                            // tag, artwork included, through the shared allocator).
-                            mp3_skip_id3v2(&stream->file, stream);
-                            stream->eof = false;
-                            drmp3_uninit(mp3);
-                            memset(mp3, 0, sizeof(drmp3));
-                            if (!drmp3_init(mp3, mp3_fatfs_read,
-                                            NULL, NULL, drmp3_on_meta, stream, &s_drmp3_alloc)) {
-                                printf("E drmp3_init after repeat\n");
-                                result = PLAY_RESULT_NEXT;
-                                goto END_PLAYBACK;
-                            }
-                        }
-
-                        // REPEAT_ONE: do only one extra loop, then OFF
-                        if (g_repeat_mode == REPEAT_ONE) {
-                            g_repeat_mode = REPEAT_OFF;
-                            update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj, g_repeat_mode, g_shuffle_enabled, paused);
-                            printf("Repeat ONE complete -> Repeat OFF\n");
-                        }
-
-                        fill_ready = false;
-                        // Reset seek correction: time restarts from 0
-                        g_time_display_base_frames = played_frames;
-                        g_time_display_offset_ms   = 0;
-                        continue;
-                    }
-                    // Not EOF but no frames – try again next cycle
-                } else {
-                    fill_ready = true;
-                }
+            // ==================== AUDIO SERVICE ========================
+            // BT doorbell + ring refill, I2S DMA feed + buffer rotate, and the
+            // decode into buf_decoding. Lifted verbatim into mp3_audio_pump()
+            // so the MP3 menu overlay can keep the track fed while it is up.
+            // The two escapes below reproduce EXACTLY the control flow this
+            // block had while it was inline here.
+            switch (mp3_audio_pump(&audio_ctx)) {
+                case MP3_PUMP_YIELD: continue;           // was the inline `continue`
+                case MP3_PUMP_END:   goto END_PLAYBACK;  // pump already set `result`
+                default:             break;
             }
 
             // Skip controls if too little time remains before the next DMA deadline, or too soon
@@ -4228,7 +4512,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
 #endif
             if (bt_urgent ||
                 (!bt_stream_mode &&
-                 now_guard - last_i2s > (PCM_FRAME_COUNT*1000000ULL / track_sample_rate) - MP3_UI_RESERVE_US) ||
+                 now_guard - g_mp3_last_i2s > (PCM_FRAME_COUNT*1000000ULL / track_sample_rate) - MP3_UI_RESERVE_US) ||
                 (!nint_active && now_guard - last_controls_us < 10*1000)) {
                 continue;
             }
@@ -4440,10 +4724,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 if (now_us - last_twist_poll_us >= IMU_MENU_GESTURE_POLL_US) {
                     last_twist_poll_us = now_us;
                     if (imu_twist_ensure_ready() && imu_poll_menu_gesture()) {
-                        bool was_paused = paused;
-                        paused = true;
-                        toggle_speakers_if_paused();
+                        // Playback KEEPS RUNNING for as long as the menu is
+                        // up: its loop services mp3_audio_pump() through
+                        // g_mp3_audio_ctx, so there is no pause to take here and
+                        // no pre-menu pause state to restore on the way out.
+                        g_mp3_ui_track_ended = false;
                         open_mp3_menu();
+                        if (g_mp3_ui_track_ended) {
+                            // The track ran out with the menu open. The pump has
+                            // already set result / next_track_requested, so leave
+                            // exactly the way the inline EOF path did.
+                            g_mp3_ui_track_ended = false;
+                            goto END_PLAYBACK;
+                        }
 #ifdef MP3_BG_RUNTIME_SELECT
                         if (g_np_bg_pref_dirty) {
                             g_np_bg_pref_dirty = false;
@@ -4457,26 +4750,28 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 draw_track_list(mp3_list_obj, g_playlist, g_track_count,
                                                 g_selected_file, g_selected_file);
                         }
-                        paused = was_paused;
-                        toggle_speakers_if_paused();
                         // The B that CLOSED the menu must not read as a fresh
                         // press once we are back: the loop's edge state is frozen
                         // for the whole modal menu, so a stale "B was up" meets a
                         // B that is still down (or pressed again) and toggles
                         // pause. Seeding it as already-pressed suppresses exactly
                         // that one edge and is a no-op if B is already released.
-                        // Over BT this is not a race but a CERTAINTY: the modal
-                        // menu refills nothing, so the ESP ring is empty on exit
-                        // and the ring-urgent gate defers the first controls pass
-                        // -- the only place prev_btn_* is ever updated -- by up to
-                        // ESP_SPI_AUDIO_GATE_MAX_UI_GAP_US. (Same class of fix as
-                        // the ROM picker's seeded prev_a.)
+                        // (Same class of fix as the ROM picker's seeded prev_a.)
+                        // The menu now keeps the ESP ring fed, so the old "BT makes
+                        // this a certainty" case is gone -- but the stale edge is
+                        // not, so the seed stays.
                         prev_btn_b = true;
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
                                                              paused);
-                        last_interaction_us = now_us;  // menu counts as activity
+                        // Menu time counts as activity, stamped FRESH rather
+                        // than from the loop's now_us: the menu is no longer a
+                        // few-second visit now that music plays under it, and a
+                        // pre-menu timestamp would let a long stay trip the dim
+                        // timer -- and the 20-minute idle check-in -- the instant
+                        // it closed.
+                        last_interaction_us = time_us_64();
                     }
                 }
             }
@@ -4535,13 +4830,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         unlock_release_us   = now_us;
                         last_interaction_us = now_us;
                     } else if (!unlock_hold) {
-                        // Open menu. Playback is held while the menu is up,
-                        // then the pre-menu pause state is restored so closing
-                        // the menu doesn't unpause a paused track.
-                        bool was_paused = paused;
-                        paused = true;
-                        toggle_speakers_if_paused();
+                        // Open menu. Playback KEEPS RUNNING for as long as it
+                        // is up: its loop services mp3_audio_pump() through
+                        // g_mp3_audio_ctx, so there is no pause to take here and
+                        // no pre-menu pause state to restore on the way out.
+                        g_mp3_ui_track_ended = false;
                         open_mp3_menu();
+                        if (g_mp3_ui_track_ended) {
+                            // The track ran out with the menu open. The pump has
+                            // already set result / next_track_requested, so leave
+                            // exactly the way the inline EOF path did.
+                            g_mp3_ui_track_ended = false;
+                            goto END_PLAYBACK;
+                        }
 #ifdef MP3_BG_RUNTIME_SELECT
                         // A Background change made in the menu must re-skin the
                         // now-playing screen the overlay just uncovered.
@@ -4560,25 +4861,28 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 draw_track_list(mp3_list_obj, g_playlist, g_track_count,
                                                 g_selected_file, g_selected_file);
                         }
-                        paused = was_paused;
-                        toggle_speakers_if_paused();
                         // The B that CLOSED the menu must not read as a fresh
                         // press once we are back: the loop's edge state is frozen
                         // for the whole modal menu, so a stale "B was up" meets a
                         // B that is still down (or pressed again) and toggles
                         // pause. Seeding it as already-pressed suppresses exactly
                         // that one edge and is a no-op if B is already released.
-                        // Over BT this is not a race but a CERTAINTY: the modal
-                        // menu refills nothing, so the ESP ring is empty on exit
-                        // and the ring-urgent gate defers the first controls pass
-                        // -- the only place prev_btn_* is ever updated -- by up to
-                        // ESP_SPI_AUDIO_GATE_MAX_UI_GAP_US. (Same class of fix as
-                        // the ROM picker's seeded prev_a.)
+                        // (Same class of fix as the ROM picker's seeded prev_a.)
+                        // The menu now keeps the ESP ring fed, so the old "BT makes
+                        // this a certainty" case is gone -- but the stale edge is
+                        // not, so the seed stays.
                         prev_btn_b = true;
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
                                                              paused);
+                        // Menu time counts as activity, stamped FRESH rather
+                        // than from the loop's now_us: the menu is no longer a
+                        // few-second visit now that music plays under it, and a
+                        // pre-menu timestamp would let a long stay trip the dim
+                        // timer -- and the 20-minute idle check-in -- the instant
+                        // it closed.
+                        last_interaction_us = time_us_64();
                     }
                 }
 
@@ -5295,6 +5599,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
     }
 
 END_PLAYBACK:
+    // Nothing is playing from here on: the pump must not run (and the menu's
+    // audio service is a no-op) until the next track publishes a new context.
+    g_mp3_audio_ctx = NULL;
     // Drop the check-in overlay if we left the loop with it still up (e.g. a
     // track transition) so the next screen doesn't inherit it.
     mp3_checkin_hide_overlay();
