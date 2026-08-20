@@ -300,7 +300,15 @@ int main(void)
 	// sleep_ms(10);
 	// check_dac();
 #endif
-	watchdog_disable();
+	// This used to be a bare watchdog_disable(), which left the whole tail of boot
+	// -- the LED fade, the SD gate, the ESP link -- with nothing watching it. A
+	// hang anywhere in there was PERMANENT: the board sat lit up forever and had
+	// to be power-cycled by hand. The disable now lives further down, just before
+	// app dispatch, so a stall in the tail reboots on the same 750ms timeout as
+	// the rest of boot. Just a pet: the dog is already armed at that timeout, and
+	// the tail needs the counter reset because the last pet was before
+	// setup_dac()/i2s_init() and nothing from here to app dispatch pets at all.
+	watchdog_update();
 	// CPU Starts overclocked then goes back to normal after initializing DPI
 	// This is to prevent a bug where overclocking messes DPI timings.
 #if UNDERCLOCK_CPU_IN_NORMAL_EMULATION
@@ -319,6 +327,17 @@ int main(void)
 	// is usable. Runs before alarm-resume and the held-button shortcuts so every
 	// path is gated. (LCD, core1 and the LVGL buffers are all up by now.)
 	sd_boot_gate();
+	// sd_probe() owns the watchdog for the duration of the mount and DISABLES it
+	// on the way out (deliberately -- the gate's on-screen prompts block on user
+	// input and must not be watched). This one IS a real enable: without it the
+	// rest of the tail runs unwatched again.
+	//
+	// NOTE if ENABLE_ESP is ever turned on: the ESP bring-up below sits inside
+	// this 750ms window, and its longest unpetted gaps are esp_link_spi_init()
+	// and the bt_devices_load() + bt_get_status() round trip. If either can
+	// exceed 750ms this will reboot on a healthy board -- add a watchdog_update()
+	// between them rather than widening the window.
+	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
 #endif
 
 #if ESP_LINK_ENABLE
@@ -398,6 +417,12 @@ int main(void)
 	watchdog_update();
 #endif
 #endif
+
+	// End of the watched tail. Everything past this point blocks on the user --
+	// alarm-resume shows a cancel prompt, the launcher waits for a button, the
+	// apps run their own loops -- and none of them pet the dog, so it cannot stay
+	// armed any further than here.
+	watchdog_disable();
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
 	// (a clean switch-off disarms it), pick up where we left off — gated by the
