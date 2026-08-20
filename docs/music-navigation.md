@@ -20,6 +20,9 @@ Update this table as phases land, and
 record anything deliberately deferred or discovered on-device — a fresh session
 should be able to read this file top to bottom and know exactly where to resume.
 
+§9 is a parked speculative appendix (scaling past 4096 tracks) — not planned,
+skip it unless that cap is actually being raised.
+
 **Resuming in a new session:** read this whole document, §8 first — it holds the
 findings that override the naive approach, and the plan is wrong without them.
 
@@ -613,3 +616,65 @@ can never reach the player.
   so wrapping past the last track lands on Back, which reads correctly.
 - Phase 2 without phase 3 is a valid shippable state: browsing works, and
   tapping a track plays it via today's whole-playlist logic.
+
+---
+
+## 9. Appendix: scaling beyond 4096 tracks (speculative — NOT planned)
+
+Parked idea, recorded 2026-08-20 so the numbers don't have to be re-derived.
+**Nothing here is scheduled and none of it is needed for phases 2-6**, which are
+all sized for the current `MP3_MAX_TRACKS` of 4096. Read this only if someone
+actually decides to raise that cap.
+
+The prompt was "we have ~6.7 MB of PSRAM free, could we do 20k songs?". The
+answer is that PSRAM is not the binding constraint — two time costs are.
+
+### What it would cost in memory at 20k
+
+| Structure | At 20k | Note |
+|---|---|---|
+| `g_playlist` (fixed 256 B per path) | **5.12 MB** | 
+| library (with raised group caps + pool) | ~740 KB |
+| cache-load transient | ~530 KB | exceeds the 384 KB explicit pool |
+| `g_track_crt` + shuffle order | 160 KB |
+
+~6.5 MB of ~6.7 MB free, before the 1 MB ROM-list prefetch — so it *just*
+doesn't fit, and 5.12 MB of it is padding.
+
+**Packing the playlist is the one change that matters**: a `uint32` offset array
+plus a packed char pool takes 20k paths to ~1.5 MB, a 3.6 MB saving. It also
+makes sorting *faster*, because `mp3_sort_playlist()`'s cycle permutation
+currently `memcpy`s 256 bytes per element and would instead permute 4-byte
+offsets. Note the coupling: this touches the `g_playlist` layout, so it gets
+more expensive to do the more code phases 2-5 build on top of it. That is a
+reason to decide deliberately, not a reason to do it now.
+
+### What would actually block it
+
+1. **Tag scan ≈ 14 minutes** (43 ms/file × 20,000, measured). One-time, but it
+   can no longer be atomic: a power-off at minute 13 loses the lot. It would
+   need to persist a partial DB every few hundred files and resume from there.
+2. **FAT32 directory enumeration.** 20k files in one flat directory with long
+   filenames is a pathology — a 100-char LFN burns ~9 directory slots, so
+   enumeration alone reads megabytes before a single tag is parsed. `mp3_scan_dir`
+   is currently **non-recursive** (`if (fno.fattrib & AM_DIR) continue;`), so a
+   20k library would have to be one flat folder. Recursive subdirectory support
+   (`music/Artist/Album/`) fixes the speed and the organization together.
+3. **The sort.** An index qsort over 20k paths is ~286k `strcmp`s against PSRAM,
+   likely 1-3 s and blocking. Since the DB is keyed by path hash anyway, the
+   sorted order could be cached in it and the qsort skipped entirely on later
+   boots.
+4. **The cache-load transient stops fitting**, so the inverted streaming resolve
+   sketched in the §8 notes (hash map over playlist paths + stream records in
+   8 KB chunks, ~24 KB peak instead of 530 KB) becomes required rather than
+   optional.
+5. **UI navigability.** At 9 visible rows and ~18 rows/s hold-scroll, 20k rows is
+   ~18 minutes end to end. Albums/Artists helps, but an alphabet jump becomes
+   close to mandatory.
+
+### Latent type cliff
+
+`g_lib_rows` is `uint16_t`, so the library hard-caps at **65535 tracks** —
+20k is fine, 70k silently corrupts. Group ids and the cache-record map index are
+`uint16_t` too, with the same ceiling. Cheap to widen, but it should be a
+deliberate change rather than a surprise.
