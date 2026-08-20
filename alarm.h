@@ -1303,6 +1303,10 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     // What LVGL is currently showing. Setting the screen background invalidates
     // the WHOLE screen, so it is only touched when the colour genuinely moves —
     // 255 times across the ramp, not five times a second.
+    // Which exit we took. The two need genuinely different endings — see the
+    // shutdown path at the bottom of this function.
+    bool auto_off = false;
+
     rgb_t    shown_col  = { 0xFF, 0xFF, 0xFF };   // impossible first value
     int      shown_min  = -1;
     uint64_t last_lv_us = time_us_64();
@@ -1336,6 +1340,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
         // the user like the device died rather than like a missed alarm.
         if (cur_s >= auto_off_at) {
             printf("Alarm: auto-off at %ds (wake was %ds)\n", cur_s, window_s);
+            auto_off = true;
             break;
         }
 
@@ -1684,11 +1689,21 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     }
 
     // ── Shutdown path ─────────────────────────────────────────────
-    // Reached three ways: the user flipped GPIO_SW_OUT off, the T+20 auto-off
-    // fired, or battery monitoring bailed out. In every case Vcc
-    // is about to drop, so don't bother freeing structs / uninit-ing decoders —
-    // disarm (intentional off → don't resume), stop the watchdog, fade the DAC so
-    // we don't pop, unmount the SD, let the card finish its FTL commit, drop latch.
+    // Two exits, and they need genuinely different endings:
+    //
+    //   switch-off — the user flipped GPIO_SW_OUT. The rail is an OR of that
+    //                switch and our hold, so dropping the hold really does cut
+    //                Vcc; the watchdog_reboot at the very end is only a fallback
+    //                for a switch that bounced back on.
+    //   auto-off   — nobody home, and the switch is still ON. Dropping the hold
+    //                does NOT cut power here (the switch is still holding the
+    //                rail), so this used to fall through to that fallback and
+    //                REBOOT the device — the reported bug. It hands off to the
+    //                normal system sleep instead.
+    //
+    // Either way there's no point freeing structs / uninit-ing decoders: disarm
+    // (the alarm has run — it must never auto-resume), stop the watchdog, fade
+    // the DAC so it doesn't pop, unmount the SD.
     watchdog_disable();
     alarm_arm_clear();
     set_volume(0, 0);
@@ -1699,6 +1714,35 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     // unmount anyway for symmetry / future-proofing if writes ever get added.
     // EOF-retry / no-file-found paths already unmounted and cleared audio_available.
     if (audio_available) f_mount(NULL, pSD->pcName, 0);
+#endif
+
+    if (auto_off) {
+        // Our LEDs, our job to put them out: the sleep parks core0 with whatever
+        // was left lit still lit.
+        lcd_led_duty_cycle = 0;
+        adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+        button_led_duty_cycle = 0;
+        adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+        pwr_led_duty_cycle = 0;
+        adjust_brightness(GPIO_PWR_LED, &pwr_led_duty_cycle, 0, true, false);
+        alarm_fill_screen_rgb(0, 0, 0);
+
+        // The standard system sleep: tears down BT / LCD / audio and underclocks,
+        // then light_sleep_loop() releases the power hold and disables the
+        // watchdog itself and parks core0 until a button, the IOX, or the switch
+        // wakes it. Returns only once woken.
+        sleep_and_shutdown_peripherals();
+
+        // Woken — or the switch went off, in which case Vcc is already on its way
+        // down and this never finishes. The alarm session is over and there's no
+        // UI left to return to, so come up as a normal boot rather than resuming
+        // a sunrise that already ended. The armed flag was cleared above, so the
+        // boot path won't try to resume it.
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+
+#if ENABLE_SDCARD
     sd_settle_for_power_off(); // let the card finish committing before Vcc drops
 #endif
     release_power();
