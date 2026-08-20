@@ -2997,6 +2997,20 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     // Save resume info
     mp3_save_resume(current_track_index, final_position_ms, true, mp3_get_resume_offset(s, mp3));
 
+    // Toggling Shuffle ON only raises g_shuffle_needs_rebuild; the reshuffle
+    // happens at the next track change. Power off before that change and the
+    // flag (never persisted) was dropped, so the next boot came up on the OLD
+    // permutation and it looked like the toggle did nothing.
+    //
+    // A new SEED is the whole reshuffle: only {count,pos,seed} is persisted, and
+    // shuffle_load_state() regenerates the permutation from the seed at boot.
+    // Building it here would be O(n) work (up to 4096 entries) on an array that
+    // release_power() discards on the next line.
+    if (g_shuffle_enabled && g_shuffle_needs_rebuild) {
+        g_shuffle_seed = shuffle_generate_seed();
+        g_shuffle_needs_rebuild = false;
+    }
+
     // Save shuffle order
     shuffle_save_state(true);
 
@@ -4302,9 +4316,18 @@ static play_result_t mp3_play_single_track(const char *filepath,
     // A button: tap vs hold. Two hold tiers while browsing the list:
     //   ~450ms  -> toggle the selected track in the play-next queue
     //   ~1500ms -> keep holding to clear the whole queue
+    // Both latches start LATCHED, not clear. The tiers below are level-driven
+    // (`btn_a && !a_hold_fired && now_us - a_press_us >= threshold`) rather than
+    // nested under a prev_btn_a guard the way UP/DOWN and LEFT/RIGHT are, so a
+    // fresh track that inherits a stale-true btn_a would see `now_us - 0` -- the
+    // whole uptime -- clear BOTH the 450 ms and 1500 ms thresholds on its very
+    // first controls pass and silently wipe the play-next queue. Reachable with
+    // no menu at all: hold A to queue a track and let that track end while still
+    // holding. Starting latched means nothing fires until the press edge above
+    // clears them, which is the only place a real press is observed.
     uint64_t a_press_us    = 0;
-    bool     a_hold_fired  = false;  // tier-1 (queue toggle) already fired this press
-    bool     a_clear_fired = false;  // tier-2 (clear queue) already fired this press
+    bool     a_hold_fired  = true;   // tier-1 (queue toggle) armed only by a press edge
+    bool     a_clear_fired = true;   // tier-2 (clear queue) armed only by a press edge
     bool     a_press_wake  = false;  // this press only woke the screen
 
     // For LEFT/RIGHT hold detection
@@ -4595,6 +4618,50 @@ static play_result_t mp3_play_single_track(const char *filepath,
             btn_right = btn_right_phys || g_hs_seek == HS_SEEK_FWD;
 #endif
 
+            // ==================================================================
+            // Re-sync the button state after a modal menu closes.
+            //
+            // btn_* are STATIC (they hold the last IOX read between interrupts)
+            // but prev_btn_* are plain locals that reset to false on every new
+            // track. While the menu is up it does its own read_io_expander_states()
+            // and CONSUMES the nINT for the release, so this loop's btn_* never
+            // learn the button came back up -- btn_start in particular stays true
+            // for the whole menu session after START+SELECT opened it.
+            //
+            // That was harmless while the menu paused playback, because it always
+            // returned into the SAME track with prev_btn_start still true. Now the
+            // track can END with the menu open: the next track gets a fresh
+            // prev_btn_start = false against a stale btn_start = true, the START
+            // handler reads it as a real press, and SHUFFLE SILENTLY TOGGLES OFF.
+            // Same trap for every other button; START is just the visible one.
+            //
+            // Re-read the hardware and seed prev_* to match, which suppresses
+            // every stale edge instead of hand-patching one at a time. This
+            // replaces the old `prev_btn_b = true` seed and is strictly better:
+            // that one over-swallowed a genuine B press when B had already been
+            // released before the menu closed.
+            // ==================================================================
+            #define MP3_RESYNC_BUTTONS_AFTER_MENU() do {                       \
+                read_io_expander_states(0);                                    \
+                btn_a          = !gpio_read(IOX_B_A);                          \
+                btn_b          = !gpio_read(IOX_B_B);                          \
+                btn_up         = !gpio_read(IOX_B_UP);                         \
+                btn_down       = !gpio_read(IOX_B_DOWN);                       \
+                btn_left_phys  = !gpio_read(IOX_B_LEFT);                       \
+                btn_right_phys = !gpio_read(IOX_B_RIGHT);                      \
+                btn_start      = !gpio_read(IOX_B_START);                      \
+                btn_left       = btn_left_phys;                                \
+                btn_right      = btn_right_phys;                               \
+                prev_btn_a     = btn_a;                                        \
+                prev_btn_b     = btn_b;                                        \
+                prev_btn_up    = btn_up;                                       \
+                prev_btn_down  = btn_down;                                     \
+                prev_btn_left  = btn_left;                                     \
+                prev_btn_right = btn_right;                                    \
+                prev_btn_start = btn_start;                                    \
+                prev_btn_select = !gpio_read(GPIO_B_SELECT);                   \
+            } while (0)
+
             bool woke_from_inactive_this_tick = false;
 
             // Expire the transient "Queue full" notice: restore the left hint to
@@ -4730,6 +4797,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // no pre-menu pause state to restore on the way out.
                         g_mp3_ui_track_ended = false;
                         open_mp3_menu();
+                        // FIRST thing on every return, before any early exit: the
+                        // btn_* statics outlive this track and would otherwise
+                        // carry a stale "still held" into the next one.
+                        MP3_RESYNC_BUTTONS_AFTER_MENU();
                         if (g_mp3_ui_track_ended) {
                             // The track ran out with the menu open. The pump has
                             // already set result / next_track_requested, so leave
@@ -4750,17 +4821,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 draw_track_list(mp3_list_obj, g_playlist, g_track_count,
                                                 g_selected_file, g_selected_file);
                         }
-                        // The B that CLOSED the menu must not read as a fresh
-                        // press once we are back: the loop's edge state is frozen
-                        // for the whole modal menu, so a stale "B was up" meets a
-                        // B that is still down (or pressed again) and toggles
-                        // pause. Seeding it as already-pressed suppresses exactly
-                        // that one edge and is a no-op if B is already released.
-                        // (Same class of fix as the ROM picker's seeded prev_a.)
-                        // The menu now keeps the ESP ring fed, so the old "BT makes
-                        // this a certainty" case is gone -- but the stale edge is
-                        // not, so the seed stays.
-                        prev_btn_b = true;
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
@@ -4772,6 +4832,21 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // timer -- and the 20-minute idle check-in -- the instant
                         // it closed.
                         last_interaction_us = time_us_64();
+
+                        // This pass is SPENT. We are sitting inside the "SELECT
+                        // is held" branch (select_btn was latched true at the top
+                        // of the pass, when the combo opened the menu), so simply
+                        // falling through runs the SIBLING combos below with the
+                        // buttons the user was holding in the menu -- SELECT+B
+                        // cycles the EQ, SELECT+A swaps the DAC block. Exiting the
+                        // menu with B did exactly that, every single time.
+                        //
+                        // The select_was_combo gate further down cannot help: it
+                        // sits AFTER this whole block, so it guards the rest of
+                        // controls but not these siblings. Jump to the same place
+                        // it does. (The resync above already stored prev_btn_*;
+                        // the label repeats it harmlessly.)
+                        goto STORE_PREV_BUTTONS;
                     }
                 }
             }
@@ -4836,6 +4911,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // no pre-menu pause state to restore on the way out.
                         g_mp3_ui_track_ended = false;
                         open_mp3_menu();
+                        // FIRST thing on every return, before any early exit: the
+                        // btn_* statics outlive this track and would otherwise
+                        // carry a stale "still held" into the next one.
+                        MP3_RESYNC_BUTTONS_AFTER_MENU();
                         if (g_mp3_ui_track_ended) {
                             // The track ran out with the menu open. The pump has
                             // already set result / next_track_requested, so leave
@@ -4861,17 +4940,6 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 draw_track_list(mp3_list_obj, g_playlist, g_track_count,
                                                 g_selected_file, g_selected_file);
                         }
-                        // The B that CLOSED the menu must not read as a fresh
-                        // press once we are back: the loop's edge state is frozen
-                        // for the whole modal menu, so a stale "B was up" meets a
-                        // B that is still down (or pressed again) and toggles
-                        // pause. Seeding it as already-pressed suppresses exactly
-                        // that one edge and is a no-op if B is already released.
-                        // (Same class of fix as the ROM picker's seeded prev_a.)
-                        // The menu now keeps the ESP ring fed, so the old "BT makes
-                        // this a certainty" case is gone -- but the stale edge is
-                        // not, so the seed stays.
-                        prev_btn_b = true;
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
@@ -4883,6 +4951,21 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // timer -- and the 20-minute idle check-in -- the instant
                         // it closed.
                         last_interaction_us = time_us_64();
+
+                        // This pass is SPENT. We are sitting inside the "SELECT
+                        // is held" branch (select_btn was latched true at the top
+                        // of the pass, when the combo opened the menu), so simply
+                        // falling through runs the SIBLING combos below with the
+                        // buttons the user was holding in the menu -- SELECT+B
+                        // cycles the EQ, SELECT+A swaps the DAC block. Exiting the
+                        // menu with B did exactly that, every single time.
+                        //
+                        // The select_was_combo gate further down cannot help: it
+                        // sits AFTER this whole block, so it guards the rest of
+                        // controls but not these siblings. Jump to the same place
+                        // it does. (The resync above already stored prev_btn_*;
+                        // the label repeats it harmlessly.)
+                        goto STORE_PREV_BUTTONS;
                     }
                 }
 
@@ -6594,9 +6677,39 @@ void play_mp3_stream(const char *start_filename) {
                         }
                     }
                 } else {
-                    // No manual override; use the true shuffle position
-                    current_index = g_shuffle_order[g_true_shuffle_pos];
-                    g_shuffle_pos = g_true_shuffle_pos;
+                    // No manual override. The resumed track_index is what was
+                    // ACTUALLY playing at power-off, so trust it and re-anchor the
+                    // queue position on it -- do NOT let the persisted position
+                    // override the track.
+                    //
+                    // The two can disagree: playing with shuffle OFF advances
+                    // current_index linearly but never touches g_true_shuffle_pos,
+                    // so "shuffle off -> skip a few tracks -> shuffle back on ->
+                    // power off" saves a track and a position pointing at two
+                    // different songs. g_shuffle_needs_rebuild would have fixed it
+                    // at the next track change, but it isn't persisted and the
+                    // power cycle came first. The position used to win, so every
+                    // boot resumed the WRONG song -- and identically every time,
+                    // because the stale position never moved.
+                    //
+                    // When they DO agree (an uninterrupted shuffle session) this
+                    // finds i == g_true_shuffle_pos and behaves exactly as before.
+                    bool anchored = false;
+                    for (int i = 0; i < g_track_count; i++) {
+                        if (g_shuffle_order[i] == current_index) {
+                            g_true_shuffle_pos = i;
+                            g_shuffle_pos      = i;
+                            anchored = true;
+                            break;
+                        }
+                    }
+                    if (!anchored) {
+                        // Resumed track isn't in the order at all (playlist changed
+                        // under us). Fall back to the persisted position, which is
+                        // at least self-consistent.
+                        current_index = g_shuffle_order[g_true_shuffle_pos];
+                        g_shuffle_pos = g_true_shuffle_pos;
+                    }
                 }
             }
         }
