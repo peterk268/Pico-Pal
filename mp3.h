@@ -360,6 +360,20 @@ static int g_now_playing_index = -1;
 static int     g_queue[MP3_QUEUE_MAX];   // playlist indices; only [0..g_queue_len) valid
 static uint8_t g_queue_len = 0;          // entries currently in the queue
 
+// The screen each entry was queued FROM, kept in lockstep with g_queue.
+// With shuffle OFF a queued track takes you where it came from: playing it
+// moves the playback context there, so "next" continues in that album after the
+// track you queued rather than teleporting back to whatever you were browsing
+// from. (Shuffle ON deliberately does NOT do this -- there the whole point of a
+// queue entry is a detour that leaves your shuffle order and place intact.)
+// Values are MP3_NAV_* / a group name hash; the enum is defined much further
+// down, but MP3_NAV_SONGS is 0, so zeroed entries already mean "from Songs".
+typedef struct {
+    uint8_t  nav;
+    uint32_t group_hash;
+} mp3_queue_ctx_t;
+static mp3_queue_ctx_t g_queue_ctx[MP3_QUEUE_MAX];
+
 // Transient "Queue full (9)" notice shown in the left hint bar when a hold-A add
 // is rejected because the queue is already at MP3_QUEUE_MAX. Non-zero = flashing
 // until this us deadline, then the hint reverts to the now-playing track name.
@@ -384,14 +398,20 @@ static int8_t mp3_queue_pos(int idx) {
 }
 
 // Hold-A on a row: add it to the back of the queue if it isn't queued, else
-// remove it (and shift the rest down so positions renumber).
-static void mp3_queue_toggle(int idx) {
+// remove it (and shift the rest down so positions renumber). nav/hash are the
+// screen it was queued from -- the caller reads them off the view, which is the
+// only place that knows.
+static void mp3_queue_toggle(int idx, uint8_t nav, uint32_t group_hash) {
     int8_t pos = mp3_queue_pos(idx);
     if (pos >= 0) {
-        for (uint8_t i = (uint8_t)pos; i + 1 < g_queue_len; i++)
-            g_queue[i] = g_queue[i + 1];
+        for (uint8_t i = (uint8_t)pos; i + 1 < g_queue_len; i++) {
+            g_queue[i]     = g_queue[i + 1];
+            g_queue_ctx[i] = g_queue_ctx[i + 1];
+        }
         g_queue_len--;
     } else if (g_queue_len < MP3_QUEUE_MAX) {
+        g_queue_ctx[g_queue_len].nav        = nav;
+        g_queue_ctx[g_queue_len].group_hash = group_hash;
         g_queue[g_queue_len++] = idx;
     }
 }
@@ -401,11 +421,16 @@ static void mp3_queue_clear(void) {
 }
 
 // Take the next queued track (front of the FIFO), or -1 if the queue is empty.
-static int mp3_queue_pop(void) {
+// nav_out/hash_out receive the screen it was queued from (both optional).
+static int mp3_queue_pop(uint8_t *nav_out, uint32_t *hash_out) {
     if (g_queue_len == 0) return -1;
     int v = g_queue[0];
-    for (uint8_t i = 0; i + 1 < g_queue_len; i++)
-        g_queue[i] = g_queue[i + 1];
+    if (nav_out)  *nav_out  = g_queue_ctx[0].nav;
+    if (hash_out) *hash_out = g_queue_ctx[0].group_hash;
+    for (uint8_t i = 0; i + 1 < g_queue_len; i++) {
+        g_queue[i]     = g_queue[i + 1];
+        g_queue_ctx[i] = g_queue_ctx[i + 1];
+    }
     g_queue_len--;
     return v;
 }
@@ -954,14 +979,19 @@ bool load_mp3_audio_settings(bool sd_mounted) {
 }
 
 typedef struct {
-    uint32_t magic;       // "SHU2"
-    int32_t  count;       // number of tracks
+    uint32_t magic;       // "SHU3"
+    int32_t  count;       // tracks in the CONTEXT this order was built over
     int32_t  pos;         // last g_true_shuffle_pos (the true queue position)
     uint32_t seed;        // PRNG seed for this permutation
+    uint8_t  nav;         // context nav (MP3_NAV_*) -- 0/Songs for a whole-playlist order
+    uint8_t  _pad[3];
+    uint32_t group_hash;  // context group NAME hash, 0 for Songs
 } mp3_shuffle_hdr_t;
 
-// New magic so old files are ignored and we rebuild cleanly
-#define SHUFFLE_MAGIC 0x53485532   // 'SHU2'
+// Bumped to SHU3 with the context fields: an ALBUM's saved order must never be
+// applied to All Songs just because the track counts happen to match. Old files
+// are ignored by the magic check and rebuilt.
+#define SHUFFLE_MAGIC 0x53485533   // 'SHU3'
 #define SHUFFLE_FILE  "mp3_shuffle.bin"
 
 void toggle_speakers_if_paused() {
@@ -1813,11 +1843,25 @@ static int   g_playlist_cap = 0;
 static uint32_t *g_track_crt = NULL;
 
 // ===================================================================
-// Playlist shuffle order (full playlist shuffling)
+// Playlist shuffle order (shuffled over the PLAYBACK CONTEXT)
 // ===================================================================
+// The order still holds PLAYLIST indices, exactly as it always did -- what
+// changed in phase 3 is WHICH indices go into it: the tracks of the current
+// playback context (an album, an artist, or all songs). Songs is the identity
+// context, so an all-songs shuffle is bit-for-bit what it was before. The
+// context accessors live with the view layer further down this file, so the
+// four this block needs are forward-declared here. (design §3.2)
+static int      ctx_count(void);
+static int      ctx_track_at(int pos);
+static uint8_t  ctx_nav_id(void);
+static uint32_t ctx_group_hash(void);
 
-// Stores a permutation of [0..g_track_count-1]
+// A permutation of the current context's playlist indices. Always allocated for
+// the WHOLE playlist, so switching to a larger context never needs a realloc.
 static int *g_shuffle_order = NULL;
+// Valid entries in g_shuffle_order -- ctx_count() as of the last build. Every
+// wrap and every scan below is bounded by this, NOT by g_track_count.
+static int  g_shuffle_n     = 0;
 // Index into g_shuffle_order for the *current* track when shuffle is ON
 static int  g_shuffle_pos   = 0;
 // The "true" position in the shuffle queue (unaffected by manual selections)
@@ -1850,6 +1894,20 @@ static uint32_t shuffle_generate_seed(void) {
     return seed;
 }
 
+// Position of a playlist index in the shuffle order, or -1 when it isn't in the
+// order at all. "Not found" is NORMAL now: a queued track can come from outside
+// the context entirely. Every caller must leave its cursor alone on -1 rather
+// than fall through to 0, which would silently jump the queue position.
+static int shuffle_pos_of(int track_index) {
+    if (!g_shuffle_order || track_index < 0)
+        return -1;
+    for (int i = 0; i < g_shuffle_n; i++) {
+        if (g_shuffle_order[i] == track_index)
+            return i;
+    }
+    return -1;
+}
+
 static void build_shuffle_order_from_seed(uint32_t seed) {
     if (g_track_count <= 0)
         return;
@@ -1858,19 +1916,30 @@ static void build_shuffle_order_from_seed(uint32_t seed) {
         g_shuffle_order = (int *)malloc(sizeof(int) * g_track_count);
         if (!g_shuffle_order) {
             printf("shuffle malloc fail\n");
+            g_shuffle_n = 0;
             return;
         }
     }
 
-    // Start with 0..N-1
-    for (int i = 0; i < g_track_count; i++) {
-        g_shuffle_order[i] = i;
+    // Fill from the CONTEXT rather than 0..N-1. A row that doesn't resolve to a
+    // track is skipped rather than written as 0 -- writing 0 would duplicate
+    // track 0 into the order and drop another track out of it.
+    int n = ctx_count();
+    if (n > g_track_count) n = g_track_count;
+    int fill = 0;
+    for (int i = 0; i < n; i++) {
+        int t = ctx_track_at(i);
+        if (t >= 0 && t < g_track_count)
+            g_shuffle_order[fill++] = t;
     }
+    g_shuffle_n = fill;
+    if (fill <= 0)
+        return;
 
     uint32_t state = (seed == 0) ? 1u : seed;
 
     // Fisher–Yates using our local PRNG
-    for (int i = g_track_count - 1; i > 0; --i) {
+    for (int i = fill - 1; i > 0; --i) {
         uint32_t r = shuffle_prng_next(&state);
         int j = (int)(r % (uint32_t)(i + 1));
 
@@ -1896,20 +1965,18 @@ static void build_shuffle_order(int current_track_index) {
     g_true_shuffle_pos = 0;
     g_manual_track_override = -1;
 
-    // If current track is valid, move shuffle_pos to where that track landed
-    if (current_track_index >= 0 && current_track_index < g_track_count) {
-        for (int i = 0; i < g_track_count; i++) {
-            if (g_shuffle_order[i] == current_track_index) {
-                g_shuffle_pos = i;
-                g_true_shuffle_pos = i;
-                break;
-            }
-        }
+    // Anchor on the current track if it is IN this context. Building an album's
+    // order while a song from elsewhere plays is normal (that song is a one-off
+    // on top), and then the anchor simply stays at 0.
+    int p = shuffle_pos_of(current_track_index);
+    if (p >= 0) {
+        g_shuffle_pos      = p;
+        g_true_shuffle_pos = p;
     }
 }
 
 static void shuffle_save_state(bool hold_sd_busy) {
-    if (!g_shuffle_order || g_track_count <= 0 || g_shuffle_seed == 0)
+    if (!g_shuffle_order || g_shuffle_n <= 0 || g_shuffle_seed == 0)
         return;
 
     shutdown_lcd(false, false);
@@ -1918,10 +1985,13 @@ static void shuffle_save_state(bool hold_sd_busy) {
     UINT bw;
 
     mp3_shuffle_hdr_t hdr;
-    hdr.magic = SHUFFLE_MAGIC;
-    hdr.count = g_track_count;
-    hdr.pos   = g_true_shuffle_pos;  // Save the true queue position, not current
-    hdr.seed  = g_shuffle_seed;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic      = SHUFFLE_MAGIC;
+    hdr.count      = g_shuffle_n;    // the CONTEXT's size, which is what was shuffled
+    hdr.pos        = g_true_shuffle_pos;  // Save the true queue position, not current
+    hdr.seed       = g_shuffle_seed;
+    hdr.nav        = ctx_nav_id();
+    hdr.group_hash = ctx_group_hash();
 
     if (f_open(&f, SHUFFLE_FILE, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
         f_write(&f, &hdr, sizeof(hdr), &bw);
@@ -1948,8 +2018,17 @@ static bool shuffle_load_state(void) {
         return false;
     }
 
+    // A saved order belongs to ONE context. Applying an album's permutation to
+    // All Songs would be a silently wrong queue, so the identity is checked
+    // before the size. (Until phase 5 restores the context at boot, the context
+    // here is always Songs -- so a power-off inside an album simply reshuffles.)
+    if (hdr.nav != ctx_nav_id() || hdr.group_hash != ctx_group_hash()) {
+        f_close(&f);
+        return false;
+    }
+
     // Track count mismatch → discard old shuffle state
-    if (hdr.count <= 0 || hdr.count != g_track_count) {
+    if (hdr.count <= 0 || hdr.count != ctx_count()) {
         f_close(&f);
         return false;
     }
@@ -1969,6 +2048,11 @@ static bool shuffle_load_state(void) {
     // Restore seed and rebuild permutation
     g_shuffle_seed = hdr.seed;
     build_shuffle_order_from_seed(g_shuffle_seed);
+
+    // The permutation must have come back the same size, or the saved position
+    // means something else.
+    if (g_shuffle_n != hdr.count)
+        return false;
 
     // Restore the true queue position (resume code will handle current_index separately)
     g_true_shuffle_pos = hdr.pos;
@@ -2381,6 +2465,300 @@ static void mp3_view_select_track_in_songs(int track_index)
     g_view.in_group = false;
     g_view.sel      = track_index;
     mp3_view_sync_selected();
+}
+
+// ===================================================================
+// Playback context — what plays next                 (design §3)
+// ===================================================================
+// A context is (nav, group) — never a copied list, so it survives a rescan by
+// re-resolving the group by NAME hash. Songs is the IDENTITY context, which is
+// why every accessor below collapses to exactly the old whole-playlist
+// behaviour when nav == MP3_NAV_SONGS: that is the regression floor.
+//
+// It is deliberately NOT g_view. Browsing an album while a song from somewhere
+// else plays must not change what comes next; only an A-tap adopts the browsed
+// view as the context (§3.3).
+
+typedef struct {
+    uint8_t  nav;         // MP3_NAV_*
+    uint16_t group;       // display position, valid when nav != SONGS
+    uint32_t group_hash;  // that group's name hash — the identity that survives a rescan
+} mp3_ctx_t;
+
+static mp3_ctx_t g_ctx = { MP3_NAV_SONGS, 0, 0 };
+
+// Linear position within the context when shuffle is OFF — the mirror of
+// g_true_shuffle_pos. current_index can't do this job any more: it may be a
+// queued track from outside the context entirely, and "next" then has to mean
+// "the track after where the CONTEXT was", not current_index + 1.
+static int  g_ctx_pos      = 0;
+
+// A library that failed or never built degrades every context to Songs, so no
+// caller has to special-case it (finding I).
+static inline bool ctx_is_songs(void) {
+    return (g_ctx.nav == MP3_NAV_SONGS) || !lib_ready();
+}
+static inline lib_kind_t ctx_kind(void) {
+    return (g_ctx.nav == MP3_NAV_ALBUMS) ? LIB_KIND_ALBUM : LIB_KIND_ARTIST;
+}
+// The same, for a nav value that isn't the live context's (a queue entry's).
+static inline lib_kind_t mp3_nav_kind_of(uint8_t nav) {
+    return (nav == MP3_NAV_ALBUMS) ? LIB_KIND_ALBUM : LIB_KIND_ARTIST;
+}
+
+static uint8_t  ctx_nav_id(void)     { return ctx_is_songs() ? (uint8_t)MP3_NAV_SONGS : g_ctx.nav; }
+static uint32_t ctx_group_hash(void) { return ctx_is_songs() ? 0u : g_ctx.group_hash; }
+
+static int ctx_count(void)
+{
+    if (ctx_is_songs()) return g_track_count;
+    return lib_group_track_count(ctx_kind(), g_ctx.group);
+}
+
+// Context position → playlist index.
+static int ctx_track_at(int pos)
+{
+    if (ctx_is_songs()) return (pos >= 0 && pos < g_track_count) ? pos : -1;
+    return lib_group_track(ctx_kind(), g_ctx.group, pos);
+}
+
+// Playlist index → context position, or -1 when the track is outside the
+// context (a queued one-off). Callers must treat -1 as "leave the cursor".
+static int ctx_pos_of(int track_index)
+{
+    if (track_index < 0) return -1;
+    if (ctx_is_songs()) return (track_index < g_track_count) ? track_index : -1;
+    int n = lib_group_track_count(ctx_kind(), g_ctx.group);
+    for (int i = 0; i < n; i++) {
+        if (lib_group_track(ctx_kind(), g_ctx.group, i) == track_index) return i;
+    }
+    return -1;
+}
+
+// ── Shuffle-state MRU (§3.4) ────────────────────────────────────────────────
+// Leaving a context saves {seed, true_pos}; coming back restores them instead
+// of reshuffling, so "go play one album, come back to my all-songs shuffle"
+// continues where it left off instead of starting a new permutation. The order
+// is DERIVED from the seed, so a slot is 20 bytes and restoring copies nothing.
+//
+// Slot 0 is RESERVED for Songs — the order you would most miss can never be
+// aged out behind a run of album browsing. Slots 1..3 are a true MRU over
+// groups, slot 3 being the oldest. Session-only, in RAM.
+#define MP3_SHUF_MRU_SLOTS 4
+
+typedef struct {
+    bool     used;
+    uint8_t  nav;
+    uint32_t group_hash;
+    uint32_t seed;
+    int32_t  pos;       // g_true_shuffle_pos when the context was left
+    int32_t  count;     // ctx_count() then; a mismatch now means it went stale
+} mp3_shuf_mru_t;
+
+static mp3_shuf_mru_t g_shuf_mru[MP3_SHUF_MRU_SLOTS];
+
+static int mp3_shuf_mru_find(uint8_t nav, uint32_t hash)
+{
+    for (int i = 0; i < MP3_SHUF_MRU_SLOTS; i++) {
+        if (g_shuf_mru[i].used && g_shuf_mru[i].nav == nav &&
+            g_shuf_mru[i].group_hash == hash)
+            return i;
+    }
+    return -1;
+}
+
+// Remember the CURRENT context's shuffle state. Call it BEFORE g_ctx changes —
+// what it saves is the state of the context being left.
+static void mp3_shuf_mru_save(void)
+{
+    if (!g_shuffle_enabled || g_shuffle_seed == 0 || g_shuffle_n <= 0) return;
+
+    mp3_shuf_mru_t e;
+    e.used       = true;
+    e.nav        = ctx_nav_id();
+    e.group_hash = ctx_group_hash();
+    e.seed       = g_shuffle_seed;
+    e.pos        = (int32_t)g_true_shuffle_pos;
+    e.count      = (int32_t)g_shuffle_n;
+
+    if (e.nav == MP3_NAV_SONGS) { g_shuf_mru[0] = e; return; }   // reserved slot
+
+    int slot = mp3_shuf_mru_find(e.nav, e.group_hash);
+    if (slot < 1) slot = MP3_SHUF_MRU_SLOTS - 1;   // not held: the oldest is evicted
+    for (int i = slot; i > 1; i--) g_shuf_mru[i] = g_shuf_mru[i - 1];
+    g_shuf_mru[1] = e;
+}
+
+// Rebuild the CURRENT context's remembered order, if we still hold one and it
+// still fits. False means "build a fresh one".
+static bool mp3_shuf_mru_restore(void)
+{
+    int slot = mp3_shuf_mru_find(ctx_nav_id(), ctx_group_hash());
+    if (slot < 0) return false;
+
+    const mp3_shuf_mru_t *e = &g_shuf_mru[slot];
+    if (e->seed == 0 || e->count != ctx_count()) return false;   // the group changed size
+
+    g_shuffle_seed = e->seed;
+    build_shuffle_order_from_seed(g_shuffle_seed);
+    if (g_shuffle_n != e->count) return false;   // came back a different size: don't trust pos
+
+    g_true_shuffle_pos = (e->pos >= 0 && e->pos < g_shuffle_n) ? e->pos : 0;
+    g_shuffle_pos      = g_true_shuffle_pos;
+    return true;
+}
+
+// A sort toggle rebuilds the playlist's index space with a fresh seed, so the
+// saved Songs permutation no longer maps to the same songs (finding E). Group
+// slots survive: within-group order doesn't depend on the playlist's sort.
+static void mp3_shuf_mru_drop_songs(void)
+{
+    g_shuf_mru[0].used = false;
+}
+
+// ── Context transitions ─────────────────────────────────────────────────────
+
+// Adopt the browsed view as the playback context. Returns true when the context
+// actually CHANGED — that return is the whole switch in §3.3: a tap inside the
+// context you are already playing from is a one-off insert that leaves your
+// order and your place in it alone, which is what the app did before phase 3.
+// The context the browsed view represents, and whether it represents one at
+// all. Songs and a group's track list are POOLS -- a list of tracks you could
+// play. The album/artist LIST screen is not: it shows names, not tracks, and A
+// there descends rather than playing. Returning false for it keeps actions that
+// "act on what you're looking at" from silently meaning Songs there.
+//
+// Read by the A-tap (adopt now), the hold-A queue add (remember it for when
+// that entry pops) and the Shuffle toggle.
+static bool mp3_view_ctx(uint8_t *nav, uint16_t *grp, uint32_t *hash)
+{
+    *nav = MP3_NAV_SONGS; *grp = 0; *hash = 0;
+    if (g_view.nav == MP3_NAV_SONGS) return true;
+    if (!lib_ready())                return true;   // degraded: everything is Songs
+    if (!g_view.in_group)            return false;  // the group LIST: not a pool
+    *nav  = g_view.nav;
+    *grp  = g_view.group;
+    *hash = lib_group_hash(mp3_nav_kind(), g_view.group);
+    return true;
+}
+
+static bool mp3_ctx_adopt_view(void)
+{
+    uint8_t  nav;
+    uint16_t grp;
+    uint32_t hash;
+    if (!mp3_view_ctx(&nav, &grp, &hash)) return false;   // not a pool: nothing to adopt
+
+    if (nav == ctx_nav_id() && hash == ctx_group_hash()) {
+        // Same context. The group's DISPLAY position can still have moved under
+        // us (a rescan reorders rows, not identities), so re-pin it.
+        if (nav != MP3_NAV_SONGS) g_ctx.group = grp;
+        return false;
+    }
+
+    mp3_shuf_mru_save();          // remember the order we are leaving
+    g_ctx.nav        = nav;
+    g_ctx.group      = grp;
+    g_ctx.group_hash = hash;
+    return true;
+}
+
+// Re-derive the linear cursor after current_index moved for a non-linear reason
+// (an A-tap, a resume, a sort remap). A track outside the context leaves it
+// alone: that is a queued one-off, and the cursor must stay where the context
+// was.
+static void mp3_ctx_sync_pos(int track_index)
+{
+    int p = ctx_pos_of(track_index);
+    if (p >= 0) g_ctx_pos = p;
+}
+
+// Shuffle OFF: a queued track TAKES YOU THERE. Playing it moves the context to
+// the screen it was queued from and puts the cursor ON that track, so NEXT
+// continues in that album with the track after it -- queueing a song from an
+// album while a Songs track plays is how you say "carry on in this album when
+// the current one is done", without cutting the current one short.
+//
+// Shuffle ON is deliberately NOT this: there a queue entry is a detour, and
+// g_manual_track_override keeps your order and your place in it (§3.3).
+static void mp3_ctx_adopt_queued(uint8_t nav, uint32_t hash, int track_index)
+{
+    if (nav != ctx_nav_id() || hash != ctx_group_hash()) {
+        if (nav == MP3_NAV_SONGS || !lib_ready()) {
+            mp3_shuf_mru_save();
+            g_ctx.nav        = MP3_NAV_SONGS;
+            g_ctx.group      = 0;
+            g_ctx.group_hash = 0;
+        } else {
+            // Resolve by name hash, not the stored display position: a rescan
+            // between the queue add and the pop can renumber the rows.
+            int gp = lib_group_pos_by_hash(mp3_nav_kind_of(nav), hash);
+            if (gp >= 0) {
+                mp3_shuf_mru_save();
+                g_ctx.nav        = nav;
+                g_ctx.group      = (uint16_t)gp;
+                g_ctx.group_hash = hash;
+            }
+            // Group gone (deleted by a rescan): stay in the context we have and
+            // just play the track. Better than dropping to Songs mid-queue.
+        }
+    }
+    // Cursor onto the queued track itself, so NEXT is the one after it.
+    mp3_ctx_sync_pos(track_index);
+}
+
+// The Shuffle toggle acts on the SCREEN YOU ARE LOOKING AT. Without this the
+// context is sticky: shuffle an album, walk back to All Songs, re-roll, and you
+// would get another roll of that album -- with no way out that doesn't cut the
+// playing song short. Pressing Shuffle is an explicit statement about what pool
+// you want, so the view is the right evidence of intent, exactly as it is for
+// an A-tap. (Browsing alone still changes nothing, and the hold-A queue is
+// still a detour with shuffle ON -- grabbing one quick song never moves you.)
+//
+// Only the CONTEXT moves here. The ORDER is still rebuilt on the next track
+// change, which the outer loop does before it advances, so the new order is
+// built over the new context.
+//
+// Call this BEFORE flipping g_shuffle_enabled: turning shuffle OFF still has to
+// bank the order it is leaving in the MRU, and mp3_shuf_mru_save() is guarded
+// on that flag.
+static void mp3_shuffle_adopt_view(void)
+{
+    if (!is_mp3_app) return;              // editing the pref from the Settings app
+    if (!mp3_ctx_adopt_view()) return;    // unchanged, or a screen that isn't a pool
+    // The playing track need not be in the context we just adopted. -1 makes the
+    // first linear next land on that pool's FIRST track rather than at a stale
+    // position inside it.
+    g_ctx_pos = ctx_pos_of(current_index);
+}
+
+// A rescan can renumber group display positions, or delete the group we are
+// playing from. Re-resolve by name hash; fall back to Songs on the playing
+// track when it no longer exists (finding I).
+static void mp3_ctx_revalidate(int cur_idx)
+{
+    if (g_ctx.nav != MP3_NAV_SONGS) {
+        int p = lib_ready() ? lib_group_pos_by_hash(ctx_kind(), g_ctx.group_hash) : -1;
+        if (p >= 0) {
+            g_ctx.group = (uint16_t)p;
+        } else {
+            g_ctx.nav = MP3_NAV_SONGS;
+            g_ctx.group = 0;
+            g_ctx.group_hash = 0;
+        }
+    }
+    mp3_ctx_sync_pos(cur_idx);
+}
+
+// Music start / re-entry: the context is Songs until phase 5 restores a saved
+// one, and none of the session's shuffle history carries over.
+static void mp3_ctx_reset(void)
+{
+    g_ctx.nav        = MP3_NAV_SONGS;
+    g_ctx.group      = 0;
+    g_ctx.group_hash = 0;
+    g_ctx_pos        = 0;
+    memset(g_shuf_mru, 0, sizeof(g_shuf_mru));
 }
 
 // ===================================================================
@@ -5562,7 +5940,11 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 // A new track (not already queued) can't fit once the queue is full.
                 bool full_add = (mp3_queue_pos(g_selected_file) < 0 &&
                                  g_queue_len >= MP3_QUEUE_MAX);
-                mp3_queue_toggle(g_selected_file);
+                // Remember the screen it was queued from -- with shuffle OFF
+                // that is where playback carries on once this entry plays.
+                uint8_t  q_nav; uint16_t q_grp; uint32_t q_hash;
+                (void)mp3_view_ctx(&q_nav, &q_grp, &q_hash);
+                mp3_queue_toggle(g_selected_file, q_nav, q_hash);
                 printf("Queue toggle: track %d (len=%u)%s\n",
                        g_selected_file, g_queue_len, full_add ? " [FULL]" : "");
                 // Redraw so the position markers appear/disappear immediately.
@@ -5955,6 +6337,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
             // START → Shuffle toggle (global flag ONLY; playlist will rebuild order)
             if (!prev_btn_start && btn_start) {
+                mp3_shuffle_adopt_view();         // shuffles what you're looking at
                 g_shuffle_enabled       = !g_shuffle_enabled;
                 g_shuffle_needs_rebuild = true;   // handled in playlist-level loop
                 printf("Shuffle: %s\n", g_shuffle_enabled ? "ON" : "OFF");
@@ -6839,7 +7222,17 @@ void draw_now_playing(lv_obj_t *parent)
     // ============================================================
     lv_obj_t *tracknum_label = lv_label_create(parent);
     lv_obj_set_style_text_color(tracknum_label, txt_color, 0);
-    lv_label_set_text_fmt(tracknum_label, "%d / %d", current_index + 1, g_track_count);
+    // Inside an album/artist context this counts the CONTEXT ("3 / 12"), not
+    // "37 / 1893", which is true but useless there (§3.5). A queued track from
+    // outside the context has no context position, so it falls back to the
+    // playlist numbers rather than lying about where it sits.
+    {
+        int ctxp = ctx_is_songs() ? -1 : ctx_pos_of(current_index);
+        if (ctxp >= 0)
+            lv_label_set_text_fmt(tracknum_label, "%d / %d", ctxp + 1, ctx_count());
+        else
+            lv_label_set_text_fmt(tracknum_label, "%d / %d", current_index + 1, g_track_count);
+    }
     lv_obj_align_to(tracknum_label, title_label, LV_ALIGN_OUT_BOTTOM_LEFT, 0, spacing);
 
     // ============================================================
@@ -7111,6 +7504,11 @@ void play_mp3_stream(const char *start_filename) {
     lib_selftest();
 #endif
 
+    // The playback context is Songs at launch -- phase 5 restores a saved one.
+    // This runs BEFORE the resume block because shuffle_load_state() validates
+    // the saved order against the live context.
+    mp3_ctx_reset();
+
     // Choose initial track index
     static uint32_t resume_position_ms = 0;
 
@@ -7140,6 +7538,13 @@ void play_mp3_stream(const char *start_filename) {
         // Restore the play-next queue, dropping any indices that no longer point
         // at a valid track (the playlist may have changed since last session).
         g_queue_len = 0;
+        // The resume file carries the indices but not yet the per-entry contexts
+        // (phase 5). Zeroed means "queued from Songs", which reproduces exactly
+        // the pre-context behaviour for a restored queue. This is the ONE path
+        // that fills g_queue without filling g_queue_ctx, so it clears them --
+        // defensive today (main.c never calls play_mp3_stream twice, so the
+        // array is already zero), load-bearing the moment music is re-enterable.
+        memset(g_queue_ctx, 0, sizeof(g_queue_ctx));
         for (uint8_t k = 0; k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++) {
             int qi = g_resume.queue[k];
             if (qi >= 0 && qi < g_track_count)
@@ -7160,12 +7565,8 @@ void play_mp3_stream(const char *start_filename) {
                     // A track was manually selected; use that as current_index
                     // but keep g_true_shuffle_pos intact for after the override
                     current_index = g_manual_track_override;
-                    for (int i = 0; i < g_track_count; i++) {
-                        if (g_shuffle_order[i] == current_index) {
-                            g_shuffle_pos = i;
-                            break;
-                        }
-                    }
+                    int p = shuffle_pos_of(current_index);
+                    if (p >= 0) g_shuffle_pos = p;
                 } else {
                     // No manual override. The resumed track_index is what was
                     // ACTUALLY playing at power-off, so trust it and re-anchor the
@@ -7184,16 +7585,11 @@ void play_mp3_stream(const char *start_filename) {
                     //
                     // When they DO agree (an uninterrupted shuffle session) this
                     // finds i == g_true_shuffle_pos and behaves exactly as before.
-                    bool anchored = false;
-                    for (int i = 0; i < g_track_count; i++) {
-                        if (g_shuffle_order[i] == current_index) {
-                            g_true_shuffle_pos = i;
-                            g_shuffle_pos      = i;
-                            anchored = true;
-                            break;
-                        }
-                    }
-                    if (!anchored) {
+                    int p = shuffle_pos_of(current_index);
+                    if (p >= 0) {
+                        g_true_shuffle_pos = p;
+                        g_shuffle_pos      = p;
+                    } else {
                         // Resumed track isn't in the order at all (playlist changed
                         // under us). Fall back to the persisted position, which is
                         // at least self-consistent.
@@ -7213,6 +7609,8 @@ void play_mp3_stream(const char *start_filename) {
     mp3_hint_right_obj = hint_right;
     mp3_view_select_track_in_songs(current_index);
     g_now_playing_index = current_index;
+    // Songs is the identity context, so the linear cursor IS the resumed index.
+    mp3_ctx_sync_pos(current_index);
     // Note: g_queue is left as restored above (empty if there was no resume).
 
     // Land directly on the Now Playing view (the default), drawn *before* the
@@ -7249,9 +7647,12 @@ void play_mp3_stream(const char *start_filename) {
             g_shuffle_needs_rebuild = false;
             if (g_shuffle_enabled) {
                 build_shuffle_order(current_index);
+            } else {
+                // Shuffle turned OFF: linear from here. Re-anchor the context
+                // cursor on the track that is actually playing, or the first
+                // linear next would jump to wherever the cursor was left.
+                mp3_ctx_sync_pos(current_index);
             }
-            // If shuffle was turned OFF, we just leave things linear;
-            // current_index already matches the just-played track.
         }
 
         if (r == PLAY_RESULT_STOP) {
@@ -7259,21 +7660,31 @@ void play_mp3_stream(const char *start_filename) {
             break;
         } else if (r == PLAY_RESULT_PREV) {
             // Previous track (linear or shuffled)
-            if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
+            if (g_shuffle_enabled && g_shuffle_order && g_shuffle_n > 0) {
                 if (g_manual_track_override >= 0) {
                     // Override playing — return to the pre-override queue track (don't decrement)
                     g_manual_track_override = -1;
                 } else {
                     g_true_shuffle_pos--;
                     if (g_true_shuffle_pos < 0)
-                        g_true_shuffle_pos = g_track_count - 1;
+                        g_true_shuffle_pos = g_shuffle_n - 1;
                 }
+                if (g_true_shuffle_pos >= g_shuffle_n) g_true_shuffle_pos = 0;
                 g_shuffle_pos = g_true_shuffle_pos;
                 current_index = g_shuffle_order[g_true_shuffle_pos];
             } else {
-                current_index--;
-                if (current_index < 0)
-                    current_index = g_track_count - 1;
+                int n = ctx_count();
+                if (n > 0) {
+                    g_ctx_pos--;
+                    if (g_ctx_pos < 0) g_ctx_pos = n - 1;
+                    if (g_ctx_pos >= n) g_ctx_pos = n - 1;
+                    int t = ctx_track_at(g_ctx_pos);
+                    if (t >= 0) current_index = t;
+                } else {
+                    current_index--;
+                    if (current_index < 0)
+                        current_index = g_track_count - 1;
+                }
             }
             if (show_now_playing) {
                 // Follow the playing track ONLY in Songs. In an album/artist
@@ -7286,34 +7697,47 @@ void play_mp3_stream(const char *start_filename) {
             }
 
         } else if (r == PLAY_RESULT_NEXT) {
-            int q_next = mp3_queue_pop();
+            uint8_t  q_nav  = MP3_NAV_SONGS;
+            uint32_t q_hash = 0;
+            int q_next = mp3_queue_pop(&q_nav, &q_hash);
             if (q_next >= 0 && q_next < g_track_count) {
                 // A "play next" track was queued — play it now, then resume the
                 // normal queue afterwards (same one-off override semantics as a
                 // manual selection).
                 current_index = q_next;
-                if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
+                if (g_shuffle_enabled && g_shuffle_order && g_shuffle_n > 0) {
                     g_manual_track_override = current_index;
-                    for (int i = 0; i < g_track_count; i++) {
-                        if (g_shuffle_order[i] == current_index) {
-                            g_shuffle_pos = i;
-                            break;
-                        }
-                    }
+                    // A track queued from ANOTHER context isn't in this order at
+                    // all; leave the display cursor where it is rather than
+                    // snapping it to 0.
+                    int p = shuffle_pos_of(current_index);
+                    if (p >= 0) g_shuffle_pos = p;
+                } else {
+                    // Shuffle OFF: the queue moves you to where the track came
+                    // from, and the cursor lands on the track itself.
+                    mp3_ctx_adopt_queued(q_nav, q_hash, current_index);
                 }
             }
-            // Next track (playlist shuffle or linear)
-            else if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
+            // Next track (context shuffle or linear)
+            else if (g_shuffle_enabled && g_shuffle_order && g_shuffle_n > 0) {
                 g_manual_track_override = -1;  // Clear override (noop if already -1)
                 g_true_shuffle_pos++;
-                if (g_true_shuffle_pos >= g_track_count)
+                if (g_true_shuffle_pos >= g_shuffle_n)
                     g_true_shuffle_pos = 0;
                 g_shuffle_pos = g_true_shuffle_pos;
                 current_index = g_shuffle_order[g_true_shuffle_pos];
             } else {
-                current_index++;
-                if (current_index >= g_track_count)
-                    current_index = 0;
+                int n = ctx_count();
+                if (n > 0) {
+                    g_ctx_pos++;
+                    if (g_ctx_pos >= n) g_ctx_pos = 0;
+                    int t = ctx_track_at(g_ctx_pos);
+                    if (t >= 0) current_index = t;
+                } else {
+                    current_index++;
+                    if (current_index >= g_track_count)
+                        current_index = 0;
+                }
             }
             if (show_now_playing) {
                 // Follow the playing track ONLY in Songs. In an album/artist
@@ -7326,21 +7750,43 @@ void play_mp3_stream(const char *start_filename) {
             }
 
         } else if (r == PLAY_RESULT_SELECTED) {
-            // Manual track selection: set as override, keep true shuffle position
+            // §3.3, the governing rule: an A-tap only rebuilds the shuffle order
+            // if it CHANGES the context. Tapping inside the context you are
+            // already playing from stays a one-off insert that leaves your order
+            // and your place in it alone — which is what this code always did.
+            const bool ctx_changed = mp3_ctx_adopt_view();
+            current_index = g_selected_file;
+
             if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
-                g_manual_track_override = g_selected_file;
-                current_index = g_selected_file;
-                // Find position in shuffle order for display purposes
-                for (int i = 0; i < g_track_count; i++) {
-                    if (g_shuffle_order[i] == g_selected_file) {
-                        g_shuffle_pos = i;
-                        break;
+                if (ctx_changed) {
+                    if (mp3_shuf_mru_restore()) {
+                        // We had shuffled this context before: its order and its
+                        // place come back (§3.4), and the tapped track plays as
+                        // a one-off on top — so leaving an album and returning
+                        // continues where that album left off.
+                        g_manual_track_override = current_index;
+                        int p = shuffle_pos_of(current_index);
+                        g_shuffle_pos = (p >= 0) ? p : g_true_shuffle_pos;
+                        printf("Context change: restored shuffle over %d track(s), true pos %d, override %d\n",
+                               g_shuffle_n, g_true_shuffle_pos, current_index);
+                    } else {
+                        // New context, no history: reshuffle it, anchored on the
+                        // tapped track.
+                        build_shuffle_order(current_index);
+                        printf("Context change: reshuffled over %d track(s) from track %d\n",
+                               g_shuffle_n, current_index);
                     }
+                } else {
+                    g_manual_track_override = g_selected_file;
+                    // Display cursor only; the true queue position is untouched.
+                    int p = shuffle_pos_of(g_selected_file);
+                    if (p >= 0) g_shuffle_pos = p;
+                    printf("Manual selection: track %d as override (true position stays at %d)\n",
+                           g_manual_track_override, g_true_shuffle_pos);
                 }
-                printf("Manual selection: track %d as override (true position stays at %d)\n",
-                       g_manual_track_override, g_true_shuffle_pos);
             } else {
-                current_index = g_selected_file;
+                // Shuffle off: play from the tapped track, in this view's order.
+                mp3_ctx_sync_pos(current_index);
             }
         }
         if (!show_now_playing) {

@@ -3,8 +3,8 @@
 Design for the browse layer in the music app: a metadata library, three (later
 more) navigation screens, per-screen playback contexts, and boot restore.
 
-Status: **phase 1 hardware-validated; phase 2 code complete, partly validated
-(see the phase table); phases 3-6 not started.**
+Status: **phase 1 hardware-validated; phases 2-3 code complete and building,
+partly validated (see the phase table); phases 4-6 not started.**
 
 ## Implementation status
 
@@ -12,9 +12,9 @@ Status: **phase 1 hardware-validated; phase 2 code complete, partly validated
 |---|---|---|
 | 1 — `music_lib.h`: tag readers, filename parser, group build, DB load/save | **DONE — hardware-validated 2026-08-20** | Self-test defines are back to 0. `MUSIC_LIB_SELFTEST 1` rebuilds+dumps the library at music launch; `MUSIC_LIB_SELFTEST_FORCE_RESCAN 1` alongside it bypasses the cache so scan+save runs every boot. Additive change in mp3.h: `track`/`disc` on `mp3_tags_t` + TRCK/TPOS in `parse_id3v2`. |
 | 2 — `draw_row_list` refactor, view state, Back rows | **CODE COMPLETE — core hands-on tested 2026-08-21; the 6 follow-up fixes are NOT yet validated** | Pulled the `Navigation` menu row and the scan driver forward from phase 4 (see the phase 2 notes) — phase 2 was otherwise unreachable at runtime. Browsing, group entry/exit and the scan ran on real hardware; fixes 1-6 landed after that run and have only been built, not run. |
-| 3 — playback context, `g_ctx_pos`, shuffle over context | not started | |
-| 4 — `Rescan Library` menu row | not started | `Navigation` row + progress screen + scan driver already landed in phase 2; only the forced-rebuild action is left. |
-| 5 — resume v3, shuffle v3, boot restore | not started | |
+| 3 — playback context, `g_ctx_pos`, shuffle over context | **CODE COMPLETE — MRU restore validated on hardware 2026-08-21; the rest not yet run** | Whole §3 landed, including the §3.4 shuffle MRU and the §3.5 context counter. Two deviations from §3 as written, both explained in the phase 3 notes: `mp3_shuffle.bin` bumped to `SHU3` here rather than in phase 5, and the shuffle-OFF queue row of the §3.3 table inverted on the user's call (the queue MOVES you; shuffle ON still detours). |
+| 4 — `Rescan Library` menu row | not started | `Navigation` row + progress screen + scan driver already landed in phase 2; only the forced-rebuild action is left. Call `mp3_ctx_revalidate(current_index)` after the rebuild — it already exists. |
+| 5 — resume v3, boot restore | not started | Shuffle v3 already landed in phase 3; what is left is the resume file's view/context fields and the restore itself. `g_ctx_override` also wants persisting (see phase 3 notes). |
 | 6 — build + hardware validation | not started | |
 
 Update this table as phases land, and
@@ -246,6 +246,148 @@ whole-playlist logic, which §8 records as a valid shippable state.
 - Files named `Title - Artist.mp3` (reversed) parse backwards — `All I Have To
   Give` and `Can't Decide` land in the artist list. Unfixable in code without
   guessing; tagging those files corrects it.
+
+### Phase 3 notes (2026-08-21)
+
+Playback context: what plays next is now **(nav, group)**, independent of what
+you are browsing. Songs is the identity context, so with the library untouched
+every path below is the same code it was before.
+
+What landed:
+
+- `g_ctx` + `g_ctx_pos` + the three accessors (`ctx_count` / `ctx_track_at` /
+  `ctx_pos_of`), plus `ctx_nav_id()` / `ctx_group_hash()` for the identity. They
+  sit with the view layer, and the shuffle block above them carries four forward
+  declarations rather than moving ~150 lines of working code.
+- **The shuffle order is filled from the context**, not `0..N-1`, and every
+  bound that used to read `g_track_count` now reads a new `g_shuffle_n` (the
+  number of entries actually built). The array is still allocated for the whole
+  playlist, so growing the context never reallocs. Rows that don't resolve to a
+  track are skipped rather than written as 0 — writing 0 would have duplicated
+  track 0 into the order and silently dropped another track out of it.
+- `shuffle_pos_of()` replaces the four open-coded "find x in the order" loops.
+  **"Not found" is a normal result now** (a queued track can come from outside
+  the context), and every caller leaves its cursor alone on -1 instead of
+  falling through to 0.
+- The §3.3 truth table, wired at `PLAY_RESULT_SELECTED`: `mp3_ctx_adopt_view()`
+  returns whether the tap CHANGED the context, and only a change rebuilds. A tap
+  inside the context you're already playing from is the old override path,
+  untouched.
+- The §3.4 MRU, all four slots, with slot 0 reserved for Songs. Verified by
+  simulation over `S, A, B, C, D, C`: Songs is never evicted, the 4th group
+  evicts the oldest group, and re-entering a held group moves it to the front.
+- **The shuffle-off queue row of the truth table, which never worked.** Built
+  first as "return to the old context", then **corrected on the user's call
+  after the first read-through** to "the queue moves you there" — see the ⚠️ in
+  §3.3 for the reasoning, which is the sharper one. Each queue entry now carries
+  the screen it was queued from (`g_queue_ctx[]`, in lockstep with `g_queue[]`
+  through add/remove/pop), and with shuffle OFF popping it calls
+  `mp3_ctx_adopt_queued()`: the context moves and the cursor lands on that
+  track, so NEXT is the next track in that album. Shuffle ON is untouched.
+  `g_ctx_override`, which the return-home version needed, is gone entirely —
+  there is no longer any state that says "the playing track is a one-off" with
+  shuffle off, because it isn't one.
+- **The Shuffle toggle adopts the browsed view** (`mp3_shuffle_adopt_view()`, on
+  both the START handler and the menu row), which is what unsticks the context —
+  see the table in §3.3. `mp3_view_ctx()` gained a bool return for the one screen
+  that isn't a pool, and `mp3_ctx_adopt_view()` now refuses it too (unreachable
+  from the A-tap, which can't fire on a group row, but honest).
+- The queue's contexts are **not** in the resume file yet (phase 5), so restored
+  entries read as "from Songs" — the old behaviour. The resume restore is the one
+  path that fills `g_queue` without filling `g_queue_ctx`, so it clears them.
+  (Defensive today: `main.c` calls `play_mp3_stream()` once and spins forever
+  after it, so music is single-entry per boot and the array is already zero.
+  Load-bearing the moment that stops being true.)
+- §3.5: the Now Playing counter reads the context (`3 / 12`) whenever the
+  context isn't Songs. A queued track from outside the context has no context
+  position, so it falls back to the playlist numbers rather than inventing one.
+- Finding E completed in `mp3_toggle_sort()`: `mp3_ctx_revalidate()` re-resolves
+  the context group by name hash and re-derives the cursor, and the **Songs MRU
+  slot is dropped** because its seed maps to the old index space. Group slots
+  survive, as §8 E argues.
+
+**Pulled forward from phase 5 on purpose: `mp3_shuffle.bin` → `SHU3`.** Phase 3
+alone would otherwise have left a real bug in the gap. The file validated only
+`count == g_track_count`; once an album's order can be the saved one, a card
+where the album's track count happens to equal something plausible would restore
+an ALBUM's permutation onto All Songs at boot. The header now carries
+`{nav, group_hash}` and the identity is checked before the size. Until phase 5
+restores the context at launch the context is always Songs there, so a power-off
+inside an album simply reshuffles on the next boot — honest, and never wrong.
+
+**Not persisted yet (phase 5):** the context itself, `g_ctx_pos`, and the
+queue's per-entry contexts. `mp3_ctx_reset()` at music start puts every session
+in Songs until phase 5 restores a saved one, and the MRU is session-only by
+design.
+
+**Checked while writing it:**
+
+- Songs is byte-for-byte the old behaviour: `ctx_pos_of(i) == i`,
+  `ctx_track_at(p) == p`, `ctx_count() == g_track_count`, so linear next is
+  still `current_index + 1` and the shuffle order is still the whole playlist.
+- `!lib_ready()` degrades every context to Songs inside `ctx_is_songs()`, so no
+  caller has to special-case a failed library (finding I).
+- Nothing writes `current_index` outside the outer loop and the resume block,
+  which is what makes a single cursor-sync point per branch sufficient.
+- `g_true_shuffle_pos` is clamped against `g_shuffle_n` before every array read,
+  so a context that shrinks under a stale cursor can't index out of bounds.
+- Repeat modes never reach the outer loop (the track loop re-opens the file), so
+  they don't touch the context.
+
+**Hardware pass, 2026-08-21:** the §3.4 MRU restore was confirmed working on
+device. Two things came out of running it, both now rebuilt and **not yet
+re-run**: the shuffle-off queue row (rejected, inverted — see §3.3) and the
+sticky context on re-shuffle (the Shuffle toggle now adopts the view). The rest
+of the §3.3 table is still unexercised.
+
+### Phase 3 audit (2026-08-21)
+
+Swept after the second hands-on run. **No leaks and no defects found**; the two
+things below are recorded so they don't have to be re-derived, and one comment
+that was wrong has been corrected in the source.
+
+**Allocation: nothing new.** Phase 3 added no `malloc` and no `free`. The only
+heap object in this area is still `g_shuffle_order`, allocated once at
+`g_track_count` ints and never resized — the order is now *filled* from the
+context (`g_shuffle_n` entries) but the buffer stays whole-playlist sized on
+purpose, so growing the context can never realloc or overflow. Everything else
+phase 3 added is static: `g_queue_ctx` 72 B, `g_shuf_mru` 80 B, `g_ctx` 8 B,
+plus two ints. ~170 B of BSS.
+
+**Stack: went DOWN, not up.** Measured from `RP2350_GBC.dis` (matching `subw`
+as well as `sub`, per the phase 2 warning): `play_mp3_stream` 112 → **76 B**,
+`mp3_play_single_track` 416 → **380 B**. Every context/MRU helper is either
+fully inlined or frameless (`ctx_count`, `ctx_pos_of`, `mp3_ctx_adopt_view`,
+`mp3_shuf_mru_save` allocate no locals at all); `build_shuffle_order` is 68 B.
+The real ceiling on this path is still `drflac_open_with_metadata_private`
+(4836 B), which phase 3 doesn't touch.
+
+**`g_queue_ctx` lockstep with `g_queue` — checked exhaustively.** Only four
+places touch `g_queue[]`: add and remove in `mp3_queue_toggle()` (both shift
+the contexts identically), `mp3_queue_pop()` (shifts both), the resume restore
+(clears the contexts), and `MP3_REMAP` in `mp3_toggle_sort()` — which rewrites
+*indices* only, and contexts are `{nav, name hash}`, so a re-sort can't
+invalidate them. `mp3_queue_clear()` just zeroes the length; entries past
+`g_queue_len` are never read.
+
+**Corrected:** the comment on that resume `memset` claimed it was load-bearing
+against re-entering music in one power session. It isn't — `main.c` calls
+`play_mp3_stream()` once and spins forever afterwards, so music is single-entry
+per boot. The clear is defensive, and stays for the day that changes.
+
+**Known, accepted, not worth code:**
+
+- **Toggling Shuffle *and* Navigation in the same menu visit** adopts the screen
+  you were on when you pressed Shuffle, not the one the nav change lands you on
+  (that change is deferred to menu close, by design). The landing screen is the
+  group LIST, which isn't a pool anyway, so the outcome is the same either way.
+- **The Now Playing counter can fall back mid-track.** Adopt a context the
+  playing track isn't in (Shuffle pressed while browsing a different album) and
+  the counter reverts to the playlist numbers until the next track starts, since
+  that track genuinely has no position in the new pool.
+- **A group name whose FNV-1a hash is 0** would be treated as unresolvable by
+  `lib_group_pos_by_hash()`, so that one album's context wouldn't restore. 1 in
+  2^32, and it degrades to Songs rather than misbehaving.
 
 ---
 
@@ -496,7 +638,7 @@ code does today, and what you want kept.
 | A-tap a track in **Songs** while playing from an album | on | → Songs | see §3.4 | the restored all-songs order, if we still have it |
 | A-tap a track anywhere | off | → that view's context | n/a | that view's order from that track |
 | **Hold-A queue** a track from anywhere | on | **unchanged** | **no** | the queued track, then back to `g_true_shuffle_pos` in the old context |
-| **Hold-A queue** a track from anywhere | off | **unchanged** | n/a | the queued track, then `g_ctx_pos + 1` in the old context |
+| **Hold-A queue** a track from anywhere | off | **→ where it was queued FROM** ⚠️ superseded, see below | n/a | the queued track, then the next track *in that* context |
 
 Mechanically, "no rebuild" is the existing `g_manual_track_override` path
 untouched: set the override, move `g_shuffle_pos` for display, leave
@@ -505,9 +647,61 @@ the new context, which clears the override.
 
 The shuffle-off queue row is the one that doesn't work today: a queued track
 sets `current_index` and linear-next runs `current_index + 1`, which walks off
-into whatever follows in the playlist. `g_ctx_pos` is what fixes it, and it
-makes the "shuffling everything, grab one quick Drake song, land back where I
-was" flow work identically with shuffle on or off.
+into whatever follows in the playlist. `g_ctx_pos` is what fixes it.
+
+⚠️ **Corrected in phase 3, by the user, after seeing it run.** The row above
+originally read "context unchanged", making shuffle-off symmetric with shuffle-on
+so that "grab one quick Drake song, land back where I was" worked the same both
+ways. On device that was wrong, and the reason is worth keeping: with shuffle
+OFF, queueing a song from an album is how you say *"carry on in this album when
+this song is done"* without cutting the current song short. Teleporting back to
+Songs afterwards defeats the only reason to queue it from there.
+
+So the rule is now **asymmetric on purpose**:
+
+- **Shuffle ON** — a queue entry is a *detour*. Context unchanged, the entry is
+  the existing `g_manual_track_override` one-off, and your order and your place
+  in it survive. This is the flow the MRU also serves.
+- **Shuffle OFF** — a queue entry is a *move*. Playing it adopts the context it
+  was queued from and lands the cursor ON that track, so NEXT is the following
+  track in that album.
+
+Queueing from the Songs list is unaffected either way: that context is Songs, so
+adopting it is a no-op and you continue after the queued track exactly as the
+app did before any of this.
+
+**What adopts the context, and what doesn't.** The line is *explicit statements
+about what you want to play* versus *browsing*:
+
+| Action | Adopts the view? |
+|---|---|
+| A-tap a track | **yes** — and only a change rebuilds the order (§3.3) |
+| **Shuffle toggle** (START, or the menu row) | **yes** — see below |
+| Hold-A queue, shuffle **off** | **yes**, deferred to when that entry plays |
+| Hold-A queue, shuffle **on** | no — a detour, by design |
+| Changing `Navigation`, entering/leaving a group, scrolling | no |
+| A track ending | no |
+
+**The Shuffle toggle was added to that list after the second hands-on run.**
+Without it the context is *sticky in a way you cannot escape*: shuffle an album,
+walk back to All Songs, re-roll, and you get another roll of that album — and
+the only thing that would have moved you is an A-tap, which cuts the playing
+song short. Since pressing Shuffle is an explicit statement about which pool you
+want, the screen you are on is the right evidence of intent, exactly as it is
+for an A-tap.
+
+Two details that fall out of it:
+
+- **The album/artist LIST screen is not a pool** and is excluded. It shows names,
+  not tracks, so shuffling there leaves the context alone rather than quietly
+  meaning "Songs". `mp3_view_ctx()` returns false for it.
+- **The adopt happens before `g_shuffle_enabled` flips.** `mp3_shuf_mru_save()`
+  is guarded on that flag, so adopting after the flip would silently fail to
+  bank the order you are leaving whenever you toggle shuffle OFF.
+
+Only the context moves at press time; the order is still rebuilt at the next
+track change, which the outer loop does *before* it advances — so the new order
+is built over the new context and NEXT is drawn from it.
 
 ### 3.4 Coming back to a context you already shuffled
 

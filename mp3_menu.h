@@ -72,9 +72,10 @@ static void mp3_get_spk_gain_text(char *out, size_t sz) {
 // ================================================================
 
 static void mp3_toggle_shuffle(void) {
-    // Same two lines the START handler in mp3.h runs -- the order itself is
-    // rebuilt at the playlist level on the next track change, not here. The
-    // printf matches START's so both routes can be counted on the UART.
+    // Same lines the START handler in mp3.h runs -- the order itself is rebuilt
+    // at the playlist level on the next track change, not here. The printf
+    // matches START's so both routes can be counted on the UART.
+    mp3_shuffle_adopt_view();   // shuffles the screen behind the menu
     g_shuffle_enabled       = !g_shuffle_enabled;
     g_shuffle_needs_rebuild = true;
     printf("Shuffle: %s (menu)\n", g_shuffle_enabled ? "ON" : "OFF");
@@ -185,6 +186,16 @@ static void mp3_toggle_sort(void) {
     }
     mp3_view_stamp_bump();
     mp3_view_clamp();
+
+    // The playback context is an identity, not a list, so it survives the
+    // re-sort -- but its group's display position can move, and the linear
+    // cursor points at an index that just changed meaning. Re-resolve both.
+    mp3_ctx_revalidate(current_index);
+
+    // Finding E: the saved SONGS shuffle slot is a permutation of the OLD index
+    // space, so its seed no longer maps to the same songs. Group slots stay
+    // valid -- within-group order doesn't depend on the playlist's sort.
+    mp3_shuf_mru_drop_songs();
 
     // Shuffle order is a permutation of indices; rebuild it around the (remapped)
     // current track so it stays coherent after the reorder.
