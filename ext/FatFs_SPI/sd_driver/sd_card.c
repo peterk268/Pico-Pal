@@ -978,10 +978,40 @@ int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
                    status, ulSectorNumber, (unsigned long)ulSectorCount, attempt,
                    SD_READ_ATTEMPTS);
         watchdog_update();
+        // LOCAL CHANGE RP2350-GBC: a CS pulse alone does NOT resynchronize a
+        // card we abandoned mid-data-phase. When spi_transfer() times out on an
+        // RX FIFO overrun (ror=1) the card is still clocking out the rest of its
+        // 512-byte block; the next CMD17 lands in that stream and the card
+        // answers "No response", then "Illegal command R1=0x05". 74+ clocks with
+        // CS HIGH is what lets it finish and return to the command state.
+        sd_spi_send_initializing_sequence(pSD);
         sd_spi_deselect_pulse(pSD);
+    }
+    // LOCAL CHANGE RP2350-GBC: if every attempt failed on the bus, the card is
+    // wedged and nothing below us will ever un-wedge it -- observed as a whole
+    // boot with no SD at all (default wallpaper, "No games found", Photos
+    // reporting no card), cured only by a power cycle. Drop the driver's cached
+    // "initialized" state so the next f_mount() runs disk_initialize() and
+    // redoes the full CMD0/CMD8/ACMD41 bring-up, which is exactly what the
+    // reboot was doing for us. See sd_mount_retry() in sd.h for the retry that
+    // makes use of this.
+    if (SD_BLOCK_DEVICE_ERROR_NONE != status &&
+        (SD_BLOCK_DEVICE_ERROR_NO_RESPONSE == status ||
+         SD_BLOCK_DEVICE_ERROR_CRC == status ||
+         SD_BLOCK_DEVICE_ERROR_NO_DEVICE == status)) {
+        DBG_PRINTF("sd_read_blocks: bus wedged, forcing re-init on next mount\r\n");
+        pSD->m_Status |= STA_NOINIT;
     }
     sd_release(pSD);
     return status;
+}
+
+// LOCAL CHANGE RP2350-GBC: let the project layer force a full card bring-up.
+// Used by sd_mount_retry() (sd.h) between mount attempts, so a card that came
+// up wedged gets CMD0/ACMD41 again instead of FatFs re-reading the FAT off it
+// forever (sd_init() returns immediately unless STA_NOINIT is set).
+void sd_mark_uninitialized(sd_card_t *pSD) {
+    pSD->m_Status |= STA_NOINIT;
 }
 
 static uint8_t sd_write_block(sd_card_t *pSD, const uint8_t *buffer,

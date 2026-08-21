@@ -103,6 +103,55 @@ void sd_settle_for_power_off(void) {
     }
 }
 
+// ============================================================================
+// Mount the card, recovering a wedged one instead of losing the whole boot.
+//
+// ROOT CAUSE this exists for (UART-confirmed 2026-08-21): an RX FIFO overrun
+// (`ror=1`) during the launcher's bg.png read times out spi_transfer while the
+// card is mid-way through streaming a 512-byte block. The card keeps clocking
+// out the rest of that block, so every command after it lands in the data
+// stream -- "No response CMD:17" x4, then "Illegal command CMD:17 response
+// 0x5". spi_recover_after_timeout() fixes the RP2350's DMA channels but NOTHING
+// resynchronized the CARD, and sd_init() is a no-op once it has succeeded --
+// so the card stayed dead for the REST OF THE BOOT. That is the "default
+// wallpaper + No games found + Photos says no SD card" report: one dropped byte
+// took out every SD consumer until the next reboot.
+//
+// The driver now marks the card uninitialized when a read exhausts its retries
+// on the bus (sd_card.c). This is the other half: force that re-init between
+// attempts and give the card a moment, so the next f_mount() does the full
+// CMD0/CMD8/ACMD41 bring-up -- exactly what the reboot was doing by hand.
+//
+// `who` names the caller in the log. Returns true if the volume is mounted.
+// ============================================================================
+#ifndef SD_MOUNT_ATTEMPTS
+#define SD_MOUNT_ATTEMPTS 3
+#endif
+
+static bool sd_mount_retry(const char *who) {
+    sd_card_t *pSD = sd_get_by_num(0);
+    FRESULT fr = FR_DISK_ERR;
+    for (int attempt = 1; attempt <= SD_MOUNT_ATTEMPTS; attempt++) {
+        fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
+        if (FR_OK == fr) {
+            if (attempt > 1) printf("[sd] %s: mounted on attempt %d\n", who, attempt);
+            return true;
+        }
+        printf("[sd] %s: f_mount -> %s (%d), attempt %d/%d\n",
+               who, FRESULT_str(fr), fr, attempt, SD_MOUNT_ATTEMPTS);
+        if (attempt == SD_MOUNT_ATTEMPTS) break;
+        // Full bring-up next time round, plus a short settle: a card that was
+        // interrupted mid-block needs the bus quiet before CMD0 will take.
+        sd_mark_uninitialized(pSD);
+        watchdog_update();
+        sleep_ms(30 * attempt);
+        watchdog_update();
+    }
+    printf("[sd] %s: mount FAILED after %d attempts (%s)\n",
+           who, SD_MOUNT_ATTEMPTS, FRESULT_str(fr));
+    return false;
+}
+
 typedef enum {
     SAVE_BATTERY,   // .sav
     SAVE_STATE,     // .sta
@@ -2277,7 +2326,9 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
     case ROM_PF_IDLE: {
         // First call: mount, allocate the list, open the root directory.
         sd_card_t *pSD = sd_get_by_num(0);
-        if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) {
+        // Recovering mount: a wedged card here is what surfaced as "No games
+        // found" for the whole boot (see sd_mount_retry).
+        if (!sd_mount_retry("rom-prefetch")) {
             g_rpf_phase = ROM_PF_FAILED;
             return;
         }
@@ -4051,6 +4102,12 @@ static bool png_load_rgb565_inflate(const char *path,
     png_src_t *src = (png_src_t *)calloc(1, sizeof(*src));  // off the stack: 512-byte buf
     uint16_t  *pal = (ct == 3) ? (uint16_t *)malloc(PNG_MAX_PAL * sizeof(uint16_t)) : NULL;
     if (!out || !wnd || !ln || !pv || !src || (ct == 3 && !pal)) {
+        // Distinguishes "the heap couldn't hold this picture" from "the card
+        // read went bad" for the callers -- they look identical otherwise, and
+        // only the second one is worth retrying.
+        printf("E png OOM: %ux%u ct=%u needs %luB out + %uB wnd\n",
+               (unsigned)w, (unsigned)h, ct,
+               (unsigned long)((size_t)w * h * sizeof(uint16_t)), PNG_WND_SIZE);
         free(out); free(wnd); free(ln); free(pv); free(src); free(pal); f_close(fp); free(fp); return false;
     }
     src->f = fp;
@@ -5830,6 +5887,60 @@ static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
 }
 
 // ---------------------------------------------------------------------------
+// Load ONE wallpaper candidate off the mounted card and install it.
+//
+// Every step used to fail silently, which made an intermittent miss look
+// identical to "no wallpaper set" -- the card path just returned false and the
+// flash default came up, with nothing on the UART to say why. Each exit now
+// names itself, and the two failures are told apart:
+//   - not on the card        -> expected (only one phase's wallpaper is set)
+//   - decode/read failed     -> a transient SD read error, worth ONE retry
+//   - apply failed           -> out of heap, a retry cannot help
+//
+// The retry is the actual fix for the "it's gone this boot, back after a
+// restart" symptom: a CRC/timeout error anywhere in the inflate aborts the
+// whole decode (see [[project_sd_25mhz_hangs]]), and we were throwing the
+// wallpaper away for the rest of the session over one bad block.
+// ---------------------------------------------------------------------------
+static bool launcher_try_bg(lv_obj_t *cont, sd_card_t *pSD, const char *rel) {
+    char path[PATH_MAX_LEN];
+    snprintf(path, sizeof(path), "%s/%s", pSD->pcName, rel);
+
+    // FILINFO carries a 256-char LFN -- off the stack (8KB core stacks).
+    FILINFO *fi = (FILINFO *)malloc(sizeof(FILINFO));
+    if (!fi) { printf("[bg] %s: FILINFO malloc failed\n", rel); return false; }
+    FRESULT fr = f_stat(path, fi);
+    if (fr != FR_OK) {
+        printf("[bg] %s: not on card (%s)\n", rel, FRESULT_str(fr));
+        free(fi);
+        return false;
+    }
+    unsigned long fsize = (unsigned long)fi->fsize;
+    free(fi);
+
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        uint16_t *pix = NULL; int w = 0, h = 0;
+        if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
+            if (launcher_apply_bg(cont, pix, w, h)) {
+                printf("[bg] %s: %dx%d ok%s\n", rel, w, h, attempt > 1 ? " (on retry)" : "");
+                return true;
+            }
+            printf("[bg] %s: apply failed (out of heap) -- not retrying\n", rel);
+            return false;
+        }
+        printf("[bg] %s: decode FAILED (attempt %d, %lu bytes on card)\n",
+               rel, attempt, fsize);
+        watchdog_update();
+        // The read that failed may have left the card desynced mid-block, in
+        // which case retrying the decode just re-reads a dead bus. Bring it
+        // back first -- this is what turns the failure into a hiccup instead
+        // of a whole boot with no SD.
+        if (attempt < 2 && !sd_mount_retry("bg-retry")) return false;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Per-element contrast over the homescreen picture.
 //
 // A single light/dark verdict for the whole picture fails on a wallpaper that
@@ -6305,26 +6416,29 @@ launcher_app_t run_launcher(void) {
         //    loop's handler a few ms later. Just pet the dog around the decode.
         //    The flash-default decode below touches no SD.
         sd_card_t *pSD = sd_get_by_num(0);
-        if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+        // The mount is the one failure BOTH candidates share, so a flaky one
+        // takes the wallpaper out entirely -- go through the recovering mount.
+        if (sd_mount_retry("bg")) {
             // Night phase first when we're in it, day first otherwise; the
             // other one is the fallback so a user who only set ONE wallpaper
             // still gets it around the clock.
             const char *cand[2];
-            if (g_active_profile == NIGHT_PROFILE_NIGHT) {
-                cand[0] = LAUNCHER_BG_NIGHT_PATH; cand[1] = LAUNCHER_BG_PATH;
-            } else {
-                cand[0] = LAUNCHER_BG_PATH;       cand[1] = LAUNCHER_BG_NIGHT_PATH;
-            }
+            bool night = (g_active_profile == NIGHT_PROFILE_NIGHT);
+            if (night) { cand[0] = LAUNCHER_BG_NIGHT_PATH; cand[1] = LAUNCHER_BG_PATH; }
+            else       { cand[0] = LAUNCHER_BG_PATH;       cand[1] = LAUNCHER_BG_NIGHT_PATH; }
+            printf("[bg] phase=%s, trying %s then %s\n",
+                   night ? "NIGHT" : "DAY", cand[0], cand[1]);
             for (int c = 0; c < 2 && !have_bg; c++) {
-                uint16_t *pix = NULL; int w = 0, h = 0;
-                char path[PATH_MAX_LEN];
-                snprintf(path, sizeof(path), "%s/%s", pSD->pcName, cand[c]);
-                if (png_load_rgb565_inflate(path, &pix, &w, &h))
-                    have_bg = launcher_apply_bg(cont, pix, w, h);
+                have_bg = launcher_try_bg(cont, pSD, cand[c]);
+                // A failed candidate may have wedged the card (see
+                // sd_mount_retry). Re-mount before the next one rather than
+                // reading the whole rest of the boot off a dead bus.
+                if (!have_bg && !sd_mount_retry("bg-remount")) break;
             }
             f_unmount(pSD->pcName);
         }
         watchdog_update();
+        if (!have_bg) printf("[bg] no card wallpaper -- using the flash default\n");
         // 2. Built-in default wallpaper (decoded from flash, no SD needed).
 #ifdef HAVE_launcher_bg_default_png
         if (!have_bg) {
