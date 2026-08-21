@@ -86,6 +86,9 @@ typedef struct {
 
 bool sd_init_driver();
 int sd_init(sd_card_t *pSD);
+// LOCAL CHANGE RP2350-GBC: drop the cached "initialized" state so the next
+// f_mount()/disk_initialize() redoes the full card bring-up. See sd_card.c.
+void sd_mark_uninitialized(sd_card_t *pSD);
 int sd_write_blocks(sd_card_t *pSD, const uint8_t *buffer,
                     uint64_t ulSectorNumber, uint32_t blockCnt);
 int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
