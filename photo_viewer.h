@@ -9,7 +9,8 @@
 //
 //   Left / Right   previous / next picture
 //   Up   / Down    jump back / forward 5
-//   A              overlay menu: Set as Homescreen / Delete / Info / Exit
+//   A              overlay menu: Set as Wallpaper / Delete / Info / Exit
+//                  ("Set as Wallpaper" opens a second popup: Day / Night / Both)
 //   B              exit to the home screen (reboots, like Settings)
 //
 // A bottom overlay shows "N/M" and the picture's capture date/time; in-game
@@ -30,11 +31,16 @@
 // power switch cuts Vcc).
 #pragma once
 
-// The homescreen background the launcher already loads (homescreen/bg.png).
-// "Set as Homescreen" copies the current picture here; the launcher fades it in
-// on the next boot. Kept in sync with LAUNCHER_BG_PATH in sd.h.
-#ifndef PHOTO_HOMESCREEN_PATH
-#define PHOTO_HOMESCREEN_PATH   "homescreen/bg.png"
+// The two wallpapers the launcher loads. It shows the one matching the current
+// day/night phase (the same phase that drives the LED brightness profiles), so
+// "Set as Wallpaper" asks which slot to write: Day, Night, or Both. The
+// launcher fades the picture in on the next boot. Kept in sync with
+// LAUNCHER_BG_PATH / LAUNCHER_BG_NIGHT_PATH in sd.h.
+#ifndef PHOTO_WALLPAPER_DAY_PATH
+#define PHOTO_WALLPAPER_DAY_PATH    "homescreen/bg.png"
+#endif
+#ifndef PHOTO_WALLPAPER_NIGHT_PATH
+#define PHOTO_WALLPAPER_NIGHT_PATH  "homescreen/bg_night.png"
 #endif
 
 #define PHOTO_PATH_MAX     256    // per-entry stored path cap (longer paths skipped)
@@ -171,6 +177,18 @@ static bool photo_rom_title(const char *path, char *out, size_t out_sz) {
     return true;
 }
 
+// True when `path` (card-relative, as built by the scan) IS one of the two
+// launcher wallpapers rather than a picture the user took. Compares the whole
+// path, not just the tail, so a photo the user happens to store as
+// "vacation/bg.png" is still listed.
+static bool photo_is_wallpaper_path(const char *path) {
+    static const char *const wp[2] = { PHOTO_WALLPAPER_DAY_PATH,
+                                       PHOTO_WALLPAPER_NIGHT_PATH };
+    for (int i = 0; i < 2; i++)
+        if (strlen(path) == strlen(wp[i]) && str_endswith_ci(path, wp[i])) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------
 // Recursive scan: collect every *.png on the mounted card into g_photos.
 // Modeled on find_random_screenshot_recursive(); the caller has latched power
@@ -204,11 +222,10 @@ static bool photo_scan_dir(const char *dir) {
         if (fno->fattrib & AM_DIR) {
             if (!photo_scan_dir(child)) { alive = false; break; }
         } else if (str_endswith_ci(name, ".png")) {
-            // Skip the launcher's homescreen picture: it's a byte copy made by
-            // "Set as Homescreen", not a real photo, so listing it would just
+            // Skip the launcher's wallpapers: they're byte copies made by
+            // "Set as Wallpaper", not real photos, so listing them would just
             // duplicate the original the user copied from.
-            if (str_endswith_ci(child, PHOTO_HOMESCREEN_PATH) &&
-                strlen(child) == strlen(PHOTO_HOMESCREEN_PATH)) continue;
+            if (photo_is_wallpaper_path(child)) continue;
             photo_entry_t *e = &g_photos[g_photo_count++];
             memcpy(e->path, child, (size_t)n + 1);
             e->crt = ((uint32_t)fno->fcrdate << 16) | fno->fcrtime;
@@ -297,7 +314,7 @@ static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t
 // photo + overlay underneath are untouched.
 // ---------------------------------------------------------------
 
-// A brief centered toast ("Homescreen Set!") shown for `ms` milliseconds.
+// A brief centered toast ("Wallpaper Set!") shown for `ms` milliseconds.
 static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
     lv_obj_t *box = lv_obj_create(cont);
     lv_obj_set_size(box, 130, 26);
@@ -325,13 +342,20 @@ static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
     lv_obj_del(box);
 }
 
-// Overlay menu: returns the picked index (0..count-1) or -1 on cancel (B).
-static int photo_menu_modal(lv_obj_t *cont) {
-    static const char *opts[] = { "Set as Homescreen", "Delete", "Info", "Exit" };
-    const int count = 4;
+// Generic overlay list: an optional dimmed `title` line above `count` rows.
+// Returns the picked index (0..count-1) or -1 on cancel (B). Both the top-level
+// A menu and the "Set as:" wallpaper-slot popup are built from this.
+#define PHOTO_MODAL_MAX_ROWS  4
+#define PHOTO_MODAL_ROW_H     18
+
+static int photo_list_modal(lv_obj_t *cont, const char *title,
+                            const char *const *opts, int count) {
+    if (count > PHOTO_MODAL_MAX_ROWS) count = PHOTO_MODAL_MAX_ROWS;
+    const int rows_y = title ? 16 : 2;   // first row's top, below the title line
+    const int height = rows_y + count * PHOTO_MODAL_ROW_H + 10;
 
     lv_obj_t *panel = lv_obj_create(cont);
-    lv_obj_set_size(panel, 150, 84);
+    lv_obj_set_size(panel, 150, height);
     lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_style_radius(panel, 8, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
@@ -342,11 +366,19 @@ static int photo_menu_modal(lv_obj_t *cont) {
     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(panel);
 
-    lv_obj_t *rows[4];
+    if (title) {
+        lv_obj_t *t = lv_label_create(panel);
+        lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(t, lv_color_hex(0xA0A0A0), 0);
+        lv_obj_align(t, LV_ALIGN_TOP_LEFT, 6, 0);
+        lv_label_set_text(t, title);
+    }
+
+    lv_obj_t *rows[PHOTO_MODAL_MAX_ROWS];
     for (int i = 0; i < count; i++) {
         rows[i] = lv_label_create(panel);
         lv_obj_set_style_text_font(rows[i], &lv_font_montserrat_10, 0);
-        lv_obj_align(rows[i], LV_ALIGN_TOP_LEFT, 6, 2 + i * 18);
+        lv_obj_align(rows[i], LV_ALIGN_TOP_LEFT, 6, rows_y + i * PHOTO_MODAL_ROW_H);
     }
 
     int sel = 0;
@@ -383,6 +415,27 @@ static int photo_menu_modal(lv_obj_t *cont) {
     }
     lv_obj_del(panel);
     return result;
+}
+
+// Top-level A menu.
+static int photo_menu_modal(lv_obj_t *cont) {
+    static const char *const opts[] = { "Set as Wallpaper", "Delete", "Info", "Exit" };
+    return photo_list_modal(cont, NULL, opts, 4);
+}
+
+// Second popup: which wallpaper slot(s) the picture goes into. Returns a
+// PHOTO_WP_* bitmask, or 0 if the user backed out with B.
+#define PHOTO_WP_DAY    0x1
+#define PHOTO_WP_NIGHT  0x2
+
+static uint8_t photo_wallpaper_slot_modal(lv_obj_t *cont) {
+    static const char *const opts[] = { "Day Wallpaper", "Night Wallpaper", "Both" };
+    switch (photo_list_modal(cont, "Set as:", opts, 3)) {
+        case 0:  return PHOTO_WP_DAY;
+        case 1:  return PHOTO_WP_NIGHT;
+        case 2:  return PHOTO_WP_DAY | PHOTO_WP_NIGHT;
+        default: return 0;
+    }
 }
 
 // Hold-to-confirm delete: A must be held for PHOTO_DELETE_HOLD_MS. Returns true
@@ -502,13 +555,14 @@ static void photo_info_modal(lv_obj_t *cont) {
 }
 
 // ---------------------------------------------------------------
-// Copy the current picture over the launcher's homescreen background. Both live
-// on the already-mounted card. Skips a no-op self-copy (the picture already IS
-// the homescreen). Returns true on success.
+// Copy the current picture over one of the launcher's wallpapers. Both live on
+// the already-mounted card. Skips a no-op self-copy (the picture already IS
+// that wallpaper). Returns true on success.
 // ---------------------------------------------------------------
-static bool photo_set_homescreen(void) {
+static bool photo_copy_to_wallpaper(const char *dest) {
     const char *src = g_photos[g_photo_sel].path;
-    if (str_endswith_ci(src, PHOTO_HOMESCREEN_PATH)) return true;  // already home
+    if (photo_is_wallpaper_path(src) && str_endswith_ci(src, dest))
+        return true;   // already installed in this slot
 
     f_mkdir("homescreen");   // FR_EXIST is fine
 
@@ -519,7 +573,7 @@ static bool photo_set_homescreen(void) {
     if (!fin || !fout || !buf) goto done;
 
     if (f_open(fin, src, FA_READ) != FR_OK) goto done;
-    if (f_open(fout, PHOTO_HOMESCREEN_PATH, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
+    if (f_open(fout, dest, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
         f_close(fin); goto done;
     }
     ok = true;
@@ -535,6 +589,16 @@ static bool photo_set_homescreen(void) {
 
 done:
     free(fin); free(fout); free(buf);
+    return ok;
+}
+
+// Install the current picture into every slot named by `slots` (PHOTO_WP_*).
+// Both halves of "Both" are attempted even if the first fails, so a full card
+// still leaves whichever copy fits; false if any one of them failed.
+static bool photo_set_wallpaper(uint8_t slots) {
+    bool ok = true;
+    if (slots & PHOTO_WP_DAY)   ok &= photo_copy_to_wallpaper(PHOTO_WALLPAPER_DAY_PATH);
+    if (slots & PHOTO_WP_NIGHT) ok &= photo_copy_to_wallpaper(PHOTO_WALLPAPER_NIGHT_PATH);
     return ok;
 }
 
@@ -563,8 +627,15 @@ static void photo_free_all(void) {
 // A power-switch flip or low battery lands here before Vcc falls.
 static void photo_shutdown_and_reboot(void) {
     sd_card_t *pSD = sd_get_by_num(0);
+    // This is the app's ONLY exit -- B, Exit, a delete, the power switch and a
+    // low battery all land here, and every one of them can follow a write (a
+    // wallpaper copy or an f_unlink). release_power() below is a real power cut
+    // on the switch path, so the card has to be given time to commit first;
+    // see [[project_sd_poweroff_settle]] -- "if adding a new save->power-off
+    // path, call sd_settle_for_power_off() right before release_power()".
     f_unmount(pSD->pcName);
     photo_free_all();
+    sd_settle_for_power_off();
     release_power();
     sleep_ms(50);
     watchdog_disable();
@@ -585,7 +656,9 @@ void run_photo_viewer(void) {
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
     sd_card_t *pSD = sd_get_by_num(0);
-    bool mounted = (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK);
+    // Recovering mount: a card wedged by an earlier bus error is what made this
+    // app report "no SD card" for a whole boot (see sd_mount_retry in sd.h).
+    bool mounted = sd_mount_retry("photos");
 
     // --- LVGL bring-up (same hand-off as G-Meter/Settings: the launcher tore
     // LVGL down before dispatching us). ---
@@ -757,9 +830,12 @@ void run_photo_viewer(void) {
         // A → overlay menu.
         if (pressed_edge(pa, a)) {
             int choice = photo_menu_modal(cont);
-            if (choice == 0) {                       // Set as Homescreen
-                bool ok = photo_set_homescreen();
-                photo_toast(cont, ok ? "Homescreen Set!" : "Set Failed", 900);
+            if (choice == 0) {                       // Set as Wallpaper -> Day/Night/Both
+                uint8_t slots = photo_wallpaper_slot_modal(cont);
+                if (slots) {
+                    bool ok = photo_set_wallpaper(slots);
+                    photo_toast(cont, ok ? "Wallpaper Set!" : "Set Failed", 900);
+                }
             } else if (choice == 1) {                // Delete (hold-to-confirm)
                 if (photo_confirm_delete(cont)) {
                     if (f_unlink(g_photos[g_photo_sel].path) == FR_OK) {

@@ -49,17 +49,18 @@ static void settings_disp_offset_dec(void) {
                   ? 0 : g_top_padding - DISP_OFFSET_STEP;
 }
 
-// --- Reset Homescreen: delete the user's homescreen picture (homescreen/bg.png,
-//     the one the Photo Viewer's "Set as Homescreen" writes) so the launcher
+// --- Reset Wallpaper: delete BOTH of the user's wallpapers (the day and night
+//     pictures the Photo Viewer's "Set as Wallpaper" writes) so the launcher
 //     falls back to the built-in default wallpaper on the next boot. SD-protected
 //     like every other card access here: the settings loop runs power-unlatched
 //     with the watchdog off, so we latch + arm around the mount/unlink ourselves. ---
-static void settings_reset_homescreen(void) {
+static void settings_reset_wallpaper(void) {
     hold_power();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
     sd_card_t *pSD = sd_get_by_num(0);
     if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
-        f_unlink(LAUNCHER_BG_PATH);   // FR_NO_FILE is fine (nothing to clear)
+        f_unlink(LAUNCHER_BG_PATH);         // FR_NO_FILE is fine (nothing to clear)
+        f_unlink(LAUNCHER_BG_NIGHT_PATH);
         f_unmount(pSD->pcName);
     }
     watchdog_update();
@@ -439,8 +440,8 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){
         "Display Offset ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
-    // Reset the Photo Viewer's homescreen picture (revert to the default wallpaper).
-    SET_PUT(((ig_menu_item_t){ "Reset Homescreen", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_homescreen, IG_ACT_NONE }));
+    // Reset the Photo Viewer's day + night wallpapers (revert to the built-in default).
+    SET_PUT(((ig_menu_item_t){ "Reset Wallpaper", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_wallpaper, IG_ACT_NONE }));
     // Which apps appear on the home-screen carousel (Settings itself is always shown).
     SET_PUT(((ig_menu_item_t){ "Hide Apps ->",     IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HIDE_APPS }));
 #if ENABLE_ESP
