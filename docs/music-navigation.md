@@ -71,9 +71,13 @@ What landed:
   the marker pass resolving `track_cb(row)` and skipping rows that return -1.
   `draw_track_list()` survives as a thin wrapper over a raw `char[][]`, used by
   one caller: the "loading" skeleton at music start.
-- `s_tl_view_stamp` / `s_tl_stamp_seen` in the recycle cache. Needed exactly as
-  predicted: stepping from an album row into a group whose track list happens to
-  have the same row count and selected slot would otherwise retext nothing.
+- `s_tl_view_stamp` / `s_tl_stamp_seen` in the recycle cache. **Defensive, not
+  load-bearing** — the audit below corrected an earlier claim here. The recycle
+  path retexts every row whose text differs, so content would be correct without
+  it. What it buys is that a view switch can never be served by the recycle path
+  at all, which removes a class of reasoning rather than a known bug. Cost is one
+  full rebuild per view transition, and those are rare (group entry/exit, nav
+  change). Keep it.
 - `mp3_view_t g_view` + `mp3_rows_count/mp3_row_text/mp3_row_track`, and
   `mp3_draw_view()` — the single call every in-player redraw now goes through
   (five call sites converted).
@@ -176,6 +180,55 @@ real, and the second one predates this work.
    selection: no row is ever dropped, the slot count never exceeds
    `VISIBLE_ITEMS`, and the selected row still always lands on slot 0 — that last
    one is the invariant the row recycling depends on, so it is not optional.
+
+### Phase 2 audit (2026-08-21, after hardware sign-off)
+
+Swept for edge cases at the request of "this is a fundamental stage". One real
+defect found and fixed; one documentation claim corrected. Everything else below
+is recorded as *checked and safe* so it doesn't have to be re-derived.
+
+**Fixed — the DAC held DC for the length of a scan.** The driver set
+`paused = true` and relied on the pump's `if (paused) i2s_dma_write_silence()`.
+But that line lives *inside* `mp3_audio_pump()`, and a blocking scan never calls
+it. Every I2S feed is one-shot (`dma_channel_transfer_from_buffer_now`), nothing
+re-arms it — so the channel finished its last buffer of real audio and stopped,
+leaving the DAC holding that final sample as DC for the whole scan (potentially
+minutes on a big card). The driver now pushes one explicit silence buffer before
+scanning, so the last thing the DAC sees is zeros. The speaker was already muted
+by `toggle_speakers_if_paused()`, which is why this never showed up on the
+speaker path — it would have been a headphone-only artifact.
+
+**Checked and safe:**
+
+- **`g_selected_file == -1` is new to this phase** and every consumer handles it:
+  the A-tap and hold-A paths guard on `>= 0`; `PLAY_RESULT_SELECTED` is reachable
+  only past that guard, so the outer loop's shuffle lookup can never see it;
+  `MP3_REMAP` skips negatives by construction; and the resume file never persists
+  a selection, so `-1` cannot reach the SD card.
+- **Scanning with the decoder's file open** — this is new (phase 1's selftest ran
+  before playback started). `FF_FS_TINY 0` gives each `FIL` its own sector buffer
+  so the two don't fight over a shared window, and `FF_FS_LOCK 16` leaves plenty
+  of slots for the 2 in use. `lib_read_meta()` closes unconditionally, so the
+  lock slots can't leak across a long scan.
+- **Stack.** Measured from the disassembly, not guessed:
+  `play_mp3_stream` 112 B → `mp3_play_single_track` 416 B →
+  `mp3_apply_nav_change` 160 B → `lib_scan_step` **1248 B** → FatFs/SD ~240 B =
+  **~2.2 KB of 8 KB**. The real ceiling on this path is pre-existing and much
+  higher (`drflac_open_with_metadata_private` at 4836 B, ~5.6 KB with callers),
+  and the two cannot overlap: the scan runs from the menu-return path, after the
+  track is already open.
+  ⚠️ When re-measuring, match `subw` as well as `sub`/`sub.w` — the wide
+  immediate form is what large frames use, and missing it reported
+  `lib_scan_step` as 36 B instead of 1248 B.
+- **Marker overlay.** `mp3_clear_track_markers()` deletes the objects at the top
+  of every draw, so the extra redraws this phase adds don't leak. Markers are
+  children of the list's PARENT, not the list, so they don't perturb the
+  `child_cnt` identity probe the recycle cache relies on.
+- **Slot planner** verified by simulation over every list length 1-19 × every
+  selection: no row ever dropped, never more than `VISIBLE_ITEMS` slots, exactly
+  one separator at most, and the selected row always on slot 0.
+- The view survives track changes on purpose (`g_view` is a file static), so a
+  track ending while you browse an album leaves you in that album.
 
 **Deliberately deferred from §5:** the interleaved one-file-per-audio-pump path
 for small incremental updates. Small updates take the same paused path, just
