@@ -3358,12 +3358,19 @@ static bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
         const int total = pending;
         const bool show_progress = (total >= MP3_LIB_PROGRESS_MIN);
 
-        // Hold playback for the scan. i2s_dma_write_silence() keeps the DMA fed
-        // with real silence while paused, so this is a clean stop rather than a
-        // starved buffer repeating its tail.
+        // Hold playback for the scan.
+        //
+        // `paused` alone is NOT enough here. The pump's silence feed
+        // (`if (paused) i2s_dma_write_silence()`) lives inside mp3_audio_pump(),
+        // and this scan blocks WITHOUT ever calling it -- so nothing re-arms the
+        // DMA. Each feed is one-shot (dma_channel_transfer_from_buffer_now), so
+        // the channel just finishes the last buffer of real audio and stops,
+        // leaving the DAC holding that final sample as DC for the whole scan.
+        // Push one silence buffer explicitly so the last thing it sees is zeros.
         const bool was_paused = paused;
         paused = true;
         toggle_speakers_if_paused();
+        i2s_dma_write_silence(&i2s_config);
 
         if (show_progress) {
             mp3_lib_progress_open();
