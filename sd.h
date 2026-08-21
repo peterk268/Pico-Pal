@@ -5492,8 +5492,18 @@ void print_sd_free_space(void) {
 // card so it remains user-editable.
 #include "launcher_assets.h"
 
+// Day / night wallpapers, both user-editable on the SD card. Which one the
+// launcher shows follows the SAME day/night phase the LED brightness profiles
+// use (g_active_profile, picked from the wall clock in
+// night_profile_init_from_clock() well before run_launcher runs) -- so the home
+// screen goes dark at the same moment the LEDs dim. Either file may be absent:
+// the launcher falls back to the other one, then to the built-in default.
+// The day file keeps the historical name so existing cards keep their picture.
 #ifndef LAUNCHER_BG_PATH
-#define LAUNCHER_BG_PATH      "homescreen/bg.png"   // user-editable, on the SD card
+#define LAUNCHER_BG_PATH        "homescreen/bg.png"        // day wallpaper
+#endif
+#ifndef LAUNCHER_BG_NIGHT_PATH
+#define LAUNCHER_BG_NIGHT_PATH  "homescreen/bg_night.png"  // night wallpaper
 #endif
 
 // How long the homescreen picture takes to fade in over the white theme (ms).
@@ -6279,7 +6289,8 @@ launcher_app_t run_launcher(void) {
 
     // Now bring up the background and fade it up over the white theme. The
     // backlight keeps ramping on its timer meanwhile. Priority:
-    //   1. /homescreen/bg.png on the SD card  (user-supplied, blocking ~20ms)
+    //   1. the SD-card wallpaper for the current day/night phase, then the
+    //      other phase's file as a fallback  (user-supplied, blocking ~20ms)
     //   2. the embedded wallpaper.png default  (no SD card needed)
     //   3. the plain white theme               (fallback below)
     // want_white_theme forces (3) regardless; it's a placeholder for a future
@@ -6295,11 +6306,21 @@ launcher_app_t run_launcher(void) {
         //    The flash-default decode below touches no SD.
         sd_card_t *pSD = sd_get_by_num(0);
         if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
-            uint16_t *pix = NULL; int w = 0, h = 0;
-            char path[PATH_MAX_LEN];
-            snprintf(path, sizeof(path), "%s/%s", pSD->pcName, LAUNCHER_BG_PATH);
-            if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
-                have_bg = launcher_apply_bg(cont, pix, w, h);
+            // Night phase first when we're in it, day first otherwise; the
+            // other one is the fallback so a user who only set ONE wallpaper
+            // still gets it around the clock.
+            const char *cand[2];
+            if (g_active_profile == NIGHT_PROFILE_NIGHT) {
+                cand[0] = LAUNCHER_BG_NIGHT_PATH; cand[1] = LAUNCHER_BG_PATH;
+            } else {
+                cand[0] = LAUNCHER_BG_PATH;       cand[1] = LAUNCHER_BG_NIGHT_PATH;
+            }
+            for (int c = 0; c < 2 && !have_bg; c++) {
+                uint16_t *pix = NULL; int w = 0, h = 0;
+                char path[PATH_MAX_LEN];
+                snprintf(path, sizeof(path), "%s/%s", pSD->pcName, cand[c]);
+                if (png_load_rgb565_inflate(path, &pix, &w, &h))
+                    have_bg = launcher_apply_bg(cont, pix, w, h);
             }
             f_unmount(pSD->pcName);
         }
