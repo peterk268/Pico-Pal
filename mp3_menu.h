@@ -92,6 +92,44 @@ static void mp3_toggle_lock(void) {
     g_mp3_inactive   = g_buttons_locked;
 }
 
+// ── Navigation: which browse screen the track list shows ────────────────────
+// Cycles Songs -> Albums -> Artists. The pick is only STAGED here; the player
+// loop applies it after open_mp3_menu() returns (see mp3_apply_nav_change),
+// because building the library can block and mp3_list_obj must not be redrawn
+// under this overlay.
+// Wrapped in "< ... >" so the row reads as something you page through, rather
+// than a state you toggle -- it is the only row here that cycles a SCREEN, and
+// the arrows are what say "there is more on either side". Dropped when the
+// library is unavailable, because then there is nothing to page to.
+// Wrapped in "<...>" so the row reads as something you page through, rather than
+// a state you toggle -- it is the only row here that cycles a SCREEN.
+//
+// Width matters: draw_options_list() leaves the SELECTED row at the list's
+// content width (lv_list_add_text sets LV_PCT(100)) while unselected rows are
+// forced to DISP_HOR_RES - 30, so the selected row is the narrower of the two at
+// 130px, and anything past that marquees. "Navigation    " + "<Albums>" is the
+// widest case at 125px. The spaces inside the arrows cost 6px and pushed it to
+// 134px, which scrolled; the label is one space shorter than the 69-73px column
+// for the same reason, which is inside the ~3px floor space-padding can hit.
+// Degraded state drops the arrows entirely -- their absence IS the signal that
+// there is nothing to page to, and it keeps that string short too.
+static void mp3_get_nav_text(char *out, size_t sz) {
+    if (g_lib_unavailable) { snprintf(out, sz, "Songs"); return; }
+    snprintf(out, sz, "<%s>", mp3_nav_name(g_nav_pending));
+}
+
+static void mp3_nav_inc(void) {
+    if (g_lib_unavailable) return;          // nothing to cycle to -- finding I
+    g_nav_pending = (uint8_t)((g_nav_pending + 1) % MP3_NAV_COUNT);
+    g_nav_dirty   = true;
+}
+
+static void mp3_nav_dec(void) {
+    if (g_lib_unavailable) return;
+    g_nav_pending = (uint8_t)((g_nav_pending + MP3_NAV_COUNT - 1) % MP3_NAV_COUNT);
+    g_nav_dirty   = true;
+}
+
 static void mp3_get_sort_text(char *out, size_t sz) {
     snprintf(out, sz, "%s", g_music_sort_newest ? "Newest" : "Name");
 }
@@ -123,6 +161,30 @@ static void mp3_toggle_sort(void) {
     MP3_REMAP(g_manual_track_override);
     for (uint8_t i = 0; i < g_queue_len; i++) MP3_REMAP(g_queue[i]);
     #undef MP3_REMAP
+
+    // Finding E: the library's per-track array is parallel to g_playlist, so it
+    // permutes with it, and the group row arrays are remapped IN PLACE without
+    // re-sorting -- within-group order is by album/track/filename, which doesn't
+    // depend on the playlist's sort order.
+    lib_remap(newpos, n);
+
+    // In Songs the row IS the playlist index, so it follows the remap above. In
+    // a group view the row number is unchanged (the group's k-th track is still
+    // its k-th track), so re-derive the index from the row instead.
+    if (g_view.nav == MP3_NAV_SONGS && !g_view.in_group)
+        g_view.sel = g_selected_file;
+    else
+        mp3_view_sync_selected();
+
+    // lib_remap() drops to unbuilt if it can't allocate its permute scratch,
+    // rather than show wrong data. Don't leave the view pointed at groups that
+    // no longer exist -- fall back to Songs on the playing track.
+    if (g_view.nav != MP3_NAV_SONGS && !lib_ready()) {
+        g_nav_pending = MP3_NAV_SONGS;
+        mp3_view_select_track_in_songs(current_index);
+    }
+    mp3_view_stamp_bump();
+    mp3_view_clamp();
 
     // Shuffle order is a permutation of indices; rebuild it around the (remapped)
     // current track so it stays coherent after the reorder.
@@ -252,10 +314,10 @@ static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
-// FULL scope: 5 top + EQ + 3D + Gain + SpkGain + Output + Channels + Reset +
-// Always-On + Idle Check-In + Pocket + Twist-to-Menu + Background + 3 Night +
-// Time&Battery + Clear Queue.
-#define MP3_MENU_MAX 24
+// FULL scope: 5 top + Navigation + EQ + 3D + Gain + SpkGain + Output + Channels +
+// Reset + Always-On + Idle Check-In + Pocket + Twist-to-Menu + Background +
+// 3 Night + Time&Battery + Clear Queue.
+#define MP3_MENU_MAX 25
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -279,6 +341,11 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
         "Buttons      ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
+    // Browse screen: Songs / Albums / Artists. Directly above Shuffle, which is
+    // the other row that changes what the track list is a list OF.
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Navigation    ", IG_ITEM_VALUE, mp3_get_nav_text,
+        mp3_nav_inc, mp3_nav_dec, mp3_nav_inc, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
         "Shuffle            ", IG_ITEM_TOGGLE, mp3_get_shuffle_text,
         mp3_toggle_shuffle, mp3_toggle_shuffle, mp3_toggle_shuffle, IG_ACT_NONE }));

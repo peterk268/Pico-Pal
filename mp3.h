@@ -1007,6 +1007,16 @@ static uint16_t  s_tl_num_file  = 0;
 static uint32_t  s_tl_child_cnt = 0;
 static int       s_tl_sel_slot  = -1;   // slot carrying the selection styling
 
+// Browse-view generation counter. The recycle test above compares row count and
+// selected slot, both of which a VIEW SWITCH can leave unchanged -- stepping from
+// Albums row 3 into a group whose track list happens to be the same length would
+// otherwise retext nothing and leave the old album names on screen. Every view
+// change bumps the stamp, and a stamp mismatch forces a full rebuild.
+static uint32_t  s_tl_view_stamp = 0;   // bumped on every view change
+static uint32_t  s_tl_stamp_seen = 0;   // stamp the cached rows were built for
+
+static inline void mp3_view_stamp_bump(void) { s_tl_view_stamp++; }
+
 static void mp3_tl_cache_drop(void)
 {
     s_tl_list = NULL; s_tl_rows_n = 0; s_tl_num_file = 0; s_tl_child_cnt = 0;
@@ -1074,13 +1084,28 @@ static void mp3_tl_style_row(lv_obj_t *item, bool selected_row)
     }
 }
 
-void draw_track_list(lv_obj_t *list,
-                     char filenames[][256],
-                     uint16_t num_file,
-                     uint16_t selected,
-                     uint16_t page_start)
+// The generic row list. This is the original draw_track_list() body with the
+// playlist dereferences replaced by two callbacks, so Songs, the Albums/Artists
+// group lists and a group's track list all render through the same hard-won
+// code (wrap separator, row recycling, marquee re-seed, marker overlay).
+//
+//   text_cb(row)  -> what the row says
+//   track_cb(row) -> the PLAYLIST index behind the row, or -1 for rows that
+//                    aren't tracks (a "< Back" row, an album/artist row). A
+//                    negative return simply means "no now-playing/queue marker".
+//
+// `num_rows` is rows on the current screen and `selected` is a ROW, not a
+// playlist index -- see design finding J: g_selected_file stays the playlist
+// index, g_view.sel is the row.
+static void draw_row_list(lv_obj_t *list,
+                          uint16_t num_rows,
+                          uint16_t selected,
+                          const char *(*text_cb)(int row),
+                          int (*track_cb)(int row))
 {
     mp3_clear_track_markers();   // drop the previous overlay markers
+
+    const uint16_t num_file = num_rows;
 
     if (num_file == 0) {
         lv_obj_clean(list);
@@ -1091,13 +1116,28 @@ void draw_track_list(lv_obj_t *list,
     // Start from the selected track (your "page start")
     uint16_t start = selected % num_file;
 
-    // Base number of slots we want on screen
-    uint16_t base_slots = (num_file < VISIBLE_ITEMS)
-                            ? num_file
-                            : VISIBLE_ITEMS;
+    // Base number of slots we want on screen, and whether this window crosses
+    // the end of the list (which is what earns a wrap separator).
+    //
+    // Three cases, and the short one is the subtle one:
+    //
+    //  - SHORTER than the screen: take num_file + 1 slots -- every row plus a
+    //    slot for the separator. The naive `base_slots = num_file` made
+    //    `start + base_slots > num_file` true for ANY selected > 0, so the
+    //    separator was carved out of the only num_file slots there were and
+    //    silently dropped a row that would have fit. In a group that dropped
+    //    row was "< Back". With the extra slot the separator costs nothing.
+    //  - EXACTLY fills the screen: there is no room for both, so keep the rows
+    //    and drop the separator. Losing a row is worse than losing a marker.
+    //  - LONGER: unchanged. base_slots is the screen, and the separator marks
+    //    a real wrap.
+    bool short_list = (num_file < VISIBLE_ITEMS);
 
-    // Does this window cross the end of the list?
-    bool will_wrap = (start + base_slots) > num_file;
+    uint16_t base_slots = short_list ? (uint16_t)(num_file + 1) : VISIBLE_ITEMS;
+
+    bool will_wrap = short_list
+                   ? true
+                   : ((num_file > VISIBLE_ITEMS) && ((start + base_slots) > num_file));
 
     // If we wrap, reserve one slot for the separator
     uint16_t to_show = base_slots;
@@ -1155,6 +1195,7 @@ void draw_track_list(lv_obj_t *list,
                         s_tl_rows_n == n &&
                         s_tl_num_file == num_file &&
                         s_tl_sel_slot == sel_slot &&
+                        s_tl_stamp_seen == s_tl_view_stamp &&
                         n > 0 &&
                         child_cnt == s_tl_child_cnt &&
                         child_cnt > 0 &&
@@ -1165,7 +1206,7 @@ void draw_track_list(lv_obj_t *list,
         mp3_tl_cache_drop();
         for (uint16_t k = 0; k < n; k++) {
             const char *txt = (slot[k] < 0) ? MP3_TL_SEPARATOR
-                                            : basename_from_path(filenames[slot[k]]);
+                                            : text_cb(slot[k]);
             lv_obj_t *item = lv_list_add_text(list, txt);
             mp3_tl_style_row(item, (int)k == sel_slot);
             s_tl_rows[k] = item;
@@ -1174,11 +1215,12 @@ void draw_track_list(lv_obj_t *list,
         s_tl_rows_n    = n;
         s_tl_num_file  = num_file;
         s_tl_sel_slot  = sel_slot;
+        s_tl_stamp_seen = s_tl_view_stamp;
         s_tl_child_cnt = lv_obj_get_child_cnt(list);   // rows + the edge overlay
     } else {
         for (uint16_t k = 0; k < n; k++) {
             const char *txt = (slot[k] < 0) ? MP3_TL_SEPARATOR
-                                            : basename_from_path(filenames[slot[k]]);
+                                            : text_cb(slot[k]);
             // Skip rows whose text is unchanged. A redraw triggered by something
             // other than movement (queue toggle, now-playing change) then costs
             // nothing but the marker pass, and the selected row's marquee is not
@@ -1202,11 +1244,17 @@ void draw_track_list(lv_obj_t *list,
     // otherwise accent on the white margin.
     for (uint16_t k = 0; k < n; k++) {
         if (slot[k] < 0) continue;
-        uint16_t idx  = (uint16_t)slot[k];
+        // Rows that aren't tracks (a "< Back" row, an album/artist row) return
+        // -1 and simply carry no marker.
+        int track = track_cb(slot[k]);
+        if (track < 0) continue;
+        uint16_t idx  = (uint16_t)track;
         int8_t   qpos = mp3_queue_pos(idx);
         if (idx == g_now_playing_index || qpos >= 0) {
             bool now_playing = (idx == g_now_playing_index);
-            lv_color_t mark_color = (idx == selected)
+            // "Is this the selected row" -- compared as a ROW, because the row
+            // and the playlist index are only the same number in Songs view.
+            lv_color_t mark_color = ((int)k == sel_slot)
                 ? lv_color_hex(0xFFFFFF)
                 : lv_color_hex(ACCENT_COLOR);
             // Now-playing glyph wins if this row is both playing and queued.
@@ -1221,6 +1269,31 @@ void draw_track_list(lv_obj_t *list,
     // Overlay the now-playing / play-next markers in the left margin now that
     // every row exists and is laid out.
     mp3_place_track_markers(list);
+}
+
+// ── draw_track_list: the raw-playlist provider ──────────────────────────────
+// Kept for the callers that draw a plain char[][] that is NOT the browse view:
+// the "loading" skeleton at music start. Everything inside the running player
+// draws through mp3_draw_view() instead, so it follows Songs/Albums/Artists.
+static char    (*s_tl_files)[MP3_MAX_PATH_LEN] = NULL;
+
+static const char *mp3_files_row_text(int row) {
+    return basename_from_path(s_tl_files[row]);
+}
+static int mp3_files_row_track(int row) { return row; }
+
+void draw_track_list(lv_obj_t *list,
+                     char filenames[][MP3_MAX_PATH_LEN],
+                     uint16_t num_file,
+                     uint16_t selected,
+                     uint16_t page_start)
+{
+    (void)page_start;   // never read: the window always starts at `selected`
+    if (s_tl_files != filenames) {
+        s_tl_files = filenames;
+        mp3_view_stamp_bump();   // different backing array => never recycle across it
+    }
+    draw_row_list(list, num_file, selected, mp3_files_row_text, mp3_files_row_track);
 }
 
 typedef struct {
@@ -2192,6 +2265,125 @@ static void mp3_build_playlist(void) {
 #include "music_lib.h"
 
 // ===================================================================
+// Browse views: Songs / Albums / Artists              (design doc §2)
+// ===================================================================
+// Every screen is "a list of rows" behind three providers, which is what lets
+// draw_row_list() render all of them. Songs is the IDENTITY provider over
+// g_playlist, so that view is byte-for-byte the behaviour this app had before
+// the browse layer existed -- the regression floor for the whole feature.
+
+typedef enum {
+    MP3_NAV_SONGS = 0,
+    MP3_NAV_ALBUMS,
+    MP3_NAV_ARTISTS,
+    MP3_NAV_COUNT            // MP3_NAV_PLAYLISTS slots in here later
+} mp3_nav_t;
+
+typedef struct {
+    uint8_t  nav;        // MP3_NAV_*
+    bool     in_group;   // false = the album/artist LIST, true = that group's tracks
+    uint16_t group;      // group DISPLAY position, valid when in_group
+    int      sel;        // selected row on the current screen
+} mp3_view_t;
+
+static mp3_view_t g_view = { MP3_NAV_SONGS, false, 0, 0 };
+
+// Navigation is picked in the START+SELECT menu, but applied by the player loop
+// AFTER open_mp3_menu() returns -- mp3_list_obj is shared between the track list
+// and Now Playing and must never be redrawn under the overlay. Same deferred
+// pattern as g_queue_dirty.
+static uint8_t g_nav_pending     = MP3_NAV_SONGS;
+static bool    g_nav_dirty       = false;
+// Set when lib_init() fails (PSRAM pool exhausted). The Navigation row then
+// offers Songs only and says so, and music is otherwise unaffected -- finding I.
+static bool    g_lib_unavailable = false;
+
+static const char *mp3_nav_name(int nav) {
+    switch (nav) {
+        case MP3_NAV_ALBUMS:  return "Albums";
+        case MP3_NAV_ARTISTS: return "Artists";
+        default:              return "Songs";
+    }
+}
+
+// Row 0 of a group's track list pops back out to the group list.
+#define MP3_BACK_ROW_TEXT  "<  Back"
+
+static inline lib_kind_t mp3_nav_kind(void) {
+    return (g_view.nav == MP3_NAV_ALBUMS) ? LIB_KIND_ALBUM : LIB_KIND_ARTIST;
+}
+
+// True when the current screen is a group's track list, whose row 0 is Back.
+static inline bool mp3_view_has_back_row(void) {
+    return (g_view.nav != MP3_NAV_SONGS) && g_view.in_group;
+}
+
+static int mp3_rows_count(void)
+{
+    if (g_view.nav == MP3_NAV_SONGS) return g_track_count;
+    if (!lib_ready()) return g_track_count;          // degraded: fall back to Songs
+    if (!g_view.in_group) return lib_group_count(mp3_nav_kind());
+    return 1 + lib_group_track_count(mp3_nav_kind(), g_view.group);   // +1 = Back
+}
+
+static const char *mp3_row_text(int row)
+{
+    if (g_view.nav == MP3_NAV_SONGS || !lib_ready())
+        return basename_from_path(g_playlist[row]);
+    if (!g_view.in_group)
+        return lib_group_name(mp3_nav_kind(), row);
+    if (row == 0) return MP3_BACK_ROW_TEXT;
+    int t = lib_group_track(mp3_nav_kind(), g_view.group, row - 1);
+    return (t >= 0) ? basename_from_path(g_playlist[t]) : "";
+}
+
+// Row -> playlist index, or -1 for a row that is not a track (finding J: this
+// is what keeps g_selected_file a playlist index everywhere else in the file).
+static int mp3_row_track(int row)
+{
+    if (g_view.nav == MP3_NAV_SONGS || !lib_ready())
+        return (row >= 0 && row < g_track_count) ? row : -1;
+    if (!g_view.in_group) return -1;                 // an album/artist row
+    if (row <= 0) return -1;                         // the Back row
+    return lib_group_track(mp3_nav_kind(), g_view.group, row - 1);
+}
+
+// Re-derive g_selected_file from the current row. -1 on Back/group rows, which
+// the A-tap and hold-A guards both test before touching the player.
+static inline void mp3_view_sync_selected(void) {
+    g_selected_file = mp3_row_track(g_view.sel);
+}
+
+// Clamp the selection into range after anything that can change the row count
+// (a rescan, a group emptying, a sort toggle) and re-derive g_selected_file.
+static void mp3_view_clamp(void)
+{
+    int n = mp3_rows_count();
+    if (n <= 0)                { g_view.sel = 0; g_selected_file = -1; return; }
+    if (g_view.sel >= n)        g_view.sel = n - 1;
+    if (g_view.sel < 0)         g_view.sel = 0;
+    mp3_view_sync_selected();
+}
+
+// The one call every in-player redraw goes through.
+static void mp3_draw_view(lv_obj_t *list)
+{
+    draw_row_list(list, (uint16_t)mp3_rows_count(), (uint16_t)g_view.sel,
+                  mp3_row_text, mp3_row_track);
+}
+
+// Point the view at a playlist index in SONGS terms. Used at music start and
+// wherever the old code did `g_selected_file = current_index`.
+static void mp3_view_select_track_in_songs(int track_index)
+{
+    if (g_view.nav != MP3_NAV_SONGS || g_view.in_group) mp3_view_stamp_bump();
+    g_view.nav      = MP3_NAV_SONGS;
+    g_view.in_group = false;
+    g_view.sel      = track_index;
+    mp3_view_sync_selected();
+}
+
+// ===================================================================
 // Background playlist prefetch (home-screen preload)
 //
 // The launcher builds the playlist while the user idles on the home screen
@@ -2897,31 +3089,27 @@ static inline void nav_repeat_advance(uint64_t *last_us, uint32_t iv_ms, uint64_
     if (now_us - *last_us > iv_us) *last_us = now_us;
 }
 
-static inline void mp3_select_relative(int delta,
-                                       lv_obj_t *mp3_list_obj,
-                                       char (*g_playlist)[MP3_MAX_PATH_LEN],
-                                       int g_track_count)
+// Move the selection by `delta` ROWS on whatever screen is up, wrapping, and
+// re-derive g_selected_file from the new row. In Songs the row and the playlist
+// index are the same number, so this is exactly what it always did.
+static inline void mp3_select_relative(int delta, lv_obj_t *mp3_list_obj)
 {
-    if (g_track_count <= 0) return;
+    int n = mp3_rows_count();
+    if (n <= 0) return;
 
-    int new_index = g_selected_file + delta;
+    int new_row = g_view.sel + delta;
 
     // Wrap around nicely
-    if (new_index < 0) {
-        new_index = (new_index % g_track_count + g_track_count) % g_track_count;
-    } else if (new_index >= g_track_count) {
-        new_index = new_index % g_track_count;
+    if (new_row < 0) {
+        new_row = (new_row % n + n) % n;
+    } else if (new_row >= n) {
+        new_row = new_row % n;
     }
 
-    g_selected_file = new_index;
+    g_view.sel = new_row;
+    mp3_view_sync_selected();
 
-    draw_track_list(
-        mp3_list_obj,
-        g_playlist,
-        g_track_count,
-        g_selected_file,
-        g_selected_file
-    );
+    mp3_draw_view(mp3_list_obj);
 }
 
 #define MP3_RESUME_SEEKBACK_BYTES (56u * 1024u)
@@ -3054,6 +3242,222 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     sd_settle_for_power_off();
 #endif
 }
+
+// ===================================================================
+// Library build driver                        (design doc §5 + finding F)
+// ===================================================================
+// Music runs with power latched (hold_power()) and a 4 s watchdog armed, and the
+// GPIO_SW_OUT poll lives in mp3_play_single_track's UI loop -- which a blocking
+// scanner never reaches. So this loop carries BOTH itself: a watchdog_update()
+// and a switch-off check on every batch. Without them, flipping the power switch
+// off mid-scan would do NOTHING and the watchdog would reboot us partway through
+// a several-minute operation.
+//
+// The full build blocks rather than interleaving. Each tag read is an open +
+// seek + up to a 16 KB read landing on top of a decode loop whose margin is
+// already set by the 1-in-16 slow SD read, and this is a once-ever operation --
+// so playback is paused for the duration instead. (§5's interleaved path for
+// small incremental updates is not implemented yet; small updates take the same
+// paused path, just without the progress screen.)
+
+// Files per lib_scan_step() batch. Small enough that the switch-off poll below
+// stays responsive (~43 ms/file measured, so a batch is ~350 ms).
+#define MP3_LIB_SCAN_BATCH     8
+// Below this many files to read, scan silently: it is under a second and a
+// progress screen would just flash. Above it, show one.
+#define MP3_LIB_PROGRESS_MIN   16
+
+static lv_obj_t *s_lib_prog_obj  = NULL;   // overlay container, NULL when down
+static lv_obj_t *s_lib_prog_text = NULL;   // the "123 / 456" counter label
+
+// A progress overlay drawn ON TOP of the player, NOT mp3_show_fullscreen_message:
+// that one lv_obj_clean()s the screen, which would destroy mp3_list_obj and the
+// hint bars that the rest of this file holds cached pointers to.
+static void mp3_lib_progress_open(void)
+{
+    if (s_lib_prog_obj) return;
+
+    lv_obj_t *box = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(box, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_center(box);
+    lv_obj_set_style_bg_color(box, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_set_style_radius(box, 0, 0);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t *t = lv_label_create(box);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(0xFFD24A), 0);
+    lv_obj_align(t, LV_ALIGN_CENTER, 0, -16);
+    lv_label_set_text(t, "Building Music Library");
+
+    lv_obj_t *sub = lv_label_create(box);
+    lv_obj_set_style_text_font(sub, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(sub, lv_color_white(), 0);
+    lv_obj_align(sub, LV_ALIGN_CENTER, 0, 2);
+    lv_label_set_text(sub, "");
+
+    lv_obj_t *note = lv_label_create(box);
+    lv_obj_set_style_text_font(note, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(note, lv_color_hex(0x808080), 0);
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(note, DISP_HOR_RES - 24);
+    lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(note, LV_ALIGN_CENTER, 0, 24);
+    lv_label_set_text(note, "Reading tags. This happens once.");
+
+    s_lib_prog_obj  = box;
+    s_lib_prog_text = sub;
+
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    lv_refr_now(NULL);
+}
+
+static void mp3_lib_progress_update(int done, int total)
+{
+    if (!s_lib_prog_text) return;
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d / %d", done, total);
+    lv_label_set_text(s_lib_prog_text, buf);
+    lv_refr_now(NULL);
+}
+
+static void mp3_lib_progress_close(void)
+{
+    if (!s_lib_prog_obj) return;
+    lv_obj_del(s_lib_prog_obj);
+    s_lib_prog_obj = s_lib_prog_text = NULL;
+    // The overlay covered the list, and deleting it does not restore the cached
+    // row pointers' contents -- force a full rebuild on the next draw.
+    mp3_tl_cache_drop();
+    mp3_view_stamp_bump();
+}
+
+// Build (or incrementally refresh) the Albums/Artists library. Returns true when
+// it is ready to browse. Safe to call repeatedly: a ready library returns
+// immediately, and a failed one is remembered so we never retry the alloc.
+static bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
+                               drmp3_uint32 rate, const mp3_stream_t *stream,
+                               const drmp3 *mp3)
+{
+    if (lib_ready())        return true;
+    if (g_lib_unavailable)  return false;
+
+    if (!lib_init()) {
+        // Out of explicit PSRAM. Music carries on; Navigation offers Songs only.
+        printf("[LIB] init failed -- Albums/Artists unavailable\n");
+        g_lib_unavailable = true;
+        return false;
+    }
+
+    lib_cache_load();
+    int pending = lib_resolve_from_cache();
+
+    if (pending > 0) {
+        const int total = pending;
+        const bool show_progress = (total >= MP3_LIB_PROGRESS_MIN);
+
+        // Hold playback for the scan. i2s_dma_write_silence() keeps the DMA fed
+        // with real silence while paused, so this is a clean stop rather than a
+        // starved buffer repeating its tail.
+        const bool was_paused = paused;
+        paused = true;
+        toggle_speakers_if_paused();
+
+        if (show_progress) {
+            mp3_lib_progress_open();
+            mp3_lib_progress_update(0, total);
+        }
+        printf("[LIB] scanning %d file(s)...\n", total);
+
+        int done = 0;
+        while (pending > 0) {
+            // --- finding F: this loop owns the watchdog and the power switch ---
+            watchdog_update();
+            if (!gpio_read(GPIO_SW_OUT)) {
+                mp3_save_shutdown(cur_idx, played_frames, rate, stream, mp3);
+                release_power();
+                sleep_ms(100);
+                watchdog_reboot(0, 0, 0);
+            }
+
+            int before = pending;
+            pending = lib_scan_step(MP3_LIB_SCAN_BATCH);
+            if (pending == before) break;      // no progress: stop rather than spin
+            done += (before - pending);
+
+            if (show_progress) mp3_lib_progress_update(done, total);
+        }
+        printf("[LIB] scanned %d file(s)\n", done);
+
+        lib_build_groups();
+        if (done > 0) lib_cache_save();        // no LCD teardown here -- finding G
+
+        if (show_progress) mp3_lib_progress_close();
+
+        paused = was_paused;
+        toggle_speakers_if_paused();
+    } else {
+        // Cache covered every track: zero file reads.
+        lib_build_groups();
+    }
+
+    if (!lib_ready()) {
+        printf("[LIB] build produced no groups -- Albums/Artists unavailable\n");
+        g_lib_unavailable = true;
+        return false;
+    }
+    return true;
+}
+
+// Apply a Navigation change picked in the menu. Called by the player loop AFTER
+// open_mp3_menu() returns, never under the overlay.
+static void mp3_apply_nav_change(bool *show_now_playing, int cur_idx,
+                                 uint64_t played_frames, drmp3_uint32 rate,
+                                 const mp3_stream_t *stream, const drmp3 *mp3)
+{
+    uint8_t want = g_nav_pending;
+    const bool was_now_playing = *show_now_playing;
+
+    if (want != MP3_NAV_SONGS &&
+        !mp3_library_ensure(cur_idx, played_frames, rate, stream, mp3)) {
+        want = MP3_NAV_SONGS;               // degraded: finding I
+        g_nav_pending = MP3_NAV_SONGS;
+    }
+
+    // Cycling the row all the way back round to the screen you were already on
+    // must not throw away where you were on it.
+    if (want == g_view.nav) { *show_now_playing = false; return; }
+
+    g_view.nav      = want;
+    g_view.in_group = false;
+    g_view.group    = 0;
+
+    if (want == MP3_NAV_SONGS) {
+        // Land on the playing track, which is where Songs was before we left.
+        g_view.sel = (g_now_playing_index >= 0 && g_now_playing_index < g_track_count)
+                   ? g_now_playing_index : 0;
+    } else {
+        // Land on the group the playing track belongs to, so switching to
+        // Albums while a song plays opens on that song's album.
+        int p = lib_group_pos_of_track(mp3_nav_kind(), g_now_playing_index);
+        g_view.sel = (p >= 0) ? p : 0;
+    }
+
+    mp3_view_stamp_bump();
+    mp3_view_clamp();
+
+    // Land on the screen just picked rather than bouncing to Now Playing.
+    *show_now_playing = false;
+
+    // Who draws: coming FROM Now Playing, the caller's now-playing transition
+    // block sees the false edge and redraws (with the theme swap). Already on
+    // the list, that block sees no edge at all and would leave the previous
+    // screen's rows sitting there -- so draw here instead.
+    if (!was_now_playing) mp3_draw_view(mp3_list_obj);
+}
+
 // ===================================================================
 // Now-playing progress helpers (must precede mp3_play_single_track)
 // ===================================================================
@@ -4835,8 +5239,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         if (g_queue_dirty) {
                             g_queue_dirty = false;
                             if (!show_now_playing)
-                                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
-                                                g_selected_file, g_selected_file);
+                                mp3_draw_view(mp3_list_obj);
+                        }
+                        // A Navigation pick in the menu. Deferred to here because
+                        // it can run a blocking library scan and always redraws
+                        // mp3_list_obj -- neither is safe under the overlay.
+                        if (g_nav_dirty) {
+                            g_nav_dirty = false;
+                            mp3_apply_nav_change(&show_now_playing, current_track_index,
+                                                 played_frames, track_sample_rate,
+                                                 stream, mp3);
                         }
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
@@ -4849,6 +5261,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // timer -- and the 20-minute idle check-in -- the instant
                         // it closed.
                         last_interaction_us = time_us_64();
+                        // Same reasoning for the now-playing auto-swap: its
+                        // 7 s runs off last_nav_us, which was last stamped
+                        // before the menu opened. Leaving it stale meant the
+                        // screen you just picked (a new Navigation view, say)
+                        // flashed up and was immediately replaced by Now
+                        // Playing. Menu time isn't idle time.
+                        last_nav_us = last_interaction_us;
 
                         // This pass is SPENT. We are sitting inside the "SELECT
                         // is held" branch (select_btn was latched true at the top
@@ -4954,8 +5373,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         if (g_queue_dirty) {
                             g_queue_dirty = false;
                             if (!show_now_playing)
-                                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
-                                                g_selected_file, g_selected_file);
+                                mp3_draw_view(mp3_list_obj);
+                        }
+                        // A Navigation pick in the menu. Deferred to here because
+                        // it can run a blocking library scan and always redraws
+                        // mp3_list_obj -- neither is safe under the overlay.
+                        if (g_nav_dirty) {
+                            g_nav_dirty = false;
+                            mp3_apply_nav_change(&show_now_playing, current_track_index,
+                                                 played_frames, track_sample_rate,
+                                                 stream, mp3);
                         }
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
@@ -4968,6 +5395,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // timer -- and the 20-minute idle check-in -- the instant
                         // it closed.
                         last_interaction_us = time_us_64();
+                        // Same reasoning for the now-playing auto-swap: its
+                        // 7 s runs off last_nav_us, which was last stamped
+                        // before the menu opened. Leaving it stale meant the
+                        // screen you just picked (a new Navigation view, say)
+                        // flashed up and was immediately replaced by Now
+                        // Playing. Menu time isn't idle time.
+                        last_nav_us = last_interaction_us;
 
                         // This pass is SPENT. We are sitting inside the "SELECT
                         // is held" branch (select_btn was latched true at the top
@@ -5109,8 +5543,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
             // HOLD tier 1 (~450ms) while browsing the list → add/remove the
             // selected track in the play-next queue.
+            // g_selected_file < 0 means the row isn't a track (a "< Back" row or
+            // an album/artist row), so there is nothing to queue -- design §2.3
+            // and finding J. The tap branch below tests the same thing.
             if (btn_a && !a_hold_fired && !a_press_wake &&
                 !g_mp3_inactive && !show_now_playing &&
+                g_selected_file >= 0 &&
                 (now_us - a_press_us) / 1000 >= A_HOLD_PLAYNEXT_MS) {
 
                 a_hold_fired = true;
@@ -5121,8 +5559,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 printf("Queue toggle: track %d (len=%u)%s\n",
                        g_selected_file, g_queue_len, full_add ? " [FULL]" : "");
                 // Redraw so the position markers appear/disappear immediately.
-                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
-                                g_selected_file, g_selected_file);
+                mp3_draw_view(mp3_list_obj);
                 if (full_add) {
                     // Nothing was added — flash a notice in the left hint bar.
                     lv_label_set_text(mp3_hint_left_obj, "Queue full (9)");
@@ -5140,8 +5577,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 a_clear_fired = true;
                 mp3_queue_clear();
                 printf("Queue cleared\n");
-                draw_track_list(mp3_list_obj, g_playlist, g_track_count,
-                                g_selected_file, g_selected_file);
+                mp3_draw_view(mp3_list_obj);
                 if (g_queue_full_flash_until) {
                     // The full-queue notice from tier-1 is now stale — drop it.
                     g_queue_full_flash_until = 0;
@@ -5153,6 +5589,36 @@ static play_result_t mp3_play_single_track(const char *filepath,
             if (prev_btn_a && !btn_a && !a_press_wake && !a_hold_fired) {
                 // only if mp3 is active can we toggle now playing and play the selected track.
                 if (!g_mp3_inactive && !show_now_playing) {
+                    // In Albums/Artists, A on a group row DESCENDS into that
+                    // group and A on the "< Back" row pops back out. Neither
+                    // touches playback -- what is playing keeps playing, and the
+                    // player only ever sees a real playlist index.
+                    if (g_view.nav != MP3_NAV_SONGS && lib_ready() && !g_view.in_group) {
+                        g_view.in_group = true;
+                        g_view.group    = (uint16_t)g_view.sel;
+                        // Land on "< Back" (row 0). Landing on the first track
+                        // instead put the window's top row AT that track, which
+                        // rotated Back off the bottom of the screen -- so the way
+                        // out of the group wasn't visible on arrival.
+                        g_view.sel      = 0;
+                        mp3_view_stamp_bump();
+                        mp3_view_clamp();
+                        mp3_draw_view(mp3_list_obj);
+                        last_nav_us = now_us;
+                        goto STORE_PREV_BUTTONS;
+                    }
+                    if (mp3_view_has_back_row() && g_view.sel == 0) {
+                        g_view.in_group = false;
+                        g_view.sel      = (int)g_view.group;   // back onto the row we came from
+                        mp3_view_stamp_bump();
+                        mp3_view_clamp();
+                        mp3_draw_view(mp3_list_obj);
+                        last_nav_us = now_us;
+                        goto STORE_PREV_BUTTONS;
+                    }
+                    // A row with no track behind it can never reach the player.
+                    if (g_selected_file < 0) goto STORE_PREV_BUTTONS;
+
                     show_now_playing = true;
                     paused = false;
                     toggle_speakers_if_paused();
@@ -5407,7 +5873,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         show_now_playing = false;
                     } else {
                         // Tap immediately moves 1 item for "short press"
-                        mp3_select_relative(-1, mp3_list_obj, g_playlist, g_track_count);
+                        mp3_select_relative(-1, mp3_list_obj);
                     }
                 } else {
                     // Still holding UP
@@ -5419,7 +5885,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 // Hold detected. One more step here, then the
                                 // paced auto-repeat below takes over.
                                 up_held_paging = true;
-                                mp3_select_relative(-1, mp3_list_obj, g_playlist, g_track_count);
+                                mp3_select_relative(-1, mp3_list_obj);
                                 up_last_page_us = now_us;
                             } else {
                                 uint32_t iv_ms = nav_repeat_interval_ms(held_ms);
@@ -5427,7 +5893,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 // relies on now_us >= *last_us + iv to keep its
                                 // unsigned catch-up subtraction from wrapping.
                                 if (now_us - up_last_page_us >= (uint64_t)iv_ms * 1000) {
-                                    mp3_select_relative(-1, mp3_list_obj, g_playlist, g_track_count);
+                                    mp3_select_relative(-1, mp3_list_obj);
                                     nav_repeat_advance(&up_last_page_us, iv_ms, now_us);
                                 }
                             }
@@ -5452,7 +5918,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         show_now_playing = false;
                     } else {
                         // Tap immediately moves 1 item for "short press"
-                        mp3_select_relative(+1, mp3_list_obj, g_playlist, g_track_count);
+                        mp3_select_relative(+1, mp3_list_obj);
                     }
                 } else {
                     // Still holding DOWN
@@ -5464,12 +5930,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 // Hold detected. One more step here, then the
                                 // paced auto-repeat below takes over.
                                 down_held_paging = true;
-                                mp3_select_relative(+1, mp3_list_obj, g_playlist, g_track_count);
+                                mp3_select_relative(+1, mp3_list_obj);
                                 down_last_page_us = now_us;
                             } else {
                                 uint32_t iv_ms = nav_repeat_interval_ms(held_ms);
                                 if (now_us - down_last_page_us >= (uint64_t)iv_ms * 1000) {
-                                    mp3_select_relative(+1, mp3_list_obj, g_playlist, g_track_count);
+                                    mp3_select_relative(+1, mp3_list_obj);
                                     nav_repeat_advance(&down_last_page_us, iv_ms, now_us);
                                 }
                             }
@@ -5514,13 +5980,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
         else if (!show_now_playing && prev_now_playing) {
             // switch to track list ui
             mp3_apply_now_playing_theme();
-            draw_track_list(
-                mp3_list_obj,
-                g_playlist,
-                g_track_count,
-                g_selected_file,
-                g_selected_file
-            );
+            mp3_draw_view(mp3_list_obj);
             prev_now_playing = false;
         }
 
@@ -6744,7 +7204,7 @@ void play_mp3_stream(const char *start_filename) {
     mp3_status_label_obj = status_label;
     mp3_hint_left_obj  = hint_left;
     mp3_hint_right_obj = hint_right;
-    g_selected_file = current_index;
+    mp3_view_select_track_in_songs(current_index);
     g_now_playing_index = current_index;
     // Note: g_queue is left as restored above (empty if there was no resume).
 
@@ -6757,7 +7217,7 @@ void play_mp3_stream(const char *start_filename) {
         draw_now_playing(list);
     } else {
         update_mp3_bottom_bar_left(hint_left, g_playlist[current_index]);
-        draw_track_list(list, g_playlist, g_track_count, current_index, current_index);
+        mp3_draw_view(list);
     }
 
     lv_tick_inc(1);
@@ -6808,7 +7268,15 @@ void play_mp3_stream(const char *start_filename) {
                 if (current_index < 0)
                     current_index = g_track_count - 1;
             }
-            if (show_now_playing) g_selected_file = current_index;
+            if (show_now_playing) {
+                // Follow the playing track ONLY in Songs. In an album/artist
+                // view the list is a place the user navigated to; a track change
+                // must not drag the selection out of it.
+                if (g_view.nav == MP3_NAV_SONGS && !g_view.in_group) {
+                    g_view.sel = current_index;
+                    mp3_view_sync_selected();
+                }
+            }
 
         } else if (r == PLAY_RESULT_NEXT) {
             int q_next = mp3_queue_pop();
@@ -6840,7 +7308,15 @@ void play_mp3_stream(const char *start_filename) {
                 if (current_index >= g_track_count)
                     current_index = 0;
             }
-            if (show_now_playing) g_selected_file = current_index;
+            if (show_now_playing) {
+                // Follow the playing track ONLY in Songs. In an album/artist
+                // view the list is a place the user navigated to; a track change
+                // must not drag the selection out of it.
+                if (g_view.nav == MP3_NAV_SONGS && !g_view.in_group) {
+                    g_view.sel = current_index;
+                    mp3_view_sync_selected();
+                }
+            }
 
         } else if (r == PLAY_RESULT_SELECTED) {
             // Manual track selection: set as override, keep true shuffle position
@@ -6867,8 +7343,7 @@ void play_mp3_stream(const char *start_filename) {
             // waiting for the next manual nav.
             g_now_playing_index = current_index;
             update_mp3_bottom_bar_left(mp3_hint_left_obj, g_playlist[current_index]);
-            draw_track_list(mp3_list_obj, g_playlist, g_track_count,
-                            g_selected_file, g_selected_file);
+            mp3_draw_view(mp3_list_obj);
         } else {
             draw_now_playing(mp3_list_obj);
         }
