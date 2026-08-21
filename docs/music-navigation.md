@@ -3,16 +3,17 @@
 Design for the browse layer in the music app: a metadata library, three (later
 more) navigation screens, per-screen playback contexts, and boot restore.
 
-Status: **plan approved, implementation not started.**
+Status: **phase 1 hardware-validated; phase 2 code complete, partly validated
+(see the phase table); phases 3-6 not started.**
 
 ## Implementation status
 
 | Phase | State | Notes |
 |---|---|---|
 | 1 — `music_lib.h`: tag readers, filename parser, group build, DB load/save | **DONE — hardware-validated 2026-08-20** | Self-test defines are back to 0. `MUSIC_LIB_SELFTEST 1` rebuilds+dumps the library at music launch; `MUSIC_LIB_SELFTEST_FORCE_RESCAN 1` alongside it bypasses the cache so scan+save runs every boot. Additive change in mp3.h: `track`/`disc` on `mp3_tags_t` + TRCK/TPOS in `parse_id3v2`. |
-| 2 — `draw_row_list` refactor, view state, Back rows | not started | |
+| 2 — `draw_row_list` refactor, view state, Back rows | **CODE COMPLETE — core hands-on tested 2026-08-21; the 6 follow-up fixes are NOT yet validated** | Pulled the `Navigation` menu row and the scan driver forward from phase 4 (see the phase 2 notes) — phase 2 was otherwise unreachable at runtime. Browsing, group entry/exit and the scan ran on real hardware; fixes 1-6 landed after that run and have only been built, not run. |
 | 3 — playback context, `g_ctx_pos`, shuffle over context | not started | |
-| 4 — `Navigation` + `Rescan Library` menu rows, progress screen | not started | |
+| 4 — `Rescan Library` menu row | not started | `Navigation` row + progress screen + scan driver already landed in phase 2; only the forced-rebuild action is left. |
 | 5 — resume v3, shuffle v3, boot restore | not started | |
 | 6 — build + hardware validation | not started | |
 
@@ -55,6 +56,135 @@ findings that override the naive approach, and the plan is wrong without them.
   (Céline Dion 1.1 → 2.6 → untagged), UTF-8/Arabic filenames intact, and the
   filename parser carrying tagless files (Backstreet Boys grouped 5 tracks with
   only 1 tagged).
+
+### Phase 2 notes (2026-08-21)
+
+**Scope change, agreed up front:** phase 2 as written in §7 had no way to reach
+Albums/Artists — the `Navigation` menu row and the scan driver were both filed
+under phase 4, so the view layer would have been dead code until then. Both were
+pulled forward. Phase 4 is now just `Rescan Library`.
+
+What landed:
+
+- `draw_row_list(list, num_rows, selected, text_cb, track_cb)` — the old
+  `draw_track_list()` body with exactly the two planned expression changes, plus
+  the marker pass resolving `track_cb(row)` and skipping rows that return -1.
+  `draw_track_list()` survives as a thin wrapper over a raw `char[][]`, used by
+  one caller: the "loading" skeleton at music start.
+- `s_tl_view_stamp` / `s_tl_stamp_seen` in the recycle cache. Needed exactly as
+  predicted: stepping from an album row into a group whose track list happens to
+  have the same row count and selected slot would otherwise retext nothing.
+- `mp3_view_t g_view` + `mp3_rows_count/mp3_row_text/mp3_row_track`, and
+  `mp3_draw_view()` — the single call every in-player redraw now goes through
+  (five call sites converted).
+- Finding J held: `g_view.sel` is the row, `g_selected_file` stays the playlist
+  index and is re-derived by `mp3_view_sync_selected()`. A-tap and hold-A both
+  test `g_selected_file >= 0`, so a Back/group row can never reach the player.
+- Controls: A on a group row descends, landing on row 0 (`< Back`) — see fix 1
+  below for why it is not the first track. A on Back pops out and restores the
+  selection to the group row you came from. Both `goto STORE_PREV_BUTTONS` so
+  the press is consumed.
+- `mp3_library_ensure()` — the scan driver. Per-batch `watchdog_update()` and
+  `GPIO_SW_OUT` poll (finding F), 8 files per batch (~350 ms). Playback is held
+  with `paused = true` for the duration, which streams real silence via
+  `i2s_dma_write_silence()` rather than starving the DMA. Progress screen only
+  when ≥ 16 files need reading — below that it would just flash.
+- The progress screen is a NEW overlay, deliberately not
+  `mp3_show_fullscreen_message()`: that one `lv_obj_clean()`s the screen, which
+  would destroy `mp3_list_obj` and the hint bars this file holds cached pointers
+  to. It is a container on top of `lv_scr_act()`, deleted afterwards, followed by
+  `mp3_tl_cache_drop()` + a stamp bump.
+- `Navigation` row (`IG_ITEM_VALUE`, directly above Shuffle), staged via
+  `g_nav_pending` / `g_nav_dirty` and applied by `mp3_apply_nav_change()` after
+  `open_mp3_menu()` returns, at BOTH menu call sites (the SELECT+START combo and
+  the twist gesture). `MP3_MENU_MAX` 24 → 25 — that is the exact FULL count with
+  `ENABLE_ESP 1`; the shipped build has ESP off, so 24 rows are actually emitted.
+- Label padding is measured, not counted — see the menu-column-align note. The
+  shipped value is `"Navigation    "` (4 trailing spaces, 67px); fix 5 below has
+  the reason it sits just under the 69–73px column instead of inside it.
+- Finding E wired: `mp3_toggle_sort()` now calls `lib_remap()` and re-derives the
+  selection. In Songs the row follows the index remap; in a group view the row
+  number is unchanged (the group's k-th track is still its k-th), so the index is
+  re-derived from the row instead. If `lib_remap()` drops to unbuilt (its permute
+  scratch failed), the view falls back to Songs on the playing track.
+
+**Bug caught in review before it ever ran, worth remembering:**
+`mp3_apply_nav_change()` first only set `*show_now_playing = false` and left the
+drawing to the loop's now-playing transition block. That block is edge-triggered
+on `prev_now_playing`, so it fires when you come FROM Now Playing but does
+nothing at all when you were already browsing the list — the nav would change and
+the old screen's rows would stay up. It draws directly in that case.
+
+### Phase 2 fixes from the first hands-on run (2026-08-21)
+
+Reported as "snappy", with two problems and one request. Both problems were
+real, and the second one predates this work.
+
+1. **Entering a group hid the way out.** It landed on row 1 (the first track),
+   and since the window's top row IS the selected row, that rotated "< Back" off
+   the bottom of the screen. Entering now lands on row 0.
+
+2. **A short list dropped a row and showed a wrap separator instead** — in a
+   group, the dropped row was Back. `will_wrap` was
+   `(start + base_slots) > num_file`, but when the whole list fits on screen
+   `base_slots == num_file`, so that is TRUE for any `selected > 0`, and
+   reserving the separator slot then costs one of the only `num_file` slots
+   there are.
+
+   **This was a pre-existing bug in Songs**, not something the browse layer
+   introduced — it just needs ≤ 9 tracks on the whole card to show up there,
+   which is why it was never hit. Groups are small by nature, so it was
+   immediate. Lists longer than the screen are bit-for-bit unchanged.
+
+   ⚠️ **The first fix here was wrong and is superseded by fix 6.** It gated
+   `will_wrap` on `num_file > VISIBLE_ITEMS`, which stopped dropping the row but
+   also threw the separator away on every short list. Read fix 6 for the shipped
+   behaviour; do not re-apply this one.
+
+3. **`Navigation` reads `<Songs>`** rather than a bare value, so the row looks
+   like something you page through.
+
+### Phase 2 fixes, second pass (2026-08-21)
+
+4. **The now-playing auto-swap ate the screen you just picked.** Its 7 s runs off
+   `last_nav_us`, which is only stamped by UP/DOWN/A — so it was still holding a
+   timestamp from before the menu opened, and menu time counted as idle time. Pick
+   Albums, watch it for two seconds, get bounced to Now Playing. Both post-menu
+   blocks now stamp `last_nav_us` alongside `last_interaction_us`, which already
+   existed for exactly this reason on the dim/check-in timers. Fixes every menu
+   close, not just a Navigation change.
+
+5. **The `Navigation` row marqueed on `<Albums>`.** Root cause is worth writing
+   down because it affects any future menu row: `draw_options_list()` leaves the
+   SELECTED row at the list's content width (`lv_list_add_text` sets
+   `LV_PCT(100)`) while unselected rows are explicitly forced to
+   `DISP_HOR_RES - 30`. So the selected row is the NARROWER of the two, at 130px
+   — that is the scroll threshold, and it is why a row can fit until you select
+   it. `< Albums >` was 134px. Dropping the spaces inside the arrows (−6px) and
+   one space from the label (−3px) puts the widest case at 125px, which the
+   `< Songs >` version had already proven safe on hardware. The degraded state
+   drops the arrows entirely and reads just `Songs`: their absence is the signal
+   that there is nothing to page to.
+
+6. **Short lists lost their wrap separator** — a regression from fix 2, which
+   removed it rather than paying for it. The right answer is to give a list
+   shorter than the screen `num_file + 1` slots: every row AND the separator,
+   neither at the other's expense. A list that EXACTLY fills the screen still
+   can't have both and keeps the rows.
+
+   The planner was verified by simulation over every list length 1–19 × every
+   selection: no row is ever dropped, the slot count never exceeds
+   `VISIBLE_ITEMS`, and the selected row still always lands on slot 0 — that last
+   one is the invariant the row recycling depends on, so it is not optional.
+
+**Deliberately deferred from §5:** the interleaved one-file-per-audio-pump path
+for small incremental updates. Small updates take the same paused path, just
+without the progress screen. Revisit if adding a couple of songs proves annoying.
+
+**Not touched (phase 3+):** playback context, `g_ctx_pos`, shuffle over a
+context, the MRU of shuffle states, the Now Playing context counter (§3.5), and
+all of §4's persistence. Tapping a track in an album plays it through today's
+whole-playlist logic, which §8 records as a valid shippable state.
 
 **Known cosmetic quirks in the real data, not bugs:**
 
@@ -447,7 +577,7 @@ Nothing in this design is hardcoded to three screens.
 | 1 | `music_lib.h`: tag readers, filename parser, group build, DB load/save | UART dump of artists/albums; no UI changes |
 | 2 | `draw_row_list` refactor + view state + Back rows | browsing works; playback still whole-playlist |
 | 3 | Playback context: `g_ctx_pos`, shuffle over context, queue isolation | the §3.3 truth table |
-| 4 | `Navigation` + `Rescan Library` menu rows, progress screen | `MP3_MENU_MAX` 24 → 26 |
+| 4 | `Rescan Library` menu row (the rest landed in phase 2) | forced full rebuild |
 | 5 | resume v3 + shuffle v3 + boot restore | power-cycle in each state |
 | 6 | build clean, hardware validation pass | on-device |
 

@@ -13,10 +13,7 @@ void draw_track_list(lv_obj_t *list,
 // Defined in mp3.h, but used earlier in that file (e.g. draw_track_list).
 static const char* basename_from_path(const char *path);
 // MP3_MAX_PATH_LEN = 256
-static inline void mp3_select_relative(int delta,
-                                       lv_obj_t *mp3_list_obj,
-                                       char (*g_playlist)[256],
-                                       int g_track_count);
+static inline void mp3_select_relative(int delta, lv_obj_t *mp3_list_obj);
 
 void update_mp3_bottom_bar_shuffle_repeat(lv_obj_t *right,
                                             uint8_t repeat_state,
