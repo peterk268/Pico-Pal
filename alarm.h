@@ -3,8 +3,9 @@
 // ================================================================
 // Entry: run_alarm_clock() — triggered when UP is held at boot.
 //
-// UI:  Black bg, warm amber text.  L/R selects field (hour/min/ampm),
-//      U/D changes value.  START saves alarm and enters sleep.
+// UI:  Black bg, warm amber text.  U/D moves the cursor (hour, minute,
+//      AM/PM, then the settings rows), L/R changes the selected value.
+//      START saves alarm and enters sleep.
 //
 // Sleep: mirrors sleep_and_shutdown_peripherals() — full shutdown
 //        (Core 1/DPI off) — but uses a 60s RTC-check loop instead
@@ -238,7 +239,7 @@ typedef enum {
     ALARM_BRIGHTNESS_PRESET_COUNT
 } alarm_brightness_preset_t;
 
-// L/R walks these in the order they appear on screen, top to bottom.
+// U/D walks these in the order they appear on screen, top to bottom.
 typedef enum {
     ALARM_FIELD_HOUR = 0,
     ALARM_FIELD_MINUTE,
@@ -250,14 +251,15 @@ typedef enum {
     ALARM_FIELD_COUNT
 } alarm_field_t;
 
-// The wake time is three fields on ONE LINE; the settings are stacked rows. So
-// the cursor follows the layout: L/R walks the time, U/D walks the rows, and
-// whichever axis is left over edits the value. Advancing off the end of one
-// region lands in the next, so it's still a single loop through every field —
-// only the button that advances you changes, and it always points the way the
-// eye is already going.
-#define ALARM_FIELD_IS_TIME(f) ((f) <= ALARM_FIELD_AMPM)
-
+// ONE fixed mapping for the whole screen: Up/Down walks this list, Left/Right
+// edits whatever is selected. It deliberately does NOT follow the layout —
+// an earlier version swapped the axes between the time line and the settings
+// rows (L/R walked the time, U/D walked the rows), and silently reassigning
+// both buttons as the cursor crossed the rule felt like a mode change with no
+// indicator. The cost of the fixed mapping is that Down steps sideways along
+// the time line (hour → minute → AM/PM) before dropping to Sunrise; the gain
+// is that U/D-moves and L/R-edits mean the same thing here as in every other
+// menu on the device (settings_app.h, mp3_menu.h, in_game_menu.h).
 static alarm_field_t alarm_field_step(alarm_field_t f, int dir) {
     int n = (int)f + dir;
     if (n < 0) n = ALARM_FIELD_COUNT - 1;
@@ -604,7 +606,7 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
 
     alarm_make_rule(scr, ALARM_Y_RULE1);
 
-    // Settings rows, in the same order L/R walks them.
+    // Settings rows, in the same order U/D walks them.
     alarm_make_row(scr, ALARM_Y_ROW0 + 0 * ALARM_ROW_STEP, "Sunrise",
                    &ui.window_name, &ui.window_val);
     alarm_make_row(scr, ALARM_Y_ROW0 + 1 * ALARM_ROW_STEP, "Sound",
@@ -2221,23 +2223,15 @@ void run_alarm_clock(void) {
 
         bool changed = false;
 
-        // Edge: only act on the falling edge (just pressed). Which axis moves
-        // the cursor and which one edits depends on the region — see
-        // ALARM_FIELD_IS_TIME. On the settings rows Left/Right decrease and
-        // increase, which is the way those rows read.
+        // Edge: only act on the falling edge (just pressed). Up/Down moves the
+        // cursor, Left/Right decrements/increments the value — the SAME fixed
+        // mapping every other menu on the device uses (settings_app.h,
+        // mp3_menu.h, in_game_menu.h). It never changes meaning mid-screen.
         int nav = 0, delta = 0;
-        {
-            bool on_time = ALARM_FIELD_IS_TIME(field);
-            if (!btn_left && prev_left) {
-                if (on_time) nav = -1; else delta = -1;
-            } else if (!btn_right && prev_right) {
-                if (on_time) nav = +1; else delta = +1;
-            } else if (!btn_up && prev_up) {
-                if (on_time) delta = +1; else nav = -1;
-            } else if (!btn_down && prev_down) {
-                if (on_time) delta = -1; else nav = +1;
-            }
-        }
+        if (!btn_up && prev_up)          nav   = -1;
+        else if (!btn_down && prev_down) nav   = +1;
+        else if (!btn_left && prev_left) delta = -1;
+        else if (!btn_right && prev_right) delta = +1;
 
         if (nav != 0) {
             field = alarm_field_step(field, nav);
