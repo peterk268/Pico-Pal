@@ -297,6 +297,27 @@ static void mp3_menu_clear_queue(void) {
     g_queue_dirty = true;
 }
 
+// ── Rescan Library ──────────────────────────────────────────────────────────
+// Force a full re-read of every track's tags. The normal build only reads files
+// the cache doesn't already cover, so editing the tags on a file the card still
+// reports as unchanged is invisible until you press this.
+//
+// STAGED only, like Navigation: the scan blocks for as long as the card takes
+// and draws a full-screen progress overlay, neither of which can happen under
+// this menu. The player loop runs it once open_mp3_menu() returns.
+//
+// The value column is the acknowledgement -- pressing A here otherwise looks
+// like nothing happened until you close the menu. Kept to three characters
+// because the SELECTED row marquees past 130px (see the Navigation row's note).
+static void mp3_get_rescan_text(char *out, size_t sz) {
+    snprintf(out, sz, "%s", g_rescan_dirty ? "..." : "");
+}
+
+static void mp3_menu_rescan_library(void) {
+    if (!is_mp3_app) return;          // no player loop to run it
+    g_rescan_dirty = true;
+}
+
 static void mp3_reset_audio_defaults(void) {
     g_analog_gain = ANALOG_GAIN;
     g_3d_enabled  = true;
@@ -326,9 +347,9 @@ static int             mp3_menu_count = 0;   // rows actually built (scope-depen
 
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
 // FULL scope: 5 top + Navigation + EQ + 3D + Gain + SpkGain + Output + Channels +
-// Reset + Always-On + Idle Check-In + Pocket + Twist-to-Menu + Background +
-// 3 Night + Time&Battery + Clear Queue.
-#define MP3_MENU_MAX 25
+// Reset + Rescan + Always-On + Idle Check-In + Pocket + Twist-to-Menu +
+// Background + 3 Night + Time&Battery + Clear Queue.
+#define MP3_MENU_MAX 26
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -404,6 +425,15 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));
+    // Rebuild the Albums/Artists library from the files' tags. Parked down here
+    // next to the other rarely-pressed maintenance action: the incremental build
+    // already picks up new and replaced files on its own, so a forced full
+    // rescan is only ever needed for tags edited in place. A on it only -- it
+    // costs up to a minute on a big card and must not fire on a stray L/R.
+    // FULL scope only: the Settings app has no player loop to run it.
+    if (full) MP3_PUT(((ig_menu_item_t){
+        "Rescan Library", IG_ITEM_ACTION, mp3_get_rescan_text,
+        NULL, NULL, mp3_menu_rescan_library, IG_ACT_NONE }));
 
     // --- Display / behavior toggles (FULL + PREFS) ---
     // Always-On Display: dim + keep the panel lit on idle instead of sleeping.

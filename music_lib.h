@@ -942,6 +942,39 @@ static int lib_resolve_from_cache(void) {
     return g_lib_pending;
 }
 
+// Forced full rebuild -- the "Rescan Library" menu row (phase 4).
+//
+// This is the counterpart to lib_resolve_from_cache(): instead of matching the
+// playlist against the cache and reporting what is left, it declares EVERYTHING
+// unresolved so the driver reads every file's tags again.
+//
+// It also throws away the interned group tables and the name pool, not just the
+// per-track entries. Keeping them would leave a renamed or deleted album/artist
+// behind as a group that nothing points at any more -- and the whole reason to
+// press Rescan is that the tags on the card changed.
+//
+// The cache FILE is deliberately untouched: lib_cache_save() only overwrites it
+// once the new scan has finished, so a rescan interrupted by a power-off leaves
+// the last good music_db.bin in place rather than nothing at all.
+static void lib_mark_all_unresolved(void) {
+    if (!g_lib_ready) return;
+
+    lib_match_free();                 // any cache match structures still held
+    memset(g_lib_entries, 0xFF, sizeof(lib_entry_t) * MP3_MAX_TRACKS);
+
+    for (int k = 0; k < LIB_KIND_COUNT; k++) {
+        g_lib_tab_n[k]   = 0;
+        g_lib_order_n[k] = 0;
+        g_lib_unknown[k] = LIB_INVALID;
+        memset(g_lib_map[k], 0, sizeof(uint16_t) * LIB_MAP_SLOTS);
+    }
+
+    g_lib_pool_use    = 0;
+    g_lib_built       = false;        // lib_ready() false: the view degrades to Songs
+    s_lib_scan_cursor = 0;
+    g_lib_pending     = g_track_count;
+}
+
 // Write the cache. Goes to a temp file and is renamed into place, so an
 // interrupted write can never leave a half-valid music_db.bin.
 //

@@ -2378,6 +2378,9 @@ static mp3_view_t g_view = { MP3_NAV_SONGS, false, 0, 0 };
 // pattern as g_queue_dirty.
 static uint8_t g_nav_pending     = MP3_NAV_SONGS;
 static bool    g_nav_dirty       = false;
+// "Rescan Library" is staged the same way and for the same reasons -- it runs a
+// blocking scan behind a full-screen overlay, which cannot happen under the menu.
+static bool    g_rescan_dirty    = false;
 // Set when lib_init() fails (PSRAM pool exhausted). The Navigation row then
 // offers Songs only and says so, and music is otherwise unaffected -- finding I.
 static bool    g_lib_unavailable = false;
@@ -3651,7 +3654,9 @@ static lv_obj_t *s_lib_prog_text = NULL;   // the "123 / 456" counter label
 // A progress overlay drawn ON TOP of the player, NOT mp3_show_fullscreen_message:
 // that one lv_obj_clean()s the screen, which would destroy mp3_list_obj and the
 // hint bars that the rest of this file holds cached pointers to.
-static void mp3_lib_progress_open(void)
+// `rescan` only swaps the wording: "this happens once" is true of the automatic
+// first build and a lie on the row the user just pressed for the second time.
+static void mp3_lib_progress_open(bool rescan)
 {
     if (s_lib_prog_obj) return;
 
@@ -3668,7 +3673,7 @@ static void mp3_lib_progress_open(void)
     lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(t, lv_color_hex(0xFFD24A), 0);
     lv_obj_align(t, LV_ALIGN_CENTER, 0, -16);
-    lv_label_set_text(t, "Building Music Library");
+    lv_label_set_text(t, rescan ? "Rescanning Library" : "Building Music Library");
 
     lv_obj_t *sub = lv_label_create(box);
     lv_obj_set_style_text_font(sub, &lv_font_montserrat_10, 0);
@@ -3683,7 +3688,8 @@ static void mp3_lib_progress_open(void)
     lv_obj_set_width(note, DISP_HOR_RES - 24);
     lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(note, LV_ALIGN_CENTER, 0, 24);
-    lv_label_set_text(note, "Reading tags. This happens once.");
+    lv_label_set_text(note, rescan ? "Re-reading every tag on the card."
+                                   : "Reading tags. This happens once.");
 
     s_lib_prog_obj  = box;
     s_lib_prog_text = sub;
@@ -3712,15 +3718,30 @@ static void mp3_lib_progress_close(void)
     mp3_view_stamp_bump();
 }
 
-// Build (or incrementally refresh) the Albums/Artists library. Returns true when
-// it is ready to browse. Safe to call repeatedly: a ready library returns
-// immediately, and a failed one is remembered so we never retry the alloc.
-static bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
-                               drmp3_uint32 rate, const mp3_stream_t *stream,
-                               const drmp3 *mp3)
+// Build the Albums/Artists library. Returns true when it is ready to browse.
+//
+// force == false (mp3_library_ensure): the lazy path. A ready library returns
+// immediately, a failed one is remembered so we never retry the alloc, and the
+// cache covers every unchanged file so only new/replaced ones are read.
+//
+// force == true (mp3_library_rescan): the "Rescan Library" row. The cache is
+// ignored, every group table is thrown away and every file's tags are read
+// again -- the only way to pick up tags you edited on a file the card still
+// reports as unchanged.
+static bool mp3_library_build(bool force, int cur_idx, uint64_t played_frames,
+                              drmp3_uint32 rate, const mp3_stream_t *stream,
+                              const drmp3 *mp3)
 {
-    if (lib_ready())        return true;
-    if (g_lib_unavailable)  return false;
+    if (!force) {
+        if (lib_ready())        return true;
+        if (g_lib_unavailable)  return false;
+    } else {
+        // An explicit rescan is also the retry. A library that failed to build
+        // once -- a transient card error, or a PSRAM pool that was full at the
+        // time -- must not stay unavailable for the rest of the session when the
+        // user is standing there asking for it again.
+        g_lib_unavailable = false;
+    }
 
     if (!lib_init()) {
         // Out of explicit PSRAM. Music carries on; Navigation offers Songs only.
@@ -3729,12 +3750,23 @@ static bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
         return false;
     }
 
-    lib_cache_load();
-    int pending = lib_resolve_from_cache();
+    int pending;
+    if (force) {
+        lib_mark_all_unresolved();       // no cache lookup: every file gets read
+        pending = g_lib_pending;
+    } else {
+        lib_cache_load();
+        pending = lib_resolve_from_cache();
+    }
 
     if (pending > 0) {
         const int total = pending;
-        const bool show_progress = (total >= MP3_LIB_PROGRESS_MIN);
+        // A forced rescan ALWAYS shows the progress screen, however few files it
+        // has to read: that screen is the only acknowledgement the menu row
+        // gets, and an explicit action with no visible effect reads as broken.
+        // The threshold exists to keep the AUTOMATIC path from flashing up an
+        // overlay the user never asked for, which doesn't apply here.
+        const bool show_progress = force || (total >= MP3_LIB_PROGRESS_MIN);
 
         // Hold playback for the scan.
         //
@@ -3751,7 +3783,7 @@ static bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
         i2s_dma_write_silence(&i2s_config);
 
         if (show_progress) {
-            mp3_lib_progress_open();
+            mp3_lib_progress_open(force);
             mp3_lib_progress_update(0, total);
         }
         printf("[LIB] scanning %d file(s)...\n", total);
@@ -3794,6 +3826,14 @@ static bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
         return false;
     }
     return true;
+}
+
+// The lazy path: first Albums/Artists open, and every call after that is free.
+static inline bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
+                                      drmp3_uint32 rate, const mp3_stream_t *stream,
+                                      const drmp3 *mp3)
+{
+    return mp3_library_build(false, cur_idx, played_frames, rate, stream, mp3);
 }
 
 // Apply a Navigation change picked in the menu. Called by the player loop AFTER
@@ -3841,6 +3881,87 @@ static void mp3_apply_nav_change(bool *show_now_playing, int cur_idx,
     // the list, that block sees no edge at all and would leave the previous
     // screen's rows sitting there -- so draw here instead.
     if (!was_now_playing) mp3_draw_view(mp3_list_obj);
+}
+
+// Apply a "Rescan Library" pick, on the same deferred path as Navigation and for
+// the same reason: it blocks for as long as the card takes and it owns the whole
+// screen while it does.
+//
+// Everything downstream of the rebuild is finding I -- what happens to the
+// screen you were on and the pool you were playing from when the groups
+// underneath them are rebuilt from scratch.
+//
+// Note what this does NOT do: it re-reads the tags of the tracks already in
+// g_playlist, it does not re-enumerate the card. Files added since music started
+// aren't in the playlist, and picking them up means relaunching music.
+static void mp3_apply_rescan(bool showing_now_playing, int cur_idx,
+                             uint64_t played_frames, drmp3_uint32 rate,
+                             const mp3_stream_t *stream, const drmp3 *mp3)
+{
+    // Remember the group being BROWSED by name, not by row: the rebuild
+    // renumbers display positions, so the row we came in on can belong to a
+    // different album afterwards. On the group LIST screen the SELECTION is a
+    // group too, so it gets the same treatment -- otherwise a rescan silently
+    // slides the cursor onto whatever sorted into that row. (The playback
+    // CONTEXT already stores its own hash; mp3_ctx_revalidate re-resolves it.)
+    const bool was_browsing_lib = (g_view.nav != MP3_NAV_SONGS) && lib_ready();
+    const bool was_in_group     = was_browsing_lib && g_view.in_group;
+    const uint32_t view_hash =
+        !was_browsing_lib ? 0u
+                          : lib_group_hash(mp3_nav_kind(),
+                                           was_in_group ? g_view.group : g_view.sel);
+
+    const bool ok = mp3_library_build(true, cur_idx, played_frames, rate, stream, mp3);
+
+    if (!ok) {
+        // The rebuild produced nothing browsable (every file unreadable, or the
+        // PSRAM pool went away). Don't leave the view pointed at groups that no
+        // longer exist -- finding I.
+        g_nav_pending = MP3_NAV_SONGS;
+        mp3_view_select_track_in_songs(
+            (g_now_playing_index >= 0 && g_now_playing_index < g_track_count)
+                ? g_now_playing_index : cur_idx);
+    } else if (was_browsing_lib) {
+        int p = lib_group_pos_by_hash(mp3_nav_kind(), view_hash);
+        if (was_in_group) {
+            if (p >= 0) {
+                g_view.group = (uint16_t)p;     // same album, new row number
+            } else {
+                // The group is gone: its files were retagged into other groups,
+                // or its name changed. Pop out to the group list rather than sit
+                // on a screen that is now some other album's tracks (finding I).
+                g_view.in_group = false;
+                g_view.group    = 0;
+                g_view.sel      = 0;
+            }
+        } else if (p >= 0) {
+            g_view.sel = p;                     // cursor follows the same name
+        }
+        // Group list, name gone: leave the row where it is and let the clamp
+        // below pull it into range. There is nothing better to point at.
+    }
+
+    // The context is an identity, so it survives -- but its group's display
+    // position moves and its track list may have changed size, so both the
+    // pinned position and the linear cursor have to be re-derived. Falls back to
+    // Songs on the playing track if the group is gone.
+    mp3_ctx_revalidate(cur_idx);
+
+    // Shuffle ON over a GROUP: g_shuffle_order was filled from that group's
+    // membership, which the rescan can have changed. Songs is untouched -- the
+    // rescan reads tags, it never reorders g_playlist -- so only group contexts
+    // need the rebuild, and it happens at the next track change, the existing
+    // path for "the pool moved under the order".
+    if (g_shuffle_enabled && !ctx_is_songs()) g_shuffle_needs_rebuild = true;
+
+    // Every row on screen can have changed identity, and the group's track count
+    // can have shrunk under the selection.
+    mp3_view_stamp_bump();
+    mp3_view_clamp();
+
+    // Now Playing is unaffected by any of this and stays up; deleting the
+    // progress overlay invalidates the area it covered, so LVGL repaints it.
+    if (!showing_now_playing) mp3_draw_view(mp3_list_obj);
 }
 
 // ===================================================================
@@ -5626,6 +5747,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             if (!show_now_playing)
                                 mp3_draw_view(mp3_list_obj);
                         }
+                        // Rescan Library, deferred here for the same reasons as
+                        // Navigation below -- and BEFORE it, so that rescanning
+                        // and switching screen in one menu visit lands on the
+                        // freshly built groups rather than the old ones.
+                        if (g_rescan_dirty) {
+                            g_rescan_dirty = false;
+                            mp3_apply_rescan(show_now_playing, current_track_index,
+                                             played_frames, track_sample_rate,
+                                             stream, mp3);
+                        }
                         // A Navigation pick in the menu. Deferred to here because
                         // it can run a blocking library scan and always redraws
                         // mp3_list_obj -- neither is safe under the overlay.
@@ -5759,6 +5890,16 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             g_queue_dirty = false;
                             if (!show_now_playing)
                                 mp3_draw_view(mp3_list_obj);
+                        }
+                        // Rescan Library, deferred here for the same reasons as
+                        // Navigation below -- and BEFORE it, so that rescanning
+                        // and switching screen in one menu visit lands on the
+                        // freshly built groups rather than the old ones.
+                        if (g_rescan_dirty) {
+                            g_rescan_dirty = false;
+                            mp3_apply_rescan(show_now_playing, current_track_index,
+                                             played_frames, track_sample_rate,
+                                             stream, mp3);
                         }
                         // A Navigation pick in the menu. Deferred to here because
                         // it can run a blocking library scan and always redraws

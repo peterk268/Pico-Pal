@@ -3,8 +3,8 @@
 Design for the browse layer in the music app: a metadata library, three (later
 more) navigation screens, per-screen playback contexts, and boot restore.
 
-Status: **phase 1 hardware-validated; phases 2-3 code complete and building,
-partly validated (see the phase table); phases 4-6 not started.**
+Status: **phase 1 hardware-validated; phases 2-4 code complete and building,
+partly validated (see the phase table); phases 5-6 not started.**
 
 ## Implementation status
 
@@ -13,7 +13,7 @@ partly validated (see the phase table); phases 4-6 not started.**
 | 1 — `music_lib.h`: tag readers, filename parser, group build, DB load/save | **DONE — hardware-validated 2026-08-20** | Self-test defines are back to 0. `MUSIC_LIB_SELFTEST 1` rebuilds+dumps the library at music launch; `MUSIC_LIB_SELFTEST_FORCE_RESCAN 1` alongside it bypasses the cache so scan+save runs every boot. Additive change in mp3.h: `track`/`disc` on `mp3_tags_t` + TRCK/TPOS in `parse_id3v2`. |
 | 2 — `draw_row_list` refactor, view state, Back rows | **CODE COMPLETE — core hands-on tested 2026-08-21; the 6 follow-up fixes are NOT yet validated** | Pulled the `Navigation` menu row and the scan driver forward from phase 4 (see the phase 2 notes) — phase 2 was otherwise unreachable at runtime. Browsing, group entry/exit and the scan ran on real hardware; fixes 1-6 landed after that run and have only been built, not run. |
 | 3 — playback context, `g_ctx_pos`, shuffle over context | **CODE COMPLETE — MRU restore validated on hardware 2026-08-21; the rest not yet run** | Whole §3 landed, including the §3.4 shuffle MRU and the §3.5 context counter. Two deviations from §3 as written, both explained in the phase 3 notes: `mp3_shuffle.bin` bumped to `SHU3` here rather than in phase 5, and the shuffle-OFF queue row of the §3.3 table inverted on the user's call (the queue MOVES you; shuffle ON still detours). |
-| 4 — `Rescan Library` menu row | not started | `Navigation` row + progress screen + scan driver already landed in phase 2; only the forced-rebuild action is left. Call `mp3_ctx_revalidate(current_index)` after the rebuild — it already exists. |
+| 4 — `Rescan Library` menu row | **CODE COMPLETE — builds clean 2026-08-22; NOT yet run on hardware** | `lib_mark_all_unresolved()` + `mp3_library_build(force, …)` + `mp3_apply_rescan()` + the menu row. The row sits under `Reset Audio`, not next to `Navigation` — see the phase 4 notes. |
 | 5 — resume v3, boot restore | not started | Shuffle v3 already landed in phase 3; what is left is the resume file's view/context fields and the restore itself. `g_ctx_override` also wants persisting (see phase 3 notes). |
 | 6 — build + hardware validation | not started | |
 
@@ -388,6 +388,81 @@ per boot. The clear is defensive, and stays for the day that changes.
 - **A group name whose FNV-1a hash is 0** would be treated as unresolvable by
   `lib_group_pos_by_hash()`, so that one album's context wouldn't restore. 1 in
   2^32, and it degrades to Songs rather than misbehaving.
+
+### Phase 4 notes (2026-08-22)
+
+`Rescan Library`: force a full re-read of every track's tags. Everything else
+(the progress overlay, the batched scan driver, the watchdog/power-switch
+ownership) already landed in phase 2, so this phase is the forced-rebuild path
+through it plus one row.
+
+What landed:
+
+- **`lib_mark_all_unresolved()`** (`music_lib.h`, the counterpart to
+  `lib_resolve_from_cache()`). It throws away the interned group tables, the
+  name pool and the maps — **not just the per-track entries**. Clearing only the
+  entries would leave a renamed or deleted album behind as a group nothing points
+  at, and that is precisely the case the row exists for. The cache FILE is
+  deliberately untouched: `lib_cache_save()` overwrites it only once the new scan
+  finishes, so a rescan cut short by a power-off leaves the last GOOD
+  `music_db.bin` rather than nothing.
+- **`mp3_library_build(force, …)`** — `mp3_library_ensure()` is now a one-line
+  wrapper over it with `force = false`, so the lazy path is unchanged. With
+  `force = true` it skips `lib_cache_load()` / `lib_resolve_from_cache()`
+  entirely and scans every file. It also **clears `g_lib_unavailable`**: an
+  explicit rescan is the retry path, so a library that failed to build once (a
+  transient card error, a full PSRAM pool) can't stay dead for the session while
+  the user stands there pressing the row.
+- **The progress screen always shows on a forced rescan**, ignoring
+  `MP3_LIB_PROGRESS_MIN`. That threshold exists to stop the AUTOMATIC path
+  flashing an overlay nobody asked for; here the overlay is the only
+  acknowledgement the row gets, and an explicit action with no visible effect
+  reads as broken. Its wording swaps too — "this happens once" is a lie on the
+  second press.
+- **`mp3_apply_rescan()`** — staged via `g_rescan_dirty` and run from the
+  player loop after `open_mp3_menu()` returns, at BOTH menu call sites, and
+  **before** the `g_nav_dirty` block so that rescanning and switching screen in
+  one menu visit lands on the freshly built groups. All of finding I lives here:
+  - The browsed group is captured **by name hash before** the rebuild and
+    re-resolved after — a rebuild renumbers display positions. Gone → pop out to
+    the group list.
+  - The group LIST screen gets the same treatment: its *selection* is a group
+    too, so the cursor follows the album by name instead of sliding onto whatever
+    sorted into that row.
+  - Build failed → `Songs` on the playing track, `g_nav_pending` reset.
+  - `mp3_ctx_revalidate(current_index)` for the playback context.
+- **Shuffle:** `g_shuffle_needs_rebuild = true` only when shuffle is ON *and* the
+  context is a group. `g_shuffle_order` was filled from that group's membership,
+  which the rescan can change; Songs is untouched because a rescan reads tags and
+  never reorders `g_playlist`.
+- **The shuffle MRU is deliberately NOT cleared.** `mp3_shuf_mru_restore()`
+  already rejects a slot whose `count != ctx_count()`, so a group that changed
+  size self-invalidates; one that changed membership but kept its size restores a
+  same-seed permutation of a near-identical pool, which is harmless. The Songs
+  slot is a permutation of playlist indices, which a rescan doesn't touch — this
+  is the opposite of the sort toggle (finding E), where the Songs slot is exactly
+  the one that must go.
+- **Row placement: under `Reset Audio`, not beside `Navigation`** (user's call).
+  New and replaced files are already picked up incrementally, so a forced rescan
+  is only ever needed for tags edited *in place* — rare enough to park with the
+  other maintenance action rather than high in the list. `MP3_MENU_MAX` 25 → 26,
+  which is again the exact FULL count with `ENABLE_ESP 1`.
+- Wired to **A only** (`inc`/`dec` NULL). It can block for a minute on a big
+  card; a stray L/R must not start it. The value column shows `...` once staged,
+  three characters wide because the SELECTED row marquees past 130px (phase 2
+  fix 5).
+
+**Known limitation, by design:** the rescan re-reads the tags of the tracks
+already in `g_playlist`. It does **not** re-enumerate the card, so files copied
+on since music launched are not picked up until music is relaunched. Fixing that
+means re-running the playlist scan, which would invalidate `current_index`,
+`g_now_playing_index`, the queue and the shuffle order mid-playback — a much
+larger change than this row.
+
+**Not yet run on hardware.** What to check: a rescan while an album is playing
+(the view and the context both survive), a rescan from inside an album whose tags
+you just changed (pops out if the group is gone), and the power switch during the
+scan (phase 2's finding-F path, unchanged but now reachable a second way).
 
 ---
 
