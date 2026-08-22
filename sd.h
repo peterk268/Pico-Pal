@@ -2602,17 +2602,53 @@ static bool g_rom_selector_has_bg = false;
 #define ROM_SELECTOR_FADE_MS 350             // fade in/out duration (ms)
 #endif
 
+// ------------------------------------------------------------------
+// Time & Battery: cached gauge snapshot
+// ------------------------------------------------------------------
+// draw_settings() is redrawn ~1x/second now (so the clock ticks and the battery
+// figures update live instead of only on entry), but the gauge is only SAMPLED
+// every BATTERY_TIMER_INTERVAL_MS -- five blocking I2C reads per redraw would be
+// pure waste for a value that cannot have changed. So the reads live here and the
+// redraw just formats the last snapshot. run_settings_screen() forces a refresh on
+// the battery tick, right after process_bat_percent() has fed the rolling average;
+// any other caller (the rom-picker's legacy settings view) is covered by the
+// staleness check in draw_settings, which re-reads once the snapshot ages past one
+// sample interval.
+static struct {
+    bool     valid;
+    uint32_t taken_ms;
+    uint16_t percent;
+    uint16_t remaining_cap;
+    uint16_t full_cap;
+    uint16_t voltage_mV;
+    int16_t  current_mA;      // smoothed while discharging, live while charging
+} g_bat_snap;
+
+void settings_refresh_bat_snapshot(void) {
+    g_bat_snap.percent       = get_bat_charge_percent();
+    g_bat_snap.current_mA    = get_smoothed_current_mA();
+    g_bat_snap.remaining_cap = get_remaining_bat_capacity_mAh();
+    g_bat_snap.full_cap      = get_full_bat_capacity_mAh();
+    g_bat_snap.voltage_mV    = read_voltage_mV();
+    g_bat_snap.taken_ms      = to_ms_since_boot(get_absolute_time());
+    g_bat_snap.valid         = true;
+}
+
 // accent: highlight color (0xRRGGBB) for the field being edited. Passed in so
 // it can match the menu that opened the screen (in-game green / now-playing
 // blue / Settings-hub grey) with no persistent state.
 void draw_settings(lv_obj_t *list, uint32_t accent) {
     lv_obj_clean(list);
 
-    uint16_t bat_percent = get_bat_charge_percent();
-    int16_t current_mA = get_smoothed_current_mA();
-    uint16_t remaining_cap = get_remaining_bat_capacity_mAh();
-    uint16_t full_cap = get_full_bat_capacity_mAh();
-    uint16_t voltage_mV = read_voltage_mV();
+    if (!g_bat_snap.valid ||
+        (to_ms_since_boot(get_absolute_time()) - g_bat_snap.taken_ms) >= BATTERY_TIMER_INTERVAL_MS) {
+        settings_refresh_bat_snapshot();
+    }
+    uint16_t bat_percent   = g_bat_snap.percent;
+    int16_t  current_mA    = g_bat_snap.current_mA;
+    uint16_t remaining_cap = g_bat_snap.remaining_cap;
+    uint16_t full_cap      = g_bat_snap.full_cap;
+    uint16_t voltage_mV    = g_bat_snap.voltage_mV;
 
     struct tm now = draft_tm;
 
@@ -2769,7 +2805,34 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
     bool up=1, down=1, left=1, right=1, start=1, b=1;
     bool prev_up=1, prev_down=1, prev_left=1, prev_right=1, prev_start=1, prev_b=1;
 
+    // The clock re-reads the RTC once a second so the page is live, but only until
+    // the first edit -- after that draft_tm belongs to the user and refreshing it
+    // would eat what they just typed in.
+    bool     draft_dirty   = false;
+    uint32_t last_clock_ms = to_ms_since_boot(get_absolute_time());
+
     while (true) {
+        // Live refresh. Consuming battery_task_flag here matters twice over: it is
+        // what makes the reading update while you watch it, and without it the
+        // sampler would stall for as long as this blocking screen is open -- the
+        // rolling average would freeze at whatever it held when you walked in.
+        bool needs_redraw = false;
+        if (battery_task_flag) {
+            battery_task_flag = false;
+#if ENABLE_BAT_MONITORING
+            process_bat_percent();          // feeds the rolling-average ring
+            settings_refresh_bat_snapshot();
+#endif
+            needs_redraw = true;
+        }
+        uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+        if (!draft_dirty && (now_ms - last_clock_ms) >= 1000) {
+            last_clock_ms = now_ms;
+            mcp7940n_get_tm(RTC_I2C_PORT, &draft_tm);
+            needs_redraw = true;
+        }
+        if (needs_redraw) draw_settings(list, accent);
+
         if (!gpio_read(GPIO_IOX_nINT)) {
             read_io_expander_states(0);
             up    = gpio_read(IOX_B_UP);
@@ -2794,8 +2857,8 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
             break;
         }
 
-        if (prev_up   && !up)   { modify_draft_tm(&draft_tm, selected_date_value, +1); draw_settings(list, accent); }
-        if (prev_down && !down) { modify_draft_tm(&draft_tm, selected_date_value, -1); draw_settings(list, accent); }
+        if (prev_up   && !up)   { draft_dirty = true; modify_draft_tm(&draft_tm, selected_date_value, +1); draw_settings(list, accent); }
+        if (prev_down && !down) { draft_dirty = true; modify_draft_tm(&draft_tm, selected_date_value, -1); draw_settings(list, accent); }
         if (prev_right && !right) {
             if (++selected_date_value > 6) selected_date_value = 1;
             draw_settings(list, accent);

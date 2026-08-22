@@ -52,30 +52,46 @@ int16_t get_average_current_mA() {
 }
 
 // --- Rolling current-draw average ---------------------------------------
-// Ring buffer of the last 10 current readings (sampled in process_bat_percent,
-// ~every BATTERY_TIMER_INTERVAL_MS). The Time & Battery page shows the average
-// of these instead of the instantaneous reading — but only once at least 5
-// samples have been collected; before that it falls back to the live value.
-// Whole feature compiles out (vars + recording) when AVG_CURRENT_DRAW is 0.
+// The gauge's AverageCurrent register swings hard on whatever the board happened
+// to be doing during that one read (an SD burst, a scanline DMA, an LED ramp), so
+// the Time & Battery page averages the last CURRENT_HIST_LEN DISCHARGE samples
+// instead of showing whichever single sample it caught. Fed from
+// process_bat_percent, i.e. one sample per BATTERY_TIMER_INTERVAL_MS, so the ring
+// is a window over real elapsed time -- what the board has actually been drawing
+// for the last ~100s, whatever it was doing during them.
+//
+// Used once CURRENT_HIST_MIN samples exist; before that -- and any time we are
+// CHARGING -- the live reading is shown instead, since while plugged in you want
+// to watch the charge current react, not a smoothed version of it lagging behind.
+// Plugging in also CLEARS the ring, so positive charge current can never mix into
+// a discharge average and read wildly optimistic for the first minute after you
+// unplug. Whole feature compiles out when AVG_CURRENT_DRAW is 0.
 #if AVG_CURRENT_DRAW
-#define CURRENT_HIST_LEN 10
-#define CURRENT_HIST_MIN 5
+#define CURRENT_HIST_LEN 10   // ~100s of wall clock at a 10s sample interval
+#define CURRENT_HIST_MIN  5   // samples needed before the average is trusted
+
 static int16_t g_current_hist[CURRENT_HIST_LEN];
 static uint8_t g_current_hist_count = 0;
 static uint8_t g_current_hist_head  = 0;
 
 void record_current_sample(int16_t mA) {
+    if (mA >= 0) {   // charging (see is_charging) -- drop the discharge history
+        g_current_hist_count = g_current_hist_head = 0;
+        return;
+    }
     g_current_hist[g_current_hist_head] = mA;
     g_current_hist_head = (g_current_hist_head + 1) % CURRENT_HIST_LEN;
     if (g_current_hist_count < CURRENT_HIST_LEN) g_current_hist_count++;
 }
 #endif
 
-// Average of the recorded samples once we have at least CURRENT_HIST_MIN;
-// otherwise the live instantaneous current.
+// Average of the recorded DISCHARGE samples once CURRENT_HIST_MIN of them exist;
+// the live instantaneous reading while charging or while the ring is still filling.
 int16_t get_smoothed_current_mA() {
 #if AVG_CURRENT_DRAW
-    if (g_current_hist_count < CURRENT_HIST_MIN) return get_average_current_mA();
+    int16_t live = get_average_current_mA();
+    if (live >= 0) return live;                        // charging -> instantaneous
+    if (g_current_hist_count < CURRENT_HIST_MIN) return live;
     int32_t sum = 0;
     for (uint8_t i = 0; i < g_current_hist_count; i++) sum += g_current_hist[i];
     return (int16_t)(sum / g_current_hist_count);
