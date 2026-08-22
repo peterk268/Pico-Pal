@@ -437,9 +437,12 @@
 // 1: show battery rate as percent per hour in settings screen, 0: show signed current in mA.
 #define SHOW_BAT_RATE_AS_PERCENT_PER_HOUR 1
 // 1: Time & Battery page shows a rolling average of the last CURRENT_HIST_LEN
-// current readings (falls back to the live value until CURRENT_HIST_MIN samples
-// exist). 0: always show the instantaneous reading.
-#define AVG_CURRENT_DRAW 0
+// DISCHARGE readings, i.e. what the board has actually been drawing over the last
+// ~100s rather than whatever the gauge caught on one read. Falls back to the live
+// value until CURRENT_HIST_MIN samples exist, and always shows the live value while
+// CHARGING so the charge current can be watched react. See the ring-buffer block at
+// the top of battery.h. 0: always show the instantaneous reading.
+#define AVG_CURRENT_DRAW 1
 
 // Keep drflac decoder state in a persistent SRAM buffer (never freed).
 // 0 = use normal malloc/free (freed each track, saves ~64KB SRAM between tracks)
