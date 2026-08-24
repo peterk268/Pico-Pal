@@ -5927,19 +5927,26 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool     a_press_wake  = false;  // this press only woke the screen
 
 #if MP3_SELECT_OPENS_MENU
-    // SELECT button: tap (menu) vs hold (jump to the playing track). BOTH are
-    // decided on the release edge, deliberately -- SELECT is also the modifier
-    // for every brightness/EQ combo, and a hold that fired the moment the
-    // threshold passed would jump the list out from under anyone who pressed
-    // SELECT and only then reached for UP. Waiting for the release lets
-    // select_was_combo veto both actions.
+    // SELECT button: tap (menu) vs hold (jump to the playing track), split the
+    // same way A's two tiers are -- the HOLD fires the moment it crosses the
+    // threshold, so you feel it land and let go, and only the TAP waits for the
+    // release edge (there is nothing else it could be until you let go).
     //
-    // 0 means "no press edge recorded", which is what makes the stale-static
-    // trap harmless: a track that ends with SELECT down starts the next one with
-    // btn_select true against a fresh prev_btn_select, and without this the
-    // release would measure `now_us - 0` -- the whole uptime -- and read as a
-    // hold. Only the press edge below stamps it; the release clears it.
+    // This is only safe because SELECT is no longer a combo modifier: with the
+    // SELECT+X hotkeys compiled out, a held SELECT means the jump and nothing
+    // else. The one thing that can still steal it is SELECT+START (unlock), and
+    // select_was_combo -- set below by START and by any other button held with
+    // SELECT -- vetoes the jump for exactly that case.
+    //
+    // select_press_us == 0 means "no press edge recorded", which is what makes
+    // the stale-static trap harmless: a track that ends with SELECT down starts
+    // the next one with btn_select true against a fresh prev_btn_select, and
+    // without this the level-driven test below would measure `now_us - 0` -- the
+    // whole uptime -- and fire a jump nobody asked for on the first controls
+    // pass. select_hold_fired starts LATCHED for the same reason, exactly like
+    // a_hold_fired: only a real press edge arms it.
     uint64_t select_press_us   = 0;
+    bool     select_hold_fired = true;   // jump armed only by a press edge
     bool     select_press_wake = false;  // this press only woke the screen
 #endif
 
@@ -6465,71 +6472,58 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // mark it so we DON'T treat it as a solo tap or hold below.
             if (!select_btn) {
 #if MP3_SELECT_OPENS_MENU
-                // SELECT released. Two solo actions, split by how long it was
-                // down, and both settled HERE rather than at the press or at the
-                // moment the threshold passes -- see select_press_us above for
-                // why the hold can't fire early.
+                // SELECT released without the hold having fired -> it was a TAP,
+                // so open the music menu. Repeat mode used to live on this tap;
+                // it is a row in that menu now, which is the right home for a
+                // setting touched about once a year, and it frees the one button
+                // that was a dead end on its own.
                 //
-                //   tap  -> open the music menu. Repeat mode used to live on
-                //           this tap; it is a row in that menu now, which is the
-                //           right home for a setting touched about once a year,
-                //           and it frees the one button that was a dead end on
-                //           its own.
-                //   hold -> jump straight back to the playing track. Same action
-                //           as the menu's "Now Playing / Jump" row (it goes to
-                //           the playing track's CONTEXT, not to whatever screen
-                //           you were browsing), without the two presses.
-                if (prev_btn_select && select_press_us && !select_was_combo &&
-                    !select_press_wake &&
+                // The tap is the half that HAS to wait for the release: until
+                // you let go it is indistinguishable from a hold that hasn't
+                // reached 450ms yet. The jump fires early, down in the held
+                // branch. Same split as A (tap plays on release, hold queues at
+                // the threshold), so the two buttons feel alike.
+                if (prev_btn_select && select_press_us && !select_hold_fired &&
+                    !select_was_combo && !select_press_wake &&
                     !g_mp3_inactive && !g_mp3_dimmed && !g_buttons_locked && !unlock_hold) {
 
-                    const uint64_t held_ms = (now_us - select_press_us) / 1000;
-                    select_press_us = 0;
-
-                    if (held_ms >= SELECT_HOLD_JUMP_MS) {
-                        mp3_apply_jump_now_playing(&show_now_playing, current_track_index);
-                        // Counts as navigation as well as interaction, or the 7 s
-                        // auto-swap would pull the list you just asked for right
-                        // back to Now Playing.
-                        last_interaction_us = now_us;
-                        last_nav_us         = now_us;
-                        printf("SELECT hold -> jump to now playing\n");
-                    } else {
-                        // Playback KEEPS RUNNING for as long as the menu is up:
-                        // its loop services mp3_audio_pump() through
-                        // g_mp3_audio_ctx, so there is no pause to take here and
-                        // no pre-menu pause state to restore on the way out.
-                        g_mp3_ui_track_ended = false;
-                        open_mp3_menu();
-                        // FIRST thing on every return, before any early exit: the
-                        // btn_* statics outlive this track and would otherwise
-                        // carry a stale "still held" into the next one.
-                        MP3_RESYNC_BUTTONS_AFTER_MENU();
-                        // Shared with the twist-flick gesture (and the
-                        // SELECT+START combo when MP3_SELECT_OPENS_MENU is 0)
-                        // -- see mp3_menu_apply_aftermath().
-                        if (mp3_menu_apply_aftermath(current_track_index,
-                                                     played_frames,
-                                                     track_sample_rate,
-                                                     stream, mp3,
-                                                     &last_interaction_us,
-                                                     &last_nav_us)) {
-                            // The track ran out with the menu open. The pump has
-                            // already set result / next_track_requested, so leave
-                            // exactly the way the inline EOF path did.
-                            goto END_PLAYBACK;
-                        }
-                        // This pass is spent: the resync re-read the hardware, so
-                        // falling through would run the handlers below against
-                        // whatever the user was holding inside the menu.
-                        select_was_combo  = false;
-                        select_press_wake = false;
-                        goto STORE_PREV_BUTTONS;
+                    // Playback KEEPS RUNNING for as long as the menu is up: its
+                    // loop services mp3_audio_pump() through g_mp3_audio_ctx, so
+                    // there is no pause to take here and no pre-menu pause state
+                    // to restore on the way out.
+                    g_mp3_ui_track_ended = false;
+                    open_mp3_menu();
+                    // FIRST thing on every return, before any early exit: the
+                    // btn_* statics outlive this track and would otherwise carry
+                    // a stale "still held" into the next one.
+                    MP3_RESYNC_BUTTONS_AFTER_MENU();
+                    // Shared with the twist-flick gesture (and the SELECT+START
+                    // combo when MP3_SELECT_OPENS_MENU is 0)
+                    // -- see mp3_menu_apply_aftermath().
+                    if (mp3_menu_apply_aftermath(current_track_index,
+                                                 played_frames,
+                                                 track_sample_rate,
+                                                 stream, mp3,
+                                                 &last_interaction_us,
+                                                 &last_nav_us)) {
+                        // The track ran out with the menu open. The pump has
+                        // already set result / next_track_requested, so leave
+                        // exactly the way the inline EOF path did.
+                        goto END_PLAYBACK;
                     }
+                    // This pass is spent: the resync re-read the hardware, so
+                    // falling through would run the handlers below against
+                    // whatever the user was holding inside the menu.
+                    select_press_us   = 0;
+                    select_hold_fired = true;
+                    select_was_combo  = false;
+                    select_press_wake = false;
+                    goto STORE_PREV_BUTTONS;
                 }
-                // Clear the press record and the combo flag once SELECT is up, so
-                // only a fresh press edge can arm either action again.
+                // Clear the press record and re-latch, so only a fresh press
+                // edge can arm either action again.
                 select_press_us   = 0;
+                select_hold_fired = true;
                 select_was_combo  = false;
                 select_press_wake = false;
 #else
@@ -6559,9 +6553,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
             } else {
 #if MP3_SELECT_OPENS_MENU
                 // SELECT is held: stamp the press edge -- the only thing that
-                // arms the tap/hold pair above -- then check for combos.
+                // arms the tap/hold pair -- then check for combos.
                 if (!prev_btn_select) {
-                    select_press_us = now_us;
+                    select_press_us   = now_us;
+                    select_hold_fired = false;
                     // A press that only woke the screen is consumed as wake-only,
                     // exactly like A: waking shouldn't also pop the menu.
                     select_press_wake = woke_from_inactive_this_tick;
@@ -6647,6 +6642,36 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 // the SELECT release afterwards doesn't pop the menu open.
                 if (btn_a || btn_b || btn_up || btn_down || btn_left || btn_right) {
                     select_was_combo = true;
+                }
+
+                // SELECT held on its own past SELECT_HOLD_JUMP_MS -> take me back
+                // to my song, RIGHT NOW rather than when you let go. Same action
+                // as the menu's "Now Playing / Jump" row (it goes to the playing
+                // track's CONTEXT, not to whatever screen you were browsing),
+                // without the two presses.
+                //
+                // Deliberately below both things that can set select_was_combo
+                // this pass -- the START unlock above and the consume block just
+                // above it -- so either one vetoes the jump before it fires, on
+                // the same pass rather than one late. Level-driven like A's hold
+                // tiers, which is why select_hold_fired has to latch it to one
+                // shot: without that it would re-fire every pass you kept
+                // holding. The latch is also what tells the release edge this
+                // was a hold and not a tap, so the menu doesn't open on the way
+                // up.
+                if (!select_hold_fired && !select_was_combo && !select_press_wake &&
+                    select_press_us &&
+                    (now_us - select_press_us) / 1000 >= SELECT_HOLD_JUMP_MS) {
+                    select_hold_fired = true;
+                    if (!g_mp3_inactive && !g_mp3_dimmed && !g_buttons_locked && !unlock_hold) {
+                        mp3_apply_jump_now_playing(&show_now_playing, current_track_index);
+                        // Counts as navigation as well as interaction, or the 7 s
+                        // auto-swap would pull the list you just asked for right
+                        // back to Now Playing.
+                        last_interaction_us = now_us;
+                        last_nav_us         = now_us;
+                        printf("SELECT hold -> jump to now playing\n");
+                    }
                 }
 #else
                 // Only allow brightness combos when NOT locked
