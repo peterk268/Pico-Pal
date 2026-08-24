@@ -1307,6 +1307,19 @@ static int lib_group_pos_of_track(lib_kind_t kind, int track_index) {
     return -1;
 }
 
+// The interned artist/album name of one TRACK -- by playlist index, not by the
+// display position the other accessors take. Same string the Artists/Albums
+// screens print for that track, filename-derived fallback and all, which is the
+// point: it is what lets Now Playing agree with the browse screens on a file
+// whose tags are empty. Returns "" when the library can't answer.
+static const char *lib_track_group_name(lib_kind_t kind, int track_index) {
+    if (!lib_ready() || track_index < 0 || track_index >= g_track_count) return "";
+    const uint16_t id = (kind == LIB_KIND_ARTIST) ? g_lib_entries[track_index].artist_id
+                                                  : g_lib_entries[track_index].album_id;
+    if (id >= g_lib_tab_n[kind]) return "";
+    return lib_str(g_lib_tab[kind][id].name_off);
+}
+
 // ===================================================================
 // Debug dump — the phase-1 verification path
 // ===================================================================
