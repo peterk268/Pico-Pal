@@ -7907,6 +7907,37 @@ static void mp3_np_bg_spin_tick(void)
 #endif
 }
 
+// Artist for the Now Playing screen.
+//
+// Tags win, as everywhere else. But when a file has none, the browse screens do
+// NOT say "Unknown": lib_read_meta() derives an artist from the filename
+// ("Artist - Title.mp3"), and the song is filed under that name on the Artists
+// screen. This screen used to ignore all of that, so the same song had two
+// different artists depending on which screen you were looking at.
+//
+// Order: tags -> the library's answer for THIS track -> the same filename parse
+// run here, which covers the window before the library is built (first launch,
+// or a scan still in flight) so the name doesn't change under you when the scan
+// lands. The library's "Unknown Artist" placeholder counts as no answer: under
+// an "Artist: " label it would read "Artist: Unknown Artist".
+static const char *mp3_display_artist(int track_index)
+{
+    if (g_mp3_tags && g_mp3_tags->artist[0]) return g_mp3_tags->artist;
+    if (track_index < 0 || track_index >= g_track_count) return "Unknown";
+
+    const char *lib_name = lib_track_group_name(LIB_KIND_ARTIST, track_index);
+    if (lib_name[0] && strcmp(lib_name, lib_unknown_name(LIB_KIND_ARTIST)) != 0)
+        return lib_name;
+
+    // Static because the caller gets a borrowed pointer; the label is built from
+    // it before anything else can draw, and this screen only ever runs on core0.
+    static char fn_artist[LIB_NAME_MAX];
+    char        fn_title[LIB_NAME_MAX];
+    uint16_t    fn_track = 0;
+    lib_parse_filename(g_playlist[track_index], fn_artist, fn_title, &fn_track);
+    return fn_artist[0] ? fn_artist : "Unknown";
+}
+
 void draw_now_playing(lv_obj_t *parent)
 {
     if (!parent) return;
@@ -7942,7 +7973,7 @@ void draw_now_playing(lv_obj_t *parent)
     const char *display_title =
         (g_mp3_tags && g_mp3_tags->title[0]) ? g_mp3_tags->title : basename_from_path(filename);
 
-    const char *artist = (g_mp3_tags && g_mp3_tags->artist[0]) ? g_mp3_tags->artist : "Unknown";
+    const char *artist = mp3_display_artist(current_index);
     const char *album  = (g_mp3_tags && g_mp3_tags->album[0])  ? g_mp3_tags->album  : "Unknown";
 
     // ============================================================
