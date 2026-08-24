@@ -2651,11 +2651,43 @@ static int ctx_pos_of(int track_index)
 // of reshuffling, so "go play one album, come back to my all-songs shuffle"
 // continues where it left off instead of starting a new permutation. The order
 // is DERIVED from the seed, so a slot is 20 bytes and restoring copies nothing.
+// Session-only, in RAM.
 //
+// ── MP3_SHUF_MRU_GROUPS: does an ALBUM/ARTIST get one too? ──────────────────
+//
+//   0 (default, what is running now) -- SONGS ONLY. A group you switch INTO is
+//     always RESHUFFLED, anchored on the track you tapped. Remembering a
+//     group's order stopped buying anything once the tap took over its position
+//     (§3.3): you would hear that album's SAME running order again, from
+//     wherever you tapped, and the remembered place -- the half worth restoring
+//     -- is overwritten by the tap on arrival. Switching albums sounds like a
+//     new shuffle, because that is what it is.
+//
+//   1 -- ALBUMS AND ARTISTS REMEMBER TOO, the original 4-slot design. Kept live
+//     for one real case: a big artist context. Reshuffling 80 tracks on return
+//     can replay a lot of what you already heard, and there the remembered
+//     order is worth more than the freshness -- the same argument that keeps
+//     Songs' slot. The cost is the one you already know: you can revisit a
+//     track you played earlier in that group.
+//
+// Flipping this to 1 restores the ORDER, not the old bug. The tap still takes
+// the position on arrival (§3.3) -- restoring the remembered place and letting
+// the tap ride as a one-off on top is what made NEXT replay the tapped track on
+// hardware, because a one-off never CONSUMES it: on a 7-track album it comes
+// back round within a couple of songs, and instantly whenever it sat at
+// true_pos + 1. That combination is not coming back.
+#ifndef MP3_SHUF_MRU_GROUPS
+#define MP3_SHUF_MRU_GROUPS 0
+#endif
+
+#if MP3_SHUF_MRU_GROUPS
 // Slot 0 is RESERVED for Songs — the order you would most miss can never be
 // aged out behind a run of album browsing. Slots 1..3 are a true MRU over
-// groups, slot 3 being the oldest. Session-only, in RAM.
+// groups, slot 3 being the oldest.
 #define MP3_SHUF_MRU_SLOTS 4
+#else
+#define MP3_SHUF_MRU_SLOTS 1   // slot 0, Songs, and nothing else
+#endif
 
 typedef struct {
     bool     used;
@@ -2683,6 +2715,9 @@ static int mp3_shuf_mru_find(uint8_t nav, uint32_t hash)
 static void mp3_shuf_mru_save(void)
 {
     if (!g_shuffle_enabled || g_shuffle_seed == 0 || g_shuffle_n <= 0) return;
+#if !MP3_SHUF_MRU_GROUPS
+    if (!ctx_is_songs()) return;    // nothing reads a group's order back
+#endif
 
     mp3_shuf_mru_t e;
     e.used       = true;
@@ -2694,16 +2729,22 @@ static void mp3_shuf_mru_save(void)
 
     if (e.nav == MP3_NAV_SONGS) { g_shuf_mru[0] = e; return; }   // reserved slot
 
+#if MP3_SHUF_MRU_GROUPS
     int slot = mp3_shuf_mru_find(e.nav, e.group_hash);
     if (slot < 1) slot = MP3_SHUF_MRU_SLOTS - 1;   // not held: the oldest is evicted
     for (int i = slot; i > 1; i--) g_shuf_mru[i] = g_shuf_mru[i - 1];
     g_shuf_mru[1] = e;
+#endif
 }
 
 // Rebuild the CURRENT context's remembered order, if we still hold one and it
-// still fits. False means "build a fresh one".
+// still fits. False means "build a fresh one" — which, with MP3_SHUF_MRU_GROUPS
+// at 0, is always the answer for a group.
 static bool mp3_shuf_mru_restore(void)
 {
+#if !MP3_SHUF_MRU_GROUPS
+    if (!ctx_is_songs()) return false;
+#endif
     int slot = mp3_shuf_mru_find(ctx_nav_id(), ctx_group_hash());
     if (slot < 0) return false;
 
@@ -8496,28 +8537,71 @@ void play_mp3_stream(const char *start_filename) {
             current_index = g_selected_file;
 
             if (g_shuffle_enabled && g_shuffle_order && g_track_count > 0) {
+                // Arriving in an album/artist ANCHORS the order on the track
+                // you tapped -- by reshuffling it (default), or, with
+                // MP3_SHUF_MRU_GROUPS at 1, by restoring that group's remembered
+                // order and taking the position. Either way the tap is where the
+                // group starts, because the alternative is the hardware bug: a
+                // one-off never CONSUMES the tapped track, so on a 7-track album
+                // it comes back round within a couple of songs and replays
+                // instantly whenever it sat at true_pos + 1 (~1 in 6 in an album,
+                // ~1 in 500 in All Songs -- exactly why album shuffle felt broken
+                // and All Songs felt fine).
+                //
+                // Everywhere else -- All Songs, and the context you are already
+                // playing from -- the tap stays the ONE-OFF it always was: set
+                // the override, leave g_true_shuffle_pos alone, so your run
+                // survives the detour. A run of 500 is worth protecting at the
+                // price of one repeated track; an album you just walked into has
+                // no run of yours in it to protect.
+                //
+                // An order that was BUILT or POSITIONED here is already anchored
+                // on the tap, so it skips the one-off entirely.
+                bool anchored = false;
+
                 if (ctx_changed) {
                     if (mp3_shuf_mru_restore()) {
                         // We had shuffled this context before: its order and its
-                        // place come back (§3.4), and the tapped track plays as
-                        // a one-off on top — so leaving an album and returning
-                        // continues where that album left off.
-                        g_manual_track_override = current_index;
-                        int p = shuffle_pos_of(current_index);
-                        g_shuffle_pos = (p >= 0) ? p : g_true_shuffle_pos;
-                        printf("Context change: restored shuffle over %d track(s), true pos %d, override %d\n",
-                               g_shuffle_n, g_true_shuffle_pos, current_index);
+                        // place come back (§3.4).
+                        int p = -1;
+#if MP3_SHUF_MRU_GROUPS
+                        // ...but in a GROUP the remembered place is stale intent
+                        // from the last visit, and the tap is fresh intent, so
+                        // the tap wins on position.
+                        if (!ctx_is_songs()) p = shuffle_pos_of(current_index);
+#endif
+                        if (p >= 0) {
+                            g_true_shuffle_pos      = p;
+                            g_shuffle_pos           = p;
+                            g_manual_track_override = -1;   // positioned: nothing to return to
+                            anchored = true;
+                            printf("Context change: restored shuffle over %d track(s), positioned on track %d (pos %d)\n",
+                                   g_shuffle_n, current_index, p);
+                        } else {
+                            // Songs: the remembered place rides through and the
+                            // tap plays as a one-off on top, so leaving for an
+                            // album and coming back continues where Songs left
+                            // off. (Or a group whose tapped track isn't in the
+                            // restored order at all -- no honest position, so
+                            // fall back to the one-off.)
+                            printf("Context change: restored shuffle over %d track(s), true pos %d\n",
+                                   g_shuffle_n, g_true_shuffle_pos);
+                        }
                     } else {
-                        // New context, no history: reshuffle it, anchored on the
+                        // A group (always, unless MP3_SHUF_MRU_GROUPS), or Songs
+                        // with no usable history: reshuffle, anchored on the
                         // tapped track.
                         build_shuffle_order(current_index);
+                        anchored = true;
                         printf("Context change: reshuffled over %d track(s) from track %d\n",
                                g_shuffle_n, current_index);
                     }
-                } else {
-                    g_manual_track_override = g_selected_file;
+                }
+
+                if (!anchored) {
+                    g_manual_track_override = current_index;
                     // Display cursor only; the true queue position is untouched.
-                    int p = shuffle_pos_of(g_selected_file);
+                    const int p = shuffle_pos_of(current_index);
                     if (p >= 0) g_shuffle_pos = p;
                     printf("Manual selection: track %d as override (true position stays at %d)\n",
                            g_manual_track_override, g_true_shuffle_pos);
