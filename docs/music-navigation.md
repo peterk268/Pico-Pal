@@ -278,6 +278,9 @@ What landed:
 - The §3.4 MRU, all four slots, with slot 0 reserved for Songs. Verified by
   simulation over `S, A, B, C, D, C`: Songs is never evicted, the 4th group
   evicts the oldest group, and re-entering a held group moves it to the front.
+  ⚠️ **The three group slots went behind `MP3_SHUF_MRU_GROUPS` on 2026-08-24,
+  default off** — Songs keeps its slot, a group is reshuffled on arrival. See
+  the ⚠️ block in §3.4.
 - **The shuffle-off queue row of the truth table, which never worked.** Built
   first as "return to the old context", then **corrected on the user's call
   after the first read-through** to "the queue moves you there" — see the ⚠️ in
@@ -341,6 +344,14 @@ device. Two things came out of running it, both now rebuilt and **not yet
 re-run**: the shuffle-off queue row (rejected, inverted — see §3.3) and the
 sticky context on re-shuffle (the Shuffle toggle now adopts the view). The rest
 of the §3.3 table is still unexercised.
+
+**Hardware pass, 2026-08-24:** the group half of that MRU was *rejected* on
+device — switching into an album and tapping a track replayed that track on NEXT,
+and the restored order replayed the album's running order from a previous visit.
+Group slots are now behind `MP3_SHUF_MRU_GROUPS` (default off) and arrival
+reshuffles; Songs' slot and its validated restore are untouched. **Not yet
+re-run** — and the flag's `1` path is a listening decision still to be made, see
+§3.4.
 
 ### Phase 3 audit (2026-08-21)
 
@@ -1019,24 +1030,80 @@ out-of-context track), leaving the cursor alone instead of falling through.
 ### 3.3 The behaviour you specified, as a truth table
 
 The governing rule: **an A-tap only rebuilds the shuffle order if it changes the
-context.** Tapping inside the context you're already playing from is a one-off
-insert that leaves your order and your place in it alone — which is what the
-code does today, and what you want kept.
+context** — and after 2026-08-24 (see the ⚠️ below the table) switching into an
+album or artist *always* counts, because by default a group keeps no remembered
+order to come back to. So there are two outcomes: **arrive in a group → the order
+is anchored on the track you tapped** (a fresh shuffle, or that group's
+remembered order if `MP3_SHUF_MRU_GROUPS` is on — either way you start where you
+pointed); **anywhere else — All Songs, or the context you are already playing
+from — the tap is the one-off it always was**, leaving your order and your place
+in it alone.
 
 | Action | Shuffle | Context | Order rebuilt? | Up-next afterwards |
 |---|---|---|---|---|
 | A-tap a track in **Songs**, already playing from Songs | on | unchanged | **no** | that track, then back to `g_true_shuffle_pos` — your existing all-songs shuffle continues |
 | A-tap a track in **an album**, already playing from that album | on | unchanged | **no** | that track, then back to `g_true_shuffle_pos` in that album's order |
 | A-tap a track in **an album** while playing from Songs | on | → that album | **yes**, over the album, anchored on it | shuffle over that album |
-| A-tap a track in **Songs** while playing from an album | on | → Songs | see §3.4 | the restored all-songs order, if we still have it |
+| A-tap a track in **an album** you have shuffled BEFORE | on | → that album | **yes** — reshuffled, anchored on it ⚠️ *changed, see §3.4* | a NEW shuffle of that album, from the tapped track (with `MP3_SHUF_MRU_GROUPS`: its remembered order, from the tapped track) |
+| A-tap a track in **Songs** while playing from an album | on | → Songs | see §3.4 | the restored all-songs order, continuing where it left off |
 | A-tap a track anywhere | off | → that view's context | n/a | that view's order from that track |
 | **Hold-A queue** a track from anywhere | on | **unchanged** | **no** | the queued track, then back to `g_true_shuffle_pos` in the old context |
 | **Hold-A queue** a track from anywhere | off | **→ where it was queued FROM** ⚠️ superseded, see below | n/a | the queued track, then the next track *in that* context |
 
-Mechanically, "no rebuild" is the existing `g_manual_track_override` path
-untouched: set the override, move `g_shuffle_pos` for display, leave
-`g_true_shuffle_pos` alone. "Rebuild" is `build_shuffle_order(tapped_track)` over
-the new context, which clears the override.
+Mechanically, an order that was BUILT or POSITIONED on the tap sets `anchored`,
+which skips everything below it; otherwise the tap is the original one-off — set
+`g_manual_track_override`, move `g_shuffle_pos` for display only, leave
+`g_true_shuffle_pos` alone. The switch is `mp3_shuf_mru_restore()`, which by
+default answers `true` only for Songs. A tapped track that isn't in the restored
+order at all falls back to the one-off, since there is no honest position to move
+to.
+
+⚠️ **Corrected twice on 2026-08-24, by the user, after hearing it run** — first
+in the wrong direction, which is worth recording because the wrong version is the
+obvious one.
+
+The complaint was that switching to a different album, tapping a track and
+pressing NEXT replayed that same track. The cause: a one-off **never consumes the
+tapped track from the order**, so it comes back round within at most N−1 tracks —
+and replays *immediately* whenever it happens to sit at `true_pos + 1`. That is
+roughly 1-in-6 in a 7-track album and 1-in-500 in All Songs, which is exactly why
+album shuffle felt broken while All Songs felt fine.
+
+The first fix made *every* tap that did not rebuild move the position. **That was
+too wide**, and the user's reason is the sharp one: jumping your place inside a
+500-long order replays **everything between where you were and where you tapped**,
+whereas the one-off costs exactly **one** repeat. One repeat beats hundreds, so
+wherever a run of yours is actually in progress the one-off is protecting
+something real — "play this quick thing without wrecking my shuffle".
+
+The second fix moved the position only on **arrival** in a group, which is where
+the bug lived: All Songs and the album you were already in kept the one-off. That
+is still the behaviour — but the user then asked the right follow-up question:
+*if we are landing on the tapped track anyway, what is the restored order still
+doing there?* Nothing good, by default. It replays an album's running order you
+have already heard, and its `true_pos` — the half worth restoring — is overwritten
+by the tap on arrival. So the group MRU went behind `MP3_SHUF_MRU_GROUPS`, off
+(§3.4), and arrival simply reshuffles — which folds the "move" case into the
+rebuild it always should have been. With the flag on, "move" is exactly what
+still happens: same anchor, different order underneath it.
+
+That leaves the rule keyed on **whether you just arrived in a group**:
+
+- **All Songs, or the context you are already playing from** — there is a run in
+  progress, and the price of protecting it is a single repeated track. One-off,
+  exactly as before.
+- **A group you just switched INTO** — nothing of yours is in progress there.
+  Fresh shuffle, anchored on the tap (or its remembered order, still anchored on
+  the tap, with `MP3_SHUF_MRU_GROUPS` on).
+
+Returning to **Songs** still restores its remembered order *and* place, which is
+the entire point of the MRU and the one thing §3.4 does unconditionally.
+
+The hold-A queue is deliberately **not** changed by any of this: it is still the
+detour that leaves your order and your place intact, everywhere. So the two
+gestures split cleanly — **tap = go here, queue = detour** — and "play this
+without losing my place" keeps a gesture even on arrival in an album, where the
+tap no longer offers it.
 
 The shuffle-off queue row is the one that doesn't work today: a queued track
 sets `current_index` and linear-next runs `current_index + 1`, which walks off
@@ -1132,6 +1199,62 @@ the resume file if you want it later — I'd leave it out of v1.
 
 Fallback if this turns out to be over-thought: drop the MRU and accept the
 reshuffle on return. Everything else in §3.3 stands either way.
+
+#### ⚠️ Superseded 2026-08-24: the group slots are behind `MP3_SHUF_MRU_GROUPS`, default OFF
+
+The fallback above is what ships, for groups. **Songs keeps its remembered order;
+an album or artist you switch INTO is reshuffled**, anchored on the track you
+tapped. The group half is not deleted, though — it is a compile-time flag in
+`mp3.h`, because the trade-off below is genuinely unsettled and the option needs
+to stay live:
+
+```c
+#define MP3_SHUF_MRU_GROUPS 0   // 0 = groups reshuffle on arrival (default)
+                                // 1 = albums/artists remember their order too
+```
+
+| | `0` (default) | `1` |
+|---|---|---|
+| Slots | 1 — Songs only | 4 — Songs reserved + 3-deep group MRU |
+| Arrive in a group | fresh shuffle, anchored on the tap | remembered order, **positioned on the tap** |
+| Cost | can replay what you already heard in that group | can revisit a track you played earlier in that group |
+| Arrive in Songs | remembered order + place, tap is a one-off | identical |
+
+Both settings compile and both were built. `MP3_SHUF_MRU_SLOTS` follows the flag,
+`mp3_shuf_mru_save()` returns early for a group when it's `0`, and
+`mp3_shuf_mru_restore()` is `false` for one by construction — so with the flag
+off the group path costs nothing at runtime, not even the 60 bytes of slots.
+
+**What the flag does NOT bring back is the bug.** At `1` the tap still takes the
+position on arrival; restoring the remembered *place* and letting the tap ride as
+a one-off on top is the combination that made NEXT replay the tapped track on
+hardware, and it is gone in both settings.
+
+Two reasons for defaulting it off, the first of which only became true when §3.3
+changed the same day:
+
+1. **The tap took over the position, so the remembered place no longer survives
+   for a group.** Restoring bought exactly one thing after that — the same
+   permutation — while the `true_pos` half, the part that made restoring worth
+   doing, was overwritten by the tap on arrival. All cost, no benefit.
+2. **It sounded wrong.** Finish shuffling an album, go play another, come back to
+   the first, and a remembered seed hands you the identical running order you
+   already heard that morning. Switching albums should sound like a new shuffle,
+   because that is what it is.
+
+Songs is different on both counts and keeps its slot: there the tap is still a
+one-off, so the remembered `true_pos` rides through untouched — which is the
+whole point of the MRU, and the case §3.4 was written for ("go grab one album,
+come back to my all-songs shuffle"). The reserved-slot policy is now the *only*
+policy, so nothing can age it out either.
+
+The open question, and the reason the flag exists: a **long artist context**. 80
+tracks under one artist gets reshuffled on return exactly like a 7-track album,
+and there a fresh permutation can repeat a lot of what you heard — the same
+argument that keeps Songs' slot. Not keyed on a track-count threshold, because
+that would be a magic number picked without evidence; it is one flag, decided by
+listening. The gesture that means "don't lose my place" (hold-A queue) is
+unchanged in every context and at either setting.
 
 ### 3.5 Now Playing counter
 
