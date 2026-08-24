@@ -184,6 +184,15 @@
 // HS_SAR_* comment block) or a remote whose keys the DAC never flags at all.
 #define HS_BUTTON_DEBUG 0
 
+// What a solo SELECT does in the music player (combos are unaffected either way).
+//   1 = tap opens the music menu, hold (SELECT_HOLD_JUMP_MS in mp3.h) jumps the
+//       list back to the playing track. Repeat mode is edited from the menu's
+//       "Repeat" row, which is where a once-a-year setting belongs.
+//   0 = the original mapping: a tap cycles repeat OFF -> ONE -> INFINITE, and
+//       the menu is reachable only via SELECT+START or the twist-flick gesture.
+// The Settings app's Hotkeys screen follows this flag.
+#define MP3_SELECT_OPENS_MENU 1
+
 // Set to 1 to enable the music SELECT+A hotkey that swaps the DAC processing
 // block (PRB 25/11 <-> PRB 1) for a live EQ-on/off A/B comparison. When 0 the
 // combo does nothing and the row is hidden from the Settings app hotkeys list.
