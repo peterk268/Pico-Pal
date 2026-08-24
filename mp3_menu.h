@@ -1009,6 +1009,15 @@ void open_mp3_menu(void) {
 #endif
             } else if (it->press_a) {
                 it->press_a();
+                // "Now Playing" is a CONDITIONAL row, and pressing it is exactly
+                // what makes it stop qualifying -- it is gone from the next
+                // build, so the saved cursor would come back on Shuffle, the row
+                // that slid up into the gap. Step onto Navigation instead: it
+                // sits directly above, and it is what the jump was about.
+                if (it->press_a == mp3_menu_jump_now_playing && mp3_sel > 0) {
+                    mp3_sel--;
+                    if (mp3_page > mp3_sel) mp3_page = mp3_sel;
+                }
             }
         }
 
