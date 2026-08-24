@@ -5,13 +5,15 @@
 // - Double PCM buffers (buf_play + buf_decoding)
 // - Non-blocking I2S DMA (i2s_dma_write_non_blocking must be implemented)
 // - Controls:
-//      A       -> Play / Pause
-//      B       -> Repeat mode (OFF -> ONE -> INFINITE -> OFF)
-//      SELECT  -> Shuffle toggle
+//      A       -> Play the selected track / toggle Now Playing
+//      B       -> Play / Pause
+//      SELECT  -> Tap: music menu, Hold: jump to the playing track
+//                 (MP3_SELECT_OPENS_MENU=0 reverts this to: tap cycles repeat)
 //      LEFT    -> Tap: previous track, Hold: seek backwards
 //      RIGHT   -> Tap: next track,     Hold: seek forwards
-//      UP/DOWN -> Reserved for GUI navigation (future)
-//      START   -> Reserved for menu (future)
+//      UP/DOWN -> Move the list selection
+//      START   -> SELECT+START: unlock the buttons (and, when
+//                 MP3_SELECT_OPENS_MENU=0, open the music menu)
 // ===============================================================
 
 #include "dr_mp3.h"
@@ -60,6 +62,11 @@
 #define A_HOLD_PLAYNEXT_MS       450
 // Keep holding A past this to clear the entire play-next queue
 #define A_HOLD_CLEAR_QUEUE_MS    1500
+// SELECT on its own: tap opens the music menu, hold past this jumps the list
+// straight back to the playing track (the same thing the menu's "Now Playing /
+// Jump" row does). 450ms matches the A-hold tier so both holds feel the same.
+// Only consulted when MP3_SELECT_OPENS_MENU (settings.h) is 1.
+#define SELECT_HOLD_JUMP_MS      450
 
 // How long you need to hold before the list starts auto-scrolling
 #define NAV_PAGE_HOLD_TIME_MS       200   // tweak to taste
@@ -2974,9 +2981,9 @@ static void mp3_resume_fill_view(mp3_resume_t *r)
 // do it: that has to run before the resume block so shuffle_load_state() sees
 // the live context.
 //
-// Also the natural home for the planned "hold SELECT = take me back to the
-// playing track" jump, which is the deliberate action that replaces the boot
-// path ever guessing at this.
+// Also the home of the "hold SELECT = take me back to the playing track" jump
+// (via mp3_view_jump_now_playing below), which is the deliberate action that
+// replaces the boot path ever guessing at this.
 static void mp3_view_show_now_playing(int track_index)
 {
     if (g_view.nav == MP3_NAV_SONGS || !lib_ready()) {
@@ -4443,8 +4450,9 @@ static void mp3_apply_nav_change(bool *show_now_playing, int cur_idx,
 //
 // This is the explicit way back from browsing. Nothing else resets the browse
 // position any more: it survives scrolling away, the 7 s auto-swap and a power
-// cycle (design 4.3), so there has to be ONE obvious action that says "take me
-// back to my song", and a visible menu row is more discoverable than a hold.
+// cycle (design 4.3), so there has to be an obvious action that says "take me
+// back to my song". Two reach it: this menu row, which is the discoverable one,
+// and a SELECT hold in the player loop, which is the fast one.
 //
 // It goes to the CONTEXT, not to the screen you were browsing: see
 // mp3_view_jump_now_playing() for why that is the rule, and why it is the same
@@ -5245,6 +5253,85 @@ static inline bool mp3_ui_budget_ok(bool ui_work_pending) {
     return !gated;
 }
 
+
+// ===================================================================
+// Everything the player loop owes the screen once the MP3 menu overlay comes
+// down. Several things open that menu -- a SELECT tap, the twist-flick gesture,
+// and SELECT+START when MP3_SELECT_OPENS_MENU is 0 -- and they all owe the
+// identical aftermath, so it lives here once instead of at every site.
+//
+// Call it immediately after MP3_RESYNC_BUTTONS_AFTER_MENU(): that macro writes
+// the loop's btn_* locals, so it has to stay inline at the call site, and it
+// must run FIRST on every return from the menu, before any early exit.
+//
+// Returns true when the track ran out with the menu open. The pump has already
+// set result / next_track_requested by then, so the caller leaves exactly the
+// way the inline EOF path did: goto END_PLAYBACK.
+// ===================================================================
+static bool mp3_menu_apply_aftermath(int cur_idx, uint64_t played_frames,
+                                     drmp3_uint32 rate,
+                                     const mp3_stream_t *stream, const drmp3 *mp3,
+                                     uint64_t *last_interaction_us,
+                                     uint64_t *last_nav_us)
+{
+    if (g_mp3_ui_track_ended) {
+        g_mp3_ui_track_ended = false;
+        return true;
+    }
+#ifdef MP3_BG_RUNTIME_SELECT
+    // A Background change made in the menu must re-skin the now-playing screen
+    // the overlay just uncovered.
+    if (g_np_bg_pref_dirty) {
+        g_np_bg_pref_dirty = false;
+        g_np_bg_resolved_index = -1;   // re-resolve with the edited pref
+        if (show_now_playing) draw_now_playing(mp3_list_obj);
+    }
+#endif
+    // A "Clear Queue" from the menu must refresh the track list the overlay just
+    // uncovered (drop the stale markers). Only when the list is the visible
+    // view -- Now Playing has none.
+    if (g_queue_dirty) {
+        g_queue_dirty = false;
+        if (!show_now_playing)
+            mp3_draw_view(mp3_list_obj);
+    }
+    // Rescan Library, deferred here for the same reasons as Navigation below --
+    // and BEFORE it, so that rescanning and switching screen in one menu visit
+    // lands on the freshly built groups rather than the old ones.
+    if (g_rescan_dirty) {
+        g_rescan_dirty = false;
+        mp3_apply_rescan(show_now_playing, cur_idx, played_frames, rate, stream, mp3);
+    }
+    // A Navigation pick in the menu. Deferred to here because it can run a
+    // blocking library scan and always redraws mp3_list_obj -- neither is safe
+    // under the overlay.
+    if (g_nav_dirty) {
+        g_nav_dirty = false;
+        mp3_apply_nav_change(&show_now_playing, cur_idx, played_frames, rate, stream, mp3);
+    }
+    // AFTER Navigation on purpose: change screen and jump in one menu visit and
+    // the jump lands in the new nav's group, not the old one's.
+    if (g_jump_np_dirty) {
+        g_jump_np_dirty = false;
+        mp3_apply_jump_now_playing(&show_now_playing, cur_idx);
+    }
+    update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
+                                         g_repeat_mode,
+                                         g_shuffle_enabled,
+                                         paused);
+    // Menu time counts as activity, stamped FRESH rather than from the loop's
+    // now_us: the menu is no longer a few-second visit now that music plays
+    // under it, and a pre-menu timestamp would let a long stay trip the dim
+    // timer -- and the 20-minute idle check-in -- the instant it closed.
+    *last_interaction_us = time_us_64();
+    // Same reasoning for the now-playing auto-swap: its 7 s runs off
+    // last_nav_us, which was last stamped before the menu opened. Leaving it
+    // stale meant the screen you just picked (a new Navigation view, say)
+    // flashed up and was immediately replaced by Now Playing. Menu time isn't
+    // idle time.
+    *last_nav_us = *last_interaction_us;
+    return false;
+}
 // Non-blocking MP3 playback for a single file
 static play_result_t mp3_play_single_track(const char *filepath,
                                            uint32_t resume_position_ms,
@@ -5839,6 +5926,23 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool     a_clear_fired = true;   // tier-2 (clear queue) armed only by a press edge
     bool     a_press_wake  = false;  // this press only woke the screen
 
+#if MP3_SELECT_OPENS_MENU
+    // SELECT button: tap (menu) vs hold (jump to the playing track). BOTH are
+    // decided on the release edge, deliberately -- SELECT is also the modifier
+    // for every brightness/EQ combo, and a hold that fired the moment the
+    // threshold passed would jump the list out from under anyone who pressed
+    // SELECT and only then reached for UP. Waiting for the release lets
+    // select_was_combo veto both actions.
+    //
+    // 0 means "no press edge recorded", which is what makes the stale-static
+    // trap harmless: a track that ends with SELECT down starts the next one with
+    // btn_select true against a fresh prev_btn_select, and without this the
+    // release would measure `now_us - 0` -- the whole uptime -- and read as a
+    // hold. Only the press edge below stamps it; the release clears it.
+    uint64_t select_press_us   = 0;
+    bool     select_press_wake = false;  // this press only woke the screen
+#endif
+
     // For LEFT/RIGHT hold detection
     uint64_t left_press_us      = 0;
     uint64_t right_press_us     = 0;
@@ -6289,10 +6393,10 @@ static play_result_t mp3_play_single_track(const char *filepath,
             }
 
             // ==================================================================
-            // Twist-flick menu gesture (alt to SELECT+START). Polled ~40ms so the
-            // short gyro twist peak isn't missed. Ignored when locked or while the
-            // panel is off/dim so a jostle can't pop the menu — mirrors the open
-            // sequence in the SELECT+START handler.
+            // Twist-flick menu gesture (alt to the SELECT tap). Polled ~40ms so
+            // the short gyro twist peak isn't missed. Ignored when locked or while
+            // the panel is off/dim so a jostle can't pop the menu — mirrors the
+            // open sequence in the SELECT release handler.
             // ==================================================================
             if (g_imu_menu_gesture && !g_buttons_locked &&
                 !g_mp3_inactive && !g_mp3_dimmed && !woke_from_inactive_this_tick) {
@@ -6310,70 +6414,20 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // btn_* statics outlive this track and would otherwise
                         // carry a stale "still held" into the next one.
                         MP3_RESYNC_BUTTONS_AFTER_MENU();
-                        if (g_mp3_ui_track_ended) {
+                        // The whole aftermath (dirty flags, redraws,
+                        // activity stamps) is shared with the other two ways
+                        // into this menu -- see mp3_menu_apply_aftermath().
+                        if (mp3_menu_apply_aftermath(current_track_index,
+                                                     played_frames,
+                                                     track_sample_rate,
+                                                     stream, mp3,
+                                                     &last_interaction_us,
+                                                     &last_nav_us)) {
                             // The track ran out with the menu open. The pump has
                             // already set result / next_track_requested, so leave
                             // exactly the way the inline EOF path did.
-                            g_mp3_ui_track_ended = false;
                             goto END_PLAYBACK;
                         }
-#ifdef MP3_BG_RUNTIME_SELECT
-                        if (g_np_bg_pref_dirty) {
-                            g_np_bg_pref_dirty = false;
-                            g_np_bg_resolved_index = -1;
-                            if (show_now_playing) draw_now_playing(mp3_list_obj);
-                        }
-#endif
-                        if (g_queue_dirty) {
-                            g_queue_dirty = false;
-                            if (!show_now_playing)
-                                mp3_draw_view(mp3_list_obj);
-                        }
-                        // Rescan Library, deferred here for the same reasons as
-                        // Navigation below -- and BEFORE it, so that rescanning
-                        // and switching screen in one menu visit lands on the
-                        // freshly built groups rather than the old ones.
-                        if (g_rescan_dirty) {
-                            g_rescan_dirty = false;
-                            mp3_apply_rescan(show_now_playing, current_track_index,
-                                             played_frames, track_sample_rate,
-                                             stream, mp3);
-                        }
-                        // A Navigation pick in the menu. Deferred to here because
-                        // it can run a blocking library scan and always redraws
-                        // mp3_list_obj -- neither is safe under the overlay.
-                        if (g_nav_dirty) {
-                            g_nav_dirty = false;
-                            mp3_apply_nav_change(&show_now_playing, current_track_index,
-                                                 played_frames, track_sample_rate,
-                                                 stream, mp3);
-                        }
-                        // AFTER Navigation on purpose: change screen and jump in
-                        // one menu visit and the jump lands in the new nav's
-                        // group, not the old one's.
-                        if (g_jump_np_dirty) {
-                            g_jump_np_dirty = false;
-                            mp3_apply_jump_now_playing(&show_now_playing,
-                                                       current_track_index);
-                        }
-                        update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
-                                                             g_repeat_mode,
-                                                             g_shuffle_enabled,
-                                                             paused);
-                        // Menu time counts as activity, stamped FRESH rather
-                        // than from the loop's now_us: the menu is no longer a
-                        // few-second visit now that music plays under it, and a
-                        // pre-menu timestamp would let a long stay trip the dim
-                        // timer -- and the 20-minute idle check-in -- the instant
-                        // it closed.
-                        last_interaction_us = time_us_64();
-                        // Same reasoning for the now-playing auto-swap: its
-                        // 7 s runs off last_nav_us, which was last stamped
-                        // before the menu opened. Leaving it stale meant the
-                        // screen you just picked (a new Navigation view, say)
-                        // flashed up and was immediately replaced by Now
-                        // Playing. Menu time isn't idle time.
-                        last_nav_us = last_interaction_us;
 
                         // This pass is SPENT. We are sitting inside the "SELECT
                         // is held" branch (select_btn was latched true at the top
@@ -6407,10 +6461,81 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 }
             }
 
-            // If SELECT participates in any combo this time it's pressed,
-            // we mark it so we DON'T treat it as a repeat-mode tap later.
+            // If SELECT participates in any combo this time it's pressed, we
+            // mark it so we DON'T treat it as a solo tap or hold below.
             if (!select_btn) {
-                // SELECT released: if it was NOT part of a combo, treat as repeat tap
+#if MP3_SELECT_OPENS_MENU
+                // SELECT released. Two solo actions, split by how long it was
+                // down, and both settled HERE rather than at the press or at the
+                // moment the threshold passes -- see select_press_us above for
+                // why the hold can't fire early.
+                //
+                //   tap  -> open the music menu. Repeat mode used to live on
+                //           this tap; it is a row in that menu now, which is the
+                //           right home for a setting touched about once a year,
+                //           and it frees the one button that was a dead end on
+                //           its own.
+                //   hold -> jump straight back to the playing track. Same action
+                //           as the menu's "Now Playing / Jump" row (it goes to
+                //           the playing track's CONTEXT, not to whatever screen
+                //           you were browsing), without the two presses.
+                if (prev_btn_select && select_press_us && !select_was_combo &&
+                    !select_press_wake &&
+                    !g_mp3_inactive && !g_mp3_dimmed && !g_buttons_locked && !unlock_hold) {
+
+                    const uint64_t held_ms = (now_us - select_press_us) / 1000;
+                    select_press_us = 0;
+
+                    if (held_ms >= SELECT_HOLD_JUMP_MS) {
+                        mp3_apply_jump_now_playing(&show_now_playing, current_track_index);
+                        // Counts as navigation as well as interaction, or the 7 s
+                        // auto-swap would pull the list you just asked for right
+                        // back to Now Playing.
+                        last_interaction_us = now_us;
+                        last_nav_us         = now_us;
+                        printf("SELECT hold -> jump to now playing\n");
+                    } else {
+                        // Playback KEEPS RUNNING for as long as the menu is up:
+                        // its loop services mp3_audio_pump() through
+                        // g_mp3_audio_ctx, so there is no pause to take here and
+                        // no pre-menu pause state to restore on the way out.
+                        g_mp3_ui_track_ended = false;
+                        open_mp3_menu();
+                        // FIRST thing on every return, before any early exit: the
+                        // btn_* statics outlive this track and would otherwise
+                        // carry a stale "still held" into the next one.
+                        MP3_RESYNC_BUTTONS_AFTER_MENU();
+                        // Shared with the twist-flick gesture (and the
+                        // SELECT+START combo when MP3_SELECT_OPENS_MENU is 0)
+                        // -- see mp3_menu_apply_aftermath().
+                        if (mp3_menu_apply_aftermath(current_track_index,
+                                                     played_frames,
+                                                     track_sample_rate,
+                                                     stream, mp3,
+                                                     &last_interaction_us,
+                                                     &last_nav_us)) {
+                            // The track ran out with the menu open. The pump has
+                            // already set result / next_track_requested, so leave
+                            // exactly the way the inline EOF path did.
+                            goto END_PLAYBACK;
+                        }
+                        // This pass is spent: the resync re-read the hardware, so
+                        // falling through would run the handlers below against
+                        // whatever the user was holding inside the menu.
+                        select_was_combo  = false;
+                        select_press_wake = false;
+                        goto STORE_PREV_BUTTONS;
+                    }
+                }
+                // Clear the press record and the combo flag once SELECT is up, so
+                // only a fresh press edge can arm either action again.
+                select_press_us   = 0;
+                select_was_combo  = false;
+                select_press_wake = false;
+#else
+                // MP3_SELECT_OPENS_MENU == 0: the original mapping. A solo
+                // SELECT tap cycles repeat mode and nothing is bound to a hold,
+                // so the menu is SELECT+START (or the twist flick) only.
                 if (prev_btn_select && !select_was_combo) {
                     if (!g_mp3_inactive) {
                         g_repeat_mode = (repeat_mode_t)((g_repeat_mode + 1) % 3);
@@ -6430,23 +6555,40 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 }
                 // Reset combo flag once SELECT is up
                 select_was_combo = false;
+#endif
             } else {
-                // SELECT is held: check for combos
+#if MP3_SELECT_OPENS_MENU
+                // SELECT is held: stamp the press edge -- the only thing that
+                // arms the tap/hold pair above -- then check for combos.
+                if (!prev_btn_select) {
+                    select_press_us = now_us;
+                    // A press that only woke the screen is consumed as wake-only,
+                    // exactly like A: waking shouldn't also pop the menu.
+                    select_press_wake = woke_from_inactive_this_tick;
+                }
+#endif
 
-                // 1) START + SELECT → unlock buttons if locked, otherwise open MP3 menu
+                // 1) START + SELECT → unlock the buttons. With
+                // MP3_SELECT_OPENS_MENU on, that is ALL it does: a SELECT tap
+                // opens the menu now, so the combo would be a second way in that
+                // also has to be held clear of the unlock latch. Unlocking stays
+                // here because it cannot move to the tap -- the tap is gated on
+                // !g_buttons_locked, which is exactly the state we're leaving.
                 if (btn_start && !(prev_btn_start && prev_btn_select)) {
                     select_was_combo = true;
                     if (g_buttons_locked) {
                         // Unlock buttons. Latch the combo so a bounce-driven
-                        // re-fire of this edge can't open the menu, and refresh
-                        // the interaction timer so the screen doesn't re-sleep
+                        // re-fire of this edge can't act again, and refresh the
+                        // interaction timer so the screen doesn't re-sleep
                         // immediately after waking.
                         g_buttons_locked    = false;
                         g_mp3_inactive      = false;
                         unlock_hold         = true;
                         unlock_release_us   = now_us;
                         last_interaction_us = now_us;
-                    } else if (!unlock_hold) {
+                    }
+#if !MP3_SELECT_OPENS_MENU
+                    else if (!unlock_hold) {
                         // Open menu. Playback KEEPS RUNNING for as long as it
                         // is up: its loop services mp3_audio_pump() through
                         // g_mp3_audio_ctx, so there is no pause to take here and
@@ -6457,75 +6599,20 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // btn_* statics outlive this track and would otherwise
                         // carry a stale "still held" into the next one.
                         MP3_RESYNC_BUTTONS_AFTER_MENU();
-                        if (g_mp3_ui_track_ended) {
+                        // The whole aftermath (dirty flags, redraws,
+                        // activity stamps) is shared with the other two ways
+                        // into this menu -- see mp3_menu_apply_aftermath().
+                        if (mp3_menu_apply_aftermath(current_track_index,
+                                                     played_frames,
+                                                     track_sample_rate,
+                                                     stream, mp3,
+                                                     &last_interaction_us,
+                                                     &last_nav_us)) {
                             // The track ran out with the menu open. The pump has
                             // already set result / next_track_requested, so leave
                             // exactly the way the inline EOF path did.
-                            g_mp3_ui_track_ended = false;
                             goto END_PLAYBACK;
                         }
-#ifdef MP3_BG_RUNTIME_SELECT
-                        // A Background change made in the menu must re-skin the
-                        // now-playing screen the overlay just uncovered.
-                        if (g_np_bg_pref_dirty) {
-                            g_np_bg_pref_dirty = false;
-                            g_np_bg_resolved_index = -1;   // re-resolve with the edited pref
-                            if (show_now_playing) draw_now_playing(mp3_list_obj);
-                        }
-#endif
-                        // A "Clear Queue" from the menu must refresh the track list
-                        // the overlay just uncovered (drop the stale markers). Only
-                        // when the list is the visible view — Now Playing has none.
-                        if (g_queue_dirty) {
-                            g_queue_dirty = false;
-                            if (!show_now_playing)
-                                mp3_draw_view(mp3_list_obj);
-                        }
-                        // Rescan Library, deferred here for the same reasons as
-                        // Navigation below -- and BEFORE it, so that rescanning
-                        // and switching screen in one menu visit lands on the
-                        // freshly built groups rather than the old ones.
-                        if (g_rescan_dirty) {
-                            g_rescan_dirty = false;
-                            mp3_apply_rescan(show_now_playing, current_track_index,
-                                             played_frames, track_sample_rate,
-                                             stream, mp3);
-                        }
-                        // A Navigation pick in the menu. Deferred to here because
-                        // it can run a blocking library scan and always redraws
-                        // mp3_list_obj -- neither is safe under the overlay.
-                        if (g_nav_dirty) {
-                            g_nav_dirty = false;
-                            mp3_apply_nav_change(&show_now_playing, current_track_index,
-                                                 played_frames, track_sample_rate,
-                                                 stream, mp3);
-                        }
-                        // AFTER Navigation on purpose: change screen and jump in
-                        // one menu visit and the jump lands in the new nav's
-                        // group, not the old one's.
-                        if (g_jump_np_dirty) {
-                            g_jump_np_dirty = false;
-                            mp3_apply_jump_now_playing(&show_now_playing,
-                                                       current_track_index);
-                        }
-                        update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
-                                                             g_repeat_mode,
-                                                             g_shuffle_enabled,
-                                                             paused);
-                        // Menu time counts as activity, stamped FRESH rather
-                        // than from the loop's now_us: the menu is no longer a
-                        // few-second visit now that music plays under it, and a
-                        // pre-menu timestamp would let a long stay trip the dim
-                        // timer -- and the 20-minute idle check-in -- the instant
-                        // it closed.
-                        last_interaction_us = time_us_64();
-                        // Same reasoning for the now-playing auto-swap: its
-                        // 7 s runs off last_nav_us, which was last stamped
-                        // before the menu opened. Leaving it stale meant the
-                        // screen you just picked (a new Navigation view, say)
-                        // flashed up and was immediately replaced by Now
-                        // Playing. Menu time isn't idle time.
-                        last_nav_us = last_interaction_us;
 
                         // This pass is SPENT. We are sitting inside the "SELECT
                         // is held" branch (select_btn was latched true at the top
@@ -6542,8 +6629,26 @@ static play_result_t mp3_play_single_track(const char *filepath,
                         // the label repeats it harmlessly.)
                         goto STORE_PREV_BUTTONS;
                     }
+#endif
                 }
 
+#if MP3_SELECT_OPENS_MENU
+                // The SELECT+X hotkeys are gone once the tap is bound to the
+                // menu. Every one of them is a row in that menu already
+                // (Display, Buttons, EQ Preset), and keeping them live would
+                // mean a modifier button that ALSO fires an action on its own
+                // release -- press SELECT, reach for UP, and you have taught
+                // yourself a gesture whose outcome depends on your timing.
+                //
+                // Any other button pressed while SELECT is down is still
+                // CONSUMED, though, for the two reasons the old SELECT+A branch
+                // was consumed even with its hotkey compiled out: so the press
+                // can't leak into play/pause or the now-playing toggle, and so
+                // the SELECT release afterwards doesn't pop the menu open.
+                if (btn_a || btn_b || btn_up || btn_down || btn_left || btn_right) {
+                    select_was_combo = true;
+                }
+#else
                 // Only allow brightness combos when NOT locked
                 if (!g_buttons_locked) {
                     // SELECT + UP   → LCD brighter
@@ -6602,8 +6707,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
 #endif
                         select_was_combo = true;
                     }
-
                 }
+#endif  // !MP3_SELECT_OPENS_MENU
             }
 
 #if ENABLE_HEADSET_BUTTONS

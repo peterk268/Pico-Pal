@@ -312,6 +312,15 @@ static const ig_menu_item_t hk_items[] = {
     HK_ROW("Start+A: Battery Saving"),
     HK_ROW("Start+B: Screenshot"),
     HK_HEADER("Music"),
+#if MP3_SELECT_OPENS_MENU
+    // SELECT is the menu button here, so it is no longer a modifier: the
+    // Sel+X hotkeys are compiled out and their jobs (Display, Buttons, EQ
+    // Preset) are rows in that menu. Sel+Start survives as the unlock, which
+    // is the one thing the menu can't do -- you can't open it while locked.
+    HK_ROW("Sel (tap): Music Menu"),
+    HK_ROW("Sel (hold): Jump to Playing"),
+    HK_ROW("Sel+Start: Unlock Buttons"),
+#else
     HK_ROW("Sel (tap): Repeat Mode"),
     HK_ROW("Sel+Up/Down: Display +/-"),
     HK_ROW("Sel+Left/Right: Buttons -/+"),
@@ -320,6 +329,7 @@ static const ig_menu_item_t hk_items[] = {
     HK_ROW("Sel+A: EQ Block A/B"),
 #endif
     HK_ROW("Sel+B: EQ Preset"),
+#endif
     HK_ROW("Left/Right tap: Prev/Next Track"),
     HK_ROW("Left/Right hold: Seek -/+"),
     HK_ROW("A: Now Playing"),
