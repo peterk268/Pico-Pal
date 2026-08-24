@@ -94,6 +94,25 @@
 #define MP3_INACTIVE_TIMEOUT_US    (9000000ULL)   // 9 seconds
 #define MP3_NOW_PLAYING_TIMEOUT_US (7000000ULL)   // 2 seconds on now playing
 
+// Restore WHICH SCREEN was up at power-off (resume v4's screen_now_playing), so
+// powering off while looking at a track list comes back to that track list.
+//
+// OFF by default, on purpose. It works, but launching into a track list is a
+// dull first frame next to the Now Playing screen with its art -- and Now
+// Playing is what you want to see when you switch the thing on. The 7 s
+// auto-swap means a restored list would have become Now Playing seconds later
+// anyway, so this only ever bought a duller launch.
+//
+// This gates the READ only: screen_now_playing is still written to the resume
+// file either way, so flipping this to 1 needs no format change and no rescan.
+//
+// It does NOT affect the browsed POSITION, which is restored unconditionally --
+// that is a separate flag by design (design 4.3). With this off you always land
+// on Now Playing, and DOWN still puts you exactly where you were browsing.
+#ifndef MP3_RESTORE_LAUNCH_SCREEN
+#define MP3_RESTORE_LAUNCH_SCREEN 0
+#endif
+
 #define MP3_PROGRESS_BAR_RANGE     (DISP_HOR_RES - 26)  // 1 step per pixel — matches the bar's actual pixel width
 
 #define BLUE_COLA
@@ -784,6 +803,28 @@ typedef struct {
     //     queue (front = up next). queue_len==0 for files written before this. ---
     int      queue[MP3_QUEUE_MAX];
     uint8_t  queue_len;
+    // --- v3 fields appended here (design 4.1): the browsed VIEW, the playback
+    //     CONTEXT and the queue's per-entry contexts. Group identity is always
+    //     the NAME hash, never the group id or display position -- ids are
+    //     assigned in DB-build order and every rescan reshuffles them, so a
+    //     stored id would silently point at a different album. uint32/int come
+    //     before the uint8s so the raw-struct dump has no ambiguous padding
+    //     (finding H). ---
+    uint32_t view_group_hash;            // in a group: the group you are INSIDE.
+                                         // on a group LIST: the group ROW you were on.
+                                         // 0 = none / Songs.
+    int      view_sel_track;             // playlist index of the selected row, -1 = Back/group row
+    uint32_t ctx_group_hash;             // 0 = Songs
+    int      ctx_pos;                    // linear position within the context
+    uint32_t queue_hash[MP3_QUEUE_MAX];  // per-entry group hash, 0 = queued from Songs
+    uint8_t  view_nav;                   // MP3_NAV_*
+    uint8_t  view_in_group;
+    uint8_t  ctx_nav;                    // MP3_NAV_*
+    uint8_t  queue_nav[MP3_QUEUE_MAX];   // per-entry MP3_NAV_*
+    // --- v4: which SCREEN was up at power-off. 1 = Now Playing, 0 = a list.
+    //     Restoring this is what makes a power cycle feel like a sleep/wake
+    //     rather than a relaunch -- see 4.3. ---
+    uint8_t  screen_now_playing;
 } mp3_resume_t;
 
 #define RESUME_MAGIC 0x504D3352   // "PM3R"
@@ -791,8 +832,31 @@ typedef struct {
 // A read at least this long is accepted; the appended queue fields keep their
 // zeroed defaults (empty queue) for older files. Mirrors the audio-settings v1 pattern.
 #define RESUME_V1_BYTES  ((UINT)offsetof(mp3_resume_t, queue))
+// Bytes a v2 (queue, no view/context) file holds. Such a file still loads and
+// simply restores into Songs, which is what every pre-phase-5 card carries.
+#define RESUME_V2_BYTES  ((UINT)offsetof(mp3_resume_t, view_group_hash))
+// Bytes a v3 (view/context, no screen) file holds. Such a file restores the view
+// and the context but lands on Now Playing, which is what it always did.
+#define RESUME_V3_BYTES  ((UINT)offsetof(mp3_resume_t, screen_now_playing))
+// ...and a full v4 file. When v5 fields are appended, this must become
+// offsetof(mp3_resume_t, <first v5 field>) rather than sizeof.
+#define RESUME_V4_BYTES  ((UINT)sizeof(mp3_resume_t))
 
 static mp3_resume_t g_resume = {0};
+// True when the file on the card actually carried the v3 block. A v1/v2 file
+// leaves the fields zeroed, which reads as "Songs" -- correct, but that is also
+// what a genuine Songs session writes, so the restore needs to know which it is
+// before it goes looking for a library at boot (finding D).
+static bool g_resume_has_view = false;
+// ...and whether it carried the v4 screen byte. A v3 file has no opinion about
+// which screen was up, and the answer that reproduces its old behaviour is
+// "Now Playing".
+static bool g_resume_has_screen = false;
+
+// Fill the v3 view/context block from the live view + context state. Defined
+// down with the view layer (~2000 lines below); forward-declared here because
+// mp3_save_resume() is the one writer and sits well above it.
+static void mp3_resume_fill_view(mp3_resume_t *r);
 
 static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_busy, uint32_t byte_offset) {
     shutdown_lcd(false, false);
@@ -810,6 +874,7 @@ static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_
     g_resume.queue_len       = g_queue_len;
     for (uint8_t i = 0; i < MP3_QUEUE_MAX; i++)
         g_resume.queue[i] = (i < g_queue_len) ? g_queue[i] : -1;
+    mp3_resume_fill_view(&g_resume);
 
     if (f_open(&wf, RESUME_FILE, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
         f_write(&wf, &g_resume, sizeof(g_resume), &bw);
@@ -2035,8 +2100,10 @@ static bool shuffle_load_state(void) {
 
     // A saved order belongs to ONE context. Applying an album's permutation to
     // All Songs would be a silently wrong queue, so the identity is checked
-    // before the size. (Until phase 5 restores the context at boot, the context
-    // here is always Songs -- so a power-off inside an album simply reshuffles.)
+    // before the size. Phase 5 restores the context BEFORE this runs, so a
+    // power-off inside a shuffled album now comes back to that same order; a
+    // context that failed to restore has degraded to Songs, and the identity
+    // check is exactly what stops the album's order being applied to it.
     if (hdr.nav != ctx_nav_id() || hdr.group_hash != ctx_group_hash()) {
         f_close(&f);
         return false;
@@ -2412,6 +2479,10 @@ static bool    g_nav_dirty       = false;
 // "Rescan Library" is staged the same way and for the same reasons -- it runs a
 // blocking scan behind a full-screen overlay, which cannot happen under the menu.
 static bool    g_rescan_dirty    = false;
+// "Jump to Now Playing", staged for the plainest version of the same reason: it
+// moves the track list's selection, and the list is the widget the menu overlay
+// is sitting on.
+static bool    g_jump_np_dirty   = false;
 // Set when lib_init() fails (PSRAM pool exhausted). The Navigation row then
 // offers Songs only and says so, and music is otherwise unaffected -- finding I.
 static bool    g_lib_unavailable = false;
@@ -2496,6 +2567,12 @@ static void mp3_view_select_track_in_songs(int track_index)
 {
     if (g_view.nav != MP3_NAV_SONGS || g_view.in_group) mp3_view_stamp_bump();
     g_view.nav      = MP3_NAV_SONGS;
+    // The menu's Navigation row renders the STAGED value, so every site that
+    // moves g_view.nav has to move this too or the row lies. Done HERE rather
+    // than at each call site: three of the four already set it themselves right
+    // before calling, and the fourth (music start) is consistent by default --
+    // making it structural is what stops the next new caller from forgetting.
+    g_nav_pending   = MP3_NAV_SONGS;
     g_view.in_group = false;
     g_view.sel      = track_index;
     mp3_view_sync_selected();
@@ -2784,8 +2861,10 @@ static void mp3_ctx_revalidate(int cur_idx)
     mp3_ctx_sync_pos(cur_idx);
 }
 
-// Music start / re-entry: the context is Songs until phase 5 restores a saved
-// one, and none of the session's shuffle history carries over.
+// Music start / re-entry: the baseline every session starts from. A saved view
+// and context are layered back on top by mp3_restore_view_ctx() (phase 5); the
+// session's shuffle history is deliberately NOT persisted, so the MRU always
+// starts empty.
 static void mp3_ctx_reset(void)
 {
     g_ctx.nav        = MP3_NAV_SONGS;
@@ -2793,6 +2872,166 @@ static void mp3_ctx_reset(void)
     g_ctx.group_hash = 0;
     g_ctx_pos        = 0;
     memset(g_shuf_mru, 0, sizeof(g_shuf_mru));
+}
+
+// ── Resume v3: the view/context block (design 4.1) ──────────────────────────
+
+// Fill the appended v3 fields from live state. Forward-declared up beside
+// mp3_save_resume(), which is the only caller.
+//
+// Everything stored is a NAME hash, never a group id or a display position:
+// group ids are assigned in DB-build order, so the next rescan can hand the same
+// id to a different album. lib_group_hash() returns 0 for anything that doesn't
+// resolve, and 0 is exactly what the restore treats as "no group".
+static void mp3_resume_fill_view(mp3_resume_t *r)
+{
+    r->view_nav      = (uint8_t)g_view.nav;
+    r->view_in_group = (g_view.nav != MP3_NAV_SONGS && g_view.in_group) ? 1 : 0;
+    // One field, two meanings, both "the group this screen is about": inside a
+    // group it is the group you are in (g_view.group); on the group LIST it is
+    // the row you were sitting on (g_view.sel), which is otherwise unrecoverable
+    // -- a group row has no playlist index, so view_sel_track is -1 there.
+    // Both are DISPLAY positions, which is what lib_group_hash() takes.
+    const int view_gpos = g_view.in_group ? (int)g_view.group : g_view.sel;
+    r->view_group_hash = (g_view.nav != MP3_NAV_SONGS && lib_ready())
+                         ? lib_group_hash(mp3_nav_kind(), view_gpos) : 0u;
+    // A playlist index, not a row -- finding J. The row it lives on depends on
+    // the group's membership, which a rescan can change; the index doesn't.
+    r->view_sel_track  = g_selected_file;
+    // Read back on EVERY path by mp3_restore_browse_pos() -- the browsed place is
+    // restored whichever screen was up, and screen_now_playing decides only which
+    // screen is in front of it. See 4.3.
+
+    // Which screen was up. The 7 s auto-swap means a list can only be on screen
+    // if the user touched UP/DOWN/A within the last 7 seconds, which is what
+    // makes this a trustworthy signal of live intent rather than a stale row.
+    r->screen_now_playing = show_now_playing ? 1u : 0u;
+
+    r->ctx_nav        = ctx_nav_id();
+    r->ctx_group_hash = ctx_group_hash();
+    r->ctx_pos        = g_ctx_pos;
+
+    // The queue's per-entry contexts, in lockstep with r->queue. Slots past
+    // queue_len are zeroed rather than left stale so the file never carries a
+    // hash that nothing points at.
+    for (uint8_t i = 0; i < MP3_QUEUE_MAX; i++) {
+        bool live = (i < g_queue_len);
+        r->queue_nav[i]  = live ? g_queue_ctx[i].nav        : 0u;
+        r->queue_hash[i] = live ? g_queue_ctx[i].group_hash : 0u;
+    }
+}
+
+// Point the view at WHAT IS PLAYING: the track itself in Songs, or the group it
+// belongs to (on that track) in an Albums/Artists nav.
+//
+// At music start this is the FALLBACK, not the rule -- the saved browsed place
+// wins whenever it can be reconstructed (design 4.3). It runs when there is no
+// saved place at all: a pre-v3 resume file, a cache too stale to resolve the
+// album, or a playlist that shrank past the saved row.
+//
+// Called once current_index is final, which is why mp3_restore_view_ctx() cannot
+// do it: that has to run before the resume block so shuffle_load_state() sees
+// the live context.
+//
+// Also the natural home for the planned "hold SELECT = take me back to the
+// playing track" jump, which is the deliberate action that replaces the boot
+// path ever guessing at this.
+static void mp3_view_show_now_playing(int track_index)
+{
+    if (g_view.nav == MP3_NAV_SONGS || !lib_ready()) {
+        mp3_view_select_track_in_songs(track_index);
+        return;
+    }
+
+    const lib_kind_t kind = mp3_nav_kind();
+
+    int gp = lib_group_pos_of_track(kind, track_index);
+    if (gp >= 0) {
+        // The playing track's own group. Every track resolves to one -- an
+        // untagged file lands in "Unknown ..." rather than nowhere -- so this is
+        // the live path and the two below are defensive.
+        g_view.in_group = true;
+        g_view.group    = (uint16_t)gp;
+        g_view.sel      = 0;                    // < Back, if the search below misses
+        int n = lib_group_track_count(kind, gp);
+        for (int i = 0; i < n; i++) {
+            if (lib_group_track(kind, gp, i) == track_index) {
+                g_view.sel = i + 1;             // +1 = past the Back row
+                break;
+            }
+        }
+    } else if (!ctx_is_songs() && g_ctx.nav == g_view.nav) {
+        // No group for the track: show the playback context's group instead. It
+        // is at least the pool NEXT comes from; the cursor sits on Back because
+        // the playing track genuinely isn't in it.
+        g_view.in_group = true;
+        g_view.group    = g_ctx.group;
+        g_view.sel      = 0;
+    } else {
+        g_view.in_group = false;                // neither: the group list, at the top
+        g_view.group    = 0;
+        g_view.sel      = 0;
+    }
+
+    mp3_view_stamp_bump();
+    mp3_view_clamp();
+}
+
+// Where "Now Playing" actually IS, for the Jump row.
+//
+// ONE rule: go to whatever the Now Playing COUNTER is counting. If the screen
+// says 1/7, that 7 is the playback context (3.5), so the jump shows that album
+// and its seven tracks. It follows the CONTEXT, not the screen you happen to be
+// browsing -- landing on the same song in All Songs while "1/7" is on the
+// display answers a question nobody asked, and hides what comes next.
+//
+// The test is deliberately the SAME one the counter uses, which is what keeps
+// the two from ever disagreeing: a track with a position in its context gets
+// context numbers and gets the group. A queued one-off from outside the context
+// has neither -- the counter falls back to playlist numbers, and so does this.
+//
+// !ctx_is_songs() already implies lib_ready() (a failed library degrades every
+// context to Songs), so the group path needs no extra guard.
+static void mp3_view_jump_now_playing(int track_index)
+{
+    if (!ctx_is_songs() && ctx_pos_of(track_index) >= 0) {
+        g_view.nav      = g_ctx.nav;
+        g_nav_pending   = g_view.nav;      // the menu row renders the STAGED value
+        g_view.in_group = true;
+        g_view.group    = g_ctx.group;
+        g_view.sel      = 0;               // < Back, if the search below misses
+        const lib_kind_t kind = mp3_nav_kind();
+        const int n = lib_group_track_count(kind, g_view.group);
+        for (int i = 0; i < n; i++) {
+            if (lib_group_track(kind, g_view.group, i) == track_index) {
+                g_view.sel = i + 1;        // +1 = past the Back row
+                break;
+            }
+        }
+        mp3_view_stamp_bump();
+        mp3_view_clamp();
+        return;
+    }
+    // Playing from All Songs, or a one-off outside its context: the counter is
+    // showing playlist numbers, so show the playlist.
+    mp3_view_select_track_in_songs(track_index);
+    mp3_view_clamp();
+}
+
+// Is "Jump to Now Playing" worth offering? Only when it would actually move you.
+static inline bool mp3_jump_np_available(void)
+{
+    if (g_now_playing_index < 0 || g_now_playing_index >= g_track_count) return false;
+    // Browsed away from the playing track. A group/Back row reads as -1 here and
+    // counts as browsing, correctly: you are looking at names, not at your song.
+    if (g_selected_file != g_now_playing_index) return true;
+    // Sitting ON the track but not inside the pool it is playing from -- e.g. on
+    // it in All Songs while it plays as 3/12 of an album. The jump still has
+    // somewhere to take you.
+    if (!ctx_is_songs() && ctx_pos_of(g_now_playing_index) >= 0)
+        return !(g_view.nav == g_ctx.nav && g_view.in_group &&
+                 g_view.group == g_ctx.group);
+    return false;
 }
 
 // ===================================================================
@@ -3908,6 +4147,208 @@ static inline bool mp3_library_ensure(int cur_idx, uint64_t played_frames,
     return mp3_library_build(false, cur_idx, played_frames, rate, stream, mp3);
 }
 
+// The BOOT path: build the library from music_db.bin and nothing else — no
+// per-file reads, ever (finding D).
+//
+// Restoring you into `Artists > Drake` needs the group tables at music start,
+// but a card whose cache is missing or out of date would otherwise turn that
+// into a multi-minute scan during startup, on a screen that hasn't drawn yet.
+// So this is strictly all-or-nothing: if even ONE track fails to resolve from
+// the cache, the whole load is discarded and the restore falls back silently to
+// Songs. A full scan stays what it has always been -- something only an explicit
+// user action (opening Albums/Artists, or Rescan Library) can start.
+//
+// Discarding a partial load rather than browsing it is the point. Keeping it
+// would leave the newly added files in no album at all AND make lib_ready()
+// true, so the later mp3_library_ensure() would return immediately and never
+// scan them -- a library quietly missing songs for the rest of the session.
+// After the discard, that same ensure() re-reads the cache and scans the few
+// pending files behind the normal progress screen, which is ~30 ms of duplicated
+// file read on a path the user just asked to wait on anyway.
+static bool mp3_library_load_cached(void)
+{
+    if (lib_ready())       return true;
+    if (g_lib_unavailable) return false;
+
+    if (!lib_init()) {
+        printf("[LIB] init failed -- restoring into Songs\n");
+        g_lib_unavailable = true;
+        return false;
+    }
+
+    if (!lib_cache_load()) {
+        printf("[LIB] no cache at boot -- restoring into Songs\n");
+        lib_mark_all_unresolved();     // leave the tables clean for a later scan
+        return false;
+    }
+
+    int pending = lib_resolve_from_cache();
+    if (pending > 0) {
+        printf("[LIB] cache stale at boot (%d unresolved) -- restoring into Songs\n",
+               pending);
+        lib_mark_all_unresolved();
+        return false;
+    }
+
+    lib_build_groups();
+    if (!lib_ready()) {
+        printf("[LIB] cache built no groups -- restoring into Songs\n");
+        return false;
+    }
+    return true;
+}
+
+// Layer the saved view + playback context back on top of mp3_ctx_reset()'s
+// baseline (design 4.3). Called at music start, BEFORE the resume block, because
+// shuffle_load_state() validates the saved order against the live context — that
+// ordering is what lets an album's shuffle survive a power cycle.
+//
+// Every step degrades to Songs on its own rather than failing: no v3 block, no
+// cache, a stale cache, a deleted album. current_index is not known yet and is
+// deliberately not needed -- the cursor is refined by mp3_ctx_sync_pos() once
+// the resumed track is chosen.
+// Put the view back exactly where the saved LIST screen was. Only ever called
+// when a list -- not Now Playing -- was up at power-off. Returns false when the
+// saved place can't be reconstructed at all, in which case the caller lands on
+// Now Playing instead of guessing.
+static bool mp3_restore_browse_pos(void)
+{
+    if (g_view.nav == MP3_NAV_SONGS) {
+        // In Songs the row IS the playlist index, so this is the whole job.
+        if (g_resume.view_sel_track < 0 || g_resume.view_sel_track >= g_track_count)
+            return false;
+        g_view.in_group = false;
+        g_view.sel      = g_resume.view_sel_track;
+        mp3_view_clamp();
+        return true;
+    }
+
+    if (!lib_ready()) return false;
+
+    const int gp = lib_group_pos_by_hash(mp3_nav_kind(), g_resume.view_group_hash);
+
+    if (!g_resume.view_in_group) {
+        // The group LIST, back on the row you were highlighting. A row whose
+        // album has since vanished just lands at the top -- the LIST itself is
+        // still the screen you were on, so there is no reason to bounce away.
+        g_view.in_group = false;
+        g_view.sel      = (gp >= 0) ? gp : 0;
+        mp3_view_clamp();
+        return true;
+    }
+
+    if (gp < 0) {
+        // The album you were INSIDE is gone. Pop out to the list rather than to
+        // Now Playing: you were browsing, and the browser still exists.
+        g_view.in_group = false;
+        g_view.sel      = 0;
+        mp3_view_clamp();
+        return true;
+    }
+
+    g_view.in_group = true;
+    g_view.group    = (uint16_t)gp;
+    // Onto the row holding the saved TRACK, not the saved row number: the
+    // group's membership can have changed under us.
+    g_view.sel      = 0;                                 // < Back, the fallback
+    if (g_resume.view_sel_track >= 0) {
+        const int n = lib_group_track_count(mp3_nav_kind(), g_view.group);
+        for (int i = 0; i < n; i++) {
+            if (lib_group_track(mp3_nav_kind(), g_view.group, i) ==
+                g_resume.view_sel_track) {
+                g_view.sel = i + 1;                      // +1 = past the Back row
+                break;
+            }
+        }
+    }
+    mp3_view_clamp();
+    return true;
+}
+
+// Two INDEPENDENT restores, deliberately kept apart (design 4.3):
+//   g_resume_view_pos_ok  -- the browsed place was reconstructed. Always
+//                            attempted; it is what the list holds.
+//   g_resume_land_on_list -- a list, not Now Playing, was the screen up at
+//                            power-off. It decides only which of the two is in
+//                            FRONT at launch.
+static bool g_resume_view_pos_ok  = false;
+static bool g_resume_land_on_list = false;
+
+static void mp3_restore_view_ctx(void)
+{
+    g_resume_view_pos_ok  = false;
+    g_resume_land_on_list = false;
+    if (!g_resume_has_view) return;
+
+    // Was a LIST on screen at power-off, or Now Playing? A v3 file has no
+    // opinion, and Now Playing is what it always did. This picks the LANDING
+    // SCREEN only -- the browsed place below is restored either way.
+#if MP3_RESTORE_LAUNCH_SCREEN
+    g_resume_land_on_list = g_resume_has_screen && !g_resume.screen_now_playing;
+#else
+    g_resume_land_on_list = false;      // always launch on Now Playing
+#endif
+
+    // The library is needed to browse a restored Albums/Artists nav and to
+    // resolve a group playback context. A pure Songs session needs none of it --
+    // but it can still have a row to come back to, which is why this no longer
+    // returns early.
+    const bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
+                          (g_resume.ctx_nav  != MP3_NAV_SONGS);
+    const bool have_lib = want_lib ? mp3_library_load_cached() : true;
+
+    // ── the nav: a PREFERENCE, restored whichever screen was up ──
+    if (have_lib &&
+        (g_resume.view_nav == MP3_NAV_ALBUMS || g_resume.view_nav == MP3_NAV_ARTISTS)) {
+        g_view.nav      = g_resume.view_nav;
+        // The menu's Navigation row renders g_nav_pending, NOT g_view.nav -- it
+        // is the staged value the row cycles, applied on menu close. Every other
+        // site that moves g_view.nav syncs it (the sort fallback, the failed
+        // rescan, mp3_apply_nav_change), and so must this one, or the row reads
+        // "<Songs>" while you are standing in Albums and cycling it once appears
+        // to do nothing.
+        g_nav_pending   = g_view.nav;
+        g_view.in_group = false;
+        g_view.group    = 0;
+        g_view.sel      = 0;
+        mp3_view_stamp_bump();
+    }
+
+    // ── the position: ALWAYS, whichever screen was in front of it ──
+    //
+    // Not conditional on the screen, and this is the part that took three goes
+    // to get right. WITHIN a session the 7 s auto-swap to Now Playing does not
+    // touch g_view: browse to an album, let it swap, press DOWN, and you are
+    // back where you were browsing. If a power cycle threw that away, the switch
+    // would behave differently from the timer that had just fired seconds
+    // earlier -- which is precisely what reads as a bug. Remembering it makes
+    // powering off a no-op, which is the whole goal.
+    //
+    // "Take me back to what's playing" is a deliberate action (planned: hold
+    // SELECT), not something the boot path should guess at.
+    g_resume_view_pos_ok = mp3_restore_browse_pos();
+
+    // ── the playback context, restored INDEPENDENTLY of the view (4.3) ──
+    if (g_resume.ctx_nav == MP3_NAV_ALBUMS || g_resume.ctx_nav == MP3_NAV_ARTISTS) {
+        int gp = lib_group_pos_by_hash(mp3_nav_kind_of(g_resume.ctx_nav),
+                                       g_resume.ctx_group_hash);
+        if (gp >= 0) {
+            g_ctx.nav        = g_resume.ctx_nav;
+            g_ctx.group      = (uint16_t)gp;
+            g_ctx.group_hash = g_resume.ctx_group_hash;
+            int n = ctx_count();
+            g_ctx_pos = (g_resume.ctx_pos >= 0 && g_resume.ctx_pos < n)
+                        ? g_resume.ctx_pos : 0;
+        }
+    }
+
+    printf("[LIB] restored nav=%s pos=%s screen=%s ctx=%s cpos=%d\n",
+           mp3_nav_name(g_view.nav),
+           g_resume_view_pos_ok ? "kept" : "from-playing",
+           g_resume_land_on_list ? "list" : "now-playing",
+           mp3_nav_name(g_ctx.nav), g_ctx_pos);
+}
+
 // Apply a Navigation change picked in the menu. Called by the player loop AFTER
 // open_mp3_menu() returns, never under the overlay.
 static void mp3_apply_nav_change(bool *show_now_playing, int cur_idx,
@@ -3952,6 +4393,34 @@ static void mp3_apply_nav_change(bool *show_now_playing, int cur_idx,
     // block sees the false edge and redraws (with the theme swap). Already on
     // the list, that block sees no edge at all and would leave the previous
     // screen's rows sitting there -- so draw here instead.
+    if (!was_now_playing) mp3_draw_view(mp3_list_obj);
+}
+
+// "Jump to Now Playing": put the track list back on the song that is playing and
+// show it. Deferred out of the menu for the same reason as everything above --
+// it redraws mp3_list_obj, which the overlay owns.
+//
+// This is the explicit way back from browsing. Nothing else resets the browse
+// position any more: it survives scrolling away, the 7 s auto-swap and a power
+// cycle (design 4.3), so there has to be ONE obvious action that says "take me
+// back to my song", and a visible menu row is more discoverable than a hold.
+//
+// It goes to the CONTEXT, not to the screen you were browsing: see
+// mp3_view_jump_now_playing() for why that is the rule, and why it is the same
+// test the Now Playing counter uses.
+static void mp3_apply_jump_now_playing(bool *show_now_playing, int cur_idx)
+{
+    const bool was_now_playing = *show_now_playing;
+
+    // Prefer the actual now-playing index; cur_idx is the fallback for the
+    // window before it is first stamped.
+    const int idx = (g_now_playing_index >= 0 && g_now_playing_index < g_track_count)
+                    ? g_now_playing_index : cur_idx;
+    mp3_view_jump_now_playing(idx);
+
+    // Show the LIST, not the Now Playing screen: the point is to see where you
+    // landed. (The row's own name is about the TRACK it jumps to.)
+    *show_now_playing = false;
     if (!was_now_playing) mp3_draw_view(mp3_list_obj);
 }
 
@@ -5838,6 +6307,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                                  played_frames, track_sample_rate,
                                                  stream, mp3);
                         }
+                        // AFTER Navigation on purpose: change screen and jump in
+                        // one menu visit and the jump lands in the new nav's
+                        // group, not the old one's.
+                        if (g_jump_np_dirty) {
+                            g_jump_np_dirty = false;
+                            mp3_apply_jump_now_playing(&show_now_playing,
+                                                       current_track_index);
+                        }
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
                                                              g_shuffle_enabled,
@@ -5981,6 +6458,14 @@ static play_result_t mp3_play_single_track(const char *filepath,
                             mp3_apply_nav_change(&show_now_playing, current_track_index,
                                                  played_frames, track_sample_rate,
                                                  stream, mp3);
+                        }
+                        // AFTER Navigation on purpose: change screen and jump in
+                        // one menu visit and the jump lands in the new nav's
+                        // group, not the old one's.
+                        if (g_jump_np_dirty) {
+                            g_jump_np_dirty = false;
+                            mp3_apply_jump_now_playing(&show_now_playing,
+                                                       current_track_index);
                         }
                         update_mp3_bottom_bar_shuffle_repeat(mp3_hint_right_obj,
                                                              g_repeat_mode,
@@ -7665,6 +8150,8 @@ void play_mp3_stream(const char *start_filename) {
 
     // Load resume info
     memset(&g_resume, 0, sizeof(g_resume));
+    g_resume_has_view   = false;
+    g_resume_has_screen = false;
 
     static FIL rf;
     static UINT br;
@@ -7673,8 +8160,17 @@ void play_mp3_stream(const char *start_filename) {
             br >= RESUME_V1_BYTES &&
             g_resume.magic == RESUME_MAGIC) {
 
-            printf("Resume loaded: track=%d pos=%ums\n",
-                g_resume.track_index, g_resume.position_ms);
+            // A short (v1/v2) file leaves the appended fields zeroed, which is a
+            // valid "Songs, empty queue" state -- the flag is what stops the
+            // restore from treating that as a saved Songs session and looking
+            // for a library it never needs.
+            g_resume_has_view   = (br >= RESUME_V3_BYTES);
+            g_resume_has_screen = (br >= RESUME_V4_BYTES);
+            printf("Resume loaded: track=%d pos=%ums view=%s screen=%s\n",
+                g_resume.track_index, g_resume.position_ms,
+                g_resume_has_view ? "yes" : "no (older file)",
+                !g_resume_has_screen  ? "n/a (older file)" :
+                g_resume.screen_now_playing ? "now-playing" : "list");
         }
         f_close(&rf);
     }
@@ -7717,10 +8213,13 @@ void play_mp3_stream(const char *start_filename) {
     lib_selftest();
 #endif
 
-    // The playback context is Songs at launch -- phase 5 restores a saved one.
-    // This runs BEFORE the resume block because shuffle_load_state() validates
-    // the saved order against the live context.
+    // Songs is the baseline; a saved view/context is layered back on top of it.
+    // Both run BEFORE the resume block because shuffle_load_state() validates the
+    // saved order against the LIVE context -- restoring the context first is what
+    // lets an album's shuffle order survive a power cycle instead of being
+    // discarded as "an album order applied to All Songs".
     mp3_ctx_reset();
+    mp3_restore_view_ctx();
 
     // Choose initial track index
     static uint32_t resume_position_ms = 0;
@@ -7751,17 +8250,22 @@ void play_mp3_stream(const char *start_filename) {
         // Restore the play-next queue, dropping any indices that no longer point
         // at a valid track (the playlist may have changed since last session).
         g_queue_len = 0;
-        // The resume file carries the indices but not yet the per-entry contexts
-        // (phase 5). Zeroed means "queued from Songs", which reproduces exactly
-        // the pre-context behaviour for a restored queue. This is the ONE path
-        // that fills g_queue without filling g_queue_ctx, so it clears them --
-        // defensive today (main.c never calls play_mp3_stream twice, so the
-        // array is already zero), load-bearing the moment music is re-enterable.
+        // Per-entry contexts come back WITH the indices and must stay in lockstep
+        // with them, so a dropped entry takes its context with it -- writing them
+        // by the file's slot k instead of the surviving g_queue_len would shift
+        // every later entry's context onto the wrong track. Cleared first so a
+        // v1/v2 file (no contexts) reads as "queued from Songs" throughout, which
+        // is exactly the pre-phase-3 behaviour those files were written under.
         memset(g_queue_ctx, 0, sizeof(g_queue_ctx));
         for (uint8_t k = 0; k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++) {
             int qi = g_resume.queue[k];
-            if (qi >= 0 && qi < g_track_count)
+            if (qi >= 0 && qi < g_track_count) {
+                if (g_resume_has_view) {
+                    g_queue_ctx[g_queue_len].nav        = g_resume.queue_nav[k];
+                    g_queue_ctx[g_queue_len].group_hash = g_resume.queue_hash[k];
+                }
                 g_queue[g_queue_len++] = qi;
+            }
         }
 
         printf("Resuming track %d at %u ms manual_override=%d queue=%u\n",
@@ -7820,23 +8324,44 @@ void play_mp3_stream(const char *start_filename) {
     mp3_status_label_obj = status_label;
     mp3_hint_left_obj  = hint_left;
     mp3_hint_right_obj = hint_right;
-    mp3_view_select_track_in_songs(current_index);
+    // Come up exactly where you left off (design 4.3). The browsed place is
+    // restored whichever screen was up -- that is what makes powering off
+    // equivalent to the 7 s auto-swap, which does not disturb it either. Only
+    // when there is NO place to restore (a pre-v3 file, a cache too stale to
+    // resolve the album, a playlist that shrank past the saved row) does the
+    // view fall back to the playing track.
+    //
+    // WHICH SCREEN is in front is a separate question, and with
+    // MP3_RESTORE_LAUNCH_SCREEN off (the default) the answer is always Now
+    // Playing -- the good-looking first frame. DOWN still lands you exactly
+    // where you were browsing.
+    show_now_playing = !(g_resume_land_on_list && g_resume_view_pos_ok);
+    if (g_resume_view_pos_ok)
+        mp3_view_clamp();                        // re-derive g_selected_file
+    else
+        mp3_view_show_now_playing(current_index);
     g_now_playing_index = current_index;
-    // Songs is the identity context, so the linear cursor IS the resumed index.
+    // Refine the restored linear cursor onto the track that is actually about to
+    // play. In Songs (the identity context) that IS the resumed index. In a
+    // restored group context it agrees with the saved ctx_pos whenever the track
+    // is in that group, and leaves the saved value alone when it isn't -- a
+    // queued one-off from elsewhere, where the cursor must stay where the
+    // CONTEXT was, not follow the track.
     mp3_ctx_sync_pos(current_index);
     // Note: g_queue is left as restored above (empty if there was no resume).
 
-    // Land directly on the Now Playing view (the default), drawn *before* the
-    // track is opened, so the track list never flashes by first. Title shows the
-    // filename and time shows 0:00 until the decoder reports ID3 tags/duration,
-    // at which point draw_now_playing() runs again with the real metadata.
-    if (show_now_playing) {
-        mp3_apply_now_playing_theme();   // white bars + "Now Playing" hint
-        draw_now_playing(list);
-    } else {
-        update_mp3_bottom_bar_left(hint_left, g_playlist[current_index]);
-        mp3_draw_view(list);
-    }
+    // Draw the landing screen chosen above, *before* the track is opened, so
+    // nothing flashes by first. On Now Playing the title shows the filename and
+    // the time 0:00 until the decoder reports ID3 tags/duration, at which point
+    // draw_now_playing() runs again with the real metadata.
+    //
+    // The theme runs for BOTH screens -- it is what sets translucent vs solid
+    // bars, the list background and the hint-left text from show_now_playing.
+    // The list branch was unreachable at startup before the saved-screen
+    // restore, so it used to set only the hint text and get away with it.
+    mp3_apply_now_playing_theme();
+    if (show_now_playing) draw_now_playing(list);
+    else                  mp3_draw_view(list);
 
     lv_tick_inc(1);
     lv_timer_handler();

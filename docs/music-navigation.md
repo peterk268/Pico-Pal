@@ -3,9 +3,9 @@
 Design for the browse layer in the music app: a metadata library, three (later
 more) navigation screens, per-screen playback contexts, and boot restore.
 
-Status: **phases 1, 4 and 4.5.1 hardware-validated; phases 2-3 code complete and
-partly validated; 4.5.2 built but never fired (see the phase table); phase 5 is
-the next one to start; phase 6 not started.**
+Status: **phases 1, 4, 4.5.1 and 5 hardware-validated; phases 2-3 code complete
+and partly validated; 4.5.2 built but never fired (see the phase table); phase 6
+not started.**
 
 ## Implementation status
 
@@ -16,7 +16,7 @@ the next one to start; phase 6 not started.**
 | 3 — playback context, `g_ctx_pos`, shuffle over context | **CODE COMPLETE — MRU restore validated on hardware 2026-08-21; the rest not yet run** | Whole §3 landed, including the §3.4 shuffle MRU and the §3.5 context counter. Two deviations from §3 as written, both explained in the phase 3 notes: `mp3_shuffle.bin` bumped to `SHU3` here rather than in phase 5, and the shuffle-OFF queue row of the §3.3 table inverted on the user's call (the queue MOVES you; shuffle ON still detours). |
 | 4 — `Rescan Library` menu row | **DONE — hardware-validated 2026-08-22** | `lib_mark_all_unresolved()` + `mp3_library_build(force, …)` + `mp3_apply_rescan()` + the menu row. The row sits under `Reset Audio`, not next to `Navigation` — see the phase 4 notes. |
 | 4.5 — cache staleness self-healing | **4.5.1 hardware-validated 2026-08-24; 4.5.2 built but NOT exercised** | `g_track_mod` + `mod` on `lib_rec_t` + `LIB_DB_VERSION` 2, and `lib_needs_compaction()` driving a pressure rebuild through the phase 4 machinery. One deviation from §4.5 as written — the naive 3/4 threshold would rebuild a large-but-clean library on every launch forever, so a watermark rides in the DB header; see the phase 4.5 notes. |
-| 5 — resume v3, boot restore | not started | Shuffle v3 already landed in phase 3; what is left is §4.1's view/context fields on `mp3_resume_t`, the finding-D cache-only load at music start, and `g_queue_ctx[]` (phase 3 left restored queue entries reading as "from Songs"). ~~`g_ctx_override`~~ — phase 3 removed it entirely, nothing to persist. |
+| 5 — resume v**4**, boot restore | **DONE — hardware-validated 2026-08-24**, including the browsed-position restore across a power cycle. One fix (the `Navigation` row read `<Songs>` in a restored Albums view) and one design arc ending at resume **v4**: the browsed place is restored ALWAYS; the launch SCREEN restore is built but parked behind `MP3_RESTORE_LAUNCH_SCREEN` (default 0), so the build always launches on Now Playing. §4.3 is rewritten; read "How §4.3 was arrived at" before touching it — the conclusion reversed twice and both rejected versions look reasonable in isolation. | All three remaining pieces landed: §4.1's view/context fields on `mp3_resume_t` (+`RESUME_V2_BYTES`/`RESUME_V3_BYTES`), the finding-D cache-only load (`mp3_library_load_cached()`), and the queue's per-entry contexts. One deviation from §4.1 as written — `view_group_hash` doubles as the selected ROW on a group LIST screen, which §4.1 had no way to restore; see the phase 5 notes. ~~`g_ctx_override`~~ — phase 3 removed it entirely, nothing to persist. |
 | 6 — build + hardware validation | not started | |
 
 Update this table as phases land, and
@@ -390,6 +390,189 @@ per boot. The clear is defensive, and stays for the day that changes.
 - **A group name whose FNV-1a hash is 0** would be treated as unresolvable by
   `lib_group_pos_by_hash()`, so that one album's context wouldn't restore. 1 in
   2^32, and it degrades to Songs rather than misbehaving.
+
+### Phase 5 notes (2026-08-24)
+
+Resume v3 and boot restore. **Validated on hardware 2026-08-24, first run** —
+restoring into an album worked immediately. Two things came out of that run: one
+fix (the `Navigation` menu row) and one **design reversal** (the browsed position
+is no longer restored at all). Both are below.
+
+What landed:
+
+- **`mp3_resume_t` v3, then v4.** The §4.1 block, appended after `queue_len`,
+  ordered `uint32`/`int` before the `uint8`s per finding H; then a single
+  `screen_now_playing` byte appended for §4.3. Measured layout: v2 **64 bytes**,
+  v3 **128**, v4 **132**, with `RESUME_V2_BYTES` = 64 and `RESUME_V3_BYTES` = 128
+  landing exactly on their respective file sizes. So a pre-phase-5 card loads as
+  "Songs, no view", and a card written this morning (v3) still restores its view
+  and context and lands on Now Playing — its own behaviour, unchanged.
+- **The trailing `_BYTES` constant is `sizeof`, and every appended block moves
+  it.** v3 shipped with `RESUME_V3_BYTES` as `sizeof` plus a comment saying to
+  convert it to an `offsetof` when v4 arrived — and v4 arrived hours later, which
+  is exactly why the comment was there. `RESUME_V4_BYTES` now carries the same
+  warning. Get this wrong and every existing file silently stops restoring.
+- **`g_resume_has_view`.** A v1/v2 file leaves the appended fields zeroed, which
+  reads as a perfectly valid "Songs" session — indistinguishable from what a real
+  Songs session writes. The flag is what separates them, and it is the reason a
+  card that has never seen phase 5 does no library work at boot at all.
+- **`mp3_resume_fill_view()`** is forward-declared beside `mp3_save_resume()` and
+  defined ~2000 lines down with the view layer. Same trick the shuffle block uses
+  for `ctx_nav_id()`: the writer is far above the state it writes.
+- **`mp3_library_load_cached()`** — the finding-D boot path. `lib_init()` +
+  `lib_cache_load()` + `lib_resolve_from_cache()` + `lib_build_groups()`, and
+  **no `lib_scan_step()` anywhere**, so it can never read a tag file.
+- **`mp3_restore_view_ctx()`**, called at the `mp3_ctx_reset()` site — which is
+  before the resume block, and that ordering is now load-bearing in a second way
+  (see the shuffle point below). It restores the NAV and the CONTEXT only.
+- **`mp3_view_show_now_playing()`** sets the view's position from the playing
+  track, at the start site where `current_index` is finally known. The restore
+  itself cannot do this job — it has to run before the resume block. This is the
+  FALLBACK path (no saved place), and the function the planned hold-SELECT jump
+  should call.
+- **`mp3_restore_browse_pos()`** rebuilds the saved place, on every path. It
+  degrades inward rather than bouncing to Now Playing — a vanished album pops you
+  to the group LIST, because you were browsing and the browser still exists.
+- **`g_resume_view_pos_ok` / `g_resume_land_on_list` are two separate flags** on
+  purpose: what the list HOLDS and what is in FRONT of it are independent
+  questions, and collapsing them into one is exactly how attempts (1) and (2) in
+  the §4.3 history each went wrong.
+- **`mp3_apply_now_playing_theme()` now runs for BOTH landing screens.** The list
+  branch of the startup draw was unreachable before this (the app always started
+  on Now Playing), so it set only the hint text; it needs the theme for solid
+  bars and an opaque list background.
+- **Queue contexts** are restored in the existing queue loop, indexed by the
+  SURVIVING `g_queue_len` rather than the file's slot `k`. An entry dropped for
+  pointing at a track that no longer exists has to take its context with it, or
+  every later entry's context lands on the wrong track.
+
+**Deviation from §4.1: `view_group_hash` carries two meanings.** §4.1 stored
+"hash of the group NAME" for the group you are inside, and `view_sel_track` for
+the selected row. That leaves the group LIST screen unrestorable — a group row
+has no playlist index, so `view_sel_track` is `-1` there and you would always
+come back to row 0 of Albums instead of the album you were sitting on. The field
+now holds *the group this screen is about*: the group you are in when
+`view_in_group`, the group row you were on when not. Both are display positions
+into the same table, both resolve through `lib_group_pos_by_hash()`, and it cost
+no extra field.
+
+**The stale-cache rule is all-or-nothing, deliberately.** If even one track fails
+to resolve from `music_db.bin`, the whole load is discarded
+(`lib_mark_all_unresolved()`) and the restore falls back to Songs. Accepting a
+partial load would be the worse bug: the unresolved files would be in no album,
+**and** `lib_ready()` would be true, so the later `mp3_library_ensure()` returns
+immediately and never scans them — a library quietly missing songs for the rest
+of the session. The cost of the discard is that adding a single file to the card
+costs you the boot restore once, until the next explicit Albums open rebuilds the
+cache. The re-read on that open is ~30 ms on a path the user is already waiting
+on.
+
+**Restoring the context before `shuffle_load_state()` is what unlocks SHU3.**
+Phase 3 bumped the shuffle file to carry `{nav, group_hash}` and noted that until
+phase 5 the context at that point was always Songs, so an album's saved order was
+always discarded. It isn't any more: a power-off inside a shuffled album now
+comes back to the same permutation and the same place in it. The identity check
+still does its job in the failure case — a context that degraded to Songs will
+not accept the album's order.
+
+**`g_ctx_pos` is restored, then refined.** `mp3_ctx_sync_pos(current_index)` at
+music start still runs and still wins whenever the resumed track is in the
+restored context (the normal case). The saved `ctx_pos` only survives when the
+resumed track is NOT in the context — a queued one-off from elsewhere — which is
+exactly the case the file exists for, since the cursor there has to stay where
+the CONTEXT was rather than follow the track.
+
+**Cost.** No new allocation: the boot load is the same 156 KB explicit-PSRAM
+library phase 1 measured, taken earlier (and only when the last session was not
+in Songs). It does not compete with the PCM double-buffer, which is
+`malloc`/SRAM at `PCM_FORCE_PSRAM 0`. Stack: every new function inlined into
+`play_mp3_stream`, whose frame went **76 → 84 B** (`mp3_save_shutdown` 72 B,
+unchanged); the music ceiling is still `drflac_open_with_metadata_private`.
+
+**Known and accepted, not worth code:**
+
+- **A resumed track index that no longer exists, with a cache that still
+  resolves.** Delete files from the card such that the saved `track_index` is out
+  of range, and the resume block is skipped (`current_index` stays 0) while the
+  view and context still restore — the remaining files all still resolve, so the
+  cache is not stale. You come back playing track 0 with an album still queued
+  behind it. Odd-looking, not wrong: it is the same "playing track is outside the
+  context" state a queued one-off produces, and Now Playing falls back to the
+  playlist counter for it.
+- **Changing Sort while music is off** shifts what `view_sel_track` means, the
+  same exposure `track_index` has always had. Inside a group it degrades to the
+  `< Back` row rather than to a wrong song, because the restore searches the
+  group's membership for that index instead of trusting a row number.
+
+### Phase 5 fix from the first hands-on run (2026-08-24)
+
+**The `Navigation` menu row read `<Songs>` while standing in a restored Albums
+view.** The row renders `g_nav_pending`, not `g_view.nav` — it is the STAGED
+value the row cycles, applied by `mp3_apply_nav_change()` after the menu closes
+(phase 2's deferred pattern). The restore set `g_view.nav` and left the staged
+value at its `MP3_NAV_SONGS` initialiser, so the row lied, and cycling it once
+would have appeared to do nothing (it would have staged Albums, which is where
+you already were, and `mp3_apply_nav_change()` early-returns on
+`want == g_view.nav`).
+
+`g_nav_pending = g_view.nav` in `mp3_restore_view_ctx()`. **This is a bug class,
+not a one-off:** every site that moves `g_view.nav` must sync the staged value —
+the sort-toggle fallback, the failed-rescan fallback and `mp3_apply_nav_change()`
+itself all already did, and the restore was the one new writer that didn't.
+
+### How §4.3 was arrived at — three attempts, don't re-litigate
+
+The conclusion reversed twice in one afternoon. The final answer is none of the
+first two, and the reasoning that settles it is short:
+
+1. **Restore the browsed position, always land on Now Playing.** Built and
+   hardware-validated. Rejected: DOWN showed Radiohead while Drake played, on
+   every power cycle where the user had browsed away.
+2. **Never restore the position; derive the list from the playing track.**
+   Coherent, and it fixed (1). Rejected: it threw away real state, and an iPod —
+   the explicit target — remembers where you were.
+3. **Restore the position always; restore the SCREEN too.** Shipped — then the
+   screen half was parked behind `MP3_RESTORE_LAUNCH_SCREEN` (default 0) after
+   use, because launching into a track list looks dull next to Now Playing. The
+   position half is unconditional and is the part that matters.
+
+**The diagnosis that unlocked it:** the fault in (1) was never "browse position
+vs. now-playing". It was that the app **forced Now Playing to the front
+regardless of what was on screen**, so a restored position could only ever appear
+behind a screen it disagreed with. An iPod remembers your position *and* wakes
+into the screen you left. Fix the second half and the objection to the first
+disappears.
+
+**The argument that killed (2):** in-session, the 7 s auto-swap already leaves
+`g_view` alone, so DOWN after a swap returns you to your browse position.
+Resetting on a power cycle would make the switch less consistent than the timer.
+
+**What (2) left behind, and keep:** `mp3_view_show_now_playing()` is still the
+fallback for "no saved place", and is the function the planned hold-SELECT jump
+should call. `lib_group_pos_of_track()` was already in `music_lib.h` for exactly
+this, comment and all.
+
+**What phase 6 still has to exercise here:**
+
+1. ~~Power off inside `Albums > X` on a track → DOWN lands on that track inside
+   that album.~~ ~~Browse to a DIFFERENT album, let it auto-swap, power off →
+   Now Playing, and DOWN returns you to that other album.~~ **Both validated
+   2026-08-24.** The second was the case that reversed twice, and it now matches
+   what DOWN does in-session right after the auto-swap. The list-landing path is
+   only reachable with `MP3_RESTORE_LAUNCH_SCREEN` 1 and is unexercised.
+2. Power off on the Songs list (not Now Playing) → come up on the Songs list at
+   that row. This is the path that has no library involvement at all.
+3. Power off in Albums with a track playing whose album has since been renamed →
+   the nav preference restores and the landing degrades per
+   `mp3_restore_browse_pos()` (group list, row 0).
+4. Power off with shuffle ON inside an album → the same order and place come back
+   (the SHU3 path that has never once succeeded before this phase).
+5. Add one file to the card, power on → restore silently degrades to Songs, and
+   opening Albums then scans exactly that one file.
+6. Delete the album you were in, power on → group list, row 0, no crash.
+7. Queue a song from an album, power off, power on, let it pop with shuffle OFF →
+   the context moves into that album (this is the `g_queue_ctx` persistence, and
+   it is the piece with no prior on-device coverage at all).
 
 ### Phase 4.5 notes (2026-08-24)
 
@@ -980,6 +1163,13 @@ Group **name hashes**, not ids: ids are assigned in DB-build order and shift on
 any rescan. On load, the hash is resolved against the group table; unresolvable
 (the album was deleted) falls back cleanly to Songs.
 
+**Built in phase 5, then partly superseded.** `view_group_hash` also carries the
+selected group ROW when `view_in_group` is false. But
+`view_in_group` / `view_group_hash` / `view_sel_track` are **write-only** as of
+the §4.3 revision below: the boot view is derived from the playing track, not
+from where you were browsing. They stay in the format and stay filled — see the
+phase 5 notes.
+
 ### 4.2 `mp3_shuffle.bin` → `SHU3`
 
 The file validates `hdr.count == g_track_count` today; that becomes
@@ -990,11 +1180,103 @@ returning false.
 
 ### 4.3 Restore behaviour
 
-Music still lands on **Now Playing** first (unchanged). The restored view is
-what's *behind* it, so pressing DOWN puts you exactly where you left off —
-including an album you were browsing but never played from. The playback
-context is restored independently from `ctx_nav` / `ctx_group_hash`, so what's
-up-next is always what was up-next, regardless of where you were browsing.
+**Settled 2026-08-24.** A power cycle should be invisible. Music comes up with
+**the same screen in front and the same place in the list behind it**, and those
+are two independent restores:
+
+- **The browsed place is restored ALWAYS** — the Songs row, the group list row,
+  or the track inside a group. `mp3_restore_browse_pos()`.
+- **Which screen is in FRONT of it is a separate question**, answered by resume
+  v4's `screen_now_playing` — and **parked behind `MP3_RESTORE_LAUNCH_SCREEN`,
+  default 0**, so the shipped build always launches on Now Playing. See below.
+
+The list falls back to showing the playing track (`mp3_view_show_now_playing()`)
+only when there is no saved place to reconstruct: a pre-v3 file, a cache too
+stale to resolve the album, or a playlist that shrank past the saved row.
+
+**Why the place is restored even when Now Playing was in front.** Within a
+session the 7 s auto-swap to Now Playing *does not touch `g_view`* — browse to an
+album, let it swap, press DOWN, and you are back where you were browsing. If a
+power cycle threw that away, the power switch would behave differently from the
+timer that had fired seconds earlier. That inconsistency is what reads as a bug;
+the "screen disagrees with the audio" objection does not, because the same
+disagreement already exists in-session and has never bothered anyone.
+
+**Navigation stays a preference** — Songs/Albums/Artists is restored on every
+path.
+
+**`MP3_RESTORE_LAUNCH_SCREEN` is 0 on purpose (2026-08-24, after using it).**
+Restoring the launch screen works, and was pulled back anyway: a track list is a
+**dull first frame** next to the Now Playing screen and its art, and Now Playing
+is what you want when you switch the thing on. The 7 s auto-swap means a restored
+list would have turned into Now Playing seconds later regardless — so the feature
+only ever bought a worse launch. The define gates the READ only; `screen_now_playing`
+is still written either way, so flipping it to 1 needs no format change and no
+rescan.
+
+**This was a one-line change because the two restores were kept apart.** What the
+list HOLDS and what is in FRONT of it are separate flags
+(`g_resume_view_pos_ok` / `g_resume_land_on_list`), so forcing Now Playing did not
+disturb the browsed position at all. Had they been collapsed into one flag — which
+attempts (1) and (2) in the history below both effectively did — this would have
+meant re-deriving the whole restore.
+
+**The deliberate way back is the `Jump to Now Playing` menu row** (built
+2026-08-24, directly under `Navigation`). Nothing resets the browse position any
+more — it survives scrolling away, the 7 s auto-swap and a power cycle — so there
+has to be one obvious action that says "take me back to my song". A visible row
+was chosen over the originally planned hold-SELECT for discoverability, at the
+same implementation cost.
+
+- **Conditional**: emitted only when `mp3_jump_np_available()`, i.e. the
+  selection is not already the playing track. It never appears saying nothing.
+- **Follows the playback CONTEXT, not the screen you are browsing.** The rule:
+  *go to whatever the Now Playing counter is counting.* If the screen says 1/7,
+  that 7 is the context (§3.5), so the jump shows that album and its seven
+  tracks — and it changes the nav to get there. Landing on the same song in All
+  Songs while "1/7" is displayed answers a question nobody asked and hides what
+  comes next. `mp3_view_jump_now_playing()`.
+- **The test is deliberately the same one the counter uses**, which is what keeps
+  them from ever disagreeing: a track with a position in its context gets context
+  numbers and gets the group; a queued one-off from outside the context has
+  neither, so the counter falls back to playlist numbers and so does the jump
+  (All Songs, on the track). `!ctx_is_songs()` already implies `lib_ready()`, so
+  the group path needs no extra guard.
+- **The row appears whenever the jump would MOVE you** — not only when the
+  selection differs. Sitting on the playing track in All Songs while it plays as
+  3/12 of an album still offers the row, because the album is somewhere to go.
+- **Shows the LIST**, not the Now Playing screen: the point is to see where it
+  put you. The row's name refers to the track it jumps to.
+- **Staged and applied after `open_mp3_menu()` returns**, like `Navigation` and
+  `Rescan Library`, because it redraws `mp3_list_obj` — and applied *after*
+  `g_nav_dirty`, so changing screen and jumping in one visit lands in the new
+  nav's group.
+- **It closes the menu** via `s_mp3_menu_close_req`, a new exit condition
+  alongside B. An action that navigates has to get out of the way to show its
+  result.
+- **Rendered as `Now Playing` + `Jump`, two columns.** It shipped first as a
+  single `"Jump to Now Playing"` label and looked wrong beside its neighbours:
+  `draw_options_list()` renders each row as one `"%s  %s"` label, so the menu's
+  two "columns" are nothing but hand-tuned trailing spaces and a row with no
+  value getter is just a long run of text. Padded to 3 trailing spaces to match
+  `"Clear Queue   "` — also 11 visible characters, one internal space, two
+  capitals — so it lines up with that row's value. No `->` suffix: here that
+  means "opens a sub-screen", and this closes the menu.
+
+The playback context is still restored independently from `ctx_nav` /
+`ctx_group_hash`, so what's up-next is always what was up-next, on every path.
+
+**`mp3_view_select_track_in_songs()` now sets `g_nav_pending` itself.** The menu's
+Navigation row renders the staged value, and this was the fourth site that moves
+`g_view.nav`; three of its callers already set it right before calling. Making it
+structural is what stops the next caller from re-introducing the `<Songs>`-while-
+in-Albums bug.
+
+**Known and accepted:** the conditional row makes `mp3_menu_count` vary between
+opens, so the preserved menu cursor can land one row off after the row appears or
+disappears (it is guarded against overrun, never out of range). A one-row drift in
+a rare transition, self-correcting the moment you move — not worth pinning the
+cursor to a label instead of an index.
 
 ---
 
