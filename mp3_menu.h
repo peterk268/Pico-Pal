@@ -318,6 +318,31 @@ static void mp3_menu_rescan_library(void) {
     g_rescan_dirty = true;
 }
 
+// An action row that NAVIGATES rather than toggles has to close the menu to show
+// its result: the track list it moves is the very widget this overlay is drawn
+// over. Consumed by the loop's exit test, cleared on every open.
+static bool s_mp3_menu_close_req = false;
+
+// The right-hand column. Every other row in this menu is label + value, and the
+// two "columns" are nothing but hand-tuned trailing spaces in the label -- see
+// draw_options_list(), which renders the whole row as one "%s  %s" label. A row
+// with no value getter is therefore just a long run of text, which is why
+// "Jump to Now Playing" as a single label looked wrong next to its neighbours.
+//
+// No "->": in this codebase that suffix means "opens a sub-screen"
+// (Background ->, Bluetooth ->, Time & Battery ->), and this one closes the menu
+// instead. The hint bar already says "A: Open".
+static void mp3_get_jump_np_text(char *out, size_t sz) {
+    snprintf(out, sz, "Jump");
+}
+
+// "Jump to Now Playing" -- staged like every other row that redraws the list,
+// then closes the menu so you see where it took you.
+static void mp3_menu_jump_now_playing(void) {
+    g_jump_np_dirty      = true;
+    s_mp3_menu_close_req = true;
+}
+
 static void mp3_reset_audio_defaults(void) {
     g_analog_gain = ANALOG_GAIN;
     g_3d_enabled  = true;
@@ -348,8 +373,11 @@ static int             mp3_menu_count = 0;   // rows actually built (scope-depen
 // Upper bound on rows (allocation size), independent of ENABLE_EQ.
 // FULL scope: 5 top + Navigation + EQ + 3D + Gain + SpkGain + Output + Channels +
 // Reset + Rescan + Always-On + Idle Check-In + Pocket + Twist-to-Menu +
-// Background + 3 Night + Time&Battery + Clear Queue.
-#define MP3_MENU_MAX 26
+// Background + 3 Night + Time&Battery + Clear Queue + Now Playing/Jump.
+// The last of those is CONDITIONAL, so this is the maximum, not the count every
+// build emits -- MP3_PUT silently drops anything past it, so it must never be
+// short of the largest possible row set.
+#define MP3_MENU_MAX 27
 
 // Build the now-playing menu rows into a caller-provided array. Returns count.
 //
@@ -378,6 +406,19 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Navigation    ", IG_ITEM_VALUE, mp3_get_nav_text,
         mp3_nav_inc, mp3_nav_dec, mp3_nav_inc, IG_ACT_NONE }));
+    // Directly under Navigation, and CONDITIONAL: it only appears once you have
+    // browsed away from the playing track, which is the only time it does
+    // anything. Nothing else returns the browse position now -- it survives
+    // scrolling, the 7 s auto-swap and a power cycle -- so this row is the way
+    // back, and a visible row beats a hidden hold for discoverability.
+    // Padded to 3 trailing spaces to match "Clear Queue   ": that label is also
+    // 11 visible characters with near-identical letterforms (one internal space,
+    // two capitals), so its value column is the one this lines up with. Measured
+    // by analogy rather than by eye -- and any residual difference is under the
+    // ~2px floor that space-padding can resolve anyway.
+    if (full && mp3_jump_np_available()) MP3_PUT(((ig_menu_item_t){
+        "Now Playing   ", IG_ITEM_ACTION, mp3_get_jump_np_text,
+        NULL, NULL, mp3_menu_jump_now_playing, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
         "Shuffle            ", IG_ITEM_TOGGLE, mp3_get_shuffle_text,
         mp3_toggle_shuffle, mp3_toggle_shuffle, mp3_toggle_shuffle, IG_ACT_NONE }));
@@ -812,7 +853,9 @@ void open_mp3_menu(void) {
     lv_obj_t *hint_bar = create_bottom_bar(overlay, &hint_left, &hint_right);
     (void)hint_bar;
 
-    // Populate menu
+    // Populate menu. The conditional "Jump to Now Playing" row is why this is
+    // rebuilt on every open rather than once per session.
+    s_mp3_menu_close_req = false;
     mp3_menu_items_init();
 
     // Preserve cursor position across opens
@@ -895,8 +938,8 @@ void open_mp3_menu(void) {
 #endif
         }
 
-        // B, power switch, or low battery → exit
-        if (!b || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
+        // B, an action that asked to close, power switch, or low battery → exit
+        if (!b || s_mp3_menu_close_req || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
             sleep_ms(10);
             break;
         }
