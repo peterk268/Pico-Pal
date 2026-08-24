@@ -3,8 +3,9 @@
 Design for the browse layer in the music app: a metadata library, three (later
 more) navigation screens, per-screen playback contexts, and boot restore.
 
-Status: **phase 1 hardware-validated; phases 2-4 code complete and building,
-partly validated (see the phase table); phases 5-6 not started.**
+Status: **phases 1, 4 and 4.5.1 hardware-validated; phases 2-3 code complete and
+partly validated; 4.5.2 built but never fired (see the phase table); phase 5 is
+the next one to start; phase 6 not started.**
 
 ## Implementation status
 
@@ -13,8 +14,9 @@ partly validated (see the phase table); phases 5-6 not started.**
 | 1 — `music_lib.h`: tag readers, filename parser, group build, DB load/save | **DONE — hardware-validated 2026-08-20** | Self-test defines are back to 0. `MUSIC_LIB_SELFTEST 1` rebuilds+dumps the library at music launch; `MUSIC_LIB_SELFTEST_FORCE_RESCAN 1` alongside it bypasses the cache so scan+save runs every boot. Additive change in mp3.h: `track`/`disc` on `mp3_tags_t` + TRCK/TPOS in `parse_id3v2`. |
 | 2 — `draw_row_list` refactor, view state, Back rows | **CODE COMPLETE — core hands-on tested 2026-08-21; the 6 follow-up fixes are NOT yet validated** | Pulled the `Navigation` menu row and the scan driver forward from phase 4 (see the phase 2 notes) — phase 2 was otherwise unreachable at runtime. Browsing, group entry/exit and the scan ran on real hardware; fixes 1-6 landed after that run and have only been built, not run. |
 | 3 — playback context, `g_ctx_pos`, shuffle over context | **CODE COMPLETE — MRU restore validated on hardware 2026-08-21; the rest not yet run** | Whole §3 landed, including the §3.4 shuffle MRU and the §3.5 context counter. Two deviations from §3 as written, both explained in the phase 3 notes: `mp3_shuffle.bin` bumped to `SHU3` here rather than in phase 5, and the shuffle-OFF queue row of the §3.3 table inverted on the user's call (the queue MOVES you; shuffle ON still detours). |
-| 4 — `Rescan Library` menu row | **CODE COMPLETE — builds clean 2026-08-22; NOT yet run on hardware** | `lib_mark_all_unresolved()` + `mp3_library_build(force, …)` + `mp3_apply_rescan()` + the menu row. The row sits under `Reset Audio`, not next to `Navigation` — see the phase 4 notes. |
-| 5 — resume v3, boot restore | not started | Shuffle v3 already landed in phase 3; what is left is the resume file's view/context fields and the restore itself. `g_ctx_override` also wants persisting (see phase 3 notes). |
+| 4 — `Rescan Library` menu row | **DONE — hardware-validated 2026-08-22** | `lib_mark_all_unresolved()` + `mp3_library_build(force, …)` + `mp3_apply_rescan()` + the menu row. The row sits under `Reset Audio`, not next to `Navigation` — see the phase 4 notes. |
+| 4.5 — cache staleness self-healing | **4.5.1 hardware-validated 2026-08-24; 4.5.2 built but NOT exercised** | `g_track_mod` + `mod` on `lib_rec_t` + `LIB_DB_VERSION` 2, and `lib_needs_compaction()` driving a pressure rebuild through the phase 4 machinery. One deviation from §4.5 as written — the naive 3/4 threshold would rebuild a large-but-clean library on every launch forever, so a watermark rides in the DB header; see the phase 4.5 notes. |
+| 5 — resume v3, boot restore | not started | Shuffle v3 already landed in phase 3; what is left is §4.1's view/context fields on `mp3_resume_t`, the finding-D cache-only load at music start, and `g_queue_ctx[]` (phase 3 left restored queue entries reading as "from Songs"). ~~`g_ctx_override`~~ — phase 3 removed it entirely, nothing to persist. |
 | 6 — build + hardware validation | not started | |
 
 Update this table as phases land, and
@@ -389,6 +391,115 @@ per boot. The clear is defensive, and stays for the day that changes.
   `lib_group_pos_by_hash()`, so that one album's context wouldn't restore. 1 in
   2^32, and it degrades to Songs rather than misbehaving.
 
+### Phase 4.5 notes (2026-08-24)
+
+Both halves landed. `LIB_DB_VERSION` 1 → 2 covers both, so every existing card
+takes one full rescan on the first boot after this — expected, and the progress
+screen explains itself.
+
+**§4.5.1, the mod-stamp key.** As designed, no surprises:
+
+- `g_track_mod` in `mp3.h`, `psram_malloc()` per finding A (`g_track_crt`'s
+  plain `malloc` is SRAM-first, and a second 16 KB there would take more than
+  half of ALAC's ~28 KB of headroom). NULL is survivable: every read is guarded
+  and `lib_resolve_from_cache()` falls back to `r->mod`, i.e. today's
+  creation-only behaviour.
+- Filled at both capture sites (`mp3_scan_dir` and `mp3_prefetch_consider`),
+  permuted alongside `g_playlist`/`g_track_crt` in `mp3_sort_playlist()`, freed
+  with `psram_free` in `mp3_prefetch_discard()`.
+- `mod` on `lib_rec_t` (sizeof 20 → 24), written by `lib_cache_save()`, compared
+  next to `crt` in `lib_resolve_from_cache()`.
+
+**§4.5.2, the pressure rebuild — with one addition the plan needed.** The plan
+said "past 3/4 of the cap, take the `lib_mark_all_unresolved()` path". Taken
+literally that is a trap: a card with ~800 *genuinely live* albums sits
+permanently over the mark with nothing dead to reclaim, so every music launch
+would trigger a full rebuild, the rebuild would reclaim nothing, and the next
+launch would do it again — a permanent 60-second startup cost, caused by the
+guard meant to protect the user.
+
+The fix is a **compaction watermark**: `gc_pool` / `gc_artists` / `gc_albums` in
+the DB header, recording table and pool usage as of the last build that started
+from nothing. `lib_needs_compaction()` needs *both* conditions per axis:
+
+1. usage is past the high-water mark (`LIB_GC_POOL_HI` 48 KB, `LIB_GC_GROUP_HI`
+   768) — there is a cliff worth avoiding, and
+2. usage has grown by `LIB_GC_*_DELTA` (8 KB of names / 128 groups) **since the
+   last full build** — so a rebuild has something plausible to reclaim.
+
+(2) is what makes it safe. Right after a rebuild the delta is 0, so the trigger
+is armed but silent. The worst case on an all-live library is one full scan per
+8 KB of new naming, which at that point is the correct response anyway.
+
+Watermark bookkeeping: `s_lib_full_build` is set by `lib_mark_all_unresolved()`
+and by both `lib_cache_load()` failure paths (no file / unreadable — nothing
+carried over means this IS a full build), cleared on a successful cache load.
+`lib_cache_save()` refreshes the stored watermark only when that flag is set,
+and clears it only once the write actually landed — a failed save leaves the
+card holding the old watermark, so the next save must still write the new one.
+Values read back from the header are clamped to the live counts, so a truncated
+or hand-edited file can't park the watermark above usage and disarm the check
+permanently.
+
+**The wording split.** `force` drove both "always show the progress screen" and
+the "Rescanning Library" text. Those separated: `show_progress` is now
+`force || reclaim || total >= MP3_LIB_PROGRESS_MIN`, and the text comes from a
+three-value `mp3_lib_prog_kind_t` — `FIRST` ("Building Music Library" /
+"Reading tags. This happens once."), `RESCAN` ("Rescanning Library" /
+"Re-reading every tag on the card."), `RECLAIM` ("Tidying Music Library" /
+"Clearing out albums that are no longer on the card."). A garbage-collection
+rebuild gets the overlay for the same reason a rescan does — a minute of frozen
+player needs an explanation — without claiming the user pressed anything.
+
+**Not done here:** the selftest path (`lib_selftest()`) still calls
+`lib_cache_load()` / `lib_resolve_from_cache()` raw, with no compaction check.
+That is deliberate — it is a bench tool that exists to exercise the raw path.
+
+**Hardware results (2026-08-24).**
+
+**§4.5.1 is validated.** An album tag edited in place was picked up on the next
+launch with no trip to `Rescan Library` — the case that was previously a
+permanent cache hit. Deleting an album's files afterwards also behaved.
+
+The user-visible shape of a one-file update, confirmed and **kept as-is on the
+user's call**: no progress overlay, just a brief pause in the music. Both halves
+are deliberate and neither should be "fixed":
+
+- No overlay because one file is under `MP3_LIB_PROGRESS_MIN` (16). The
+  threshold exists so the automatic path doesn't flash a screen nobody asked
+  for, and a whole screen for a sub-second read is worse than the pause.
+- The pause is the `paused = true` + explicit `i2s_dma_write_silence()` in
+  `mp3_library_build()`. The scan blocks without reaching the audio pump, so
+  nothing re-arms the DMA; without that silence buffer the DAC would hold the
+  last sample as DC for the length of the scan.
+
+**§4.5.2 has never actually fired, and the deleted-album test did NOT exercise
+it.** An album vanishing from the list after its files are deleted is
+`lib_build_groups()` hiding count-0 groups — phase 1 behaviour. The group's table
+slot and pooled name are still there, just invisible; nothing was reclaimed.
+That is the correct outcome: `lib_needs_compaction()` needs usage past 48 KB of
+names / 768 groups AND growth since the last full build, and burning a full
+rescan to reclaim one album's ~30 bytes would be the bug, not the fix. So 4.5.2
+is validated only in the sense that it correctly stayed dormant.
+
+Still unexercised, for whoever picks this up:
+
+1. The `RECLAIM` progress screen ("Tidying Music Library") has never been seen.
+   The UART tells are `[LIB] pool pressure:` / `[LIB] group pressure:` followed
+   by `[LIB] compacting: full rebuild to reclaim dead groups`. Temporarily
+   lowering `LIB_GC_POOL_HI` / `LIB_GC_POOL_DELTA` is the only practical way to
+   reach it on a normal card.
+2. The watermark's whole purpose — NOT re-firing on a large-but-clean library —
+   needs the same artificial threshold to test: trigger a compaction, let it
+   finish and save, then relaunch and confirm it does *not* trigger again.
+
+Known and harmless: deleting files leaves `pending == 0`, so no scan and
+therefore no `lib_cache_save()` runs, and `music_db.bin` keeps the deleted
+tracks' records until some later scan rewrites it. Orphan records can never match
+an absent path, and the next save drops them.
+
+---
+
 ### Phase 4 notes (2026-08-22)
 
 `Rescan Library`: force a full re-read of every track's tags. Everything else
@@ -459,10 +570,34 @@ means re-running the playlist scan, which would invalidate `current_index`,
 `g_now_playing_index`, the queue and the shuffle order mid-playback — a much
 larger change than this row.
 
-**Not yet run on hardware.** What to check: a rescan while an album is playing
-(the view and the context both survive), a rescan from inside an album whose tags
-you just changed (pops out if the group is gone), and the power switch during the
-scan (phase 2's finding-F path, unchanged but now reachable a second way).
+**Hardware-validated 2026-08-22** — reported working on the first run, no
+follow-up fixes.
+
+**Why the row exists at all**, since the incremental path already covers most of
+it (asked and answered 2026-08-22). Add / delete / replace a file on a computer
+and power-cycle: the cache is keyed on path hash + FAT **creation** date, so a
+new file has no record and a replaced one has a new date — both are misses and
+are re-read automatically. The row buys nothing there. It covers two things
+nothing else does:
+
+1. **Tags edited in place.** Creation date doesn't change when a tag is
+   rewritten, so if the tagger fits the new tag in the existing padding rather
+   than rewriting the file, that file is a cache HIT forever and the wrong
+   grouping sticks permanently. (Taggers that write temp-file-then-rename do get
+   a fresh creation date and are already caught.) This is the case the user will
+   actually hit.
+2. **Dead groups are never reclaimed.** `lib_build_groups()` hides count-0 groups
+   from the display, so a deleted album *looks* gone — but its slot in
+   `g_lib_tab` and its name in the 64 KB pool stay, get written back into
+   `music_db.bin` and get reloaded next boot. Group ids are deliberately stable
+   because the cache references them, so nothing incremental can compact them.
+   Past 1024 groups per kind or 64 KB of names, `lib_intern()` returns
+   `LIB_INVALID` and new albums silently fall into "Unknown". A forced rebuild is
+   currently the only exit.
+
+Both cases are fixable automatically, and that work is now **phase 4.5** (§4.5).
+The row stays either way — it is the manual escape hatch for when the automatic
+heuristics are wrong on a card we can't see.
 
 ---
 
@@ -863,6 +998,77 @@ up-next is always what was up-next, regardless of where you were browsing.
 
 ---
 
+## 4.5 Cache staleness self-healing
+
+Scheduled to start **2026-08-24**. Two independent fixes, one DB version bump
+between them. Sequenced BEFORE phase 5 on purpose: the finding-D restore loads
+the cache with **no scan behind it to correct anything**, and falls back to Songs
+silently — so a stale or garbage-laden cache there either restores you into the
+wrong album or drops you to Songs for a reason you cannot see. Fix the cache the
+restore is built on before building the restore. It also means bumping
+`LIB_DB_VERSION` once rather than twice.
+
+### 4.5.1 Key the cache on the modification stamp too
+
+The hit test in `lib_resolve_from_cache()` is `path hash + crt`, where `crt` is
+the FAT **creation** stamp. Editing a tag in place doesn't change creation, so
+that file stays a cache hit forever and the wrong grouping sticks permanently —
+the one case phase 4's row exists to work around by hand.
+
+FatFs hands us the modification stamp for free in the same `FILINFO` the
+`fcrdate` capture already reads (`fno.fdate` / `fno.ftime`, packed the same way:
+`(fdate << 16) | ftime`). Work:
+
+- New `g_track_mod`, parallel to `g_playlist`, filled at **both** capture sites —
+  the in-app playlist scan and the launcher prefetch's.
+- **`psram_malloc()`, not `malloc`.** `g_track_crt` is
+  `malloc(MP3_MAX_TRACKS * 4)` = 16 KB, and per finding A that wrapped malloc is
+  SRAM-first, so it fits and therefore lives in SRAM for the whole session. A
+  second 16 KB array there would take more than half of what ALAC has free
+  (~28 KB). The explicit PSRAM pool has room — the library is ~130 KB of 384 KB.
+- Lockstep with `g_playlist` through `mp3_sort_playlist()`'s permute, exactly as
+  `g_track_crt` already is, and the same lifecycle in
+  `mp3_prefetch_discard()` (`psram_free`, guarded on non-NULL — an allocation
+  failure must degrade to today's creation-only behaviour, not fail the launch).
+- `mod` field on `lib_rec_t`, written by `lib_cache_save()`, compared alongside
+  `crt` in `lib_resolve_from_cache()`.
+- `LIB_DB_VERSION` 1 → 2. Every existing card takes one full rescan on the first
+  boot after this, which is correct and self-explanatory.
+
+Result: an in-place tag edit behaves exactly like a replaced file does today —
+one file re-read, automatically, at the next library load.
+
+### 4.5.2 Rebuild when the group table or name pool fills up
+
+`lib_build_groups()` hides count-0 groups from the display, so a deleted album
+*looks* gone — but its slot in `g_lib_tab` and its name in the 64 KB pool are
+never reclaimed, and both are written back into `music_db.bin` and reloaded next
+boot. Group ids are deliberately stable because the cache records reference them,
+so nothing incremental can compact them. Past `LIB_MAX_GROUPS` (1024 per kind) or
+`LIB_POOL_BYTES` (64 KB), `lib_intern()` returns `LIB_INVALID` and new albums
+silently fall into "Unknown", permanently.
+
+Fix: at library load, if `g_lib_tab_n[k]` or `g_lib_pool_use` is past some
+fraction of its cap (start at 3/4), take the `lib_mark_all_unresolved()` path
+instead of the cache — the phase 4 machinery, just triggered by pressure rather
+than by the menu row. ~10 lines in `mp3_library_build()`, no memory cost, no
+format change.
+
+Note the interaction with §4.5.1: the rebuild it triggers is a full scan, so on
+the automatic path it wants the progress screen. `mp3_library_build()` currently
+ties the always-show-progress rule to `force`, which is also what selects the
+"Rescanning Library" wording — a pressure-triggered rebuild is not a user
+rescan, so either the wording or the flag needs splitting. Decide when writing
+it; don't let a garbage-collection rebuild claim the user pressed something.
+
+**As built (2026-08-24), this section is out of date on one point:** a bare 3/4
+threshold rebuilds a large-but-clean library on every launch, forever. The
+shipped check also requires growth since the last full build, tracked by a
+watermark in the DB header. Read the phase 4.5 notes above before touching
+`lib_needs_compaction()`.
+
+---
+
 ## 5. The scan, on-device
 
 The first Albums/Artists open with no cache runs the full build. Constraints:
@@ -900,6 +1106,7 @@ Nothing in this design is hardcoded to three screens.
 | 2 | `draw_row_list` refactor + view state + Back rows | browsing works; playback still whole-playlist |
 | 3 | Playback context: `g_ctx_pos`, shuffle over context, queue isolation | the §3.3 truth table |
 | 4 | `Rescan Library` menu row (the rest landed in phase 2) | forced full rebuild |
+| 4.5 | Cache staleness: mod-stamp key + pool-pressure guard | edit a tag in place, relaunch, grouping updates itself — DONE, awaiting hardware |
 | 5 | resume v3 + shuffle v3 + boot restore | power-cycle in each state |
 | 6 | build clean, hardware validation pass | on-device |
 

@@ -46,8 +46,28 @@
 #define LIB_DB_FILE         "music_db.bin"
 #define LIB_DB_TMP          "music_db.tmp"
 #define LIB_DB_MAGIC        0x3142444Du     // 'MDB1'
-#define LIB_DB_VERSION      1u
+#define LIB_DB_VERSION      2u          // v2 (phase 4.5): + mod stamp, + GC watermark
 #define LIB_DB_CHUNK        (8u * 1024u)    // f_write chunk (watchdog pet per chunk)
+
+// --- group/pool pressure: when to garbage-collect the tables (design §4.5.2) --
+// Deleted albums keep their slot in g_lib_tab and their name in the pool
+// forever: lib_build_groups() only HIDES count-0 groups, and group ids have to
+// stay stable because the cache records point at them, so nothing incremental
+// can compact them. Past the caps, lib_intern() returns LIB_INVALID and every
+// new album silently becomes "Unknown", permanently. The exit is a full rebuild
+// -- the phase 4 machinery, triggered by pressure instead of by the menu row.
+#define LIB_GC_GROUP_HI     ((LIB_MAX_GROUPS * 3) / 4)      // 768 of 1024
+#define LIB_GC_POOL_HI      ((LIB_POOL_BYTES * 3u) / 4u)    // 48 KB of 64 KB
+// ...but only once usage has GROWN this much since the last known-clean state.
+// Without this a genuinely large library -- 800 real albums, no garbage at all
+// -- would sit permanently over the high-water mark and rebuild itself from
+// scratch on every single music launch, turning a 60-second scan into a
+// permanent startup cost. The watermark below is written by every full rebuild,
+// so right after one the delta is 0 and the trigger is armed but silent; it only
+// fires again once this much NEW naming has accumulated on top, which is the
+// only situation where a rebuild can plausibly reclaim anything.
+#define LIB_GC_GROUP_DELTA  (LIB_MAX_GROUPS / 8)            // 128 groups
+#define LIB_GC_POOL_DELTA   (LIB_POOL_BYTES / 8u)           // 8 KB of names
 
 // Which group table a call refers to. Phase 2's mp3_nav_t maps onto this.
 typedef enum { LIB_KIND_ALBUM = 0, LIB_KIND_ARTIST = 1, LIB_KIND_COUNT } lib_kind_t;
@@ -72,11 +92,17 @@ typedef struct {
 } lib_group_t;
 
 // On-disk record, one per track. Deliberately 4-byte-aligned throughout (the
-// 64-bit hash is split in halves) so sizeof() is exactly 20 with no implicit
+// 64-bit hash is split in halves) so sizeof() is exactly 24 with no implicit
 // padding to reason about across compilers.
+//
+// crt AND mod are both match keys (v2, design §4.5.1). Creation alone misses a
+// tag edited in place; modification alone would miss nothing in practice but
+// costs nothing to pair, and together they mean "this is the same bytes we read
+// last time" for every way a file can change on a computer.
 typedef struct {
     uint32_t hash_lo, hash_hi;   // FNV-1a 64 over the full path
-    uint32_t crt;                // FAT creation stamp (g_track_crt)
+    uint32_t crt;                // FAT creation stamp     (g_track_crt)
+    uint32_t mod;                // FAT modification stamp (g_track_mod)
     uint16_t artist_id, album_id, track_no, _pad;
 } lib_rec_t;
 
@@ -86,6 +112,10 @@ typedef struct {
     uint32_t pool_bytes;
     uint16_t artist_count, album_count;
     uint16_t _pad[2];
+    // v2: table/pool usage as of the last FULL rebuild -- the "known clean"
+    // watermark the §4.5.2 pressure check measures growth against.
+    uint32_t gc_pool;
+    uint16_t gc_artists, gc_albums;
 } lib_db_hdr_t;
 
 // ===================================================================
@@ -103,6 +133,15 @@ static uint16_t     g_lib_unknown[LIB_KIND_COUNT] = { LIB_INVALID, LIB_INVALID }
 static char     *g_lib_pool     = NULL;
 static uint32_t  g_lib_pool_use = 0;
 static uint8_t  *g_lib_scratch  = NULL;
+
+// §4.5.2 compaction watermark: table/pool usage the last time the library was
+// built from scratch, i.e. the last point at which we know there was no dead
+// weight in the tables. Carried through the cache file across boots; refreshed
+// by lib_cache_save() whenever the build that preceded it was a full one.
+static uint32_t s_lib_gc_pool    = 0;
+static uint16_t s_lib_gc_artists = 0;
+static uint16_t s_lib_gc_albums  = 0;
+static bool     s_lib_full_build = true;   // no cache loaded yet == built from scratch
 
 static bool g_lib_ready   = false;   // structures allocated
 static bool g_lib_built   = false;   // groups + rows valid (safe to browse)
@@ -813,7 +852,10 @@ static bool lib_cache_load(void) {
 
     FIL f;
     UINT br = 0;
-    if (f_open(&f, LIB_DB_FILE, FA_READ) != FR_OK) return false;
+    if (f_open(&f, LIB_DB_FILE, FA_READ) != FR_OK) {
+        s_lib_full_build = true;       // no cache at all: everything is scanned
+        return false;
+    }
 
     lib_db_hdr_t hdr;
     bool ok = (f_read(&f, &hdr, sizeof(hdr), &br) == FR_OK && br == sizeof(hdr) &&
@@ -861,6 +903,7 @@ static bool lib_cache_load(void) {
         lib_match_free();
         g_lib_tab_n[LIB_KIND_ARTIST] = g_lib_tab_n[LIB_KIND_ALBUM] = 0;
         g_lib_pool_use = 0;
+        s_lib_full_build = true;       // nothing carried over: this IS a full build
         return false;
     }
 
@@ -868,6 +911,14 @@ static bool lib_cache_load(void) {
     g_lib_tab_n[LIB_KIND_ALBUM]  = hdr.album_count;
     g_lib_pool_use               = hdr.pool_bytes;
     s_lib_rec_n                  = hdr.track_count;
+
+    // Inherit the watermark this cache was written with. Clamped to what is
+    // actually in the tables so a truncated/older file can't park it above the
+    // live usage and disarm the pressure check for good.
+    s_lib_gc_pool    = (hdr.gc_pool    <= hdr.pool_bytes)   ? hdr.gc_pool    : hdr.pool_bytes;
+    s_lib_gc_artists = (hdr.gc_artists <= hdr.artist_count) ? hdr.gc_artists : hdr.artist_count;
+    s_lib_gc_albums  = (hdr.gc_albums  <= hdr.album_count)  ? hdr.gc_albums  : hdr.album_count;
+    s_lib_full_build = false;          // this build starts from cached tables
 
     // Names from the cache must be interned so newly scanned files dedupe
     // against them instead of creating duplicate groups.
@@ -916,9 +967,13 @@ static int lib_resolve_from_cache(void) {
                 if (v == 0) break;                       // empty slot -> not present
                 const lib_rec_t *r = &s_lib_recs[v - 1];
                 if (r->hash_lo == lo && r->hash_hi == hi) {
-                    // Same path: only trust it if the file hasn't been replaced.
+                    // Same path: only trust it if the file hasn't been replaced
+                    // (creation stamp) OR rewritten in place (modification
+                    // stamp -- the tag-edit case, design §4.5.1). A missing
+                    // stamp array degrades to "matches", i.e. today's behaviour.
                     uint32_t crt = g_track_crt ? g_track_crt[i] : r->crt;
-                    if (r->crt == crt &&
+                    uint32_t mod = g_track_mod ? g_track_mod[i] : r->mod;
+                    if (r->crt == crt && r->mod == mod &&
                         r->artist_id < g_lib_tab_n[LIB_KIND_ARTIST] &&
                         r->album_id  < g_lib_tab_n[LIB_KIND_ALBUM]) {
                         g_lib_entries[i].artist_id = r->artist_id;
@@ -940,6 +995,51 @@ static int lib_resolve_from_cache(void) {
     printf("[LIB] resolved from cache: %d hit, %d need scanning\n",
            g_track_count - g_lib_pending, g_lib_pending);
     return g_lib_pending;
+}
+
+// Is the library carrying enough dead weight to be worth rebuilding? (§4.5.2)
+//
+// Call AFTER lib_cache_load(), which is what fills the tables being measured.
+// Two conditions, both required, per axis:
+//
+//   1. usage is past the high-water mark -- there is a cliff worth avoiding at
+//      all (past the caps, lib_intern() fails and new albums become "Unknown"
+//      forever), and
+//   2. usage has grown by a meaningful amount SINCE THE LAST FULL BUILD -- so a
+//      rebuild has something plausible to reclaim.
+//
+// (2) is the one that keeps this from being a footgun. A card with 800 genuinely
+// live albums is permanently over (1); without the growth test it would rebuild
+// from scratch on every launch and never get under the mark, because there is
+// nothing dead to remove. With it, the rebuild refreshes the watermark to the
+// live usage and goes quiet until real growth resumes -- so the worst case is
+// one full scan per LIB_GC_*_DELTA of new naming, which by then is the correct
+// response anyway.
+static bool lib_needs_compaction(void) {
+    if (!g_lib_ready) return false;
+
+    if (g_lib_pool_use >= LIB_GC_POOL_HI &&
+        g_lib_pool_use >= s_lib_gc_pool &&
+        (g_lib_pool_use - s_lib_gc_pool) >= LIB_GC_POOL_DELTA) {
+        printf("[LIB] pool pressure: %u/%u bytes (%u at last full build)\n",
+               (unsigned)g_lib_pool_use, (unsigned)LIB_POOL_BYTES,
+               (unsigned)s_lib_gc_pool);
+        return true;
+    }
+
+    const uint16_t marks[LIB_KIND_COUNT] = { s_lib_gc_albums, s_lib_gc_artists };
+    for (int k = 0; k < LIB_KIND_COUNT; k++) {
+        if (g_lib_tab_n[k] >= LIB_GC_GROUP_HI &&
+            g_lib_tab_n[k] >= marks[k] &&
+            (uint16_t)(g_lib_tab_n[k] - marks[k]) >= LIB_GC_GROUP_DELTA) {
+            printf("[LIB] group pressure: %s %u/%u (%u at last full build)\n",
+                   (k == LIB_KIND_ARTIST) ? "artists" : "albums",
+                   (unsigned)g_lib_tab_n[k], (unsigned)LIB_MAX_GROUPS,
+                   (unsigned)marks[k]);
+            return true;
+        }
+    }
+    return false;
 }
 
 // Forced full rebuild -- the "Rescan Library" menu row (phase 4).
@@ -973,6 +1073,7 @@ static void lib_mark_all_unresolved(void) {
     g_lib_built       = false;        // lib_ready() false: the view degrades to Songs
     s_lib_scan_cursor = 0;
     g_lib_pending     = g_track_count;
+    s_lib_full_build  = true;         // tables rebuilt from nothing: reset the watermark
 }
 
 // Write the cache. Goes to a temp file and is renamed into place, so an
@@ -997,6 +1098,7 @@ static bool lib_cache_save(void) {
         recs[i].hash_lo   = (uint32_t)h;
         recs[i].hash_hi   = (uint32_t)(h >> 32);
         recs[i].crt       = g_track_crt ? g_track_crt[i] : 0;
+        recs[i].mod       = g_track_mod ? g_track_mod[i] : 0;
         recs[i].artist_id = g_lib_entries[i].artist_id;
         recs[i].album_id  = g_lib_entries[i].album_id;
         recs[i].track_no  = g_lib_entries[i].track_no;
@@ -1011,6 +1113,18 @@ static bool lib_cache_save(void) {
     hdr.pool_bytes   = g_lib_pool_use;
     hdr.artist_count = g_lib_tab_n[LIB_KIND_ARTIST];
     hdr.album_count  = g_lib_tab_n[LIB_KIND_ALBUM];
+
+    // A save that follows a full rebuild redefines "clean": whatever is in the
+    // tables now is all live. An incremental save carries the old watermark
+    // through untouched, so growth keeps accumulating against it.
+    if (s_lib_full_build) {
+        s_lib_gc_pool    = g_lib_pool_use;
+        s_lib_gc_artists = g_lib_tab_n[LIB_KIND_ARTIST];
+        s_lib_gc_albums  = g_lib_tab_n[LIB_KIND_ALBUM];
+    }
+    hdr.gc_pool    = s_lib_gc_pool;
+    hdr.gc_artists = s_lib_gc_artists;
+    hdr.gc_albums  = s_lib_gc_albums;
 
     FIL f;
     UINT bw = 0;
@@ -1050,6 +1164,12 @@ static bool lib_cache_save(void) {
         ok = (f_rename(LIB_DB_TMP, LIB_DB_FILE) == FR_OK);
     }
     if (!ok) f_unlink(LIB_DB_TMP);
+
+    // The watermark above is on the card now, so later saves in this session are
+    // incremental relative to it. On failure the flag stays set on purpose: the
+    // card still holds the OLD watermark, and the next save has to write the new
+    // one rather than carry a value that was never persisted.
+    if (ok) s_lib_full_build = false;
 
     printf("[LIB] cache save %s\n", ok ? "ok" : "FAILED");
     return ok;

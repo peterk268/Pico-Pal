@@ -1842,6 +1842,21 @@ static int   g_playlist_cap = 0;
 // compare is chronological. Kept in lockstep with g_playlist through every sort.
 static uint32_t *g_track_crt = NULL;
 
+// Parallel to g_playlist as well: the FAT *modification* stamp, packed the same
+// way. This one is not a sort key -- it is the second half of the music library
+// cache key (design §4.5.1). Creation date alone can't see a tag rewritten in
+// place (a tagger that fits the new tag in the existing padding never touches
+// the file's creation stamp), so such a file stayed a cache HIT forever and the
+// stale grouping stuck until the user pressed Rescan Library. Modification does
+// change, so keying on both makes an in-place tag edit behave exactly like a
+// replaced file: one automatic re-read at the next library load.
+//
+// PSRAM, not malloc(): sfe_mem_malloc() is SRAM-FIRST and this array fits, so a
+// second 16 KB next to g_track_crt would take more than half of what ALAC has
+// free (~28 KB). NULL is survivable -- every use is guarded and the library
+// falls back to today's creation-only behaviour.
+static uint32_t *g_track_mod = NULL;
+
 // ===================================================================
 // Playlist shuffle order (shuffled over the PLAYBACK CONTEXT)
 // ===================================================================
@@ -2149,6 +2164,15 @@ static bool mp3_playlist_init(void) {
     if (g_track_crt)
         memset(g_track_crt, 0, MP3_MAX_TRACKS * sizeof(uint32_t));
 
+    // Modification stamps for the library cache key. Explicit PSRAM pool (see
+    // the declaration): this must not come out of the SRAM the decoders need.
+    // Also optional -- on NULL the cache degrades to matching on creation only.
+    g_track_mod = (uint32_t *)psram_malloc(MP3_MAX_TRACKS * sizeof(uint32_t));
+    if (g_track_mod)
+        memset(g_track_mod, 0, MP3_MAX_TRACKS * sizeof(uint32_t));
+    else
+        printf("[LIB] track mod-stamp alloc failed - cache keys on creation only\n");
+
     g_playlist_cap = MP3_MAX_TRACKS;
     memset(g_playlist, 0, MP3_MAX_TRACKS * MP3_MAX_PATH_LEN);
     return true;
@@ -2206,6 +2230,8 @@ static int mp3_scan_dir(const char *dir) {
         // Record the "date added to card" (FAT creation timestamp) for this track.
         if (g_track_crt)
             g_track_crt[g_track_count] = ((uint32_t)fno.fcrdate << 16) | fno.fcrtime;
+        if (g_track_mod)
+            g_track_mod[g_track_count] = ((uint32_t)fno.fdate << 16) | fno.ftime;
 
 #ifdef MP3_PLAYLIST_DEBUG_LOG
         printf("Found track: %s\n", g_playlist[g_track_count]);
@@ -2254,7 +2280,8 @@ static int mp3_sort_idx_cmp(const void *a, const void *b) {
     return ia - ib;   // stable tie-break: keep scan order for equal keys
 }
 
-// Reorder g_playlist (and its parallel g_track_crt) per the current sort mode.
+// Reorder g_playlist (and its parallel g_track_crt / g_track_mod) per the
+// current sort mode.
 // If newpos != NULL it is filled with the old->new position map (length
 // g_track_count) so a live re-sort can re-anchor playback/queue state.
 static void mp3_sort_playlist(int *newpos) {
@@ -2292,12 +2319,14 @@ static void mp3_sort_playlist(int *newpos) {
     if (newpos) for (int k = 0; k < n; k++) newpos[order[k]] = k;   // inverse: old->new
 
     // Apply new[k] = old[order[k]] one cycle at a time with a single record temp,
-    // moving g_playlist and g_track_crt together so they stay in lockstep.
+    // moving g_playlist, g_track_crt and g_track_mod together so all three stay
+    // in lockstep (the library cache matches paths against BOTH stamps).
     char tmp_path[MP3_MAX_PATH_LEN];
     for (int start = 0; start < n; start++) {
         if (done[start >> 5] & (1u << (start & 31))) continue;
         memcpy(tmp_path, g_playlist[start], MP3_MAX_PATH_LEN);
         uint32_t tmp_crt = g_track_crt ? g_track_crt[start] : 0;
+        uint32_t tmp_mod = g_track_mod ? g_track_mod[start] : 0;
         int cur = start;
         for (;;) {
             int src = order[cur];
@@ -2305,10 +2334,12 @@ static void mp3_sort_playlist(int *newpos) {
             if (src == start) {
                 memcpy(g_playlist[cur], tmp_path, MP3_MAX_PATH_LEN);
                 if (g_track_crt) g_track_crt[cur] = tmp_crt;
+                if (g_track_mod) g_track_mod[cur] = tmp_mod;
                 break;
             }
             memcpy(g_playlist[cur], g_playlist[src], MP3_MAX_PATH_LEN);
             if (g_track_crt) g_track_crt[cur] = g_track_crt[src];
+            if (g_track_mod) g_track_mod[cur] = g_track_mod[src];
             cur = src;
         }
     }
@@ -2819,6 +2850,8 @@ static inline void mp3_prefetch_consider(const char *dir, const FILINFO *fno) {
         snprintf(g_playlist[g_track_count], MP3_MAX_PATH_LEN, "%s", fno->fname);
     if (g_track_crt)
         g_track_crt[g_track_count] = ((uint32_t)fno->fcrdate << 16) | fno->fcrtime;
+    if (g_track_mod)
+        g_track_mod[g_track_count] = ((uint32_t)fno->fdate << 16) | fno->ftime;
     g_track_count++;
 }
 
@@ -2931,6 +2964,7 @@ void mp3_prefetch_discard(void) {
     mp3_prefetch_release_sd();
     if (g_playlist) { free(g_playlist); g_playlist = NULL; }
     if (g_track_crt) { free(g_track_crt); g_track_crt = NULL; }
+    if (g_track_mod) { psram_free(g_track_mod); g_track_mod = NULL; }
     g_playlist_cap = 0;
     g_track_count  = 0;
     g_playlist_prefetched = false;
@@ -3651,12 +3685,23 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
 static lv_obj_t *s_lib_prog_obj  = NULL;   // overlay container, NULL when down
 static lv_obj_t *s_lib_prog_text = NULL;   // the "123 / 456" counter label
 
+// Why the library is being scanned. Only the wording differs -- but the wording
+// is the whole point: a scan the user asked for, a scan that just happens on the
+// first Albums open, and a scan the firmware decided to run to reclaim dead
+// groups are three different events, and the last one especially must not claim
+// the user pressed something. (design §4.5.2)
+typedef enum {
+    MP3_LIB_PROG_FIRST = 0,   // automatic first build / new files picked up
+    MP3_LIB_PROG_RESCAN,      // the "Rescan Library" menu row
+    MP3_LIB_PROG_RECLAIM,     // group/pool pressure garbage collection
+} mp3_lib_prog_kind_t;
+
 // A progress overlay drawn ON TOP of the player, NOT mp3_show_fullscreen_message:
 // that one lv_obj_clean()s the screen, which would destroy mp3_list_obj and the
 // hint bars that the rest of this file holds cached pointers to.
-// `rescan` only swaps the wording: "this happens once" is true of the automatic
+// `kind` only swaps the wording: "this happens once" is true of the automatic
 // first build and a lie on the row the user just pressed for the second time.
-static void mp3_lib_progress_open(bool rescan)
+static void mp3_lib_progress_open(mp3_lib_prog_kind_t kind)
 {
     if (s_lib_prog_obj) return;
 
@@ -3673,7 +3718,9 @@ static void mp3_lib_progress_open(bool rescan)
     lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(t, lv_color_hex(0xFFD24A), 0);
     lv_obj_align(t, LV_ALIGN_CENTER, 0, -16);
-    lv_label_set_text(t, rescan ? "Rescanning Library" : "Building Music Library");
+    lv_label_set_text(t, (kind == MP3_LIB_PROG_RESCAN)  ? "Rescanning Library"  :
+                         (kind == MP3_LIB_PROG_RECLAIM) ? "Tidying Music Library"
+                                                        : "Building Music Library");
 
     lv_obj_t *sub = lv_label_create(box);
     lv_obj_set_style_text_font(sub, &lv_font_montserrat_10, 0);
@@ -3688,8 +3735,10 @@ static void mp3_lib_progress_open(bool rescan)
     lv_obj_set_width(note, DISP_HOR_RES - 24);
     lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(note, LV_ALIGN_CENTER, 0, 24);
-    lv_label_set_text(note, rescan ? "Re-reading every tag on the card."
-                                   : "Reading tags. This happens once.");
+    lv_label_set_text(note,
+        (kind == MP3_LIB_PROG_RESCAN)  ? "Re-reading every tag on the card." :
+        (kind == MP3_LIB_PROG_RECLAIM) ? "Clearing out albums that are no longer on the card."
+                                       : "Reading tags. This happens once.");
 
     s_lib_prog_obj  = box;
     s_lib_prog_text = sub;
@@ -3750,13 +3799,30 @@ static bool mp3_library_build(bool force, int cur_idx, uint64_t played_frames,
         return false;
     }
 
+    // A full re-read of every tag, from either direction: the user pressed the
+    // row (`force`), or the group tables have accumulated enough dead weight
+    // that they need collecting (`reclaim`, design §4.5.2). Kept separate from
+    // `force` because they differ in exactly one way that matters -- what the
+    // progress screen is allowed to say happened.
+    bool reclaim = false;
     int pending;
     if (force) {
         lib_mark_all_unresolved();       // no cache lookup: every file gets read
         pending = g_lib_pending;
     } else {
         lib_cache_load();
-        pending = lib_resolve_from_cache();
+        if (lib_needs_compaction()) {
+            // Deleted albums keep their table slot and their pooled name across
+            // boots and nothing incremental can reclaim them (group ids have to
+            // stay stable for the cache records). Take the phase 4 path instead
+            // of the cache -- same machinery, nobody pressed anything.
+            printf("[LIB] compacting: full rebuild to reclaim dead groups\n");
+            reclaim = true;
+            lib_mark_all_unresolved();
+            pending = g_lib_pending;
+        } else {
+            pending = lib_resolve_from_cache();
+        }
     }
 
     if (pending > 0) {
@@ -3766,7 +3832,13 @@ static bool mp3_library_build(bool force, int cur_idx, uint64_t played_frames,
         // gets, and an explicit action with no visible effect reads as broken.
         // The threshold exists to keep the AUTOMATIC path from flashing up an
         // overlay the user never asked for, which doesn't apply here.
-        const bool show_progress = force || (total >= MP3_LIB_PROGRESS_MIN);
+        // A compaction rebuild reads every file too, so it gets the overlay for
+        // the same reason a rescan does -- a minute of a frozen-looking player
+        // needs an explanation -- but it says so in its own words.
+        const bool show_progress = force || reclaim || (total >= MP3_LIB_PROGRESS_MIN);
+        const mp3_lib_prog_kind_t prog_kind = force   ? MP3_LIB_PROG_RESCAN  :
+                                              reclaim ? MP3_LIB_PROG_RECLAIM :
+                                                        MP3_LIB_PROG_FIRST;
 
         // Hold playback for the scan.
         //
@@ -3783,7 +3855,7 @@ static bool mp3_library_build(bool force, int cur_idx, uint64_t played_frames,
         i2s_dma_write_silence(&i2s_config);
 
         if (show_progress) {
-            mp3_lib_progress_open(force);
+            mp3_lib_progress_open(prog_kind);
             mp3_lib_progress_update(0, total);
         }
         printf("[LIB] scanning %d file(s)...\n", total);
