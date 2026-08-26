@@ -375,6 +375,179 @@ void esp_link_dump_spi_stats(void)
            !!(p->flags & ESP_LINK_SPI_F_TASK_LOOPED));
 }
 
+/* ------------------------------------------------------------------- IR ---
+ * Transmit-only SIR. See esp_link.h and docs/ir-and-pokewalker.md §7 Phase 0. */
+
+bool esp_link_ir_enable(bool on, bool invert, uint32_t baud)
+{
+    esp_link_ir_cfg_t cfg = {
+        .on       = on ? 1u : 0u,
+        .invert   = invert ? 1u : 0u,
+        .reserved = 0,
+        .baud     = baud,
+    };
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_IR_ENABLE, (const uint8_t *)&cfg, sizeof(cfg),
+                       ESP_LINK_RESP_IR_ENABLE, resp, sizeof(resp), &rlen, 500)) {
+        return false;
+    }
+    /* The ESP returns the esp_err_t from its IrDA setup. A framed reply that
+     * carries a failure is NOT success -- without this check a UART2 that
+     * refused to configure would look identical to a working one. */
+    if (rlen < sizeof(int32_t)) return false;
+    int32_t err;
+    memcpy(&err, resp, sizeof(err));
+    if (err != 0) {
+        printf("[esp_link] IR enable(%d) FAILED on ESP: esp_err=%ld\n",
+               (int)on, (long)err);
+        return false;
+    }
+    return true;
+}
+
+bool esp_link_ir_tx(const uint8_t *data, uint8_t len)
+{
+    if (len > ESP_LINK_MAX_PAYLOAD) return false;
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    /* The ESP blocks until the last pulse has left the pin before replying, so
+     * the timeout must cover the air time too: 128 bytes at 115200 is ~11 ms,
+     * and the ESP's own wait caps at 500 ms. */
+    if (!esp_link_xfer(ESP_LINK_CMD_IR_TX_BYTES, data, len,
+                       ESP_LINK_RESP_IR_TX_BYTES, resp, sizeof(resp), &rlen, 800)) {
+        return false;
+    }
+    if (rlen < sizeof(int32_t)) return false;
+    int32_t err;
+    memcpy(&err, resp, sizeof(err));
+    return err == 0;
+}
+
+bool esp_link_ir_get_stats(esp_link_ir_stats_t *out)
+{
+    uint8_t resp[sizeof(esp_link_ir_stats_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_IR_GET_STATS, NULL, 0,
+                       ESP_LINK_RESP_IR_GET_STATS, resp, sizeof(resp), &rlen, 300)) {
+        return false;
+    }
+    if (rlen < sizeof(esp_link_ir_stats_t)) return false;
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+void esp_link_dump_ir_stats(void)
+{
+    esp_link_ir_stats_t st;
+    if (!esp_link_ir_get_stats(&st)) {
+        printf("[esp_link] IR stats query FAILED (no response)\n");
+        return;
+    }
+    printf("[esp_link] IR STATS: enabled=%u invert=%u tx_gpio=%u "
+           "bytes_tx=%lu packets_tx=%lu last_err=%ld\n",
+           st.enabled, st.invert, st.tx_gpio,
+           (unsigned long)st.bytes_tx, (unsigned long)st.packets_tx,
+           (long)st.last_err);
+}
+
+void esp_link_ir_beacon(uint32_t ms, bool invert, uint8_t fill)
+{
+    if (!esp_link_ir_enable(true, invert, ESP_LINK_IR_SIR_BAUD)) {
+        printf("[esp_link] IR beacon: enable(invert=%d) FAILED\n", (int)invert);
+        return;
+    }
+
+    uint8_t buf[ESP_LINK_MAX_PAYLOAD];
+    memset(buf, fill, sizeof(buf));
+
+    uint32_t sent = 0;
+    absolute_time_t deadline = make_timeout_time_ms(ms);
+    while (!time_reached(deadline)) {
+        if (!esp_link_ir_tx(buf, sizeof(buf))) break;
+        sent += sizeof(buf);
+        watchdog_update();   /* each round trip is ~25ms; do not starve the dog */
+    }
+
+    esp_link_ir_enable(false, false, 0);
+    printf("[esp_link] IR beacon done: fill=0x%02X invert=%d %lu bytes\n",
+           fill, (int)invert, (unsigned long)sent);
+}
+
+void esp_link_ir_bringup_test(void)
+{
+    printf("[esp_link] IR bring-up test...\n");
+
+    if (!esp_link_ir_enable(true, ESP_IR_INVERT, ESP_LINK_IR_SIR_BAUD)) {
+        printf("[esp_link] IR bring-up FAIL: could not enable SIR encoder\n");
+        return;
+    }
+
+    /* 0xFC is the byte the Pokéwalker itself advertises with, and 0x55/0xAA
+     * give a dense edge pattern that is easy to recognise on a scope or a
+     * phone camera. Nothing here expects a reply -- there is no receiver. */
+    static const uint8_t pattern[] = { 0xFC, 0x55, 0xAA, 0x00, 0xFF };
+    bool tx_ok = esp_link_ir_tx(pattern, sizeof(pattern));
+
+    esp_link_ir_stats_t st;
+    bool st_ok = esp_link_ir_get_stats(&st);
+
+    esp_link_dump_ir_stats();
+
+    /* PASS means the command path works and the encoder accepted the bytes.
+     * It says NOTHING about light actually leaving the LED: with no receiver
+     * on this board that can only be shown by Phase 1 Test A (does the walker
+     * stop advertising early?) or by looking at the emitter through a phone
+     * camera. Do not let a PASS here be mistaken for a working IR link. */
+    if (tx_ok && st_ok && st.enabled && st.bytes_tx >= sizeof(pattern)) {
+        printf("[esp_link] IR bring-up PASS (encoder accepted %u bytes; "
+               "this does NOT prove the LED emitted -- see Phase 1 Test A)\n",
+               (unsigned)sizeof(pattern));
+    } else {
+        printf("[esp_link] IR bring-up FAIL (tx_ok=%d stats_ok=%d)\n",
+               (int)tx_ok, (int)st_ok);
+    }
+
+    /* Release it again, so "IR is off unless something turned it on" holds and
+     * the UART2 driver's buffers go back to the ESP heap. Also exercises the
+     * teardown path, which the enable path alone would not. */
+    esp_link_ir_enable(false, false, 0);
+
+#if ESP_IR_BEACON_MS
+    /* ---- Phone-camera bench test -----------------------------------------
+     * The only way to see IR on this board is to look at the emitter with a
+     * camera (a FRONT camera: most rear cameras have an IR-cut filter). Five
+     * bytes is under half a millisecond, far too brief, so these are sustained
+     * bursts you can actually point a lens at.
+     *
+     * The three steps also settle the polarity question that cannot otherwise
+     * be answered without a scope. In IrDA SIR a ZERO bit is a light pulse of
+     * 3/16 of a bit time and a ONE bit is darkness; the UART start bit is
+     * always zero, so:
+     *
+     *   fill 0x00 -> 9 pulses per 10 bit times -> ~17% duty  (brightest)
+     *   fill 0xFF -> 1 pulse  per 10 bit times -> ~1.9% duty (nearly dark)
+     *
+     * and inverting swaps each for its complement (~83% / ~98%). So with the
+     * CORRECT polarity step 2 is far dimmer than step 3; if step 2 is the
+     * BRIGHT one, the encoder is inverted relative to this board and every
+     * later IR call wants invert=true. A ~50x brightness ratio is not a subtle
+     * judgement call. */
+    printf("[esp_link] IR beacon 1/3: fill=0x00 invert=0 -- point a FRONT camera "
+           "at the emitter. ANY glow here proves the LED, FET and GPIO32 work.\n");
+    esp_link_ir_beacon(ESP_IR_BEACON_MS, false, 0x00);
+
+    printf("[esp_link] IR beacon 2/3: fill=0xFF invert=0 -- expected NEARLY DARK.\n");
+    esp_link_ir_beacon(ESP_IR_BEACON_MS, false, 0xFF);
+
+    printf("[esp_link] IR beacon 3/3: fill=0xFF invert=1 -- expected BRIGHT.\n");
+    esp_link_ir_beacon(ESP_IR_BEACON_MS, true, 0xFF);
+
+    printf("[esp_link] IR beacon: if 2 was dim and 3 was bright, polarity is "
+           "CORRECT (use invert=false). If reversed, use invert=true.\n");
+#endif
+}
+
 bool esp_link_request_download(void)
 {
     /* The stub sends RESP_ACK *before* writing the RTC force-download bit

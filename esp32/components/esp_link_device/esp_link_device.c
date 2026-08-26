@@ -25,6 +25,7 @@
 #include "esp_link_proto.h"
 #include "esp_link_spi.h"   /* esp_link_spi_get_stats() */
 #include "esp_link_bt.h"    /* esp_link_bt_state() */
+#include "esp_link_ir.h"    /* IR (SIR) transmit path */
 
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
@@ -236,6 +237,40 @@ static void handle_bt_get_status(void)
     send_frame(ESP_LINK_RESP_BT_GET_STATUS, (const uint8_t *)&st, sizeof(st));
 }
 
+/* ---- IR: transmit-only SIR path (docs/ir-and-pokewalker.md §7 Phase 0) ----
+ * No compile-time gate on this feature ON PURPOSE. The code is small and inert
+ * until the RP2350 sends IR_ENABLE, and every ESP build flag we have added so
+ * far has eventually been left stuck in CMakeCache.txt and silently shipped the
+ * wrong image (see project_esp_spi_link). One less flag is one less way to lose
+ * a day. */
+
+static void handle_ir_enable(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_ir_cfg_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_ir_cfg_t cfg;
+    memcpy(&cfg, payload, sizeof(cfg));   /* payload[] alignment is not ours */
+    int32_t err = esp_link_ir_configure(cfg.on, cfg.invert, cfg.baud);
+    /* Report the esp_err_t rather than a bare ACK: a failed IrDA setup is
+     * otherwise completely invisible on a chip with no console. */
+    send_frame(ESP_LINK_RESP_IR_ENABLE, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_ir_tx_bytes(const uint8_t *payload, uint8_t len)
+{
+    int32_t err = esp_link_ir_tx(payload, len);
+    send_frame(ESP_LINK_RESP_IR_TX_BYTES, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_ir_get_stats(void)
+{
+    esp_link_ir_stats_t st;
+    esp_link_ir_get_stats(&st);
+    send_frame(ESP_LINK_RESP_IR_GET_STATS, (const uint8_t *)&st, sizeof(st));
+}
+
 static void handle_test_event(void)
 {
     /* Ring the doorbell first, then ACK. The RP2350's UART round-trip is
@@ -338,6 +373,15 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_BT_GET_STATUS:
             handle_bt_get_status();
+            break;
+        case ESP_LINK_CMD_IR_ENABLE:
+            handle_ir_enable(payload, len);
+            break;
+        case ESP_LINK_CMD_IR_TX_BYTES:
+            handle_ir_tx_bytes(payload, len);
+            break;
+        case ESP_LINK_CMD_IR_GET_STATS:
+            handle_ir_get_stats();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

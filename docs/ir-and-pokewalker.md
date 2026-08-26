@@ -681,20 +681,100 @@ can't. TV remote and real-GBC IR are **out**.
 The ordering principle: TX costs nothing (the LED is already on the board), so
 we answer the open question with hardware we have before spending a part on it.
 
-### Phase 0 — SIR transmit path *(no new parts)*
-- Shared header `esp_link_ir_proto.h` (repo root, auto-shared to the ESP build
-  the way `esp_link_spi_proto.h` is).
-- Bump `ESP_LINK_MAX_PAYLOAD` 64 → 128 on **both** sides in one commit (a walker
-  packet is 112 B).
-- Commands: `IR_ENABLE`, `IR_TX_BYTES` (raw SIR byte blast), `IR_TX_PACKET`
-  (build + XOR `0xAA` + checksum a walker packet, then send).
-- ESP side: UART in **`UART_MODE_IRDA`** on GPIO32 — the 3/16 pulse encoding is
-  generated in hardware. No RX path, no RMT, nothing else.
-- ESP fw version bump + `ESP_LINK_FW_EXPECTED_MINOR` in lockstep, and pass
-  **every** `-D` flag explicitly every build (the `CMakeCache.txt` persistence
-  trap in `project_esp_spi_link` cost hours once).
-- **Exit test:** a scope or a phone camera sees the LED pulsing; better, Phase 1
-  Test A gives a real answer.
+### Phase 0 — SIR transmit path *(no new parts)* — **HW-VALIDATED 2026-08-26**
+
+What shipped:
+
+- **Shared** (`esp_link_proto.h`): `ESP_LINK_MAX_PAYLOAD` **64 → 128** so a
+  112-byte Pokéwalker packet fits one frame; commands `IR_ENABLE` 0x10 /
+  `IR_TX_BYTES` 0x11 / `IR_GET_STATS` 0x12 (responses 0x90/0x91/0x92); types
+  `esp_link_ir_cfg_t`, `esp_link_ir_stats_t`, `ESP_LINK_IR_SIR_BAUD` 115200.
+  - *Deviation from the plan:* these went into `esp_link_proto.h`, **not** a new
+    `esp_link_ir_proto.h`. The SPI header is separate because it is a different
+    transport with its own framing; IR rides this UART link's existing framing,
+    and the command byte space needs exactly one owner to stay collision-free.
+- **ESP** (`esp_link_ir.c` / `include/esp_link_ir.h`, wired into the dispatch in
+  `esp_link_device.c` and the component `CMakeLists.txt`): UART2 in
+  **`UART_MODE_IRDA`** on GPIO32 — the 3/16 pulse shaping is UART *hardware*, so
+  no RMT and no bit-banging. `esp_link_ir_configure/tx/get_stats`.
+  - *Deviation from the plan:* **no new ESP build flag.** The code is inert
+    until `IR_ENABLE` arrives, and every ESP feature flag so far has at some
+    point been left stuck in `CMakeCache.txt` and silently shipped the wrong
+    image (`project_esp_spi_link`). One less flag is one less lost day.
+- **RP2350** (`esp_link.c/.h`): `esp_link_ir_enable/tx/get_stats`,
+  `esp_link_dump_ir_stats()`, `esp_link_ir_bringup_test()`.
+- **Settings:** `ESP_IR_BRINGUP_TEST` (default 1); `ESP_LINK_FW_EXPECTED_MINOR`
+  **20 → 21** in lockstep with the ESP build
+  (`-DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=21`, all other `-D`s passed
+  explicitly as always).
+- **main.c:** the bring-up test runs after the SPI/event-line block.
+
+**The parked-low invariant — the one real design decision here.** A UART TX line
+idles HIGH, and on this board HIGH lights the LED. A configured-but-idle SIR
+encoder would therefore sit 35 mA through the emitter continuously and swamp
+anything we were trying to talk to. The SIR encoder is *supposed* to idle low,
+but that needs a scope to confirm, so the code does not rely on it: the pad is
+handed to the UART only for the duration of a transmit and is otherwise driven
+low as plain GPIO.
+
+Critically, that is done by **re-routing the GPIO matrix signal**, not by
+clearing the pad's output enable — a matrix-routed peripheral output's OE
+follows the *peripheral*, not `GPIO_ENABLE`, so `gpio_set_direction()` does
+**not** release the pad. That is the same lesson the SPI slave's MISO gating
+cost real time to learn (`project_esp_spi_link`). The same reroute carries the
+polarity knob for free: `esp_rom_gpio_connect_out_signal()`'s `out_inv`
+argument, exposed as a runtime field so both polarities can be tried without
+reflashing the ESP.
+
+**What the bring-up test does and does not prove.** It enables the encoder,
+pushes `FC 55 AA 00 FF` through it, reads the counters back, then disables
+again. A PASS means the command path works and UART2 accepted the IrDA config.
+**It cannot prove light left the LED** — this board has no receiver that can
+hear SIR. The message says so explicitly, because a PASS here is exactly the
+kind of thing that gets mistaken for a working IR link. Proof of emission comes
+from Phase 1 Test A, or from looking at the emitter through a phone camera.
+
+**Also note:** IR state lives on the ESP, so it does not survive an ESP power
+cycle — and the ESP is powered down on sleep and in extreme battery save
+(`ESP_SLEEP_POWER_DOWN` / `ESP_BT_OFF_IN_POWERSAVE`). Anything holding an IR
+session open across those must re-enable afterwards, like `bt_link_resume()`.
+
+**HW RESULT (2026-08-26):** ESP reflashed 1.20 -> 1.21 via the version gate,
+`PING OK`, `INFO: proto=1 fw=1.21`, then `up to date` on the next boot.
+`IR STATS: enabled=1 invert=0 tx_gpio=32 bytes_tx=5 packets_tx=1 last_err=0`,
+bring-up PASS. **All three beacons ran and the emitter was visibly glowing on a
+phone camera — the LED, the FET, the 60R and GPIO32 are all confirmed good.**
+No regressions from the payload change: SD mounts (15193 MB, 24 MHz), the SPI
+link inits, and the BT auto-connect sweep runs normally (the sinks simply were
+not present).
+
+**POLARITY ANSWERED:** beacon 2 (`0xFF invert=0`) was dim, beacon 3
+(`0xFF invert=1`) was bright — so the ESP's SIR encoder idles LOW and pulses
+HIGH for a zero bit, which is exactly what this board wants. **`ESP_IR_INVERT`
+is 0** (settings_esp_link.h) and every IR call passes it rather than a bare
+`false`, so a future board revision that inverts the drive has one place to
+change. `ESP_IR_BEACON_MS` is back to 0 now the answer is known.
+
+**MEASURED THROUGHPUT — this changes Phase 1 Test B.** Each beacon moved
+20864 bytes in 4000 ms = **163 x 128-byte transactions, ~24.5 ms each**. That
+decomposes as ~11.1 ms of SIR air time plus ~12 ms of RP2350<->ESP link frame:
+**the link round trip and the air time cost about the same.** So a 112-byte
+walker packet costs ~20 ms end to end, i.e. **~50 packets/second, not the
+~1000/s that raw air time alone implies.**
+
+Consequence: the §7 Phase 1 Test B sweep gets roughly **100 guesses per walker
+session**, not the 2000-5000 estimated in §0. That does not change the
+conclusion about 2^32 (which was never close), but it does mean **if the
+low-entropy hypothesis is to be tested seriously, the repetition has to move
+onto the ESP** — one command carrying a template packet, the session-ID byte
+offset, a start value and a count, with the ESP incrementing and re-blasting.
+That removes the link frame from the inner loop and roughly doubles the rate.
+Decide when building Phase 1.
+
+**Build state:** both sides compile clean; `esp_link_ir_configure/tx/get_stats`
+are in the ESP ELF, `uart_set_mode` links, and the rebuilt `esp-link.bin` is
+re-embedded in the Pico image. **`ENABLE_ESP` is set to 1 in the working tree**
+(committed default stays 0) — leave it there while developing.
 
 ### Phase 1 — the TX-only probe *(no new parts)* ← **the experiment**
 The walker's own LCD is the oracle. Three tests, in order:
@@ -858,3 +938,115 @@ not the identical Mewtwo" wording on the confirmation screen.
 - Bulbapedia — Save data structure (Gen II) and Pokémon data structure (Gen II)
 - Vishay doc 82466 rev 2.3 — `TSOP772..W`, `TSOP774..W` datasheet
 - Espressif ESP-IDF — UART `UART_MODE_IRDA`, and the RMT peripheral
+
+
+---
+
+## 11. RESUME HERE — handoff for the next session (written 2026-08-26)
+
+**Where we are: Phase 0 is done and hardware-validated. Phase 1 has not been
+started — not one line.** Read §0 first (it explains why this project is shaped
+the way it is), then §7 for the phase plan, then this section.
+
+### State of the working tree
+
+Uncommitted, all of it Phase 0:
+
+```
+ M docs/ir-and-pokewalker.md
+ M esp32/components/esp_link_device/CMakeLists.txt
+ M esp32/components/esp_link_device/esp_link_device.c
+ M esp_link.c  esp_link.h  esp_link_proto.h  main.c
+ M settings.h  settings_esp_link.h
+?? esp32/components/esp_link_device/esp_link_ir.c
+?? esp32/components/esp_link_device/include/esp_link_ir.h
+```
+
+⚠️ **`ENABLE_ESP` is set to 1 in `settings.h` and must STAY 1 while developing.**
+The committed default is 0 for older boards; at 0 none of this code compiles in
+and the first build of the session silently produced an ESP-less image. Peter
+handles reverting it at commit time — do not revert it, do not add a CMake
+option (both were considered and declined).
+
+### Build / flash
+
+```sh
+# ESP firmware — pass EVERY flag explicitly, every time (CMakeCache persists them)
+cd esp32/esp-link && . ~/esp/esp-idf/export.sh
+idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 \
+       -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=<N> build
+
+# re-embed into the Pico image
+cd ../../build && cmake .. && ninja
+```
+
+Bump the ESP's `-DESP_LINK_FW_MINOR` **and** `ESP_LINK_FW_EXPECTED_MINOR` in
+`settings_esp_link.h` together or the version gate will not reflash. **Currently
+both are 21.** The gate compares version NUMBERS, not image content — changing
+ESP code without bumping will silently ship the old firmware.
+
+### Facts established on hardware — do not re-derive
+
+- **The emitter works.** Camera-visible glow; LED, DMN2310 FET, 60R, GPIO32 all good.
+- **Line polarity: `ESP_IR_INVERT = 0`.** Beacon 2 (`0xFF invert=0`) dim, beacon 3
+  (`0xFF invert=1`) bright ⇒ the SIR encoder idles low and pulses high for a zero
+  bit, matching the board. Every IR call passes `ESP_IR_INVERT`, never a bare
+  `false`. `ESP_IR_BEACON_MS` is now 0; set it to 4000 to re-run the bench test.
+- **~24.5 ms per 128-byte IR transaction** (~11.1 ms SIR air + ~12 ms link frame).
+  A 112-byte walker packet ≈ 20 ms ⇒ **~50 packets/s.**
+- **No regressions** from `ESP_LINK_MAX_PAYLOAD` 64→128: SD mounts, SPI link
+  inits, BT sweep normal.
+- **The parked-low invariant** in `esp_link_ir.c` — read that file's header
+  comment before touching it. The pad is released by RE-ROUTING the GPIO matrix
+  signal, never by clearing the pad OE.
+
+### What Phase 1 is, with the decisions already made
+
+Goal: **Test A — does the walker hear us at all?** (§7 Phase 1). Build order:
+
+1. **`pokewalker.h`** (repo root, header-with-implementation like `mp3.h`,
+   `alarm.h`, `step_app.h`). Needs:
+   - `PW_CMD_*` constants (§5.3) and the 8-byte header layout (§5.1).
+   - The checksum from §5.1 — **implement it verbatim, it is not a normal sum**
+     (seeded `0x0002`, odd bytes added directly, even bytes shifted <<8 with
+     carry, then byte-swapped).
+   - `0xAA` whitening. **Order matters: build the packet in plaintext, compute
+     the checksum over the plaintext with the checksum field zeroed, THEN XOR
+     every byte on the way out.** The XOR is a physical-layer thing; the
+     checksum is a protocol thing.
+   - Transmit via `esp_link_ir_tx()` (already built and working).
+
+2. ⚠️ **KNOWN AMBIGUITY — the checksum byte order.** The documented function
+   already byte-swaps its result, and no source states whether the swapped value
+   is then stored little- or big-endian into header bytes 2–3. **Getting this
+   wrong makes the walker silently ignore our packet, which is indistinguishable
+   from "it cannot hear us" — i.e. a false negative on Test A itself.** So build
+   BOTH orderings behind a flag and have the probe try each in turn. Do not
+   guess one and trust the result.
+
+3. **The Test A probe.** The walker only listens after its Connect button is
+   pressed, then advertises `0xFC` 20× over ~2 s. We cannot hear that, so the
+   probe should narrate to serial with a countdown ("press CONNECT on the walker
+   now"), then send `0xFA` a handful of times spaced ~150 ms, for each checksum
+   variant, with a pause between rounds.
+   - **The observable is the walker's own LCD**: heard ⇒ it stops advertising
+     the moment our packet lands and errors EARLY; not heard ⇒ it runs the full
+     ~2 s of advertisements and errors LATE. Early-vs-late is the whole signal.
+   - Gate it behind a `PW_PROBE_TEST` flag in `settings_esp_link.h`.
+
+4. **Test B needs the sweep to live on the ESP.** At ~50 packets/s over the link
+   a walker session yields only ~100 guesses. Add a command carrying a template
+   packet + the session-ID byte offset + a start value + a count, and let the
+   ESP increment and re-blast — that takes the link frame out of the inner loop.
+   Test B is the low-entropy hypothesis test, NOT an attempt at 2³² (§0).
+
+5. **Free, hardware-less, high-value:** read the RNG seeding path in Dmitry's
+   H8 disassembly (`pokewalker.zip`). It answers Test B definitively without
+   any of the above.
+
+### Scope reminders
+
+Pokéwalker + emulated Mystery Gift ONLY. TV remote, real-GBC IR and
+Pico-Pal↔Pico-Pal IR are all **out** (§9). Gen 2 targets are Gold/Silver **and**
+Crystal, two-column offsets from day one. Species > 251 substitutes with a
+Lv. 10 Celebi default and **always** confirms on screen first.

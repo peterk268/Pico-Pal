@@ -61,7 +61,7 @@
 // SD card is hardwired-enabled; 0 = legacy HW where IOX P16 is the SD_nEN
 // (active-low SD enable). Kept 0 for backwards compatibility with older boards.
 #ifndef ENABLE_ESP
-#define ENABLE_ESP 0
+#define ENABLE_ESP 1
 #endif
 
 // Board variant: 1 = this board has an accessory on IOX P17, so that pin is a

@@ -33,7 +33,12 @@
 
 #define ESP_LINK_SYNC0           0xA5u
 #define ESP_LINK_SYNC1           0x5Au
-#define ESP_LINK_MAX_PAYLOAD     64u
+/* 128, not 64: a Pokéwalker IR packet is 8 B header + 104 B payload = 112 B and
+ * must fit ONE frame (splitting it would put reassembly on both sides for no
+ * reason). Costs ~130 B more stack in esp_link_recv()/recv_frame() and the ESP
+ * link task's payload[] — measured against 8 KB core stacks and the ESP main
+ * task, both fine. See docs/ir-and-pokewalker.md §7 Phase 0. */
+#define ESP_LINK_MAX_PAYLOAD     128u
 #define ESP_LINK_FRAME_OVERHEAD  5u   /* sync0 sync1 cmd len crc */
 #define ESP_LINK_MAX_FRAME       (ESP_LINK_FRAME_OVERHEAD + ESP_LINK_MAX_PAYLOAD)
 
@@ -52,6 +57,15 @@
 #define ESP_LINK_CMD_BT_DISCONNECT      0x0Cu  /* -> ACK */
 #define ESP_LINK_CMD_BT_FORGET          0x0Du  /* payload: mac[6] (remove bond) -> ACK/NACK */
 #define ESP_LINK_CMD_BT_GET_STATUS      0x0Eu  /* -> esp_link_bt_status_t */
+/* ---- IR: infrared TRANSMIT over the board's IR LED (ESP GPIO32) ----------
+ * Transmit only. The board's receiver is a TSOP demodulator that physically
+ * cannot decode IrDA SIR (or anything unmodulated) -- see
+ * docs/ir-and-pokewalker.md §0. These carry the Pokéwalker probe (§7 Phase 1).
+ * Deliberately on THIS low-rate UART link, not the SPI fat pipe, so BT audio
+ * keeps the fat pipe and the two features can be live at once (§1). */
+#define ESP_LINK_CMD_IR_ENABLE          0x10u  /* payload: esp_link_ir_cfg_t   */
+#define ESP_LINK_CMD_IR_TX_BYTES        0x11u  /* payload: raw bytes to emit   */
+#define ESP_LINK_CMD_IR_GET_STATS       0x12u  /* -> esp_link_ir_stats_t       */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
@@ -68,6 +82,9 @@
 #define ESP_LINK_RESP_BT_DISCONNECT (ESP_LINK_CMD_BT_DISCONNECT | ESP_LINK_RESP_FLAG) /* 0x8C */
 #define ESP_LINK_RESP_BT_FORGET     (ESP_LINK_CMD_BT_FORGET     | ESP_LINK_RESP_FLAG) /* 0x8D */
 #define ESP_LINK_RESP_BT_GET_STATUS (ESP_LINK_CMD_BT_GET_STATUS | ESP_LINK_RESP_FLAG) /* 0x8E */
+#define ESP_LINK_RESP_IR_ENABLE     (ESP_LINK_CMD_IR_ENABLE     | ESP_LINK_RESP_FLAG) /* 0x90 */
+#define ESP_LINK_RESP_IR_TX_BYTES   (ESP_LINK_CMD_IR_TX_BYTES   | ESP_LINK_RESP_FLAG) /* 0x91 */
+#define ESP_LINK_RESP_IR_GET_STATS  (ESP_LINK_CMD_IR_GET_STATS  | ESP_LINK_RESP_FLAG) /* 0x92 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -137,6 +154,45 @@ typedef struct {
     uint16_t last_trans_len; /* bits actually clocked in the last transaction */
     uint16_t reserved;
 } esp_link_spi_stats_payload_t;
+
+/* ---- IR link types ---------------------------------------------------------
+ * IR_ENABLE payload (8 bytes, little-endian). Configures the ESP's UART2 in
+ * hardware IrDA (SIR) mode on the IR LED pin.
+ *
+ * `invert` exists because the SIR line polarity is the one thing we cannot
+ * verify without a scope, and getting it wrong is not a subtle failure: the
+ * board's LED lights when its pin is HIGH, so an idle-high encoder would sit
+ * the LED on at 35 mA and blind the link. Making it a RUNTIME field means both
+ * polarities can be tried without reflashing the ESP (which costs a version
+ * bump on both sides -- see project_esp_link). Default 0.
+ *
+ * `baud` is a field rather than a constant purely so the Pokéwalker's 115200
+ * can be varied during bring-up if the walker turns out to be fussy. */
+typedef struct {
+    uint8_t  on;        /* 1 = configure + park the LED low, 0 = release      */
+    uint8_t  invert;    /* 1 = invert TX at the GPIO matrix (see above)       */
+    uint16_t reserved;
+    uint32_t baud;      /* 0 => ESP_LINK_IR_SIR_BAUD                          */
+} esp_link_ir_cfg_t;
+
+/* The Pokéwalker's physical layer: IrDA SIR, 115200 8N1 (Dmitry Grinberg /
+ * mamba2410). Every byte on the wire is additionally XOR'd with 0xAA, but that
+ * is a PROTOCOL concern and is applied by the RP2350 before handing bytes here,
+ * not by the ESP -- the ESP stays a dumb modem. */
+#define ESP_LINK_IR_SIR_BAUD 115200u
+
+/* IR_GET_STATS response payload (16 bytes, little-endian). The ESP console is
+ * off (UART0 is this link), so the ESP is otherwise blind -- same reasoning as
+ * the SPI stats block above. */
+typedef struct {
+    uint32_t bytes_tx;    /* total bytes handed to the SIR encoder            */
+    uint32_t packets_tx;  /* total IR_TX_BYTES commands actually transmitted  */
+    int32_t  last_err;    /* esp_err_t of the last configure/write (0 == OK)  */
+    uint8_t  enabled;     /* 1 if the IR UART is currently configured         */
+    uint8_t  invert;      /* polarity actually in force                       */
+    uint8_t  tx_gpio;     /* pin the SIR encoder is routed to (sanity check)  */
+    uint8_t  reserved;
+} esp_link_ir_stats_t;
 
 /* PING/PONG payload: 4-byte magic + proto version */
 #define ESP_LINK_MAGIC0 'E'
