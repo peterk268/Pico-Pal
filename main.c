@@ -387,6 +387,16 @@ int main(void)
 	(void)bt;
 #endif /* ESP_SPI_BRINGUP_TEST */
 
+#if ENABLE_ESP && ESP_IR_BRINGUP_TEST
+	// IR (docs/ir-and-pokewalker.md §7 Phase 0): configure the ESP's hardware
+	// IrDA SIR encoder on the IR LED and push a known byte pattern through it.
+	// Proves the command path and that UART2 accepted the IrDA config; it does
+	// NOT prove light left the emitter -- this board has no receiver that can
+	// hear SIR. That comes from Phase 1 Test A against the real Pokewalker.
+	esp_link_ir_bringup_test();
+	watchdog_update();
+#endif
+
 #if ENABLE_ESP
 	// --- Bluetooth: pairing store + auto-connect ---------------------------
 	// Replaces the Phase-0/1 serial bring-up tests (scan-and-connect-the-first,

@@ -179,6 +179,43 @@
 #define ESP_BT_RECOVER_MIN_GAP_MS 15000u
 #endif
 
+/* ---- IR (docs/ir-and-pokewalker.md) ----
+ * Transmit-only SIR on the board's IR LED (ESP GPIO32). There is deliberately
+ * NO matching ESP-side build flag: the ESP's IR code is small and inert until
+ * the RP2350 sends IR_ENABLE, and every ESP feature flag added so far has at
+ * some point been left stuck in CMakeCache.txt and silently shipped the wrong
+ * image (project_esp_spi_link). One less flag is one less lost day.
+ *
+ * Run the boot-time IR bring-up test (enable the encoder, emit a known byte
+ * pattern, read the counters back). It proves the command path only -- with no
+ * receiver on this board it CANNOT prove light left the LED. Set to 0 once
+ * Phase 1 Test A has been run against the real walker. */
+#ifndef ESP_IR_BRINGUP_TEST
+#define ESP_IR_BRINGUP_TEST 1
+#endif
+
+/* ANSWERED 2026-08-26 on hardware: beacon 2 (invert=0) was dim and beacon 3
+ * (invert=1) was bright, so the ESP's SIR encoder idles LOW and pulses HIGH for
+ * a zero bit -- which is what this board wants. ESP_IR_INVERT below is 0 and
+ * there is no reason to change it. Left in place as a bench tool.
+ *
+ * Sustained camera-visible IR bursts at the end of the bring-up test, in ms per
+ * step (three steps). 0 = off (the polarity answer is already known). There is no receiver on this board, so a phone
+ * FRONT camera pointed at the emitter is the only way to confirm light actually
+ * leaves it — and comparing the three steps' brightness settles the SIR line
+ * polarity, which otherwise needs a scope. Costs 3x this in boot time, so set
+ * back to 0 once the answer is known. See esp_link_ir_bringup_test(). */
+#ifndef ESP_IR_BEACON_MS
+#define ESP_IR_BEACON_MS 0u
+#endif
+
+/* SIR line polarity, HW-VALIDATED 2026-08-26 as 0 (see ESP_IR_BEACON_MS above).
+ * Every IR call passes this rather than a bare `false`, so if a board revision
+ * ever inverts the drive there is exactly one place to change. */
+#ifndef ESP_IR_INVERT
+#define ESP_IR_INVERT 0
+#endif
+
 /* ---- Brick-proof recovery path: ESP GPIO0 boot strap ----
  * The ENABLE_ESP board frees IOX P16 (was SD_nEN, SD is now hardwired-enabled)
  * and routes it to ESP GPIO0. esp_link.c drives it over the I2C IO-expander via
@@ -212,7 +249,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 20   /* 1.20: flush the BT ring on disconnect/START (no stale audio on reconnect) */
+#define ESP_LINK_FW_EXPECTED_MINOR 21   /* 1.21: IR transmit path (IrDA SIR on GPIO32) + MAX_PAYLOAD 64->128 */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

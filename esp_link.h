@@ -99,6 +99,48 @@ bool    esp_link_bt_get_status(esp_link_bt_status_t *out);
  * see the BOOTING phase in audio.h. */
 bool    esp_link_bt_get_status_ex(esp_link_bt_status_t *out, uint32_t timeout_ms);
 
+/* ---- IR: transmit-only SIR path over the ESP's IR LED (GPIO32) ----
+ * docs/ir-and-pokewalker.md §7 Phase 0. Transmit only: the board's TSOP77438
+ * is a 38 kHz demodulator and cannot decode SIR, so there is no RX half yet.
+ *
+ * esp_link_ir_enable() must be called before any transmit. `invert` flips the
+ * SIR line polarity at the ESP's GPIO matrix — a RUNTIME knob because the LED
+ * lights on a HIGH pin, so guessing wrong is the difference between a working
+ * link and the emitter sitting on at 35 mA. `baud` 0 means 115200 (the
+ * Pokéwalker's rate). Between transmits the ESP parks the pad low, so an
+ * enabled-but-idle IR path draws nothing.
+ *
+ * esp_link_ir_tx() blocks on the ESP until the last pulse has left the pin, so
+ * a true return means the bytes are actually in the air — which matters for the
+ * Phase 1 probe, where the only other feedback is the walker's own screen.
+ * `len` is capped at ESP_LINK_MAX_PAYLOAD (128), enough for one 112-byte
+ * Pokéwalker packet in a single frame.
+ *
+ * IR state lives on the ESP, so it does NOT survive an ESP power cycle — and
+ * the ESP is powered down on sleep and in extreme battery save
+ * (ESP_SLEEP_POWER_DOWN / ESP_BT_OFF_IN_POWERSAVE). Anything holding an IR
+ * session open across those must re-enable afterwards, the same way BT
+ * reconnects in bt_link_resume(). */
+bool esp_link_ir_enable(bool on, bool invert, uint32_t baud);
+bool esp_link_ir_tx(const uint8_t *data, uint8_t len);
+bool esp_link_ir_get_stats(esp_link_ir_stats_t *out);
+
+/* Print the IR counters + live config (the ESP has no console of its own). */
+void esp_link_dump_ir_stats(void);
+
+/* Guarded bring-up test (ESP_IR_BRINGUP_TEST): enable the SIR encoder, emit a
+ * known byte pattern, and read the counters back. Proves the command path and
+ * that the encoder accepted the config; it CANNOT prove light left the LED —
+ * that is what Phase 1 Test A against the real walker is for. */
+void esp_link_ir_bringup_test(void);
+
+/* Blast `fill` bytes as SIR for `ms` so the emitter can be seen with a phone
+ * camera. `fill` picks the pulse density: 0x00 is ~17% duty (brightest), 0xFF
+ * is ~1.9% (nearly dark) — inverting swaps each for its complement, which is
+ * what makes a camera able to settle the line polarity. Blocking, feeds the
+ * watchdog, and leaves IR disabled on return. Bench tool, not for production. */
+void esp_link_ir_beacon(uint32_t ms, bool invert, uint8_t fill);
+
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it
  * reboots the whole device to verify; on failure it fires FAIL. Register a
