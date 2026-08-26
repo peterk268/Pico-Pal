@@ -4,8 +4,10 @@ Design for the browse layer in the music app: a metadata library, three (later
 more) navigation screens, per-screen playback contexts, and boot restore.
 
 Status: **phases 1, 4, 4.5.1 and 5 hardware-validated; phases 2-3 code complete
-and partly validated; 4.5.2 built but never fired (see the phase table); phase 6
-not started.**
+and partly validated; 4.5.2 built but never fired (see the phase table);
+phase 6 in progress.** The two phase 5 audit defects are FIXED and the build is
+clean; what remains of phase 6 is the on-device pass — read "Phase 6 notes
+(2026-08-26)" for the test list.
 
 ## Implementation status
 
@@ -16,8 +18,8 @@ not started.**
 | 3 — playback context, `g_ctx_pos`, shuffle over context | **CODE COMPLETE — MRU restore validated on hardware 2026-08-21; the rest not yet run** | Whole §3 landed, including the §3.4 shuffle MRU and the §3.5 context counter. Two deviations from §3 as written, both explained in the phase 3 notes: `mp3_shuffle.bin` bumped to `SHU3` here rather than in phase 5, and the shuffle-OFF queue row of the §3.3 table inverted on the user's call (the queue MOVES you; shuffle ON still detours). |
 | 4 — `Rescan Library` menu row | **DONE — hardware-validated 2026-08-22** | `lib_mark_all_unresolved()` + `mp3_library_build(force, …)` + `mp3_apply_rescan()` + the menu row. The row sits under `Reset Audio`, not next to `Navigation` — see the phase 4 notes. |
 | 4.5 — cache staleness self-healing | **4.5.1 hardware-validated 2026-08-24; 4.5.2 built but NOT exercised** | `g_track_mod` + `mod` on `lib_rec_t` + `LIB_DB_VERSION` 2, and `lib_needs_compaction()` driving a pressure rebuild through the phase 4 machinery. One deviation from §4.5 as written — the naive 3/4 threshold would rebuild a large-but-clean library on every launch forever, so a watermark rides in the DB header; see the phase 4.5 notes. |
-| 5 — resume v**4**, boot restore | **DONE — hardware-validated 2026-08-24**, including the browsed-position restore across a power cycle. One fix (the `Navigation` row read `<Songs>` in a restored Albums view) and one design arc ending at resume **v4**: the browsed place is restored ALWAYS; the launch SCREEN restore is built but parked behind `MP3_RESTORE_LAUNCH_SCREEN` (default 0), so the build always launches on Now Playing. §4.3 is rewritten; read "How §4.3 was arrived at" before touching it — the conclusion reversed twice and both rejected versions look reasonable in isolation. | All three remaining pieces landed: §4.1's view/context fields on `mp3_resume_t` (+`RESUME_V2_BYTES`/`RESUME_V3_BYTES`), the finding-D cache-only load (`mp3_library_load_cached()`), and the queue's per-entry contexts. One deviation from §4.1 as written — `view_group_hash` doubles as the selected ROW on a group LIST screen, which §4.1 had no way to restore; see the phase 5 notes. ~~`g_ctx_override`~~ — phase 3 removed it entirely, nothing to persist. |
-| 6 — build + hardware validation | not started | |
+| 5 — resume v**4**, boot restore | **DONE — hardware-validated 2026-08-24. The two defects from "Phase 5 audit (2026-08-26)" were FIXED in phase 6** (the queue's persisted contexts now load the library at boot; the trailing `RESUME_V*_BYTES` is an end-of-last-field constant with a legacy 132-byte fixup) — the fixes themselves are unexercised on hardware. Validated 2026-08-24, including the browsed-position restore across a power cycle. One fix (the `Navigation` row read `<Songs>` in a restored Albums view) and one design arc ending at resume **v4**: the browsed place is restored ALWAYS; the launch SCREEN restore is built but parked behind `MP3_RESTORE_LAUNCH_SCREEN` (default 0), so the build always launches on Now Playing. §4.3 is rewritten; read "How §4.3 was arrived at" before touching it — the conclusion reversed twice and both rejected versions look reasonable in isolation. | All three remaining pieces landed: §4.1's view/context fields on `mp3_resume_t` (+`RESUME_V2_BYTES`/`RESUME_V3_BYTES`), the finding-D cache-only load (`mp3_library_load_cached()`), and the queue's per-entry contexts. One deviation from §4.1 as written — `view_group_hash` doubles as the selected ROW on a group LIST screen, which §4.1 had no way to restore; see the phase 5 notes. ~~`g_ctx_override`~~ — phase 3 removed it entirely, nothing to persist. |
+| 6 — build + hardware validation | **IN PROGRESS — both phase 5 audit defects fixed 2026-08-26, build clean; hardware pass not yet run** | Fixes A and B landed in `mp3.h`; see the phase 6 notes for what they were and for the on-device checklist that is all that is left. Test 7 is now runnable. |
 
 Update this table as phases land, and
 record anything deliberately deferred or discovered on-device — a fresh session
@@ -28,6 +30,98 @@ skip it unless that cap is actually being raised.
 
 **Resuming in a new session:** read this whole document, §8 first — it holds the
 findings that override the naive approach, and the plan is wrong without them.
+
+### Phase 6 notes (2026-08-26)
+
+Phase 6 is the closing pass: fix what the phase 5 audit found, build clean, then
+validate on device. **The two code fixes landed 2026-08-26 and the build is
+clean; nothing in phase 6 has been run on hardware yet.**
+
+**Fix A — the restored queue contexts now load the library.** `want_lib` in
+`mp3_restore_view_ctx()` scanned only `view_nav` and `ctx_nav`; it now also scans
+`g_resume.queue_nav[0..queue_len)`. One short loop, and the data is already in
+`g_resume` at that point:
+
+```c
+bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
+                (g_resume.ctx_nav  != MP3_NAV_SONGS);
+for (uint8_t k = 0; !want_lib && k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++)
+    want_lib = (g_resume.queue_nav[k] != MP3_NAV_SONGS);
+```
+
+`const` came off `want_lib` for the loop; nothing else moved. This is what makes
+test 7 below runnable at all — see audit finding A for why it could never
+resolve before.
+
+**Fix B — the trailing byte constant is an end-of-field, and the writer emits an
+exact length.** Confirmed against the real target ABI (`arm-none-eabi-gcc
+-mcpu=cortex-m33 -mthumb`, `offsetof`/`sizeof` compile-time asserts): v1 **24**,
+v2 **64**, v3 **128**, last data byte **129**, `sizeof` **132**. Three changes in
+`mp3.h`:
+
+1. `RESUME_END_OF(f)` = `offsetof(f) + sizeof(field f)`, and
+   `RESUME_V4_BYTES = RESUME_END_OF(screen_now_playing)` = **129**, not `sizeof`.
+   A new `RESUME_BYTES` alias names *the current full data length* — it is the
+   one constant a v5 block re-points, and every future trailing constant should
+   use `RESUME_END_OF` so the version gate keeps discriminating.
+2. `mp3_save_resume()` writes `RESUME_BYTES` (129), not `sizeof(g_resume)` (132),
+   so from now on a file's length is its data length and nothing else.
+3. **The legacy fixup, which is the half that is easy to miss.** Cards already in
+   the field carry 132-byte v4 files. Converting the constant alone does not save
+   them: the day a v5 field is appended, `RESUME_V5_BYTES` = 130 and a legacy
+   132-byte file still tests as carrying it. So the reader now charges a file of
+   exactly `RESUME_LEGACY_PADDED_BYTES` (132) the length
+   `RESUME_LEGACY_DATA_BYTES` (129) before any version gate looks at it. That is
+   unambiguous *because* the writer no longer emits 132 — and a
+   `_Static_assert(RESUME_BYTES < 132)` fires the day a real layout reaches 132
+   bytes, which is exactly when the fixup would start swallowing a genuine field.
+   A second assert pins `RESUME_LEGACY_DATA_BYTES` to the v4 layout.
+
+The `f_read` gate was restructured slightly so the fixup can run between the read
+and the length comparisons; `br` is zeroed first and the `FRESULT` is now held in
+a local rather than tested inline, so a failed read cannot fall through on a
+stale count.
+
+**Build:** clean, no new warnings, links. `play_mp3_stream`'s frame did not grow
+(`sub sp, #76`); both new functions stay inlined into it, so the music stack
+ceiling is unmoved (still `drflac_open_with_metadata_private`).
+
+**What is left: the on-device pass.** Everything below is untested on hardware.
+Tests 1–7 are the §4.3 list (test 1's first two cases were validated 2026-08-24
+and are struck there); test 8 covers fix B, which nothing else exercises.
+
+1. Power off on the **Songs list** (not Now Playing) → come up on the Songs list
+   at that row. The path with no library involvement at all.
+2. Power off in **Albums with a renamed album** playing → the nav preference
+   restores and the landing degrades per `mp3_restore_browse_pos()` (group list,
+   row 0).
+3. Power off with **shuffle ON inside an album** → the same order and the same
+   place come back. This is the SHU3 path that could not once succeed before
+   phase 5.
+4. **Add one file** to the card, power on → restore silently degrades to Songs,
+   and opening Albums then scans exactly that one file.
+5. **Delete the album you were in**, power on → group list, row 0, no crash.
+6. The **group LIST row** restore (`view_group_hash` doubling as the selected
+   row) — power off sitting on an album row in Albums, not inside it.
+7. **The queue context, fix A's test.** Queue a song from an album, **walk back
+   to All Songs**, power off, power on, let it pop with shuffle OFF → the context
+   moves into that album. Walking back to All Songs first is the whole point:
+   that is the case finding A broke, and queueing while still standing in the
+   album passes either way because `view_nav` covers it. UART tell: `[LIB]
+   restored …` should appear with a library loaded even though nav and ctx are
+   both Songs.
+8. **Fix B's compatibility, on a card that already has a 132-byte
+   `mp3_resume.bin`.** Power on with the OLD file present → it must still restore
+   view, context and screen exactly as before (the 132→129 fixup). Then power
+   cycle once more so the new writer replaces it, and confirm the file on the
+   card is **129 bytes** and still restores. Checking the byte count is the only
+   direct evidence fix B works, since both files behave identically today — the
+   fix is about what happens when v5 arrives.
+
+Still separately unexercised and NOT part of this list (they belong to their own
+phases): the 4.5.2 `RECLAIM` / "Tidying Music Library" screen and its watermark
+(phase 4.5 notes), the `MP3_SHUF_MRU_GROUPS` `1` path (§3.4), and the
+`MP3_RESTORE_LAUNCH_SCREEN` `1` list landing (§4.3).
 
 ### Phase 1 notes (2026-08-20)
 
@@ -515,6 +609,79 @@ unchanged); the music ceiling is still `drflac_open_with_metadata_private`.
   `< Back` row rather than to a wrong song, because the restore searches the
   group's membership for that index instead of trusting a row number.
 
+### Phase 5 audit (2026-08-26) — two defects, BOTH FIXED IN PHASE 6
+
+Full read-through of the phase 5 code against §4.1/§4.3/§8. Everything else
+checked clean (see the list at the end). Two real defects, both latent — neither
+is reachable by the paths validated on 2026-08-24, which is how they survived.
+**Both were fixed in phase 6 on 2026-08-26** — the fixes are described in the
+phase 6 notes; this section is kept as the reasoning behind them, and as the
+record of what audited clean. Neither fix has been run on hardware.
+
+**A. The restored queue contexts can never resolve — phase 6 test 7 failed as
+written. FIXED 2026-08-26.** `want_lib` in `mp3_restore_view_ctx()` is decided from the VIEW and
+CONTEXT navs only:
+
+```c
+const bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
+                      (g_resume.ctx_nav  != MP3_NAV_SONGS);
+```
+
+but a queue entry carries its OWN nav, and `queue_nav[k]` can be `ALBUMS` while
+both of those are `SONGS` — queue a track from an album, walk back to All Songs,
+power off. Then `mp3_library_load_cached()` never runs; `mp3_library_ensure()`
+has exactly one caller (`mp3_apply_nav_change()`), so `lib_ready()` stays false
+unless the user opens Albums by hand; and when the entry pops,
+`mp3_ctx_adopt_queued()`'s `if (nav == MP3_NAV_SONGS || !lib_ready())` degrades
+the context to Songs. That is the only reason `queue_nav`/`queue_hash` are in
+the file format at all. The common case works only incidentally: you usually
+queue from an album *while standing in it*, so `view_nav` covers you.
+
+One line, and the data is already loaded at that point:
+
+```c
+bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
+                (g_resume.ctx_nav  != MP3_NAV_SONGS);
+for (uint8_t k = 0; !want_lib && k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++)
+    want_lib = (g_resume.queue_nav[k] != MP3_NAV_SONGS);
+```
+
+**B. The `sizeof` → `offsetof` warning on the trailing `RESUME_V*_BYTES` is
+necessary but NOT sufficient. FIXED 2026-08-26.** The struct has **3 bytes of trailing padding**
+the warning does not account for. Measured on the host (same alignment rules as
+`arm-none-eabi`): V1 24, V2 64, V3 128, `sizeof` **132**, last data byte **129**.
+`f_write` writes `sizeof`, so a v4 file on the card is 132 bytes while its real
+data ends at 129. **If v5 appends anything ≤ 3 bytes — another `uint8_t` flag is
+the obvious next move, and that is exactly what v4 was — `sizeof` stays 132.**
+Converting `RESUME_V4_BYTES` to `offsetof(…, <v5 field>)` = 129 is correct, but
+the new `RESUME_V5_BYTES = sizeof` = 132 then matches every existing v4 file, so
+`g_resume_has_v5` reads true on a file that never carried the field. The version
+gate silently stops discriminating.
+
+Survivable today only by luck: `g_resume` is a zero-initialised static, so the
+padding on disk is zeros and the phantom field reads 0. That makes the failure
+invisible, not absent. Fix by `static_assert`ing the trailing constant against
+the last field's `offsetof` + `sizeof`, or by writing/comparing an explicit byte
+count instead of `sizeof`.
+
+**Checked and found clean** (so phase 6 need not re-derive any of it): the
+V1/V2/V3 byte constants land exactly on 24/64/128 as claimed;
+`mp3_library_load_cached()` contains no `lib_scan_step()` and its all-or-nothing
+discard is correct; the `mp3_ctx_reset()` → `mp3_restore_view_ctx()` → resume
+ordering, with playlist build and sort both ahead of it; all four writers of
+`g_view.nav` sync `g_nav_pending`; the unguarded context restore is safe because
+`lib_group_pos_by_hash()` guards on `lib_ready()` and `hash != 0` internally;
+`mp3_restore_browse_pos()` degrades inward and searches group membership rather
+than trusting a row number; `show_now_playing = !(land_on_list && pos_ok)` can
+never land on an unrestored list; `MP3_MENU_MAX` 27 is the exact max (27
+`MP3_PUT` sites, every `#if` body on, one runtime conditional); the queue
+contexts are written by the surviving `g_queue_len`;
+`mp3_apply_now_playing_theme()` runs before either landing draw;
+`mp3_queue_clear()` leaving `g_queue_ctx` stale is harmless; and
+`play_mp3_stream()` never returns while `start_filename` is always NULL, so the
+re-entry and explicit-launch paths that would collide with the restore do not
+exist.
+
 ### Phase 5 fix from the first hands-on run (2026-08-24)
 
 **The `Navigation` menu row read `<Songs>` while standing in a restored Albums
@@ -583,7 +750,10 @@ this, comment and all.
 6. Delete the album you were in, power on → group list, row 0, no crash.
 7. Queue a song from an album, power off, power on, let it pop with shuffle OFF →
    the context moves into that album (this is the `g_queue_ctx` persistence, and
-   it is the piece with no prior on-device coverage at all).
+   it is the piece with no prior on-device coverage at all). **Was BROKEN when you
+   walk back to All Songs before powering off — finding A of the phase 5 audit
+   below, fixed 2026-08-26. Run it that way round; queueing while still standing
+   in the album passes even with the bug present.**
 
 ### Phase 4.5 notes (2026-08-24)
 

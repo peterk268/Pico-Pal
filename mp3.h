@@ -845,9 +845,34 @@ typedef struct {
 // Bytes a v3 (view/context, no screen) file holds. Such a file restores the view
 // and the context but lands on Now Playing, which is what it always did.
 #define RESUME_V3_BYTES  ((UINT)offsetof(mp3_resume_t, screen_now_playing))
-// ...and a full v4 file. When v5 fields are appended, this must become
-// offsetof(mp3_resume_t, <first v5 field>) rather than sizeof.
-#define RESUME_V4_BYTES  ((UINT)sizeof(mp3_resume_t))
+// ...and a full v4 file: the end of the LAST FIELD, not sizeof. sizeof would
+// include 3 bytes of TRAILING PADDING (132 vs 129), and the trailing constant is
+// what the version gate compares a file's length against -- so appending a v5
+// field of <= 3 bytes (another uint8_t flag, exactly what v4 was) would leave
+// sizeof at 132 and every existing file would falsely test as carrying it. Use
+// RESUME_END_OF() for every future trailing constant and the gate keeps working.
+#define RESUME_END_OF(f) \
+    ((UINT)(offsetof(mp3_resume_t, f) + sizeof(((mp3_resume_t *)0)->f)))
+#define RESUME_V4_BYTES  RESUME_END_OF(screen_now_playing)
+// The CURRENT full data length: what the writer emits, and always the newest
+// version's trailing constant. Re-point it when a v5 block is appended.
+#define RESUME_BYTES     RESUME_V4_BYTES
+
+// Cards written before that fix carry 132 bytes -- sizeof, padding and all --
+// for 129 bytes of data. The writer now emits exactly RESUME_V4_BYTES, so a file
+// of exactly this length is unambiguously one of those and its length is fixed
+// up on read. The assert fires the day a real layout reaches 132 bytes, which is
+// the point at which this fixup would start swallowing a genuine field.
+#define RESUME_LEGACY_PADDED_BYTES  ((UINT)132)
+#define RESUME_LEGACY_DATA_BYTES    ((UINT)129)
+_Static_assert(RESUME_BYTES < RESUME_LEGACY_PADDED_BYTES,
+               "the trailing RESUME_V*_BYTES has reached the legacy padded "
+               "length -- a real file is now 132 bytes and the fixup above "
+               "would swallow its last fields; drop the fixup or version the "
+               "file explicitly before appending this block");
+_Static_assert(RESUME_V4_BYTES == RESUME_LEGACY_DATA_BYTES,
+               "RESUME_LEGACY_DATA_BYTES must be the v4 data length; if the v4 "
+               "layout moved, every card written before that move is misread");
 
 static mp3_resume_t g_resume = {0};
 // True when the file on the card actually carried the v3 block. A v1/v2 file
@@ -884,7 +909,8 @@ static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_
     mp3_resume_fill_view(&g_resume);
 
     if (f_open(&wf, RESUME_FILE, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
-        f_write(&wf, &g_resume, sizeof(g_resume), &bw);
+        // The EXACT data length, never sizeof -- see RESUME_END_OF above.
+        f_write(&wf, &g_resume, RESUME_BYTES, &bw);
         f_close(&wf);
         printf("Resume saved: track=%d pos=%ums manual_override=%d\n",
                track_index, position_ms, g_manual_track_override);
@@ -4341,8 +4367,17 @@ static void mp3_restore_view_ctx(void)
     // resolve a group playback context. A pure Songs session needs none of it --
     // but it can still have a row to come back to, which is why this no longer
     // returns early.
-    const bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
-                          (g_resume.ctx_nav  != MP3_NAV_SONGS);
+    bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
+                    (g_resume.ctx_nav  != MP3_NAV_SONGS);
+    // ...and so does a QUEUED entry: queue_nav[k] can be ALBUMS while both the
+    // view and the context are SONGS (queue a track from an album, walk back to
+    // All Songs, power off). Without this the library never loads at boot --
+    // mp3_library_ensure() has exactly one caller, mp3_apply_nav_change() -- so
+    // mp3_ctx_adopt_queued()'s !lib_ready() test degrades the entry to Songs
+    // when it pops, and queue_nav/queue_hash, whose only reason to exist is this
+    // path, could never once resolve.
+    for (uint8_t k = 0; !want_lib && k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++)
+        want_lib = (g_resume.queue_nav[k] != MP3_NAV_SONGS);
     const bool have_lib = want_lib ? mp3_library_load_cached() : true;
 
     // ── the nav: a PREFERENCE, restored whichever screen was up ──
@@ -8358,7 +8393,13 @@ void play_mp3_stream(const char *start_filename) {
     static FIL rf;
     static UINT br;
     if (f_open(&rf, RESUME_FILE, FA_READ) == FR_OK) {
-        if (f_read(&rf, &g_resume, sizeof(g_resume), &br) == FR_OK &&
+        br = 0;
+        FRESULT rr = f_read(&rf, &g_resume, sizeof(g_resume), &br);
+        // A file written by the old sizeof-based writer is 132 bytes of which
+        // only 129 are data; charge it the data length so the version gates
+        // below compare like with like.
+        if (br == RESUME_LEGACY_PADDED_BYTES) br = RESUME_LEGACY_DATA_BYTES;
+        if (rr == FR_OK &&
             br >= RESUME_V1_BYTES &&
             g_resume.magic == RESUME_MAGIC) {
 
