@@ -180,18 +180,25 @@
 #endif
 
 /* ---- IR (docs/ir-and-pokewalker.md) ----
+ * SHELVED 2026-08-27: IR + Pokewalker is deferred to a future EXTERNAL ACCESSORY
+ * (see docs/pokewalker-handoff.md "DECISION" and [[project_ir_pokewalker]]). All
+ * the IR flags below are OFF, so no IR/probe code compiles into the firmware.
+ * The code is KEPT for the future: pokewalker.h stays in the tree (its include in
+ * main.c is gated on the probe flags), and the ESP-side SIR modem + MAX_PAYLOAD
+ * 128 + fw 1.21 are left in place, inert until something sends IR_ENABLE. Flip
+ * any flag back to 1 to bring the probe back exactly as it was.
+ *
  * Transmit-only SIR on the board's IR LED (ESP GPIO32). There is deliberately
  * NO matching ESP-side build flag: the ESP's IR code is small and inert until
  * the RP2350 sends IR_ENABLE, and every ESP feature flag added so far has at
  * some point been left stuck in CMakeCache.txt and silently shipped the wrong
  * image (project_esp_spi_link). One less flag is one less lost day.
  *
- * Run the boot-time IR bring-up test (enable the encoder, emit a known byte
- * pattern, read the counters back). It proves the command path only -- with no
- * receiver on this board it CANNOT prove light left the LED. Set to 0 once
- * Phase 1 Test A has been run against the real walker. */
+ * Boot-time IR bring-up test (enable the encoder, emit a known byte pattern,
+ * read the counters back). Proves the command path only -- with no receiver on
+ * this board it CANNOT prove light left the LED. Off while IR is shelved. */
 #ifndef ESP_IR_BRINGUP_TEST
-#define ESP_IR_BRINGUP_TEST 1
+#define ESP_IR_BRINGUP_TEST 0
 #endif
 
 /* ANSWERED 2026-08-26 on hardware: beacon 2 (invert=0) was dim and beacon 3
@@ -207,6 +214,38 @@
  * back to 0 once the answer is known. See esp_link_ir_bringup_test(). */
 #ifndef ESP_IR_BEACON_MS
 #define ESP_IR_BEACON_MS 0u
+#endif
+
+/* ---- Phase 1 Test A: the Pokewalker TX-only probe (pokewalker.h) ----
+ * Boot-time, blocking, serial-narrated. Puts a countdown on the console, then
+ * blasts well-formed 0xFA session-start packets while you press CONNECT on a
+ * real Pokewalker -- once per checksum byte order, because a wrong byte order
+ * is indistinguishable from "the walker cannot hear us" (see pokewalker.h).
+ *
+ * The walker's own LCD is the oracle, and the signal is WHICH MESSAGE it shows:
+ * "No trainer found" is reached only after 20 advertisements with ZERO bytes
+ * received, so anything else means it heard us. PASSED ON HARDWARE 2026-08-26
+ * at the full 115200, so this is now 0 -- turn it back on only to re-measure
+ * the link after an optical or emitter change. See docs/ir-and-pokewalker.md. */
+#ifndef PW_PROBE_TEST
+#define PW_PROBE_TEST 0
+#endif
+
+/* ---- Phase 1 Test B: can a TX-ONLY device get past the session ID? ----
+ * Read-only: the only session-carrying command it sends is 0xF4 (disconnect),
+ * which is session-checked but writes NOTHING. Needs a walker battery pull
+ * first -- see the ROM citations in pokewalker.h. Off by default: Test A must
+ * pass before Test B means anything.
+ *
+ * v2 (2026-08-27) runs in two stages. Stage 1 qualifies the optical link
+ * against the walker's 20-strike CUMULATIVE CRC limit; stage 2 only sweeps if
+ * stage 1 passes. Run 1 skipped that and reported a false hit, because an
+ * abort and a real hit both leave the comms screen -- the difference is
+ * whether an ERROR MESSAGE appears.
+ *
+ * Off while IR is shelved (2026-08-27). Flip back to 1 to resume Test B. */
+#ifndef PW_PROBE_TEST_B
+#define PW_PROBE_TEST_B 0
 #endif
 
 /* SIR line polarity, HW-VALIDATED 2026-08-26 as 0 (see ESP_IR_BEACON_MS above).

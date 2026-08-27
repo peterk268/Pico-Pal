@@ -91,6 +91,14 @@
 #include "sd_gate.h"
 // After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
 #include "esp_link_ui.h"
+// After esp_link.h: the Pokewalker packet layer (framing, checksum, 0xAA
+// whitening) and the Phase 1 probes. SHELVED 2026-08-27 -- IR/Pokewalker is
+// deferred to a future external accessory (docs/pokewalker-handoff.md), so the
+// header is only pulled in when a probe is actually enabled. The file stays in
+// the tree; flipping PW_PROBE_TEST / PW_PROBE_TEST_B back on restores it.
+#if ENABLE_ESP && (PW_PROBE_TEST || PW_PROBE_TEST_B)
+#include "pokewalker.h"
+#endif
 
 int main(void)
 {
@@ -394,6 +402,24 @@ int main(void)
 	// NOT prove light left the emitter -- this board has no receiver that can
 	// hear SIR. That comes from Phase 1 Test A against the real Pokewalker.
 	esp_link_ir_bringup_test();
+	watchdog_update();
+#endif
+
+#if ENABLE_ESP && PW_PROBE_TEST
+	// Pokewalker Phase 1 Test A (docs/ir-and-pokewalker.md §7 Phase 1): blast
+	// well-formed 0xFA session-start packets at a real walker and watch ITS
+	// screen -- an early error means it heard us, a late one means it did not.
+	// Blocking and human-driven (~20 s of boot, with a countdown on serial), so
+	// it stays behind PW_PROBE_TEST and goes back to 0 once it has been run.
+	pokewalker_probe_test_a();
+	watchdog_update();
+#endif
+
+#if ENABLE_ESP && PW_PROBE_TEST_B
+	// Test B (docs/ir-and-pokewalker.md §7 Phase 1): does a TX-only device get
+	// past the session ID? Read-only -- the only session-carrying packet it
+	// sends is 0xF4 (disconnect), which is session-checked but writes nothing.
+	pokewalker_probe_test_b();
 	watchdog_update();
 #endif
 

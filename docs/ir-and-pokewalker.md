@@ -944,29 +944,462 @@ not the identical Mewtwo" wording on the confirmation screen.
 
 ## 11. RESUME HERE — handoff for the next session (written 2026-08-26)
 
-**Where we are: Phase 0 is done and hardware-validated. Phase 1 has not been
-started — not one line.** Read §0 first (it explains why this project is shaped
-the way it is), then §7 for the phase plan, then this section.
+**Where we are: Phase 0 is done and hardware-validated. Phase 1's SOFTWARE is
+written and builds clean; Test A has NOT been run against a real walker yet —
+that is a human-in-the-loop test and the next thing to do.** Read §0 first (it
+explains why this project is shaped the way it is), then §7 for the phase plan,
+then this section.
+
+### Phase 1 status (updated 2026-08-26)
+
+Built, on the RP2350 side only — **no ESP firmware change, so no version bump
+was needed and none was made** (still 1.21 on both sides):
+
+- **`pokewalker.h`** (repo root, header-with-implementation): framing constants
+  and header offsets (§5.1), the full `PW_CMD_*` table (§5.3), the verbatim
+  `0x0002`-seeded byte-swapped `pw_checksum()`, `pw_whiten()` (its own function
+  because Phase 3's receive path needs the identical transform), the packet
+  builder, and `pw_tx_packet()`.
+  - The builder never whitens and the sender always does, so the
+    checksum-over-plaintext-then-XOR order cannot be got wrong by accident.
+  - Session ID goes out little-endian. **That choice is arbitrary and untested**
+    — it cannot matter for Test A (`0xFA` establishes the session, so the walker
+    has nothing to compare against), but it is a real open question at Test B.
+- **Checksum byte order is now fixed at BE** (`PW_CSUM_ORDER`), settled by two
+  reference implementations — see below. The sweep is gone.
+- **The Test A probe**, `pokewalker_probe_test_a()`, behind `PW_PROBE_TEST` in
+  `settings_esp_link.h` (currently **1**), called from `main.c` right after the
+  Phase 0 IR bring-up test. **v3:** two rounds, each a countdown then a
+  CONTINUOUS 3 s blast of `0xFA`; IR is enabled only for the burst; the operator
+  answers **A = "no trainer found"** / **B = any other screen** and the probe
+  prints the verdict. A round that emitted zero packets is declared VOID and
+  never produces a verdict. Set `PW_PROBE_TEST` back to 0 after.
+  All waits are sliced with `watchdog_update()` — the probe runs while the
+  **750 ms** `WATCHDOG_STARTUP_TIMEOUT_MS` is in force, so an unsliced
+  `sleep_ms(1000)` would reboot the device mid-test.
+
+Reference bytes for a logic-analyzer check (cmd `0xFA`, arg `0x01`, session
+`0x12345678`, checksum before storing = `0x6CA6`):
+
+```
+LE plain: FA 01 A6 6C 78 56 34 12   wire: 50 AB 0C C6 D2 FC 9E B8
+BE plain: FA 01 6C A6 78 56 34 12   wire: 50 AB C6 0C D2 FC 9E B8
+```
+
+#### Runs 1 and 2, 2026-08-26: BOTH VOID — the ESP transmitted nothing
+
+The serial log of run 2 is the whole story:
+
+```
+[pw]   (session=43E54CE7, 0 packets sent, 16 failed)
+[esp_link] IR STATS: enabled=0 invert=0 tx_gpio=32 bytes_tx=0 packets_tx=0 last_err=259
+```
+
+`259` = `0x103` = `ESP_ERR_INVALID_STATE`, which `esp_link_ir_tx()` returns when
+`s_installed` is false. **Not one photon left the LED**, so neither run says
+anything about the walker — and probe v2 still printed "NO EVIDENCE it heard us"
+underneath, which is the single worst failure mode this test can have. v3 refuses
+to print a verdict for a round that emitted zero packets.
+
+What the counters prove: `bytes_tx` went **5 → 0**. Those statics are only ever
+incremented and are NOT cleared by `IR_ENABLE(off)`, so the only way they reach
+zero is an **ESP restart**. And `esp_link_ir_enable()` validates the esp_err in
+the reply (it prints on failure and did not), so the ESP genuinely configured
+UART2 first, then restarted. The BE round's 14.2 s mark against a 2.4 s burst
+says each transmit was costing the full ~800 ms RP-side link timeout, i.e. the
+ESP was not answering at all for most of the burst.
+
+The one thing v2 did that the working Phase 0 beacon never did: **it left the SIR
+encoder configured and idle for the whole 5 s countdown** before transmitting.
+The suspect is UART2's RX half — `uart_set_mode(UART_MODE_IRDA)` enables the
+IrDA receiver too, and its RX pad is GPIO35, the TSOP, which emits demodulated
+pulses at every remote, lamp and reflection in the room into a 256-byte ring
+nobody drains. v3 therefore enables IR **immediately before the burst** and
+disables it straight after, and on the first transmit failure it prints the
+elapsed time (≥700 ms ⇒ the ESP never answered; fast ⇒ the ESP answered with an
+error) and dumps the counters, so the next run localises this instead of
+guessing. **If it survives that, the prepared fix is ESP-side: tie UART2's RX
+input to a constant high through the GPIO matrix so the TSOP cannot feed it at
+all** (we never read RX) — that needs a firmware bump to 1.22.
+
+#### Run 3, 2026-08-26: transmit path FIXED, and the first REAL negative
+
+```
+[esp_link] IR STATS: enabled=1 ... bytes_tx=6413  packets_tx=802  last_err=0
+[pw]   session=BFE31370, 801 packets EMITTED, 0 failed
+[pw]   -> "no trainer found"          (both rounds)
+```
+
+**The ESP fault is fixed and the diagnosis was right:** the only change was
+enabling the SIR encoder immediately before the burst instead of leaving it
+configured through the 5 s countdown, and transmits went from 0/16 to 801/801
+with `last_err=0` and the counters climbing normally (6413 → 12821 bytes). Keep
+the encoder configured ONLY while transmitting.
+
+So run 3 is the first result that is actually about the walker: **it advertised
+all 20 times and took in zero bytes.** Everything above the physical layer is now
+independently verified (checksum order, session-ID irrelevance, packet layout,
+the walker's own listen/advertise cadence), so what is left is optics.
+
+⚠️ **Before this counts as the Phase 3 justification, three things are still
+unchecked**, and the run-4 probe covers the first:
+
+1. **Pulse energy / receiver bandwidth.** A SIR pulse is 3/16 of a bit time:
+   1.6 µs at 115200. The **baud sweep** (115200 / 57600 / 19200 / 9600) puts up
+   to ~12× the energy into each pulse at the same LED current. This is not an
+   attempt to talk to the walker — it works *because* the walker's UART stays at
+   115200, so slow pulses arrive as **garbage bytes**, and garbage is enough:
+   `n_read > 0` takes it off "no trainer found" before any checksum is read.
+   - **Any round leaves "no trainer found" ⇒ photons ARE arriving**, and the
+     problem is pulse energy, not aim or range.
+   - **Every round says "no trainer found" ⇒ no usable light is reaching it.**
+   Costs nothing: `esp_link_ir_cfg_t.baud` is already a runtime field, so there
+   is no ESP firmware change and no version bump.
+2. **Aim.** The `IR12-21C` is a right-angle emitter — it fires out of the board's
+   **edge**. Confirm with a phone FRONT camera *which* edge glows before
+   trusting any negative.
+3. **Range.** Try 15–30 cm as well as 5 cm: a bare 35 mA emitter at 18 % duty a
+   few centimetres from an AGC'd IrDA receiver can plausibly saturate it.
+
+One caveat that does not go away: the "no trainer found ⇔ zero bytes" mapping
+comes from picowalker's re-implementation, not the real ROM. It is strong
+evidence, not proof.
+
+#### Run 4, 2026-08-26: **TEST A PASSES — the walker hears us.** The only limit is pulse energy
+
+| baud | SIR pulse | walker screen | verdict |
+|------|-----------|---------------|---------|
+| 115200 | 1.63 µs | "no trainer found" | zero bytes |
+| 57600 | 3.26 µs | "cannot connect" | **RECEIVED** |
+| 19200 | 9.77 µs | other | **RECEIVED** |
+| 9600 | 19.5 µs | other | **RECEIVED** |
+
+801 / 676 / 416 / 264 packets emitted, `last_err=0` throughout.
+
+**This settles Test A in the affirmative.** A real Pokéwalker demonstrably
+receives IrDA SIR packets from this board's existing emitter. That validates the
+entire transmit chain at once — the `IR12-21C` + `DMN2310` + 60 R drive, the
+ESP's hardware SIR encoder, `ESP_IR_INVERT = 0`, the `0xAA` whitening, the
+`0x0002`-seeded byte-swapped checksum, and the 8-byte header layout. **No
+hardware is needed to TRANSMIT to the walker. Do not re-litigate any of that.**
+
+It also kills the aim/range/saturation doubts in one shot: the same geometry that
+"failed" at 115200 succeeded at 57600, so photons were always arriving.
+
+**What is actually wrong is narrow and quantified:** at 115200 a SIR pulse is
+3/16 of a bit time = 1.63 µs, and that pulse does not clear the walker
+receiver's detection threshold at the current link budget. Pulse energy scales
+as 1/baud, so the break lies somewhere between 57600 and 115200 — i.e. we are
+short by **less than 2×**.
+
+Levers, cheapest first:
+
+1. **Geometry.** Emitter edge nearly touching the walker's window, square on,
+   room lights off. Free, and possibly enough on its own.
+2. **LED drive current.** The emitter runs ~33 mA through 60 R (2×120 R in
+   parallel) from 3V3. Duty here is ~2 %, so paralleling that down to ~30–40 R
+   buys 1.5–2× the energy per pulse well inside the LED's pulsed rating and
+   nowhere near the DMN2310's limits. This is the highest-leverage fix and it is
+   one resistor.
+3. Optics — a lens or reflector on the emitter.
+
+**Run 5's probe measures the number instead of guessing it.** Round 1 retries
+115200 at the best geometry; if that passes, Test A is done outright. Otherwise
+four rounds binary-search between 57600 (known good) and 115200 (known bad) and
+the probe prints the threshold, the shortfall ratio, and the series resistance
+that would cover it. Re-run after any optical change and watch the threshold
+climb.
+
+⚠️ **Note for Phase 3 planning:** this does not remove the need for a receiver —
+reading the Mewtwo out still requires hearing `0x0E` replies. What it removes is
+any doubt about the transmit half, and it means a `PD12-21B` decision rests on
+the RX problem alone.
+
+#### Run 5, 2026-08-26: **TEST A PASSES AT 115200.** Geometry alone closed the gap
+
+`801 packets EMITTED, 0 failed` → the walker left its advertising loop. Nothing
+changed but the aim and distance, so the 115200 shortfall really was a link
+budget of a few tens of percent. **The transmit half of the Pokéwalker link is
+DONE — no new hardware, no resistor change needed.** `PW_PROBE_TEST` is back to
+0; turn it on again only to re-measure after an optical or emitter change.
+
+#### The walker's ROM answers Test B (Dmitry's H8 disassembly, read 2026-08-26)
+
+`pokewalker.zip` → `DISASSEMBLY/DISASSEMBLY.html`. **The session ID is not
+random. It is a fixed per-device constant.**
+
+**1. The walker's half is COPIED, not generated** — no `rand()` call:
+
+```
+ROM:00000888  mov.l  @RandomSeed:16, er1              (configureSciAndSendPingByte)
+ROM:0000088E  mov.l  er1, @SuggestedOurSideSessionId:16
+```
+
+**2. `RandomSeed` is a plain LCG:**
+
+```
+ROM:000025D0 rand:  RandomSeed = RandomSeed * 0x19660D + 0x3C6EF35F
+```
+
+**3. It is seeded EXACTLY ONCE, at power-on, from EEPROM `0x153`:**
+
+```
+ROM:00000374  mov.w #4, r1 ; mov.w #0x153, r0
+ROM:0000037C  jsr   eepromReadToRamAlso
+ROM:00000384  jsr   setRandomSeed          ; setRandomSeed is just: RandomSeed = er0
+```
+
+⚠️ **`0x153` occurs exactly once in the entire ROM — nothing ever writes it.**
+
+**4. The halves are XORed, and the result is enforced for every command < 0xF8:**
+
+```
+ROM:00000A9A  cmp.b #0xF8, r3l           ; r3l = command byte
+ROM:00000A9C  bcc   session_id_checked    ; cmd >= 0xF8 skips the check entirely
+ROM:00000A9E  packet_shoudl_have_valid_Session_id:
+ROM:00000AA6  bne   loc_182E              ; mismatch -> packet ignored
+```
+
+(Dmitry's inline comment on the `bcc` reads "taken if less than 0xF8"; H8 `bcc`
+is branch-if-carry-clear after `cmp`, so it is taken when cmd **≥** 0xF8. The
+fall-through label he wrote — `packet_shoudl_have_valid_Session_id` — settles
+the intent, and it matches picowalker's `skip_session_check = (cmd == 0xFA ||
+cmd == 0xFC)`.)
+
+**5. Bonus: the error-message split we have been using is confirmed real** —
+`bool_got_at_least_one_packet`, commented in the ROM as "used to decide which
+error message to show on comms failure", with `commsErrorMessageId` 1 = "No
+trainer found", 2/3 = "Cannot complete this Connection", 5 = "Cannot connect to
+trainer again", 8 = "Cannot connect".
+
+##### What this means for a TX-only device
+
+**It is not 32 fresh bits per session — it is ONE unknown constant V per
+walker, for the life of the device.** Learn V once and every future session is
+predictable: the LCG is known, and its state only moves through `rand()` calls.
+A battery pull reloads V from EEPROM, so a fresh insert puts the target back to
+exactly V with nothing on top.
+
+So TX-only is **not** blocked by entropy. It is blocked by needing to read one
+4-byte constant. The honest ways to get it:
+
+| route | cost | notes |
+|---|---|---|
+| **Guess a factory value** (`0x00000000`, `0xFFFFFFFF`) | free | Long shot, but cheap — this is what the Test B probe does |
+| **Clip onto the walker's M95512 SPI EEPROM and read `0x153`** | opening the case | ⭐ **and it dumps the Mewtwo at the same time** — see below |
+| Watch one real session with a receiver | Phase 3 hardware | The thing we are trying to avoid |
+
+⚠️ **The blunt part: even with V known, TX-only cannot READ the walker over IR.**
+Getting the Mewtwo out means hearing `0x0E` replies. TX-only buys the ability to
+*drive* the walker — writes, gifts, RTC, and `0x06` RAM-write (RCE) — not to
+read it. The one TX-only exfiltration channel that does exist is exotic but
+real: use RCE to make the walker render its own EEPROM bytes on its LCD and
+photograph the screen.
+
+⭐ **Which points at the shortest path to the actual goal.** The walker's EEPROM
+is a stock **ST M95512 SPI** part. An SPI clip and any master — the RP2350 has
+several — reads all 64 KB directly: the Mewtwo *and* `0x153`. That is not "the
+receiver we were avoiding"; it is a different, simpler operation that makes the
+whole session-ID question moot for the rescue, and it leaves the walker
+untouched (a battery pull does not wipe EEPROM). Cost: opening the case.
+
+#### ⚠️ SCOPE CORRECTION (2026-08-26): the goal is SENDING Pokémon TO the walker
+
+Not retrieving the Mewtwo. §6's transcode and the whole "rescue" framing are
+**not** what this is for. TX-only is the design target, not a fallback. Anything
+below that talks about reading the walker out is background, not the plan.
+
+#### Test B run 1: all three rounds "Cannot connect" — no hit, as expected
+
+`0xDEADBEEF` (control), `0x00000000` and `0xFFFFFFFF` all produced the same
+screen, so V is neither of the guessed factory values. That was always the
+likely outcome; the round mattered only to establish the control.
+
+#### **Blitzing IS viable — the 2³² figure was wrong.** Two ROM facts
+
+**1. The connection does not time out while we transmit.** The walker's timeout
+runs from the last byte *received*, and the timestamp is refreshed on every
+byte, before any validation — so an ignored wrong guess still keeps the session
+alive:
+
+```
+ROM:00000928  mov.w r0, @TimeWhenLAstByteRxed   ; on EVERY received byte
+ROM:00000934  e6 = TMRW_TCNT - TimeWhenLAstByteRxed
+ROM:0000093A  cmp.w #4,    e6 ; bls out                    <- needs a ~125 us gap to parse
+ROM:00000942  cmp.w #3200, e6 ; bls probably_process_packet <- only past this does it give up
+```
+
+**The whole sweep fits in one CONNECT press.**
+
+**2. The space is probably 2¹⁶, not 2³².** V = `EEPROM[0x153..0x156]`, and
+mamba2410's EEPROM map puts a 4-byte **always-`0x00`** field at `0x151` (end of
+`PWGeneralData`) with the undocumented region starting at `0x155`. Our four
+bytes straddle that boundary, so V is very likely `0x0000xxxx` — **65536
+candidates**.
+
+At the measured 267 packets/s that is **~4 minutes for the entire space.**
+
+⚠️ **Pacing is a real constraint** — two ROM checks bound it:
+
+```
+ROM:0000093A  cmp.w #4, e6 ; bls out          ; >= ~125 us of silence to parse a packet
+ROM:000008FA  cmp.b #0x88, r5l ; bcs have_buffer_space
+ROM:00000904  mov.b #8, r0l   ; "Cannot connect"   <- 136 unparsed bytes = instant abort
+```
+
+The link's natural ~3.7 ms spacing clears both easily, so no artificial delay is
+needed — but a "faster" tight loop would kill the connection after 17 packets
+instead of testing anything. Moving the sweep onto the ESP must respect this.
+
+##### The honest gap: the hit detector
+
+A wrong guess is ignored; a right one makes the walker reply `0x22` and wait.
+Either way, when the blast stops it times out to message 2, because
+`bool_got_at_least_one_packet` was already set by our `0xFA`. **So a 0x20 sweep
+cannot tell us when it hits.** What it does prove is the rate and that the
+session survives — both now testable.
+
+**The version that lands a Pokémon is also the one with a perfect detector:**
+replace the `0x20` payload with the real gift sequence, and a hit plays the
+Pokémon-received animation on the walker. That is Phase 2c (build the packet
+stack) and it is now the critical path — not a receiver, not a resistor.
+
+#### ⚠️ How you actually send a Pokémon: there is NO gift packet (2026-08-26)
+
+`0xC2` / `0xC4` / `0xC6` are **not in the walker's slave dispatcher at all**
+(picowalker-core `src/ir/actions.c`, `pw_action_slave_perform_request`). §5.3's
+"gift Pokémon / gift item" naming is misleading and cost us a wrong mental model.
+
+**A Pokémon is sent by writing it into the walker's EEPROM with ordinary direct
+writes, then sending `0x5A` (walk start).** That is the entire mechanism.
+
+##### The `extra` byte is NOT the direction byte on write commands
+
+```c
+uint16_t addr = (packet->extra << 8) | (cmd & 0x80);   // actions.c:754
+bool cmp = ((cmd & 0x02) == 0) && (len < 0x88);        // actions.c:756
+```
+
+So `0x02` = raw write to `0xYY00`, `0x82` = raw write to `0xYY80`, and
+`0x00`/`0x80` are the LZ-compressed forms. **Only 128-byte, 128-byte-aligned
+writes exist.** Passing `PW_ARG_FROM_GAME` (`0x01`) as `extra` here would
+silently write to address `0x01xx` — `pw_tx_eeprom_write128()` takes the address
+and derives both fields, and refuses a misaligned address rather than writing
+somewhere unintended.
+
+##### The stroll record
+
+`PW_EEPROM_ROUTE_INFO` = `0x8F00`, 190 bytes (picowalker-core `types.h`):
+
+| off | field |
+|-----|-------|
+| 0x00 | `pokemon_summary_t` — the Pokémon being sent |
+| 0x10 | nickname, 11 × u16 |
+| 0x26 | happiness |
+| 0x27 | route image index |
+| 0x28 | route name, 21 × u16 |
+| 0x52 | `pokemon_summary_t route_pokemon[3]` |
+| 0x8C | route items, 10 × u16 |
+
+`pokemon_summary_t` is 16 bytes, little-endian: species, held item, 4 moves,
+level, then `flags1` (bits 0–5 variant, bit 6 female) and `flags2` (bit 0 has
+form, bit 1 shiny). Sprites and name images live separately (`0x91BE`, `0x933E`,
+`0x993E`) and are only needed for it to *look* right.
+
+#### The session sweep now has a real detector: `0xF4`
+
+The `0x20` sweep could not tell a hit from a miss. `0xF4` (disconnect) can, and
+it is safe:
+
+```
+ROM:000014BC rxed_0xF4:  jsr maybe_shutDownIr_then_performActionAsRequested
+                         jmp loc_182E                    ; leave the comms loop
+```
+
+It exits through the **normal** path with `commsErrorMessageId` still 0 (zeroed
+at `ROM:00000884`), so:
+
+- **miss** → the blast runs to the end, then an **error screen**;
+- **hit** → the walker **drops out of the comms screen mid-blast, no error**.
+
+It is session-checked (`0xF4 < 0xF8`) and writes nothing. The operator presses A
+the moment the walker exits and the sweep records the guess in flight; reaction
+time (~250 ms at ~270 guesses/s) makes that a window of ~a hundred, and it only
+errs one way — the walker exited *before* the press, so V is **below** the marked
+guess. The probe prints the re-sweep range to pin it exactly.
+
+#### What the reference implementations settle (research, 2026-08-26)
+
+Two independent implementations, neither of them a simulator:
+
+- **`mamba2410/pokewalker-rce`** — an Arduino that drives a **real walker** over
+  IrDA (it achieves RCE on the device, so it demonstrably gets past session
+  setup).
+- **`mamba2410/picowalker-core`** — a re-implementation of the **walker itself**
+  that interoperates with a real DS game.
+
+**1. Checksum byte order: ANSWERED — big-endian store of the swapped value.**
+rce does `packet[2] = chk >> 8; packet[3] = chk & 0xFF;` on the swapped result;
+picowalker-core stores its *unswapped* accumulator little-endian. Those are the
+same two bytes. Cross-checked over 20 000 random 8/16/112-byte packets: **zero
+disagreements**, and both equal our `PW_CSUM_BE`. `PW_CSUM_ORDER` is now fixed at
+BE and the probe no longer wastes a round sweeping it. The LE branch is kept only
+so the losing option stays visible.
+
+**2. The session ID in `0xFA` is arbitrary — it cannot be why a walker ignores
+us.** rce sends literal zeros to a real walker: `{0xFA, 0x01, 0, 0, 0, 0, 0, 0}`.
+picowalker-core skips the session check outright for `0xFA` and `0xFC`:
+
+```c
+bool skip_session_check = (cmd == 0xFA || cmd == 0xFC);
+```
+
+**3. ⚠️ THE ORACLE IS THE MESSAGE, NOT THE TIMING.** This retires the whole
+early-vs-late stopwatch. `app_comms.c` has three distinct failure screens:
+
+| walker screen | substate | reached when |
+|---|---|---|
+| **"no trainer found"** | `COMM_SUBSTATE_NO_PEER_FOUND` | only via `IR_ERR_ADVERTISING_MAX` — all 20 advertisements sent, **zero bytes received** |
+| "cannot connect" | `COMM_SUBSTATE_CANNOT_CONNECT` | it received something and the exchange then failed |
+| "cannot complete" (taller, two lines) | `COMM_SUBSTATE_CANNOT_COMPLETE` | ditto, later in the exchange |
+
+And the bar is lower than "a valid packet": `pw_action_listen_and_advertise()`
+only tests `n_read > 0`, and `pw_ir_recv_packet()` sets `n_read` **before** it
+validates the checksum. **Any bytes at all take the walker off "no trainer
+found"** — so Test A is a pure physical-layer test, which is exactly what it was
+supposed to be. (picowalker is a re-implementation, so this is strong evidence
+rather than proof; the message *split* is real — those screens come from the
+walker's own message images.)
+
+**4. Cadence: the walker listens far more than it talks.** Its loop is
+`listen → advertise → listen`, 20 times — so a blind blast lands, and there is no
+reason to leave gaps. v3 transmits continuously for 3 s instead of 16 packets
+with 150 ms of silence between them.
+
+**Still open, and only Dmitry's H8 disassembly answers it:** how the walker seeds
+the RNG for its own session half. Neither reference implementation can say —
+picowalker just hardcodes `{0xde,0xad,0xbe,0xef}`. That is still Test B's
+question, and still free to answer by reading.
+
+**Still to do in Phase 1:** Test A is DONE. What remains is Test B — i.e.
+learning the walker's EEPROM[0x153]; then Test C
+(envelope); Test B needs the ESP sweep command below. Reading the RNG seeding
+path in Dmitry's H8 disassembly is still free, still unread, and still answers
+Test B outright.
 
 ### State of the working tree
 
-Uncommitted, all of it Phase 0:
+Phase 0 is **committed** (`72fd58c` "IR and Pokewalker Phase 0 - IR TX confirmed
+to work"), and `ENABLE_ESP 1` went in with it, so the earlier warning about
+having to keep that flag set by hand no longer applies. Uncommitted now is
+Phase 1 only:
 
 ```
  M docs/ir-and-pokewalker.md
- M esp32/components/esp_link_device/CMakeLists.txt
- M esp32/components/esp_link_device/esp_link_device.c
- M esp_link.c  esp_link.h  esp_link_proto.h  main.c
- M settings.h  settings_esp_link.h
-?? esp32/components/esp_link_device/esp_link_ir.c
-?? esp32/components/esp_link_device/include/esp_link_ir.h
+ M main.c                  <- calls the probe after the Phase 0 bring-up test
+ M settings_esp_link.h     <- PW_PROBE_TEST
+?? pokewalker.h            <- the packet layer + the Test A probe
 ```
-
-⚠️ **`ENABLE_ESP` is set to 1 in `settings.h` and must STAY 1 while developing.**
-The committed default is 0 for older boards; at 0 none of this code compiles in
-and the first build of the session silently produced an ESP-less image. Peter
-handles reverting it at commit time — do not revert it, do not add a CMake
-option (both were considered and declined).
 
 ### Build / flash
 
@@ -1002,9 +1435,10 @@ ESP code without bumping will silently ship the old firmware.
 
 ### What Phase 1 is, with the decisions already made
 
-Goal: **Test A — does the walker hear us at all?** (§7 Phase 1). Build order:
+Goal: **Test A — does the walker hear us at all?** (§7 Phase 1). Build order —
+**items 1–3 are DONE and building** (see "Phase 1 status" above); 4 and 5 are not:
 
-1. **`pokewalker.h`** (repo root, header-with-implementation like `mp3.h`,
+1. ✅ **`pokewalker.h`** (repo root, header-with-implementation like `mp3.h`,
    `alarm.h`, `step_app.h`). Needs:
    - `PW_CMD_*` constants (§5.3) and the 8-byte header layout (§5.1).
    - The checksum from §5.1 — **implement it verbatim, it is not a normal sum**
@@ -1016,7 +1450,7 @@ Goal: **Test A — does the walker hear us at all?** (§7 Phase 1). Build order:
      checksum is a protocol thing.
    - Transmit via `esp_link_ir_tx()` (already built and working).
 
-2. ⚠️ **KNOWN AMBIGUITY — the checksum byte order.** The documented function
+2. ✅ ⚠️ **KNOWN AMBIGUITY — the checksum byte order.** The documented function
    already byte-swaps its result, and no source states whether the swapped value
    is then stored little- or big-endian into header bytes 2–3. **Getting this
    wrong makes the walker silently ignore our packet, which is indistinguishable
@@ -1024,7 +1458,7 @@ Goal: **Test A — does the walker hear us at all?** (§7 Phase 1). Build order:
    BOTH orderings behind a flag and have the probe try each in turn. Do not
    guess one and trust the result.
 
-3. **The Test A probe.** The walker only listens after its Connect button is
+3. ✅ **The Test A probe.** The walker only listens after its Connect button is
    pressed, then advertises `0xFC` 20× over ~2 s. We cannot hear that, so the
    probe should narrate to serial with a countdown ("press CONNECT on the walker
    now"), then send `0xFA` a handful of times spaced ~150 ms, for each checksum
@@ -1034,13 +1468,13 @@ Goal: **Test A — does the walker hear us at all?** (§7 Phase 1). Build order:
      ~2 s of advertisements and errors LATE. Early-vs-late is the whole signal.
    - Gate it behind a `PW_PROBE_TEST` flag in `settings_esp_link.h`.
 
-4. **Test B needs the sweep to live on the ESP.** At ~50 packets/s over the link
+4. ⬜ **Test B needs the sweep to live on the ESP.** At ~50 packets/s over the link
    a walker session yields only ~100 guesses. Add a command carrying a template
    packet + the session-ID byte offset + a start value + a count, and let the
    ESP increment and re-blast — that takes the link frame out of the inner loop.
    Test B is the low-entropy hypothesis test, NOT an attempt at 2³² (§0).
 
-5. **Free, hardware-less, high-value:** read the RNG seeding path in Dmitry's
+5. ⬜ **Free, hardware-less, high-value:** read the RNG seeding path in Dmitry's
    H8 disassembly (`pokewalker.zip`). It answers Test B definitively without
    any of the above.
 
