@@ -1883,7 +1883,15 @@ PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 			return (gb->cgb.dmaActive << 7) | (gb->cgb.dmaSize - 1);
 		/* IR Register*/
 		case 0x56:
+#ifdef ENABLE_MYSTERY_GIFT
+			/* Virtual Mystery Gift IR partner (mystery_gift.h). Clock is
+			 * the DIV counter pair, same cycle domain as TIMA. */
+			return mg_rp_read((uint16_t)((gb->hram_io[IO_DIV] << 8) |
+					(gb->counter.div_count & 0xFF)),
+					gb->hram_io[0x56]);
+#else
 			return gb->hram_io[0x56];
+#endif
 		/* CGB BG Palette Index*/
 		case 0x68:
 			return (gb->cgb.BGPaletteID & 0x3F) + (gb->cgb.BGPaletteInc << 7);
@@ -2530,6 +2538,10 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 
 		/* IR Register*/
 		case 0x56:
+#ifdef ENABLE_MYSTERY_GIFT
+			mg_rp_write((uint16_t)((gb->hram_io[IO_DIV] << 8) |
+					(gb->counter.div_count & 0xFF)), val);
+#endif
 			gb->hram_io[0x56] = val;
 			return;
 

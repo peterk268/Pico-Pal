@@ -39,6 +39,7 @@
 /* Project headers */
 #include "hedley.h"
 #include "minigb_apu.h"
+#include "mystery_gift.h" /* virtual Gen-2 Mystery Gift IR partner; must precede walnut_cgb.h */
 #include "walnut_cgb.h"
 #include "sdcard.h"
 #include "i2s.h"
