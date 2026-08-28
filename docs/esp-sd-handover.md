@@ -7,14 +7,18 @@ round-tripping every byte through the RP2350). Later consumer: wireless file
 drop ("Transfer Files" app — ESP serves the card over WiFi using the exact same
 lease primitive).
 
-Status: **Phase 0 — the handover works on hardware (2026-08-28).** First run:
-all three sector-0 fingerprints matched (`A115AC13`), card identified as SDHC,
-stage flags `0x7F` (everything through the sector read). The **active-HIGH
-`IOX_SD_CS`** assumption was confirmed correct, and re-initialising the card with
-CS pinned low works exactly as designed — which is the whole premise of the
-lease. One follow-on bug (the CID read, see §5) is fixed in ESP firmware
-**1.23**; the re-run to confirm a full PASS is pending. Gated by
-`ESP_SD_BRINGUP_TEST` (settings_esp_link.h, currently 1). Companion docs:
+Status: **Phase 0 HARDWARE-VALIDATED 2026-08-28**, ESP firmware **1.24**. Full
+PASS: stage flags `0xFF`, all three sector-0 fingerprints agreeing at
+`A115AC13`, and the card naming itself `mfg=0x03 oem=SD name=SC16G` (a real
+SanDisk 16GB, consistent with the 15193 MB the RP2350 reports). The
+**active-HIGH `IOX_SD_CS`** assumption was confirmed correct, and re-initialising
+an already-initialised card with CS pinned low works exactly as designed — which
+is the whole premise of the lease.
+
+`ESP_SD_BRINGUP_TEST` is now **0**; set it to 1 to re-check the lease after
+touching `esp_link_sd.c`, the SPI slave park/resume, or the shared-bus wiring.
+It is an RP2350-side flag only, so toggling it needs no ESP version bump.
+Companion docs:
 `esp-spi-link.md` (fat-pipe slave link this has to coexist with),
 `ir-and-pokewalker.md` (the phase-0-first pattern this follows).
 
@@ -144,7 +148,7 @@ that relies on toggling SD power.
 
 ## 5. Phases
 
-**Phase 0 — handover proof — IMPLEMENTED (`ESP_SD_BRINGUP_TEST`, sd_handover.h):**
+**Phase 0 — handover proof — DONE, HW-VALIDATED (`ESP_SD_BRINGUP_TEST`, sd_handover.h):**
 runs after `sd_boot_gate()` and the ESP link bring-up. Sector 0 is fingerprinted
 with CRC32 **three times** — by the RP2350 before the lease, by the ESP during
 it, and by the RP2350 again after the reclaim — and the test passes only if all
@@ -189,6 +193,14 @@ far past the 750 ms startup window. It also wraps the session in
 **Phase 1 — ESP filesystem write:** ESP mounts via `esp_vfs_fat`, writes
 `/sd/esp_test.bin` (a few MB, timed → gives real session throughput), unmounts;
 RP2350 remounts and verifies size+CRC. Proves the actual cart-dump data path.
+
+Two things Phase 0 leaves on Phase 1's desk, both already understood:
+1. **Close the MISO overlap window** (§6.1) before real writes are in flight —
+   split GIVE into "finish + drop the master" and "resume the slave", with the
+   RP2350 deasserting the card between the two.
+2. **Raise the session clock.** Phase 0 ran at the conservative 8 MHz default and
+   never measured throughput. `SD_TAKE` already carries `clock_hz`, so this can
+   be swept from the RP2350 with no ESP reflash.
 
 **Phase 2 — cart dump integration:** dump source (accessory-port cart reader)
 feeds the ESP; ESP streams to `ROMs/<title>.gb(c)` with the session screen +
