@@ -548,6 +548,159 @@ void esp_link_ir_bringup_test(void)
 #endif
 }
 
+/* ------------------------------------------------------- SD bus lease ------
+ * See esp_link.h for the caller contract and docs/esp-sd-handover.md for the
+ * design. The RP2350 is the lease MANAGER purely because it is the only side
+ * that can reach the IO-expander every chip select lives on. */
+
+/* Release the RP2350's grip on the shared bus: SCK and MOSI go to Hi-Z inputs
+ * so the ESP can drive them.
+ *
+ * MISO (GPIO4) is deliberately left ALONE. It is an input on this side either
+ * way, so it cannot contend, and it carries the pull-up the SD card's DO line
+ * requires -- tearing that down would only risk the card's output floating
+ * between the two masters. */
+static void esp_spi_pads_release(void)
+{
+    gpio_init(ESP_LINK_SPI0_SCK_PIN);    /* -> SIO, input, output-enable clear */
+    gpio_set_dir(ESP_LINK_SPI0_SCK_PIN, GPIO_IN);
+    gpio_init(ESP_LINK_SPI0_MOSI_PIN);
+    gpio_set_dir(ESP_LINK_SPI0_MOSI_PIN, GPIO_IN);
+}
+
+/* Re-attach the pads to spi0. Drive strength and slew rate live in PADS_BANK0
+ * and are untouched by the Hi-Z above, so the SD driver's fast-slew setting
+ * (my_spi_init, needed at 24 MHz) survives; it is re-asserted anyway so this
+ * does not silently depend on that. */
+static void esp_spi_pads_reclaim(void)
+{
+    gpio_set_function(ESP_LINK_SPI0_SCK_PIN, GPIO_FUNC_SPI);
+    gpio_set_function(ESP_LINK_SPI0_MOSI_PIN, GPIO_FUNC_SPI);
+    gpio_set_slew_rate(ESP_LINK_SPI0_SCK_PIN, GPIO_SLEW_RATE_FAST);
+    gpio_set_slew_rate(ESP_LINK_SPI0_MOSI_PIN, GPIO_SLEW_RATE_FAST);
+}
+
+bool esp_link_sd_take(uint32_t clock_hz)
+{
+    esp_link_sd_take_t cfg = {
+        .mode     = ESP_LINK_SD_MODE_PROBE,
+        .flags    = 0,
+        .reserved = 0,
+        .clock_hz = clock_hz,
+    };
+
+    /* Order is load-bearing. The card must be selected before the ESP clocks
+     * its first CMD0, and our pads must be Hi-Z before the ESP drives SCK, so
+     * every local step happens BEFORE the command goes out. */
+    esp_spi_pads_release();
+    gpio_write(ESP_LINK_IOX_SD_CS, 1);   /* ACTIVE-HIGH select; held all session */
+
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    /* Generous timeout: the ESP initialises the card inside this call and the
+     * ACMD41 loop alone is allowed 1.5 s. */
+    if (!esp_link_xfer(ESP_LINK_CMD_SD_TAKE, (const uint8_t *)&cfg, sizeof(cfg),
+                       ESP_LINK_RESP_SD_TAKE, resp, sizeof(resp), &rlen, 4000)) {
+        printf("[esp_link] SD take: no response from ESP\n");
+        return false;
+    }
+    if (rlen < sizeof(int32_t)) {
+        return false;
+    }
+    int32_t err;
+    memcpy(&err, resp, sizeof(err));
+    if (err != 0) {
+        printf("[esp_link] SD take FAILED on ESP: err=%ld\n", (long)err);
+        return false;
+    }
+    return true;
+}
+
+bool esp_link_sd_give(void)
+{
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    bool acked = esp_link_xfer(ESP_LINK_CMD_SD_GIVE, NULL, 0,
+                               ESP_LINK_RESP_SD_GIVE, resp, sizeof(resp), &rlen, 2000);
+    if (!acked) {
+        printf("[esp_link] SD give: no response - forcing reclaim\n");
+    }
+
+    /* The reclaim runs whether or not the ESP answered. A silent ESP must not
+     * cost the board its SD card until the next power cycle; the card is
+     * re-initialised from CMD0 by the caller's mount retry either way. */
+    gpio_write(ESP_LINK_IOX_SD_CS, 0);   /* deselect (active-HIGH) */
+    esp_spi_pads_reclaim();
+
+    if (!acked || rlen < sizeof(int32_t)) {
+        return false;
+    }
+    int32_t err;
+    memcpy(&err, resp, sizeof(err));
+    return err == 0;
+}
+
+bool esp_link_sd_get_status(esp_link_sd_status_t *out)
+{
+    uint8_t resp[sizeof(esp_link_sd_status_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_SD_STATUS, NULL, 0,
+                       ESP_LINK_RESP_SD_STATUS, resp, sizeof(resp), &rlen, 500)) {
+        return false;
+    }
+    if (rlen < sizeof(esp_link_sd_status_t)) {
+        return false;
+    }
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+void esp_link_dump_sd_status(void)
+{
+    static const char *states[] = { "idle", "taken", "mounted", "error" };
+    static const char *types[]  = { "unknown", "SDSC v1", "SDSC v2", "SDHC/SDXC" };
+
+    esp_link_sd_status_t st;
+    if (!esp_link_sd_get_status(&st)) {
+        printf("[esp_link] SD status query FAILED (no response)\n");
+        return;
+    }
+    printf("[esp_link] SD LEASE: state=%s(%u) card=%s flags=0x%02X "
+           "last_cmd=CMD%u last_err=%ld r1_hist=%08lX\n",
+           (st.state < 4) ? states[st.state] : "?", st.state,
+           (st.card_type < 4) ? types[st.card_type] : "?",
+           st.flags, st.last_cmd, (long)st.last_err,
+           (unsigned long)st.r1_history);
+    printf("[esp_link]   stage: PARKED=%d MASTER=%d CMD0=%d CMD8=%d ACMD41=%d "
+           "OCR=%d READ=%d CID=%d\n",
+           !!(st.flags & ESP_LINK_SD_F_SLAVE_PARKED),
+           !!(st.flags & ESP_LINK_SD_F_MASTER_OK),
+           !!(st.flags & ESP_LINK_SD_F_CMD0_OK),
+           !!(st.flags & ESP_LINK_SD_F_CMD8_OK),
+           !!(st.flags & ESP_LINK_SD_F_ACMD41_OK),
+           !!(st.flags & ESP_LINK_SD_F_OCR_OK),
+           !!(st.flags & ESP_LINK_SD_F_READ_OK),
+           !!(st.flags & ESP_LINK_SD_F_CID_OK));
+    printf("[esp_link]   sectors_read=%lu crc32=%08lX last_token=0x%02X "
+           "head=%02X %02X %02X %02X %02X %02X %02X %02X\n",
+           (unsigned long)st.sectors_read, (unsigned long)st.sector0_crc32,
+           st.last_token,
+           st.sector0_head[0], st.sector0_head[1], st.sector0_head[2],
+           st.sector0_head[3], st.sector0_head[4], st.sector0_head[5],
+           st.sector0_head[6], st.sector0_head[7]);
+    /* CID bytes 3..8 are the product name in ASCII - a human-readable proof
+     * that a real card answered rather than a floating bus. */
+    printf("[esp_link]   CID mfg=0x%02X oem=%c%c name=%c%c%c%c%c\n",
+           st.cid[0],
+           (st.cid[1] >= 32 && st.cid[1] < 127) ? st.cid[1] : '?',
+           (st.cid[2] >= 32 && st.cid[2] < 127) ? st.cid[2] : '?',
+           (st.cid[3] >= 32 && st.cid[3] < 127) ? st.cid[3] : '?',
+           (st.cid[4] >= 32 && st.cid[4] < 127) ? st.cid[4] : '?',
+           (st.cid[5] >= 32 && st.cid[5] < 127) ? st.cid[5] : '?',
+           (st.cid[6] >= 32 && st.cid[6] < 127) ? st.cid[6] : '?',
+           (st.cid[7] >= 32 && st.cid[7] < 127) ? st.cid[7] : '?');
+}
+
 bool esp_link_request_download(void)
 {
     /* The stub sends RESP_ACK *before* writing the RTC force-download bit

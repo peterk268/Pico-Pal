@@ -34,6 +34,16 @@ extern "C" {
 #define ESP_LINK_IOX_ESP_EN    (14 + 48)  /* 62 - active-high ESP enable/reset */
 #define ESP_LINK_IOX_ESP_nCS   (12 + 48)  /* 60 - ESP SPI CS (unused in step 1) */
 
+/* Shared SPI0 pins + the SD card's chip select, mirrored from gpio.h for the
+ * bus lease (see esp_link_sd_take). NOTE the polarity: IOX_SD_CS is an
+ * ACTIVE-HIGH select -- the board inverts it to the card's nCS, which is why
+ * the SD driver's sd_spi_select() writes a 1. Getting this backwards makes
+ * every command the ESP sends time out, so it is spelled out here. */
+#define ESP_LINK_SPI0_SCK_PIN  2
+#define ESP_LINK_SPI0_MOSI_PIN 3
+#define ESP_LINK_SPI0_MISO_PIN 4
+#define ESP_LINK_IOX_SD_CS     (10 + 48)  /* 58 - active-HIGH SD card select   */
+
 typedef struct {
     uint8_t proto_ver;
     uint8_t running_part;   /* ESP_LINK_PART_FACTORY / ESP_LINK_PART_OTA0 */
@@ -140,6 +150,37 @@ void esp_link_ir_bringup_test(void);
  * what makes a camera able to settle the line polarity. Blocking, feeds the
  * watchdog, and leaves IR disabled on return. Bench tool, not for production. */
 void esp_link_ir_beacon(uint32_t ms, bool invert, uint8_t fill);
+
+/* ---- SD bus lease (docs/esp-sd-handover.md) --------------------------------
+ * Hand the shared spi0 bus to the ESP as MASTER so it can reach the SD card
+ * directly -- the groundwork for cart dumping, and later a WiFi file drop.
+ *
+ * CALLER CONTRACT for esp_link_sd_take(): the SD card must already be FLUSHED
+ * and f_unmount()ed, and nothing may touch spi0 (no LCD writes, no SD, no game
+ * or music) until esp_link_sd_give() returns. Exactly one FatFs owner at a
+ * time. The panel keeps showing whatever is in its GRAM, so a static session
+ * screen survives with no bus traffic at all.
+ *
+ * take() Hi-Zs the RP2350's SPI pads, asserts the card's chip select and holds
+ * it for the whole session, then tells the ESP to go. give() reverses that. On
+ * ANY failure -- including the ESP never answering -- give() still performs the
+ * full reclaim, because the alternative is a board with no SD card until it is
+ * power-cycled. Both return true on a clean round trip.
+ *
+ * `clock_hz` of 0 uses the ESP's default session clock. */
+bool esp_link_sd_take(uint32_t clock_hz);
+bool esp_link_sd_give(void);
+
+/* Read the ESP's view of the lease (state, card type, stage flags, the sector-0
+ * fingerprint). Valid after a take, and after a give until the next take. */
+bool esp_link_sd_get_status(esp_link_sd_status_t *out);
+
+/* Print that status, decoded. The ESP has no console of its own. */
+void esp_link_dump_sd_status(void);
+
+/* The Phase-0 handover proof lives in sd_handover.h, not here: it has to mount
+ * and read the card, and this translation unit deliberately stays clear of
+ * FatFs and the gpio.h/settings.h units that main.c owns. */
 
 /* Optional on-screen progress hook. When a flash (first-install or update) is
  * about to run, esp_link fires BEGIN; on success it fires DONE just before it

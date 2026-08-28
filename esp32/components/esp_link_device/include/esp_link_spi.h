@@ -61,6 +61,22 @@ void esp_link_spi_get_stats(esp_link_spi_stats_payload_t *out);
  * the UART link loop. */
 void esp_link_spi_start(void);
 
+/* ---- Bus lease hooks (SD handover; see esp_link_sd.h) ---------------------
+ * PARK releases the SPI2 peripheral so it can be re-initialised as a MASTER,
+ * and RESUME puts the slave back exactly as esp_link_spi_start() left it.
+ *
+ * Neither deletes the slave task nor removes the CS interrupt handler: the
+ * task is left blocked on its notify and the handler is only disabled, because
+ * re-creating them is how the CS-woken arming and the MISO signal-reroute
+ * gating (the two fixes that made the shared bus work at all) would get
+ * regressed. Park only touches what must be released.
+ *
+ * Safe because the RP2350 leaves IOX_ESP_nCS DEASSERTED for the whole lease --
+ * the CS ISR never fires, so the slave task cannot wake and race the master.
+ * Both return an esp_err_t (0 == OK) and are idempotent. */
+int32_t esp_link_spi_park(void);
+int32_t esp_link_spi_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

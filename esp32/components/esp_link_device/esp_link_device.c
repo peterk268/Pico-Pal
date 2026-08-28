@@ -26,6 +26,7 @@
 #include "esp_link_spi.h"   /* esp_link_spi_get_stats() */
 #include "esp_link_bt.h"    /* esp_link_bt_state() */
 #include "esp_link_ir.h"    /* IR (SIR) transmit path */
+#include "esp_link_sd.h"    /* SD bus lease (cart-dump groundwork) */
 
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
@@ -271,6 +272,36 @@ static void handle_ir_get_stats(void)
     send_frame(ESP_LINK_RESP_IR_GET_STATS, (const uint8_t *)&st, sizeof(st));
 }
 
+/* ---- SD bus lease (docs/esp-sd-handover.md) --------------------------------
+ * Like the IR handlers, TAKE/GIVE report the actual result code rather than a
+ * bare ACK: on a chip with no console, a framed reply that silently carried a
+ * failure would be indistinguishable from a working handover. */
+
+static void handle_sd_take(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_sd_take_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_sd_take_t cfg;
+    memcpy(&cfg, payload, sizeof(cfg));   /* payload[] alignment is not ours */
+    int32_t err = esp_link_sd_take(&cfg);
+    send_frame(ESP_LINK_RESP_SD_TAKE, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_sd_give(void)
+{
+    int32_t err = esp_link_sd_give();
+    send_frame(ESP_LINK_RESP_SD_GIVE, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_sd_status(void)
+{
+    esp_link_sd_status_t st;
+    esp_link_sd_get_status(&st);
+    send_frame(ESP_LINK_RESP_SD_STATUS, (const uint8_t *)&st, sizeof(st));
+}
+
 static void handle_test_event(void)
 {
     /* Ring the doorbell first, then ACK. The RP2350's UART round-trip is
@@ -382,6 +413,15 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_IR_GET_STATS:
             handle_ir_get_stats();
+            break;
+        case ESP_LINK_CMD_SD_TAKE:
+            handle_sd_take(payload, len);
+            break;
+        case ESP_LINK_CMD_SD_GIVE:
+            handle_sd_give();
+            break;
+        case ESP_LINK_CMD_SD_STATUS:
+            handle_sd_status();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

@@ -66,6 +66,14 @@
 #define ESP_LINK_CMD_IR_ENABLE          0x10u  /* payload: esp_link_ir_cfg_t   */
 #define ESP_LINK_CMD_IR_TX_BYTES        0x11u  /* payload: raw bytes to emit   */
 #define ESP_LINK_CMD_IR_GET_STATS       0x12u  /* -> esp_link_ir_stats_t       */
+/* ---- SD bus lease: hand the shared spi0 bus to the ESP as MASTER ----------
+ * Cart dumping (and later a WiFi file drop) wants the ESP writing to the SD
+ * card directly instead of every byte round-tripping through the RP2350. The
+ * RP2350 stays the lease MANAGER because it is the only side that can reach
+ * the IO-expander where every chip select lives. See docs/esp-sd-handover.md. */
+#define ESP_LINK_CMD_SD_TAKE            0x13u  /* payload: esp_link_sd_take_t  */
+#define ESP_LINK_CMD_SD_GIVE            0x14u  /* -> int32 esp_err_t           */
+#define ESP_LINK_CMD_SD_STATUS          0x15u  /* -> esp_link_sd_status_t      */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
@@ -85,6 +93,9 @@
 #define ESP_LINK_RESP_IR_ENABLE     (ESP_LINK_CMD_IR_ENABLE     | ESP_LINK_RESP_FLAG) /* 0x90 */
 #define ESP_LINK_RESP_IR_TX_BYTES   (ESP_LINK_CMD_IR_TX_BYTES   | ESP_LINK_RESP_FLAG) /* 0x91 */
 #define ESP_LINK_RESP_IR_GET_STATS  (ESP_LINK_CMD_IR_GET_STATS  | ESP_LINK_RESP_FLAG) /* 0x92 */
+#define ESP_LINK_RESP_SD_TAKE       (ESP_LINK_CMD_SD_TAKE       | ESP_LINK_RESP_FLAG) /* 0x93 */
+#define ESP_LINK_RESP_SD_GIVE       (ESP_LINK_CMD_SD_GIVE       | ESP_LINK_RESP_FLAG) /* 0x94 */
+#define ESP_LINK_RESP_SD_STATUS     (ESP_LINK_CMD_SD_STATUS     | ESP_LINK_RESP_FLAG) /* 0x95 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -193,6 +204,107 @@ typedef struct {
     uint8_t  tx_gpio;     /* pin the SIR encoder is routed to (sanity check)  */
     uint8_t  reserved;
 } esp_link_ir_stats_t;
+
+/* ---- SD bus lease types ----------------------------------------------------
+ * The lease is strictly master-driven and strictly one-owner-at-a-time: the
+ * RP2350 flushes and UNMOUNTS its FatFs, Hi-Zs its SPI pads and ASSERTS the
+ * card's chip select before it sends SD_TAKE, and does the reverse after
+ * SD_GIVE. The ESP only ever touches the bus between those two commands.
+ *
+ * The card's real CS (IOX P10) is asserted ONCE at TAKE and held for the whole
+ * session -- SD SPI mode allows CS to stay low across any number of commands,
+ * and a card that has already entered SPI mode stays there until a power cycle,
+ * even across CMD0. So the ESP re-initialises the card with CS pinned low and
+ * never needs a per-operation round trip through the RP2350's I2C expander,
+ * which is what would otherwise make this unusably slow. */
+
+/* SD_TAKE payload (8 bytes, little-endian). `clock_hz` is a field rather than a
+ * constant so the session clock can be tuned during bring-up without reflashing
+ * the ESP (which costs a lockstep version bump on both sides -- see
+ * project_esp_link); same reasoning as esp_link_ir_cfg_t.invert. */
+typedef struct {
+    uint8_t  mode;       /* ESP_LINK_SD_MODE_*                                */
+    uint8_t  flags;      /* reserved for later phases                         */
+    uint16_t reserved;
+    uint32_t clock_hz;   /* post-init session clock; 0 => ESP default         */
+} esp_link_sd_take_t;
+
+/* TAKE modes. PROBE is the Phase-0 handover proof: initialise the card and read
+ * sector 0 + the CID, nothing else. MOUNT (Phase 1+) additionally brings up a
+ * filesystem on the ESP side. */
+#define ESP_LINK_SD_MODE_PROBE  0u
+#define ESP_LINK_SD_MODE_MOUNT  1u
+
+/* Lease state, reported by SD_STATUS. */
+enum {
+    ESP_LINK_SD_ST_IDLE    = 0,  /* not leased; ESP is not touching the bus   */
+    ESP_LINK_SD_ST_TAKEN   = 1,  /* SPI master up, card initialised           */
+    ESP_LINK_SD_ST_MOUNTED = 2,  /* filesystem mounted on the ESP (phase 1+)  */
+    ESP_LINK_SD_ST_ERROR   = 3,  /* take failed; the ESP has released the bus */
+};
+
+/* Card addressing/type as the ESP determined it from CMD8 + the OCR. */
+#define ESP_LINK_SD_CARD_UNKNOWN 0u
+#define ESP_LINK_SD_CARD_SDSC_V1 1u  /* byte-addressed, pre-2.0               */
+#define ESP_LINK_SD_CARD_SDSC_V2 2u  /* byte-addressed, 2.0+                  */
+#define ESP_LINK_SD_CARD_SDHC    3u  /* block-addressed (SDHC/SDXC)           */
+
+/* How far the session got. A zero-traffic failure still says WHERE it stopped,
+ * which is the whole debug window on a chip with no console (same trick as the
+ * SPI stats flags above). */
+#define ESP_LINK_SD_F_SLAVE_PARKED 0x01u  /* SPI slave torn down, bus free    */
+#define ESP_LINK_SD_F_MASTER_OK    0x02u  /* SPI2 re-inited as master         */
+#define ESP_LINK_SD_F_CMD0_OK      0x04u  /* card answered GO_IDLE (CS low!)  */
+#define ESP_LINK_SD_F_CMD8_OK      0x08u  /* SEND_IF_COND echoed correctly    */
+#define ESP_LINK_SD_F_ACMD41_OK    0x10u  /* card left idle (init complete)   */
+#define ESP_LINK_SD_F_OCR_OK       0x20u  /* READ_OCR gave the CCS bit        */
+#define ESP_LINK_SD_F_READ_OK      0x40u  /* sector 0 read back               */
+#define ESP_LINK_SD_F_CID_OK       0x80u  /* CID read back                    */
+
+/* SD-layer failures, reported in .last_err. Negative so they can share the
+ * field with a positive esp_err_t from the SPI driver. */
+#define ESP_LINK_SD_ERR_NO_CMD0     (-1)
+#define ESP_LINK_SD_ERR_NO_ACMD41   (-2)
+#define ESP_LINK_SD_ERR_NO_OCR      (-3)
+#define ESP_LINK_SD_ERR_READ        (-4)
+#define ESP_LINK_SD_ERR_NOT_TAKEN   (-5)
+#define ESP_LINK_SD_ERR_NO_MEM      (-6)
+#define ESP_LINK_SD_ERR_BAD_MODE    (-7)
+
+/* SD_STATUS response payload (fixed 64 bytes, little-endian). */
+typedef struct {
+    uint8_t  state;            /* ESP_LINK_SD_ST_*                            */
+    uint8_t  card_type;        /* ESP_LINK_SD_CARD_*                          */
+    uint8_t  flags;            /* ESP_LINK_SD_F_* stage bitmask               */
+    uint8_t  last_cmd;         /* last SD command index attempted             */
+    int32_t  last_err;         /* ESP_LINK_SD_ERR_* or esp_err_t (0 == OK)    */
+    uint32_t r1_history;       /* last 4 R1 response bytes, newest in [7:0]   */
+    uint32_t sectors_read;
+    uint32_t sectors_written;
+    uint32_t bytes_done;       /* progress numerator   (phase 1+)             */
+    uint32_t bytes_total;      /* progress denominator (phase 1+, 0 if n/a)   */
+    uint32_t sector0_crc32;    /* CRC32 of the whole 512-byte sector 0        */
+    uint8_t  last_token;       /* last byte seen while awaiting a data token  */
+    uint8_t  reserved[3];
+    uint8_t  sector0_head[16]; /* its first 16 bytes, for eyeballing          */
+    uint8_t  cid[16];          /* raw CID register                            */
+} esp_link_sd_status_t;
+
+/* CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) -- the sector-0 fingerprint
+ * both chips compute independently so the RP2350 can prove the ESP read the
+ * same bytes it did. Bitwise on purpose: one 512-byte sector is 4096 iterations,
+ * far too cheap to justify a 1 KB table in either firmware. */
+static inline uint32_t esp_link_crc32(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
 
 /* PING/PONG payload: 4-byte magic + proto version */
 #define ESP_LINK_MAGIC0 'E'
