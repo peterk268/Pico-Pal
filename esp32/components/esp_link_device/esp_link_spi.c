@@ -108,6 +108,12 @@ static inline void IRAM_ATTR miso_drive(void)
  * spurious transactions from SD/LCD clocking the shared bus while deselected). */
 static TaskHandle_t s_task;
 
+/* Set while the SPI2 peripheral is handed to the SD master (see
+ * esp_link_spi_park). The task checks it so it can never arm a transaction on a
+ * freed peripheral, even if a stray CS edge slipped through before the CS
+ * interrupt was disabled. */
+static volatile bool s_parked;
+
 /* CS-edge ISR: MISO follows CS, and a CS-assert wakes the slave task.
  * IRAM-safe (raw register ops + a FreeRTOS FromISR notify). */
 static void IRAM_ATTR cs_edge_isr(void *arg)
@@ -222,7 +228,7 @@ static void spi_slave_task(void *arg)
          * or a whole audio burst (up to ESP_SPI_SLAVE_BUF) both complete when the
          * master deasserts CS; trans_len tells us how many bits actually arrived.
          * One arm per CS = no between-transaction re-arm for the master to race. */
-        while (!(REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT)) {
+        while (!s_parked && !(REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT)) {
             spi_slave_transaction_t t = {0};
             t.length    = ESP_SPI_SLAVE_BUF * 8;  /* in bits (max; CS ends early) */
             t.tx_buffer = s_txbuf;
@@ -241,10 +247,11 @@ static void spi_slave_task(void *arg)
     }
 }
 
-void esp_link_spi_start(void)
+/* Bring up the SPI2 slave peripheral and capture the MISO out-signal the driver
+ * routed to the pad. Shared by esp_link_spi_start() and esp_link_spi_resume()
+ * so a resumed slave is bit-for-bit the same as a freshly started one. */
+static esp_err_t slave_periph_init(void)
 {
-    s_dbg_flags |= ESP_LINK_SPI_F_START_REACHED;
-
     spi_bus_config_t bus = {
         .mosi_io_num     = ESP_SPI_SLAVE_MOSI_GPIO,
         .miso_io_num     = ESP_SPI_SLAVE_MISO_GPIO,
@@ -270,20 +277,89 @@ void esp_link_spi_start(void)
     esp_err_t err = spi_slave_initialize(ESP_SPI_SLAVE_HOST, &bus, &slv,
                                          SPI_DMA_CH_AUTO);
     s_dbg_init_err = (int32_t)err;
-    if (err == ESP_OK) {
-        s_dbg_flags |= ESP_LINK_SPI_F_INIT_OK;
-    } else {
+    if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_slave_initialize failed: %s", esp_err_to_name(err));
+        return err;
     }
+    s_dbg_flags |= ESP_LINK_SPI_F_INIT_OK;
 
     /* Capture whatever output signal the SPI driver routed to the MISO pad,
      * BEFORE we ever re-route it, so miso_drive() can restore it exactly. Read
      * from the pad's GPIO_FUNCn_OUT_SEL_CFG register (contiguous, one per GPIO;
-     * signal index is the low 9 bits). Only meaningful if init succeeded. */
-    if (err == ESP_OK) {
-        s_miso_out_sig = REG_READ(GPIO_FUNC0_OUT_SEL_CFG_REG +
-                                  ESP_SPI_SLAVE_MISO_GPIO * 4) & 0x1FFu;
+     * signal index is the low 9 bits). Re-read on every init: the driver is
+     * free to pick a different signal when the peripheral is re-created. */
+    s_miso_out_sig = REG_READ(GPIO_FUNC0_OUT_SEL_CFG_REG +
+                              ESP_SPI_SLAVE_MISO_GPIO * 4) & 0x1FFu;
+    return ESP_OK;
+}
+
+/* ---- Bus lease: hand SPI2 to the SD master and take it back ---------------
+ * Only the peripheral is released. The slave task stays alive (blocked on its
+ * notify) and the CS ISR stays installed (just masked), so resuming cannot
+ * regress the CS-woken arming or the MISO signal-reroute gating. */
+int32_t esp_link_spi_park(void)
+{
+    if (s_parked) {
+        return ESP_OK;   /* idempotent: a re-park is not an error */
     }
+    s_parked = true;
+
+    /* Mask CS first, so nothing can wake the task once the peripheral is gone.
+     * The RP2350 keeps IOX_ESP_nCS deasserted for the whole lease anyway; this
+     * is belt-and-braces against a glitch on a shared bus we no longer drive. */
+    gpio_intr_disable(ESP_SPI_SLAVE_CS_GPIO);
+
+    /* Let a transaction that was already in flight finish and the task fall out
+     * of its while loop before the peripheral disappears underneath it. */
+    vTaskDelay(pdMS_TO_TICKS(2));
+
+    /* Leave MISO truly Hi-Z: as SPI master we need that pad as an INPUT, and
+     * the SD card is about to drive it. */
+    miso_release();
+
+    esp_err_t err = spi_slave_free(ESP_SPI_SLAVE_HOST);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "spi_slave_free: %s", esp_err_to_name(err));
+        s_parked = false;
+        gpio_intr_enable(ESP_SPI_SLAVE_CS_GPIO);
+        return (int32_t)err;
+    }
+    return ESP_OK;
+}
+
+int32_t esp_link_spi_resume(void)
+{
+    if (!s_parked) {
+        return ESP_OK;
+    }
+
+    /* KNOWN WINDOW: spi_slave_initialize() routes the SPI Q signal to the MISO
+     * pad and enables its output, so between it and the miso_release() below we
+     * drive MISO for a few microseconds -- while the SD card, still selected by
+     * the RP2350 until it sees our ACK, is also driving it. Nothing is clocking
+     * SCK at that instant, so there is no transfer to corrupt, and this is the
+     * same window esp_link_spi_start() has had since the CS-gating fix landed.
+     * Phase 1 (which will have real writes in flight) should close it properly
+     * by splitting the give into "finish + drop the master" and "resume the
+     * slave", with the RP2350 deasserting the card between the two. */
+    esp_err_t err = slave_periph_init();
+    if (err != ESP_OK) {
+        return (int32_t)err;   /* stay parked; the stats will show init_err */
+    }
+
+    /* Order matters, same as at start: release MISO before the CS interrupt is
+     * live, so the first edge finds the pad in its idle (deselected) state. */
+    miso_release();
+    s_parked = false;
+    gpio_intr_enable(ESP_SPI_SLAVE_CS_GPIO);
+    return ESP_OK;
+}
+
+void esp_link_spi_start(void)
+{
+    s_dbg_flags |= ESP_LINK_SPI_F_START_REACHED;
+
+    esp_err_t err = slave_periph_init();
 
     /* Create the slave task (and publish s_task) BEFORE enabling the CS
      * interrupt, so the ISR's wake-notify always has a valid target. Only

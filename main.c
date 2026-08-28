@@ -90,6 +90,7 @@
 #include "step_app.h"
 // After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
 #include "sd_gate.h"
+#include "sd_handover.h"   /* SD bus lease phase-0 proof; needs sd.h's mount retry */
 // After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
 #include "esp_link_ui.h"
 // After esp_link.h: the Pokewalker packet layer (framing, checksum, 0xAA
@@ -395,6 +396,17 @@ int main(void)
 	uint8_t bt = esp_link_dump_heap();
 	(void)bt;
 #endif /* ESP_SPI_BRINGUP_TEST */
+
+#if ENABLE_ESP && ESP_SD_BRINGUP_TEST
+	// SD bus lease phase 0 (docs/esp-sd-handover.md): hand the shared spi0 bus to
+	// the ESP as master and have it read sector 0 with the card's chip select held
+	// low, then take the bus back. Groundwork for cart dumping. Runs here because
+	// the card must be initialized (sd_boot_gate, above) and the ESP link must be
+	// up — and before any app can touch the bus. Manages its own watchdog window:
+	// the ESP's card init is far longer than the 750ms startup timeout.
+	esp_link_sd_bringup_test();
+	watchdog_update();
+#endif
 
 #if ENABLE_ESP && ESP_IR_BRINGUP_TEST
 	// IR (docs/ir-and-pokewalker.md §7 Phase 0): configure the ESP's hardware

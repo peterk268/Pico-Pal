@@ -216,6 +216,26 @@
 #define ESP_IR_BEACON_MS 0u
 #endif
 
+/* ---- SD bus lease: Phase-0 handover proof (sd_handover.h) ----
+ * Boot-time and blocking (~1-2 s). Hands the shared spi0 bus to the ESP as SPI
+ * master, has it read sector 0 with the card's chip select held low the whole
+ * session, then reclaims. PASSES only if the RP2350's fingerprint of sector 0
+ * before the lease, the ESP's fingerprint during it, and the RP2350's again
+ * after all match -- so it proves the pads released and re-attached, that the
+ * ESP really clocked THIS card, and that the card survived.
+ *
+ * PASSED ON HARDWARE 2026-08-28 (ESP fw 1.24): all three fingerprints agreed at
+ * crc32=A115AC13 and the card identified itself as SanDisk SC16G, so this is 0.
+ * Turn it back to 1 to re-check the lease after touching esp_link_sd.c, the SPI
+ * slave park/resume, or anything that moves the shared-bus wiring.
+ *
+ * Groundwork for cart dumping (docs/esp-sd-handover.md). Nothing else in the
+ * firmware leases the bus yet, so at 0 the whole feature is dormant — the ESP
+ * still carries the code, it is simply never commanded. */
+#ifndef ESP_SD_BRINGUP_TEST
+#define ESP_SD_BRINGUP_TEST 0
+#endif
+
 /* ---- Phase 1 Test A: the Pokewalker TX-only probe (pokewalker.h) ----
  * Boot-time, blocking, serial-narrated. Puts a countdown on the console, then
  * blasts well-formed 0xFA session-start packets while you press CONNECT on a
@@ -288,7 +308,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 21   /* 1.21: IR transmit path (IrDA SIR on GPIO32) + MAX_PAYLOAD 64->128 */
+#define ESP_LINK_FW_EXPECTED_MINOR 24   /* 1.24: SD lease - precise R1 polling (fixed window swallowed CMD10 data token) */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image
