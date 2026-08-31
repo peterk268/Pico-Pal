@@ -74,6 +74,12 @@
 #define ESP_LINK_CMD_SD_TAKE            0x13u  /* payload: esp_link_sd_take_t  */
 #define ESP_LINK_CMD_SD_GIVE            0x14u  /* -> int32 esp_err_t           */
 #define ESP_LINK_CMD_SD_STATUS          0x15u  /* -> esp_link_sd_status_t      */
+#define ESP_LINK_CMD_SD_SELFTEST        0x16u  /* payload: esp_link_sd_selftest_req_t */
+
+/* ---- WiFi file transfer (docs/wifi-file-transfer.md) ---- */
+#define ESP_LINK_CMD_XFER_WIFI_START    0x17u  /* payload: esp_link_xfer_wifi_t */
+#define ESP_LINK_CMD_XFER_WIFI_STOP     0x18u  /* -> int32 esp_err_t            */
+#define ESP_LINK_CMD_XFER_STATUS        0x19u  /* -> esp_link_xfer_status_t     */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
@@ -96,6 +102,10 @@
 #define ESP_LINK_RESP_SD_TAKE       (ESP_LINK_CMD_SD_TAKE       | ESP_LINK_RESP_FLAG) /* 0x93 */
 #define ESP_LINK_RESP_SD_GIVE       (ESP_LINK_CMD_SD_GIVE       | ESP_LINK_RESP_FLAG) /* 0x94 */
 #define ESP_LINK_RESP_SD_STATUS     (ESP_LINK_CMD_SD_STATUS     | ESP_LINK_RESP_FLAG) /* 0x95 */
+#define ESP_LINK_RESP_SD_SELFTEST   (ESP_LINK_CMD_SD_SELFTEST   | ESP_LINK_RESP_FLAG) /* 0x96 */
+#define ESP_LINK_RESP_XFER_WIFI_START (ESP_LINK_CMD_XFER_WIFI_START | ESP_LINK_RESP_FLAG) /* 0x97 */
+#define ESP_LINK_RESP_XFER_WIFI_STOP  (ESP_LINK_CMD_XFER_WIFI_STOP  | ESP_LINK_RESP_FLAG) /* 0x98 */
+#define ESP_LINK_RESP_XFER_STATUS     (ESP_LINK_CMD_XFER_STATUS     | ESP_LINK_RESP_FLAG) /* 0x99 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -270,8 +280,21 @@ enum {
 #define ESP_LINK_SD_ERR_NOT_TAKEN   (-5)
 #define ESP_LINK_SD_ERR_NO_MEM      (-6)
 #define ESP_LINK_SD_ERR_BAD_MODE    (-7)
+#define ESP_LINK_SD_ERR_WRITE       (-8)   /* data response / busy timeout     */
+#define ESP_LINK_SD_ERR_NO_CSD      (-9)   /* capacity unknown -- refuse to FS */
+#define ESP_LINK_SD_ERR_MOUNT      (-10)   /* f_mount / VFS registration failed*/
+#define ESP_LINK_SD_ERR_NOT_MOUNTED (-11)  /* op needs MOUNT mode              */
 
-/* SD_STATUS response payload (fixed 64 bytes, little-endian). */
+/* Second stage bitmask, in the status byte that used to be padding. Phase 1
+ * ran out of room in `flags` (all eight bits are Phase-0 stages). */
+#define ESP_LINK_SD_F2_CSD_OK      0x01u  /* capacity parsed from the CSD     */
+#define ESP_LINK_SD_F2_FS_MOUNTED  0x02u  /* FatFs mounted on /sd             */
+#define ESP_LINK_SD_F2_WROTE       0x04u  /* at least one block written       */
+
+/* SD_STATUS response payload (68 bytes, little-endian). Grows only at the END,
+ * and only in lockstep with ESP_LINK_FW_EXPECTED_MINOR -- the RP2350 rejects a
+ * reply shorter than its own sizeof, so an ESP built before a field exists must
+ * never be talking to a RP2350 built after it. */
 typedef struct {
     uint8_t  state;            /* ESP_LINK_SD_ST_*                            */
     uint8_t  card_type;        /* ESP_LINK_SD_CARD_*                          */
@@ -285,10 +308,74 @@ typedef struct {
     uint32_t bytes_total;      /* progress denominator (phase 1+, 0 if n/a)   */
     uint32_t sector0_crc32;    /* CRC32 of the whole 512-byte sector 0        */
     uint8_t  last_token;       /* last byte seen while awaiting a data token  */
-    uint8_t  reserved[3];
+    uint8_t  flags2;           /* ESP_LINK_SD_F2_* (was padding)              */
+    uint8_t  reserved[2];
     uint8_t  sector0_head[16]; /* its first 16 bytes, for eyeballing          */
     uint8_t  cid[16];          /* raw CID register                            */
+    uint32_t sector_count;     /* card capacity in 512-byte sectors (CSD)     */
+    uint32_t fs_total_kib;     /* filesystem size, MOUNT mode only (0 if n/a) */
+    uint32_t fs_free_kib;
 } esp_link_sd_status_t;
+
+/* SD_SELFTEST (Phase 1 throughput + filesystem proof). The ESP writes a file of
+ * `kib` KiB to ESP_LINK_SD_TEST_PATH inside a MOUNT-mode lease, reads it back,
+ * and reports both timings plus the CRC32 of what it wrote. The RP2350 then
+ * reclaims the bus and checks the same file from its own FatFs: matching size
+ * and CRC prove the two filesystems agree on the bytes, which is the actual
+ * deliverable -- the timings are just how the session clock gets tuned. */
+typedef struct {
+    uint32_t kib;        /* file size in KiB; 0 => ESP default             */
+    uint32_t chunk_kib;  /* write chunk size in KiB; 0 => ESP default      */
+} esp_link_sd_selftest_req_t;
+
+typedef struct {
+    int32_t  err;        /* 0 == OK, else ESP_LINK_SD_ERR_* / FRESULT      */
+    uint32_t bytes;      /* bytes actually written                         */
+    uint32_t write_ms;
+    uint32_t read_ms;
+    uint32_t crc32;      /* CRC32 of the file contents, as the ESP saw them*/
+} esp_link_sd_selftest_t;
+
+/* Written at the root so the RP2350 can find it with a fixed path, and named
+ * so it is obvious what it is if a user ever sees it on their card. */
+#define ESP_LINK_SD_TEST_PATH "esptest.bin"
+
+/* ---- WiFi file transfer -----------------------------------------------------
+ * The handheld has no keyboard, so it never joins a network -- it HOSTS one.
+ * The ESP raises a WPA2 SoftAP whose credentials the RP2350 chooses and puts on
+ * screen, and serves the leased card as a web file manager at 192.168.4.1.
+ *
+ * Credentials come from the RP2350 because it owns the screen that displays
+ * them: deriving them anywhere else risks showing the user one password while
+ * the AP uses another. */
+/* Fixed by the IDF's default SoftAP netif, and printed on the device's own
+ * screen, so both firmwares have to agree on it. */
+#define ESP_LINK_AP_IP "192.168.4.1"
+
+typedef struct {
+    char    ssid[33];    /* NUL-terminated, 1..32 chars                       */
+    char    pass[33];    /* NUL-terminated, 8..63 chars (WPA2's own limit)    */
+    uint8_t channel;     /* 1..13; 0 => ESP default                          */
+    uint8_t reserved[3];
+} esp_link_xfer_wifi_t;
+
+/* XFER_STATUS: everything the session screen and the result screen need. Byte
+ * counters are in KiB so a long session cannot overflow 32 bits (4 TiB of
+ * headroom), which also keeps the struct free of 64-bit alignment surprises
+ * across the two compilers. */
+typedef struct {
+    uint8_t  ap_up;
+    uint8_t  http_up;
+    uint8_t  stations;     /* clients currently associated to the AP         */
+    uint8_t  fs_mounted;
+    uint32_t files_up;
+    uint32_t files_down;
+    uint32_t kib_up;
+    uint32_t kib_down;
+    uint32_t requests;
+    uint32_t errors;
+    uint32_t free_heap;    /* the RAM gate: WiFi + BT are tight together     */
+} esp_link_xfer_status_t;
 
 /* CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) -- the sector-0 fingerprint
  * both chips compute independently so the RP2350 can prove the ESP read the

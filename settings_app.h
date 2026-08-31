@@ -217,6 +217,9 @@ HIDE_APP_ROW(alarm,  APP_ALARM)
 HIDE_APP_ROW(photos, APP_PHOTOS)
 HIDE_APP_ROW(steps,  APP_STEPS)
 HIDE_APP_ROW(gmeter, APP_GMETER)
+#if ENABLE_ESP
+HIDE_APP_ROW(transfer, APP_TRANSFER)
+#endif
 
 #undef HIDE_APP_ROW
 
@@ -230,6 +233,11 @@ static const hide_app_row_t hide_app_rows[] = {
     { APP_PHOTOS, hide_apps_get_photos, hide_apps_tog_photos },
     { APP_STEPS,  hide_apps_get_steps,  hide_apps_tog_steps  },
     { APP_GMETER, hide_apps_get_gmeter, hide_apps_tog_gmeter },
+#if ENABLE_ESP
+    // File Transfer needs the ESP co-processor, so it only exists -- and only
+    // gets a row here -- on boards that have one.
+    { APP_TRANSFER, hide_apps_get_transfer, hide_apps_tog_transfer },
+#endif
 };
 #define HIDE_APPS_ROWS ((int)(sizeof(hide_app_rows) / sizeof(hide_app_rows[0])))
 

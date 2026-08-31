@@ -159,3 +159,148 @@ done:
 }
 
 #endif // ENABLE_ESP && ESP_SD_BRINGUP_TEST
+
+#if ENABLE_ESP && ESP_SD_FS_BRINGUP_TEST
+
+// ---- Phase 1: a FILESYSTEM on the leased card -------------------------------
+//
+// Phase 0 proved the ESP can clock the card. This proves it can own a FAT
+// filesystem on it: inside a MOUNT-mode lease the ESP writes a file, reads it
+// back and reports its CRC32, then we reclaim the bus and check the same file
+// through OUR FatFs. Matching size and CRC mean both filesystems agree on the
+// bytes, which is the actual prerequisite for serving the card over WiFi.
+//
+// It also prints the write and read throughput, which is how the session clock
+// gets tuned: ESP_SD_FS_TEST_HZ is sent with the take, so sweeping it needs no
+// ESP reflash.
+
+#ifndef ESP_SD_FS_TEST_KIB
+#define ESP_SD_FS_TEST_KIB 1024   // 1 MiB: enough to time, quick enough to sit through
+#endif
+#ifndef ESP_SD_FS_TEST_HZ
+#define ESP_SD_FS_TEST_HZ  0      // 0 => the ESP's own default (8 MHz)
+#endif
+
+// The ESP writes the whole file inside one blocking command, so the dog has to
+// cover it: budget the same pessimistic 100 KB/s the link client does, plus the
+// card-init headroom Phase 0 needed.
+#define SD_FS_WATCHDOG_MS (8000u + ESP_SD_FS_TEST_KIB * 10u)
+
+// CRC32 the test file through FatFs, the same way the ESP did on its side.
+static bool sd_fs_file_crc(const char *path, uint32_t *crc_out, uint32_t *size_out) {
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) {
+        printf("[sd_fs] FAIL: %s not found after the lease\n", path);
+        return false;
+    }
+    // 4KB on the HEAP: this runs on an 8KB core stack.
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) {
+        f_close(&f);
+        printf("[sd_fs] FAIL: no heap for the verify buffer\n");
+        return false;
+    }
+    uint32_t crc = 0xFFFFFFFFu, total = 0;
+    UINT n = 0;
+    while (f_read(&f, buf, 4096, &n) == FR_OK && n > 0) {
+        for (UINT i = 0; i < n; i++) {
+            crc ^= buf[i];
+            for (int b = 0; b < 8; b++) {
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+            }
+        }
+        total += n;
+        watchdog_update();   // a multi-MB verify outlasts any sane dog window
+    }
+    free(buf);
+    f_close(&f);
+    *crc_out = crc ^ 0xFFFFFFFFu;
+    *size_out = total;
+    return true;
+}
+
+void esp_link_sd_fs_test(void) {
+    printf("\n===== SD FILESYSTEM TEST (phase 1) =====\n");
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    hold_power();
+    watchdog_enable(SD_FS_WATCHDOG_MS, true);
+
+    bool pass = false;
+    esp_link_sd_selftest_t res = {0};
+    bool have_res = false;
+
+    if (!sd_mount_retry("sd_fs")) {
+        printf("[sd_fs] FAIL: card not mountable before the test\n");
+        goto done;
+    }
+    f_unmount(pSD->pcName);
+
+    if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, ESP_SD_FS_TEST_HZ)) {
+        printf("[sd_fs] FAIL: MOUNT-mode take refused — the ESP could not mount "
+               "the card:\n");
+        esp_link_dump_sd_status();
+        goto remount;
+    }
+    esp_link_dump_sd_status();
+
+    have_res = esp_link_sd_selftest(ESP_SD_FS_TEST_KIB, 8, &res);
+    if (!have_res) {
+        printf("[sd_fs] FAIL: no selftest result from the ESP\n");
+    } else if (res.err != 0) {
+        printf("[sd_fs] FAIL: ESP selftest err=%ld after %lu bytes\n",
+               (long)res.err, (unsigned long)res.bytes);
+    } else {
+        printf("[sd_fs] ESP wrote %lu B in %lu ms (%lu KB/s), read back in "
+               "%lu ms (%lu KB/s), crc32=%08lX\n",
+               (unsigned long)res.bytes, (unsigned long)res.write_ms,
+               (unsigned long)(res.write_ms ? res.bytes / res.write_ms : 0),
+               (unsigned long)res.read_ms,
+               (unsigned long)(res.read_ms ? res.bytes / res.read_ms : 0),
+               (unsigned long)res.crc32);
+    }
+
+    if (!esp_link_sd_give()) {
+        printf("[sd_fs] give did not ACK cleanly (bus was reclaimed anyway)\n");
+    }
+
+remount:
+    sd_mark_uninitialized(pSD);
+    if (!sd_mount_retry("sd_fs-reclaim")) {
+        printf("[sd_fs] FAIL: card did not come back after the lease\n");
+        goto done;
+    }
+
+    if (have_res && res.err == 0) {
+        uint32_t crc = 0, size = 0;
+        if (sd_fs_file_crc(ESP_LINK_SD_TEST_PATH, &crc, &size)) {
+            if (size != res.bytes) {
+                printf("[sd_fs] FAIL: size mismatch (esp=%lu ours=%lu)\n",
+                       (unsigned long)res.bytes, (unsigned long)size);
+            } else if (crc != res.crc32) {
+                printf("[sd_fs] FAIL: content mismatch (esp=%08lX ours=%08lX) — "
+                       "the two filesystems do not agree on the bytes\n",
+                       (unsigned long)res.crc32, (unsigned long)crc);
+            } else {
+                pass = true;
+            }
+        }
+    }
+    f_unmount(pSD->pcName);
+
+done:
+    if (pass) {
+        printf("[sd_fs] PASS — the ESP created a %lu-byte file on the leased "
+               "card and our FatFs reads back the identical bytes "
+               "(crc32=%08lX).\n",
+               (unsigned long)res.bytes, (unsigned long)res.crc32);
+    } else {
+        printf("[sd_fs] TEST FAILED\n");
+    }
+
+    watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
+    release_power();
+    printf("===== SD FILESYSTEM TEST DONE =====\n\n");
+}
+
+#endif // ENABLE_ESP && ESP_SD_FS_BRINGUP_TEST

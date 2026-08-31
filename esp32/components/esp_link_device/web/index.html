@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pico Pal Files</title>
+<style>
+:root{--bg:#12141a;--fg:#e8eaf0;--dim:#8b93a7;--line:#262a35;--accent:#5b9dff;--warn:#ff6b6b;--card:#1a1d26}
+@media(prefers-color-scheme:light){:root{--bg:#f6f7fa;--fg:#151821;--dim:#666e80;--line:#dfe3ec;--accent:#2f6fd0;--warn:#c62828;--card:#fff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
+/* The whole header sticks, and the progress panel lives INSIDE it, so an
+   upload stays visible no matter how far down the list you have scrolled. */
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 14px 0;z-index:5}
+h1{font-size:16px;margin:0 0 6px}
+#crumb{font-size:13px;color:var(--dim);word-break:break-all}
+#crumb a{color:var(--accent);text-decoration:none}
+#bar{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+button,label.btn{background:var(--accent);color:#fff;border:0;border-radius:7px;padding:7px 12px;font-size:14px;cursor:pointer;display:inline-block}
+button.sec{background:transparent;color:var(--accent);border:1px solid var(--line)}
+button.danger{background:var(--warn)}
+#free{font-size:12px;color:var(--dim);margin:6px 0 10px}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:6px;padding:11px 14px;border-bottom:1px solid var(--line)}
+li .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+li .sz{font-size:12px;color:var(--dim);white-space:nowrap;margin-right:4px}
+li .ic{width:18px;text-align:center;flex:none}
+li .act{color:var(--dim);cursor:pointer;padding:4px 6px;flex:none;font-size:15px}
+li .act:hover{color:var(--accent)}
+li .act.x:hover{color:var(--warn)}
+/* Upload lock: while a transfer is running, everything that would touch the
+   card is inert. Navigating mid-upload used to stall the transfer, because the
+   ESP serves one request at a time. */
+body.busy #list,body.busy #bar{opacity:.45;pointer-events:none}
+#prog{display:none;padding:8px 0 10px}
+body.busy #prog{display:block}
+#pb{height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+#pf{height:100%;width:0;background:var(--accent);transition:width .15s}
+#msg{font-size:13px;margin-bottom:5px;display:flex;gap:8px;align-items:center}
+#msgtxt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#cancel{padding:3px 9px;font-size:12px}
+#drop{position:fixed;inset:0;background:rgba(91,157,255,.18);border:3px dashed var(--accent);display:none;align-items:center;justify-content:center;font-size:20px;z-index:20}
+#drop.on{display:flex}
+#empty{padding:28px 14px;color:var(--dim);text-align:center}
+/* Image viewer */
+#view{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;flex-direction:column;z-index:30}
+#view.on{display:flex}
+#vtop{display:flex;gap:8px;align-items:center;padding:10px 14px;color:#fff}
+#vname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
+#vwrap{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:10px}
+#vimg{max-width:100%;max-height:100%;object-fit:contain}
+</style>
+</head>
+<body>
+<header>
+  <h1>Pico Pal &mdash; SD card</h1>
+  <div id="crumb"></div>
+  <div id="bar">
+    <label class="btn">Upload<input id="fi" type="file" multiple hidden></label>
+    <button class="sec" id="nf">New folder</button>
+    <button class="sec" id="rf">Refresh</button>
+    <button class="sec" id="hid">Show hidden</button>
+  </div>
+  <div id="free"></div>
+  <div id="prog">
+    <div id="msg"><span id="msgtxt"></span><button class="danger" id="cancel">Cancel</button></div>
+    <div id="pb"><div id="pf"></div></div>
+  </div>
+</header>
+<ul id="list"></ul>
+<div id="empty" hidden>This folder is empty.</div>
+<div id="drop">Drop files to upload</div>
+
+<div id="view">
+  <div id="vtop">
+    <span id="vname"></span>
+    <button class="sec" id="vdl">Download</button>
+    <button class="sec" id="vclose">Close</button>
+  </div>
+  <div id="vwrap"><img id="vimg" alt=""></div>
+</div>
+
+<script>
+var cwd = "/";
+var entries = [];
+var showHidden = false;
+var busy = false;
+var queue = [];
+var curXhr = null;
+var cancelled = false;
+
+function E(id){ return document.getElementById(id); }
+
+function human(n){
+  if (n < 1024) return n + " B";
+  var u = ["KB","MB","GB"], i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < 2);
+  return n.toFixed(n < 10 ? 1 : 0) + " " + u[i];
+}
+
+function esc(s){
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+
+function join(dir, name){ return dir === "/" ? "/" + name : dir + "/" + name; }
+
+function isImage(n){ return /\.(png|jpe?g|gif|bmp|webp)$/i.test(n); }
+
+/* Dotfiles plus the folders Windows and macOS scatter over a FAT card. They are
+   never what someone came here to manage, and on a phone they are just noise in
+   front of the ROMs. "Show hidden" brings them back. */
+function isHidden(n){
+  return n.charAt(0) === "." || n === "System Volume Information";
+}
+
+function setBusy(on){
+  busy = on;
+  document.body.className = on ? "busy" : "";
+}
+
+function crumbs(){
+  var parts = cwd.split("/").filter(Boolean), html = '<a href="#" data-p="/">SD</a>', acc = "";
+  for (var i = 0; i < parts.length; i++){
+    acc += "/" + parts[i];
+    html += ' / <a href="#" data-p="' + esc(acc) + '">' + esc(parts[i]) + "</a>";
+  }
+  E("crumb").innerHTML = html;
+  var links = E("crumb").querySelectorAll("a");
+  for (var j = 0; j < links.length; j++){
+    links[j].onclick = function(ev){
+      ev.preventDefault();
+      if (busy) return;           /* navigation is locked during a transfer */
+      go(this.getAttribute("data-p"));
+    };
+  }
+}
+
+function go(p){ cwd = p || "/"; load(); }
+
+function load(){
+  crumbs();
+  fetch("/api/ls?p=" + encodeURIComponent(cwd)).then(function(r){
+    if (!r.ok) throw new Error("cannot open folder");
+    return r.json();
+  }).then(function(d){
+    E("free").textContent = human(d.free_kib * 1024) + " free of " + human(d.total_kib * 1024);
+    entries = d.e;
+    render();
+  }).catch(function(err){ alert(err.message); });
+}
+
+function render(){
+  var e = entries.filter(function(it){ return showHidden || !isHidden(it.n); });
+  e.sort(function(a,b){
+    if (a.d !== b.d) return b.d - a.d;
+    return a.n.toLowerCase() < b.n.toLowerCase() ? -1 : 1;
+  });
+  var ul = E("list");
+  ul.innerHTML = "";
+  E("empty").hidden = e.length > 0;
+  e.forEach(function(it){
+    var li = document.createElement("li");
+    var icon = it.d ? "&#128193;" : (isImage(it.n) ? "&#128444;" : "&#128196;");
+    li.innerHTML = '<span class="ic">' + icon + '</span>' +
+                   '<span class="nm">' + esc(it.n) + '</span>' +
+                   '<span class="sz">' + (it.d ? "" : human(it.s)) + '</span>' +
+                   (it.d ? "" : '<span class="act dl" title="Download">&#11015;</span>') +
+                   '<span class="act x" title="Delete">&#10005;</span>';
+    li.querySelector(".nm").onclick = function(){
+      if (busy) return;
+      if (it.d) go(join(cwd, it.n));
+      else if (isImage(it.n)) view(it.n);
+      else download(it.n);
+    };
+    if (!it.d) li.querySelector(".dl").onclick = function(){ if (!busy) download(it.n); };
+    li.querySelector(".x").onclick = function(){ if (!busy) del(it); };
+    ul.appendChild(li);
+  });
+}
+
+function download(name){
+  window.location = "/api/dl?p=" + encodeURIComponent(join(cwd, name));
+}
+
+/* Images open in place. The server serves them with a real image/* type and no
+   Content-Disposition when v=1, so the browser renders instead of saving. */
+function view(name){
+  E("vname").textContent = name;
+  E("vimg").src = "/api/dl?v=1&p=" + encodeURIComponent(join(cwd, name));
+  E("vdl").onclick = function(){ download(name); };
+  E("view").className = "on";
+}
+E("vclose").onclick = function(){
+  E("view").className = "";
+  E("vimg").src = "";      /* stop the transfer if it is still streaming */
+};
+
+function del(it){
+  if (!confirm("Delete " + it.n + "?")) return;
+  fetch("/api/rm?p=" + encodeURIComponent(join(cwd, it.n)), {method:"POST"})
+    .then(function(r){ return r.ok ? load() : r.text().then(function(t){ alert(t); }); });
+}
+
+E("nf").onclick = function(){
+  var n = prompt("Folder name");
+  if (!n) return;
+  fetch("/api/mkdir?p=" + encodeURIComponent(join(cwd, n)), {method:"POST"})
+    .then(function(r){ return r.ok ? load() : r.text().then(function(t){ alert(t); }); });
+};
+E("rf").onclick = load;
+E("hid").onclick = function(){
+  showHidden = !showHidden;
+  this.textContent = showHidden ? "Hide hidden" : "Show hidden";
+  render();
+};
+E("fi").onchange = function(){ upload(Array.prototype.slice.call(this.files)); this.value = ""; };
+
+E("cancel").onclick = function(){
+  cancelled = true;
+  queue = [];
+  if (curXhr) curXhr.abort();   /* the ESP unlinks the partial file itself */
+};
+
+/* Uploads run one at a time: the card is a single SPI device and the ESP has
+   one server task, so parallel PUTs would only interleave writes. The whole UI
+   is locked for the duration -- navigating mid-upload issues a listing request
+   that the single-threaded server cannot answer until the upload finishes, and
+   that read as the transfer "pausing". */
+function upload(files){
+  if (!files.length) return;
+  queue = queue.concat(files);
+  cancelled = false;
+  if (!busy) { setBusy(true); next(); }
+}
+
+function next(){
+  if (cancelled || !queue.length){
+    setBusy(false);
+    curXhr = null;
+    E("pf").style.width = "0";
+    load();
+    return;
+  }
+  var f = queue.shift();
+  var total = queue.length + 1;
+  E("msgtxt").textContent = "Uploading " + f.name + " (" + human(f.size) + ")" +
+                            (queue.length ? "  ·  " + queue.length + " more" : "");
+  E("pf").style.width = "0";
+
+  var x = new XMLHttpRequest();
+  curXhr = x;
+  x.open("POST", "/api/up?p=" + encodeURIComponent(join(cwd, f.name)));
+  x.upload.onprogress = function(ev){
+    if (ev.lengthComputable) E("pf").style.width = (ev.loaded / ev.total * 100) + "%";
+  };
+  x.onload = function(){
+    if (x.status !== 200) alert(f.name + ": " + x.responseText);
+    next();
+  };
+  x.onerror = function(){
+    if (!cancelled) alert("Upload failed: " + f.name + ". Stay on the Pico Pal network and try again.");
+    next();
+  };
+  x.onabort = function(){ next(); };
+  x.send(f);
+  void total;
+}
+
+var dragDepth = 0;
+window.addEventListener("dragenter", function(e){ e.preventDefault(); if (++dragDepth === 1 && !busy) E("drop").className = "on"; });
+window.addEventListener("dragover", function(e){ e.preventDefault(); });
+window.addEventListener("dragleave", function(){ if (--dragDepth <= 0){ dragDepth = 0; E("drop").className = ""; } });
+window.addEventListener("drop", function(e){
+  e.preventDefault();
+  dragDepth = 0;
+  E("drop").className = "";
+  if (busy) return;
+  if (e.dataTransfer && e.dataTransfer.files.length) upload(Array.prototype.slice.call(e.dataTransfer.files));
+});
+
+load();
+</script>
+</body>
+</html>

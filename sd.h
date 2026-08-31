@@ -5074,15 +5074,16 @@ typedef enum {
     APP_PHOTOS   = 3,
     APP_STEPS    = 4,
     APP_GMETER   = 5,
-    APP_SETTINGS = 6,
-    APP_COUNT    = 7
+    APP_TRANSFER = 6,
+    APP_SETTINGS = 7,
+    APP_COUNT    = 8
 } launcher_app_t;
 
 // Display names, keyed by the enum above. Shared so the launcher carousel and
 // the Settings app's "Hide Apps" rows can never drift apart — add an app to the
 // enum and both screens pick the name up from here.
 static const char *const launcher_app_names[APP_COUNT] = {
-    "Games", "Music", "Alarm", "Photos", "Steps", "G-Meter", "Settings"
+    "Games", "Music", "Alarm", "Photos", "Steps", "G-Meter", "Transfer", "Settings"
 };
 
 typedef struct {
@@ -6316,6 +6317,10 @@ launcher_app_t run_launcher(void) {
     st->icon_data[APP_GMETER]    = launcher_icon_gmeter_png;
     st->icon_data_len[APP_GMETER] = launcher_icon_gmeter_png_len;
 #endif
+#ifdef HAVE_launcher_icon_transfer_png
+    st->icon_data[APP_TRANSFER]  = launcher_icon_transfer_png;
+    st->icon_data_len[APP_TRANSFER] = launcher_icon_transfer_png_len;
+#endif
 #ifdef HAVE_launcher_icon_settings_png
     st->icon_data[APP_SETTINGS]  = launcher_icon_settings_png;
     st->icon_data_len[APP_SETTINGS] = launcher_icon_settings_png_len;
@@ -6330,6 +6335,7 @@ launcher_app_t run_launcher(void) {
     st->hint[APP_PHOTOS]   = "View your pics";
     st->hint[APP_STEPS]    = "Take a walk";
     st->hint[APP_GMETER]   = "Drive your car";
+    st->hint[APP_TRANSFER] = "Wi-Fi file drop";
     st->hint[APP_SETTINGS] = "Perfect your Pal";
 
     // Build the carousel order: every app the user hasn't hidden, in enum order.
@@ -6338,6 +6344,11 @@ launcher_app_t run_launcher(void) {
     st->vis_n = 0;
     for (int i = 0; i < APP_COUNT; i++) {
         if (i != APP_SETTINGS && (g_hidden_apps & (1u << i))) continue;
+#if !ENABLE_ESP
+        // File Transfer is the ESP co-processor's app; a legacy board has no
+        // radio to host the network on, so the slot simply does not exist.
+        if (i == APP_TRANSFER) continue;
+#endif
         st->vis[st->vis_n++] = (uint8_t)i;
     }
 
@@ -6347,6 +6358,7 @@ launcher_app_t run_launcher(void) {
     st->fallback_col[APP_PHOTOS]   = 0xC71585;
     st->fallback_col[APP_STEPS]    = 0x00BFA5;
     st->fallback_col[APP_GMETER]   = 0x9040C0;
+    st->fallback_col[APP_TRANSFER] = 0x0288D1;
     st->fallback_col[APP_SETTINGS] = 0x607D8B;
 
     // App icons are embedded at build time from the project's images/ folder.

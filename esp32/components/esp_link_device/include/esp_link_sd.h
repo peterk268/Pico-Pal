@@ -67,6 +67,23 @@ int32_t esp_link_sd_give(void);
  * ESP_LINK_SD_ST_IDLE if a session has never run. */
 void esp_link_sd_get_status(esp_link_sd_status_t *out);
 
+/* ---- Block device, for the FatFs diskio glue in esp_link_sd_fat.c ----------
+ *
+ * Valid ONLY between a successful take and the matching give; outside that the
+ * bus belongs to the RP2350 and every call returns ESP_LINK_SD_ERR_NOT_TAKEN.
+ * None of this is thread-safe: the lease is serviced from the single link task,
+ * and the HTTP server (Phase 2) runs its filesystem work on that same task for
+ * exactly this reason. */
+
+/* Card capacity in 512-byte sectors, parsed from the CSD. 0 until a take. */
+uint32_t esp_link_sd_sector_count(void);
+
+/* Multi-sector transfers use CMD18/CMD25 streams; `count == 1` falls back to
+ * the single-block commands. `dst`/`src` need not be DMA-capable -- everything
+ * moves through the session's own DMA scratch. */
+int32_t esp_link_sd_read_sectors(uint32_t lba, uint8_t *dst, uint32_t count);
+int32_t esp_link_sd_write_sectors(uint32_t lba, const uint8_t *src, uint32_t count);
+
 #ifdef __cplusplus
 }
 #endif

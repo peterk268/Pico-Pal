@@ -17,6 +17,7 @@
  */
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -47,7 +48,16 @@ static const char *TAG = "esp_link_bt";
  * count = w - r, free = CAP - count (uint32 wrap is fine for the difference).
  * ~278 ms deep to cover BT buffering latency + producer jitter + SD-save gaps. */
 #define BT_RING_FRAMES     12288u                 /* 48 KB; ~278 ms @ 44.1 kHz  */
-static int16_t s_ring[BT_RING_FRAMES * 2];
+
+/* HEAP, not .bss. At 48 KB this is by far the largest single object in the
+ * firmware, and as a static array it pushed the image past the ESP32's DRAM
+ * segment once the WiFi stack was linked in alongside Bluetooth (both are
+ * resident in one image even though a file-transfer session and BT audio can
+ * never be live at the same time). Allocated by esp_link_bt_start() and freed
+ * by esp_link_bt_stop(), so the RAM belongs to whichever feature is actually
+ * running. Every access is guarded: a NULL ring behaves as permanently empty,
+ * which degrades to silence rather than a crash. */
+static int16_t *s_ring;
 static volatile uint32_t s_ring_w, s_ring_r;      /* frame indices, free-running */
 
 /* Demand-refill doorbell: when the A2DP consumer has drained the ring to at least
@@ -269,6 +279,7 @@ static void bt_app_a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
  * slave task as AUDIO chunks arrive). Drops the tail if the ring is full. */
 void esp_link_bt_audio_push(const int16_t *pcm, uint16_t nframes)
 {
+    if (!s_ring) return;
     uint32_t w = s_ring_w;
     uint32_t freef = BT_RING_FRAMES - (w - s_ring_r);
     if (nframes > freef) {
@@ -305,6 +316,7 @@ static void bt_ring_flush(void)
 /* Ring free space in frames (for the MISO flow-control status). */
 uint16_t esp_link_bt_audio_free(void)
 {
+    if (!s_ring) return 0;   /* no ring == no room; the RP2350 stops pushing */
     uint32_t f = BT_RING_FRAMES - (s_ring_w - s_ring_r);
     return f > 0xFFFFu ? 0xFFFFu : (uint16_t)f;
 }
@@ -318,6 +330,10 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len)
     }
     int need = len / 4;
     int16_t *out = (int16_t *)data;
+    if (!s_ring) {                           /* ring released -> encode silence */
+        memset(data, 0, (size_t)need * 4);
+        return need * 4;
+    }
     uint32_t w = s_ring_w;                   /* snapshot producer index once     */
     __atomic_thread_fence(__ATOMIC_ACQUIRE); /* ...before reading the ring data  */
     uint32_t r = s_ring_r;
@@ -464,6 +480,18 @@ void esp_link_bt_start(void)
 {
     s_bt_state = ESP_LINK_BT_READY;   /* provisional; set OFF again on failure */
 
+    if (!s_ring) {
+        s_ring = malloc(sizeof(int16_t) * BT_RING_FRAMES * 2);
+        if (!s_ring) {
+            ESP_LOGE(TAG, "no heap for the %u KB audio ring",
+                     (unsigned)(sizeof(int16_t) * BT_RING_FRAMES * 2 / 1024));
+            s_bt_state = ESP_LINK_BT_OFF;
+            return;
+        }
+        s_ring_w = 0;
+        s_ring_r = 0;
+    }
+
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
@@ -517,4 +545,35 @@ void esp_link_bt_start(void)
 
     s_bt_state = ESP_LINK_BT_READY;
     ESP_LOGI(TAG, "A2DP source ready (idle), name '%s'", LOCAL_DEVICE_NAME);
+}
+
+/* Shut the whole Bluetooth stack down and give its memory back.
+ *
+ * Exists for the WiFi file-transfer session: the ESP32 cannot afford the
+ * Bluetooth host, the Bluetooth controller and a WiFi SoftAP at once, and it
+ * does not have to -- a transfer session has no audio (the RP2350 has handed
+ * the SD card away, so there is nothing to play). The RP2350 calls this before
+ * raising the AP and calls esp_link_bt_start() again after the session, so
+ * Bluetooth is back exactly as it was without a reboot.
+ *
+ * Teardown order is the documented reverse of bring-up. Each step is allowed to
+ * fail: a stack that was never up, or is already half down, must still end with
+ * the ring freed and the state OFF. */
+void esp_link_bt_stop(void)
+{
+    esp_a2d_source_deinit();
+    esp_bluedroid_disable();
+    esp_bluedroid_deinit();
+    esp_bt_controller_disable();
+    esp_bt_controller_deinit();
+    bt_app_task_shut_down();
+
+    if (s_ring) {
+        free(s_ring);
+        s_ring = NULL;
+    }
+    s_ring_w = 0;
+    s_ring_r = 0;
+    s_bt_state = ESP_LINK_BT_OFF;
+    ESP_LOGI(TAG, "Bluetooth stopped, RAM released");
 }

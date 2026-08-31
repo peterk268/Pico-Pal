@@ -190,9 +190,15 @@ Watchdog: the test widens the dog to 8 s for the session and restores
 far past the 750 ms startup window. It also wraps the session in
 `hold_power()`.
 
-**Phase 1 — ESP filesystem write:** ESP mounts via `esp_vfs_fat`, writes
-`/sd/esp_test.bin` (a few MB, timed → gives real session throughput), unmounts;
-RP2350 remounts and verifies size+CRC. Proves the actual cart-dump data path.
+**Phase 1 — ESP filesystem write — WRITTEN, awaiting hardware.** Done not via
+`esp_vfs_fat`'s sdspi host but as a custom `ff_diskio` driver over the Phase-0
+block layer (`esp_link_sd_fat.c`): sdspi wants to own the chip select, card
+power and card init, and all three belong to the RP2350 here. `SD_TAKE` gained a
+real `MOUNT` mode; `esp_link_sd.c` gained CMD9 (capacity from the CSD),
+CMD18/CMD25 multi-sector streams and a polled write data-response. `SD_SELFTEST`
+writes a 1 MiB file, reads it back and reports timings + CRC32, and the RP2350
+verifies the same file through its own FatFs after reclaiming
+(`ESP_SD_FS_BRINGUP_TEST`, sd_handover.h). See `docs/wifi-file-transfer.md` §7.
 
 Two things Phase 0 leaves on Phase 1's desk, both already understood:
 1. **Close the MISO overlap window** (§6.1) before real writes are in flight —
@@ -206,8 +212,19 @@ Two things Phase 0 leaves on Phase 1's desk, both already understood:
 feeds the ESP; ESP streams to `ROMs/<title>.gb(c)` with the session screen +
 cancel + result UI. Details depend on the accessory design — separate plan.
 
-**Phase 3 — Transfer Files app (WiFi):** same lease, ESP brings up WiFi +
-HTTP/FTP upload UI. Explicitly out of scope until cart dumping is solid.
+**Phase 3 — File Transfer app (WiFi) — WRITTEN, awaiting hardware.** Done BEFORE
+phase 2, at the user's call: cart dumping needs an accessory-port reader that
+does not exist yet, and nothing in the WiFi path depends on it. The ESP hosts a
+WPA2 SoftAP (no keyboard on this device, so it never joins a network) and serves
+the leased card as a web file manager at 192.168.4.1. Full design, the
+Bluetooth-vs-WiFi RAM story, and the hardware checklist are in
+**`docs/wifi-file-transfer.md`**.
+
+One correction to §3 above that this phase established: the session screen does
+NOT have to be static. Pixels reach the panel over the DPI path core1 scans out
+of `lvgl_fb`; only ILI9488 *command* writes use the leased SPI bus. An app that
+issues none of those can keep its screen fully live for the whole lease, which
+is what the File Transfer app does.
 
 ## 6. Open questions / risks
 

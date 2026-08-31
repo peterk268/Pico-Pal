@@ -30,6 +30,13 @@ extern "C" {
  * connect). Non-blocking. Call once from app_main. */
 void esp_link_bt_start(void);
 
+/* Tear the Bluetooth stack down and release its RAM (including the 48 KB audio
+ * ring). Used by the WiFi file-transfer session, which cannot share the chip's
+ * internal memory with the Bluetooth host and controller -- and does not need
+ * to, since a session has no audio. Reversible: call esp_link_bt_start() again
+ * afterwards. Idempotent. */
+void esp_link_bt_stop(void);
+
 /* Current coarse state (ESP_LINK_BT_*). ESP_LINK_BT_OFF until start(). */
 uint8_t esp_link_bt_state(void);
 

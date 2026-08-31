@@ -78,6 +78,19 @@ static bool uart_tx_all(const uint8_t *buf, size_t n, uint32_t timeout_ms)
     return true;
 }
 
+/* Busy-wait for one byte until the deadline.
+ *
+ * FEEDS THE WATCHDOG. This is the single blocking point of every link call, and
+ * some of them legitimately wait seconds: SD_GIVE is allowed 10 s (it stops an
+ * HTTP server and unmounts a filesystem on the ESP) and the WiFi start/stop
+ * pair 8 s each (they tear down and rebuild the whole Bluetooth stack). The
+ * RP2350's watchdog CANNOT be widened past ~8.3 s -- that is a hardware limit
+ * on the counter -- so a caller cannot simply arm a longer dog to cover them.
+ * Without this feed, any link call slower than the current window resets the
+ * board mid-session, which is exactly what the File Transfer app did.
+ *
+ * Safe because this loop is bounded by `deadline_ms` regardless: a hung ESP
+ * postpones the dog by at most the caller's own timeout, never indefinitely. */
 static bool uart_rx_one(uint8_t *b, uint32_t deadline_ms)
 {
     while (now_ms() <= deadline_ms) {
@@ -85,6 +98,7 @@ static bool uart_rx_one(uint8_t *b, uint32_t deadline_ms)
             *b = (uint8_t)uart_getc(ESP_LINK_UART);
             return true;
         }
+        watchdog_update();
     }
     return false;
 }
@@ -548,6 +562,39 @@ void esp_link_ir_bringup_test(void)
 #endif
 }
 
+/* Name an error the ESP reported. Worth the table: the ESP's console is
+ * DISABLED (CONFIG_ESP_CONSOLE_UART_NONE -- UART0 carries this binary protocol,
+ * so any log text would corrupt framing), which means its own ESP_LOGE
+ * explaining a failure goes nowhere and this side sees only a number. Decoding
+ * the common esp_err_t values here is the whole debug channel. */
+static const char *esp_link_err_name(int32_t err)
+{
+    switch (err) {
+    /* Our own SD-layer codes are negative; see esp_link_proto.h. */
+    case ESP_LINK_SD_ERR_NO_CMD0:      return "card did not answer CMD0";
+    case ESP_LINK_SD_ERR_NO_ACMD41:    return "card never left idle (ACMD41)";
+    case ESP_LINK_SD_ERR_NO_OCR:       return "no OCR";
+    case ESP_LINK_SD_ERR_READ:         return "sector read failed";
+    case ESP_LINK_SD_ERR_NOT_TAKEN:    return "no lease held";
+    case ESP_LINK_SD_ERR_NO_MEM:       return "out of memory on the ESP";
+    case ESP_LINK_SD_ERR_BAD_MODE:     return "bad take mode";
+    case ESP_LINK_SD_ERR_WRITE:        return "sector write failed";
+    case ESP_LINK_SD_ERR_NO_CSD:       return "could not read the card capacity";
+    case ESP_LINK_SD_ERR_MOUNT:        return "ESP could not mount the filesystem";
+    case ESP_LINK_SD_ERR_NOT_MOUNTED:  return "not mounted";
+    /* esp_err_t values, positive. Only the ones this link can actually see. */
+    case 0x101:                        return "ESP_ERR_NO_MEM";
+    case 0x102:                        return "ESP_ERR_INVALID_ARG - check the "
+                                              "httpd socket budget vs CONFIG_LWIP_MAX_SOCKETS";
+    case 0x103:                        return "ESP_ERR_INVALID_STATE";
+    case 0x104:                        return "ESP_ERR_INVALID_SIZE";
+    case 0x105:                        return "ESP_ERR_NOT_FOUND";
+    case 0x106:                        return "ESP_ERR_NOT_SUPPORTED";
+    case 0x107:                        return "ESP_ERR_TIMEOUT";
+    default:                           return "unknown";
+    }
+}
+
 /* ------------------------------------------------------- SD bus lease ------
  * See esp_link.h for the caller contract and docs/esp-sd-handover.md for the
  * design. The RP2350 is the lease MANAGER purely because it is the only side
@@ -582,8 +629,13 @@ static void esp_spi_pads_reclaim(void)
 
 bool esp_link_sd_take(uint32_t clock_hz)
 {
+    return esp_link_sd_take_mode(ESP_LINK_SD_MODE_PROBE, clock_hz);
+}
+
+bool esp_link_sd_take_mode(uint8_t mode, uint32_t clock_hz)
+{
     esp_link_sd_take_t cfg = {
-        .mode     = ESP_LINK_SD_MODE_PROBE,
+        .mode     = mode,
         .flags    = 0,
         .reserved = 0,
         .clock_hz = clock_hz,
@@ -610,7 +662,13 @@ bool esp_link_sd_take(uint32_t clock_hz)
     int32_t err;
     memcpy(&err, resp, sizeof(err));
     if (err != 0) {
-        printf("[esp_link] SD take FAILED on ESP: err=%ld\n", (long)err);
+        printf("[esp_link] SD take FAILED on ESP: err=%ld (%s)\n",
+               (long)err, esp_link_err_name(err));
+        /* The ESP releases the bus itself on any take failure, but our pads are
+         * still Hi-Z and the card is still selected -- undo both, or the caller
+         * is left with no SD card and no way to notice why. */
+        gpio_write(ESP_LINK_IOX_SD_CS, 0);
+        esp_spi_pads_reclaim();
         return false;
     }
     return true;
@@ -620,8 +678,14 @@ bool esp_link_sd_give(void)
 {
     uint8_t resp[4];
     uint8_t rlen = 0;
+    /* 10 s, not 2: GIVE is no longer a quick teardown. It stops the HTTP file
+     * server (httpd_stop joins the server task, so a client stalled mid-upload
+     * has to time out first) and then flushes and unmounts the ESP's
+     * filesystem. Timing out early here is genuinely dangerous -- the reclaim
+     * below runs regardless, so we would re-attach our pads and deassert the
+     * card's chip select while the ESP was still writing to it. */
     bool acked = esp_link_xfer(ESP_LINK_CMD_SD_GIVE, NULL, 0,
-                               ESP_LINK_RESP_SD_GIVE, resp, sizeof(resp), &rlen, 2000);
+                               ESP_LINK_RESP_SD_GIVE, resp, sizeof(resp), &rlen, 10000);
     if (!acked) {
         printf("[esp_link] SD give: no response - forcing reclaim\n");
     }
@@ -651,6 +715,85 @@ bool esp_link_sd_get_status(esp_link_sd_status_t *out)
     if (rlen < sizeof(esp_link_sd_status_t)) {
         return false;
     }
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+/* ------------------------------------------------ WiFi file transfer -------
+ * Session control for the File Transfer app (docs/wifi-file-transfer.md). The
+ * ESP hosts a WPA2 SoftAP and serves the LEASED card over HTTP; this side owns
+ * the credentials (it is the side with a screen to show them on) and the lease
+ * itself. The SD half is just esp_link_sd_take_mode(MOUNT) / give. */
+
+bool esp_link_xfer_wifi_start(const char *ssid, const char *pass, uint8_t channel)
+{
+    esp_link_xfer_wifi_t cfg = {0};
+    strncpy(cfg.ssid, ssid, sizeof(cfg.ssid) - 1);
+    strncpy(cfg.pass, pass, sizeof(cfg.pass) - 1);
+    cfg.channel = channel;
+
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    /* Long timeout: this call also tears the Bluetooth stack down on the ESP to
+     * free the RAM the WiFi stack needs, and then brings the radio up. */
+    if (!esp_link_xfer(ESP_LINK_CMD_XFER_WIFI_START, (const uint8_t *)&cfg, sizeof(cfg),
+                       ESP_LINK_RESP_XFER_WIFI_START, resp, sizeof(resp), &rlen, 8000)) {
+        printf("[esp_link] WiFi start: no response from ESP\n");
+        return false;
+    }
+    if (rlen < sizeof(int32_t)) return false;
+    int32_t err;
+    memcpy(&err, resp, sizeof(err));
+    if (err != 0) {
+        printf("[esp_link] WiFi start FAILED: err=%ld (%s)\n",
+               (long)err, esp_link_err_name(err));
+        return false;
+    }
+    return true;
+}
+
+bool esp_link_xfer_wifi_stop(void)
+{
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    /* The ESP restarts Bluetooth before answering, so this is not a quick ACK. */
+    if (!esp_link_xfer(ESP_LINK_CMD_XFER_WIFI_STOP, NULL, 0,
+                       ESP_LINK_RESP_XFER_WIFI_STOP, resp, sizeof(resp), &rlen, 8000)) {
+        printf("[esp_link] WiFi stop: no response from ESP\n");
+        return false;
+    }
+    return true;
+}
+
+bool esp_link_xfer_get_status(esp_link_xfer_status_t *out)
+{
+    uint8_t resp[sizeof(esp_link_xfer_status_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_XFER_STATUS, NULL, 0,
+                       ESP_LINK_RESP_XFER_STATUS, resp, sizeof(resp), &rlen, 500)) {
+        return false;
+    }
+    if (rlen < sizeof(esp_link_xfer_status_t)) return false;
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+bool esp_link_sd_selftest(uint32_t kib, uint32_t chunk_kib,
+                          esp_link_sd_selftest_t *out)
+{
+    esp_link_sd_selftest_req_t req = { .kib = kib, .chunk_kib = chunk_kib };
+    uint8_t resp[sizeof(esp_link_sd_selftest_t)];
+    uint8_t rlen = 0;
+    /* The ESP writes the whole file inside this one call. Budget from the size
+     * at a pessimistic 100 KB/s, with a 5 s floor, and keep the caller's
+     * watchdog wider than whatever this works out to. */
+    uint32_t timeout_ms = 5000u + (kib ? kib : 1024u) * 10u;
+    if (!esp_link_xfer(ESP_LINK_CMD_SD_SELFTEST, (const uint8_t *)&req, sizeof(req),
+                       ESP_LINK_RESP_SD_SELFTEST, resp, sizeof(resp), &rlen, timeout_ms)) {
+        printf("[esp_link] SD selftest: no response from ESP\n");
+        return false;
+    }
+    if (rlen < sizeof(esp_link_sd_selftest_t)) return false;
     if (out) memcpy(out, resp, sizeof(*out));
     return true;
 }

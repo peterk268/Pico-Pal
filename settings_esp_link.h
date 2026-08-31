@@ -236,6 +236,23 @@
 #define ESP_SD_BRINGUP_TEST 0
 #endif
 
+/* ---- SD bus lease: Phase-1 filesystem proof (sd_handover.h) ----
+ * Boot-time and blocking. Takes the lease in MOUNT mode, has the ESP create a
+ * 1 MiB file on the card through its own FatFs, then reclaims the bus and
+ * verifies the identical bytes through OURS (size + CRC32). Also prints the
+ * write/read throughput, which is how the session clock gets tuned -- the clock
+ * rides in SD_TAKE, so sweeping ESP_SD_FS_TEST_HZ needs no ESP reflash.
+ *
+ * This is the prerequisite for the WiFi File Transfer app: the ESP cannot serve
+ * files it cannot mount. Leave at 1 until it passes on hardware, then set it
+ * back to 0 like ESP_SD_BRINGUP_TEST.
+ *
+ * NOTE: it leaves esptest.bin (1 MiB) on the card root. Delete it afterwards --
+ * or from the File Transfer app itself, which is a fair first thing to try. */
+#ifndef ESP_SD_FS_BRINGUP_TEST
+#define ESP_SD_FS_BRINGUP_TEST 0
+#endif
+
 /* ---- Phase 1 Test A: the Pokewalker TX-only probe (pokewalker.h) ----
  * Boot-time, blocking, serial-narrated. Puts a countdown on the console, then
  * blasts well-formed 0xFA session-start packets while you press CONNECT on a
@@ -308,7 +325,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 24   /* 1.24: SD lease - precise R1 polling (fixed window swallowed CMD10 data token) */
+#define ESP_LINK_FW_EXPECTED_MINOR 27   /* 1.27: file manager UX - chunked/Content-Length framing fix (Safari), inline image view, upload lock/cancel, hidden files */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

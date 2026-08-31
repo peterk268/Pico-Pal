@@ -26,7 +26,10 @@
 #include "esp_link_spi.h"   /* esp_link_spi_get_stats() */
 #include "esp_link_bt.h"    /* esp_link_bt_state() */
 #include "esp_link_ir.h"    /* IR (SIR) transmit path */
-#include "esp_link_sd.h"    /* SD bus lease (cart-dump groundwork) */
+#include "esp_link_sd.h"      /* SD bus lease (cart-dump groundwork) */
+#include "esp_link_sd_fat.h"  /* Phase 1: FatFs on the leased card */
+#include "esp_link_wifi.h"    /* Phase 2: SoftAP for file transfer */
+#include "esp_link_http.h"    /* Phase 2: the web file manager     */
 
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
@@ -286,11 +289,28 @@ static void handle_sd_take(const uint8_t *payload, uint8_t len)
     esp_link_sd_take_t cfg;
     memcpy(&cfg, payload, sizeof(cfg));   /* payload[] alignment is not ours */
     int32_t err = esp_link_sd_take(&cfg);
+
+    /* Start the file manager only once the card is actually mounted, and only
+     * if there is a network to serve it on. Tying its lifetime to the lease
+     * this way is what makes a filesystem mutex unnecessary: no HTTP handler
+     * can exist at a moment when the RP2350 owns the bus. */
+    if (err == 0 && cfg.mode == ESP_LINK_SD_MODE_MOUNT && esp_link_wifi_ap_up()) {
+        const int32_t herr = esp_link_http_start();
+        if (herr != 0) {
+            /* A lease with no server is useless to the user, and leaving it
+             * open would strand the RP2350's card. Undo it and report why. */
+            esp_link_sd_give();
+            err = herr;
+        }
+    }
     send_frame(ESP_LINK_RESP_SD_TAKE, (const uint8_t *)&err, sizeof(err));
 }
 
 static void handle_sd_give(void)
 {
+    /* Stop the server FIRST. httpd_stop() joins the server task, so once it
+     * returns there is provably no handler part-way through a write. */
+    esp_link_http_stop();
     int32_t err = esp_link_sd_give();
     send_frame(ESP_LINK_RESP_SD_GIVE, (const uint8_t *)&err, sizeof(err));
 }
@@ -300,6 +320,90 @@ static void handle_sd_status(void)
     esp_link_sd_status_t st;
     esp_link_sd_get_status(&st);
     send_frame(ESP_LINK_RESP_SD_STATUS, (const uint8_t *)&st, sizeof(st));
+}
+
+static void handle_sd_selftest(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_sd_selftest_req_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_sd_selftest_req_t req;
+    memcpy(&req, payload, sizeof(req));
+    esp_link_sd_selftest_t res;
+    /* Deliberately blocking on this task: the whole point is to measure the
+     * filesystem, and nothing else may touch the card while it runs. The
+     * RP2350 sizes its response timeout from the requested KiB. */
+    (void)esp_link_sd_fat_selftest(&req, &res);
+    send_frame(ESP_LINK_RESP_SD_SELFTEST, (const uint8_t *)&res, sizeof(res));
+}
+
+/* ---- WiFi file transfer (docs/wifi-file-transfer.md) ---------------------- */
+
+static void handle_xfer_wifi_start(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_xfer_wifi_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_xfer_wifi_t cfg;
+    memcpy(&cfg, payload, sizeof(cfg));
+    /* The RP2350 builds these strings, but they cross a wire; a missing
+     * terminator here would run the AP config off the end of the struct. */
+    cfg.ssid[sizeof(cfg.ssid) - 1] = '\0';
+    cfg.pass[sizeof(cfg.pass) - 1] = '\0';
+
+    /* Bluetooth first. The ESP32 cannot hold the BT host, the BT controller and
+     * a WiFi SoftAP in internal RAM at the same time -- and does not need to: a
+     * transfer session has no audio, because the RP2350 has just handed away
+     * the card the music lives on. Stopping BT here is what makes the AP fit.
+     * XFER_WIFI_STOP brings it back. */
+    esp_link_bt_stop();
+
+    int32_t err = esp_link_wifi_ap_start(cfg.ssid, cfg.pass, cfg.channel);
+    if (err != 0) {
+        /* The AP never came up, so nothing is using that RAM. Put Bluetooth
+         * back rather than leaving the device with neither radio. */
+        esp_link_bt_start();
+    }
+    send_frame(ESP_LINK_RESP_XFER_WIFI_START, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_xfer_wifi_stop(void)
+{
+    /* Order matters: the server has to be gone before the network it is served
+     * on, or a client can be mid-request when the AP disappears. */
+    esp_link_http_stop();
+    esp_link_wifi_ap_stop();
+
+    /* Restore Bluetooth. Answering the RP2350 FIRST would be faster, but the
+     * link is synchronous and the RP2350 is already waiting -- and a caller
+     * that gets an ACK before BT is actually back could try to play music into
+     * a stack that is still initialising. */
+    esp_link_bt_start();
+
+    int32_t err = 0;
+    send_frame(ESP_LINK_RESP_XFER_WIFI_STOP, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_xfer_status(void)
+{
+    esp_link_http_stats_t hs;
+    esp_link_http_get_stats(&hs);
+
+    esp_link_xfer_status_t st = {0};
+    st.ap_up      = esp_link_wifi_ap_up() ? 1 : 0;
+    st.http_up    = esp_link_http_running() ? 1 : 0;
+    st.stations   = esp_link_wifi_sta_count();
+    st.fs_mounted = esp_link_sd_fat_mounted() ? 1 : 0;
+    st.files_up   = hs.files_up;
+    st.files_down = hs.files_down;
+    st.kib_up     = (uint32_t)(hs.bytes_up   / 1024u);
+    st.kib_down   = (uint32_t)(hs.bytes_down / 1024u);
+    st.requests   = hs.requests;
+    st.errors     = hs.errors;
+    st.free_heap  = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    send_frame(ESP_LINK_RESP_XFER_STATUS, (const uint8_t *)&st, sizeof(st));
 }
 
 static void handle_test_event(void)
@@ -422,6 +526,18 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_SD_STATUS:
             handle_sd_status();
+            break;
+        case ESP_LINK_CMD_SD_SELFTEST:
+            handle_sd_selftest(payload, len);
+            break;
+        case ESP_LINK_CMD_XFER_WIFI_START:
+            handle_xfer_wifi_start(payload, len);
+            break;
+        case ESP_LINK_CMD_XFER_WIFI_STOP:
+            handle_xfer_wifi_stop();
+            break;
+        case ESP_LINK_CMD_XFER_STATUS:
+            handle_xfer_status();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);
