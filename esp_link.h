@@ -168,12 +168,39 @@ void esp_link_ir_beacon(uint32_t ms, bool invert, uint8_t fill);
  * power-cycled. Both return true on a clean round trip.
  *
  * `clock_hz` of 0 uses the ESP's default session clock. */
-bool esp_link_sd_take(uint32_t clock_hz);
+bool esp_link_sd_take(uint32_t clock_hz);   /* PROBE mode (handover proof)     */
+
+/* Same lease, with a mode: ESP_LINK_SD_MODE_PROBE reads sector 0 and stops,
+ * ESP_LINK_SD_MODE_MOUNT additionally mounts FatFs on the ESP and -- if the AP
+ * is already up -- starts the web file manager on it. Returns false if the ESP
+ * refused, having already put our pads and the card's chip select back. */
+bool esp_link_sd_take_mode(uint8_t mode, uint32_t clock_hz);
 bool esp_link_sd_give(void);
 
 /* Read the ESP's view of the lease (state, card type, stage flags, the sector-0
  * fingerprint). Valid after a take, and after a give until the next take. */
 bool esp_link_sd_get_status(esp_link_sd_status_t *out);
+
+/* Phase-1 proof: inside a MOUNT-mode lease, have the ESP write a file of `kib`
+ * KiB, read it back and report timings plus its CRC32, which this side then
+ * verifies from its own FatFs after the lease. Blocking for the whole write --
+ * widen the watchdog around it. */
+bool esp_link_sd_selftest(uint32_t kib, uint32_t chunk_kib,
+                          esp_link_sd_selftest_t *out);
+
+/* ---- WiFi file transfer (docs/wifi-file-transfer.md) ----------------------
+ * The handheld hosts its own network rather than joining one -- there is no
+ * keyboard to type a WiFi password on, and the phone that joins the AP has one.
+ *
+ * Order for a session: wifi_start -> draw the static session screen -> unmount
+ * -> esp_link_sd_take_mode(MOUNT) -> poll status while the user transfers ->
+ * esp_link_sd_give() -> remount -> wifi_stop.
+ *
+ * wifi_start stops Bluetooth on the ESP (the two stacks cannot share its RAM)
+ * and wifi_stop starts it again, so both calls take seconds, not milliseconds. */
+bool esp_link_xfer_wifi_start(const char *ssid, const char *pass, uint8_t channel);
+bool esp_link_xfer_wifi_stop(void);
+bool esp_link_xfer_get_status(esp_link_xfer_status_t *out);
 
 /* Print that status, decoded. The ESP has no console of its own. */
 void esp_link_dump_sd_status(void);

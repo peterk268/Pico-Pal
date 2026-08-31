@@ -25,6 +25,7 @@
 #include "esp_log.h"
 
 #include "esp_link_sd.h"
+#include "esp_link_sd_fat.h"  /* MOUNT mode: FatFs over this block layer */
 #include "esp_link_spi.h"     /* ESP_SPI_SLAVE_*_GPIO, park/resume */
 
 static const char *TAG = "esp_link_sd";
@@ -32,15 +33,36 @@ static const char *TAG = "esp_link_sd";
 /* SD command indices used here. */
 #define SD_CMD_GO_IDLE       0
 #define SD_CMD_SEND_IF_COND  8
+#define SD_CMD_SEND_CSD      9
 #define SD_CMD_SEND_CID     10
+#define SD_CMD_STOP_TRANS   12
 #define SD_CMD_SET_BLOCKLEN 16
 #define SD_CMD_READ_BLOCK   17
+#define SD_CMD_READ_MULTI   18
+#define SD_CMD_WRITE_BLOCK  24
+#define SD_CMD_WRITE_MULTI  25
 #define SD_CMD_APP          55
 #define SD_CMD_READ_OCR     58
 #define SD_ACMD_SEND_OP_COND 41
+#define SD_ACMD_SET_WR_ERASE 23
 
 #define SD_BLOCK_LEN   512u
 #define SD_DATA_TOKEN  0xFEu
+/* Multi-block WRITES use a different start token, and the stream is terminated
+ * by a stop-tran token instead of a command -- CMD12 stops a multi-block READ
+ * only. Getting these two mixed up leaves the card streaming into the void. */
+#define SD_WRITE_MULTI_TOKEN 0xFCu
+#define SD_STOP_TRAN_TOKEN   0xFDu
+
+/* The data-response byte after every written block: xxx0sss1, where sss==010
+ * means accepted. Anything else is a CRC or write error and the stream is dead. */
+#define SD_DATA_RESP_MASK   0x1Fu
+#define SD_DATA_RESP_ACCEPT 0x05u
+
+/* Busy waits. A card may take a long time to commit a write -- the spec allows
+ * up to 250 ms for a single block and 500 ms after a multi-block stream, and a
+ * card doing internal wear levelling can sit at the top of that. */
+#define SD_WRITE_BUSY_MS 600
 
 /* One command transaction: a lead-in idle byte, 6 command bytes, then a
  * response window. R1 arrives within 8 bytes (Ncr) on any sane card; the window
@@ -73,9 +95,20 @@ static bool s_bus_up;
 
 static esp_link_sd_status_t s_st;
 
+/* Card capacity in 512-byte sectors, from the CSD. FatFs asks for this via
+ * GET_SECTOR_COUNT and will happily format or corrupt past the end of a card it
+ * is told is bigger than it is, so a failed CSD read must fail the session
+ * rather than fall back to a guess. */
+static uint32_t s_sectors;
+
 void esp_link_sd_get_status(esp_link_sd_status_t *out)
 {
     *out = s_st;
+}
+
+uint32_t esp_link_sd_sector_count(void)
+{
+    return s_sectors;
 }
 
 /* ------------------------------------------------------------ SPI plumbing */
@@ -343,13 +376,16 @@ static int32_t card_init(void)
     return 0;
 }
 
+/* SDHC/SDXC address in blocks; everything older addresses in bytes. */
+static inline uint32_t card_addr(uint32_t lba)
+{
+    return (s_st.card_type == ESP_LINK_SD_CARD_SDHC) ? lba : (lba * SD_BLOCK_LEN);
+}
+
 /* Read one 512-byte sector at the session clock. */
 static int32_t card_read_sector(uint32_t lba, uint8_t *dst)
 {
-    /* SDHC/SDXC address in blocks; everything older addresses in bytes. */
-    const uint32_t addr = (s_st.card_type == ESP_LINK_SD_CARD_SDHC)
-                        ? lba : (lba * SD_BLOCK_LEN);
-    if (sd_cmd(s_dev, SD_CMD_READ_BLOCK, addr, NULL) != 0x00) {
+    if (sd_cmd(s_dev, SD_CMD_READ_BLOCK, card_addr(lba), NULL) != 0x00) {
         return ESP_LINK_SD_ERR_READ;
     }
     int32_t err = sd_read_data(s_dev, dst, SD_BLOCK_LEN);
@@ -359,12 +395,172 @@ static int32_t card_read_sector(uint32_t lba, uint8_t *dst)
     return err;
 }
 
+/* The card's capacity, from the CSD. FatFs needs it for GET_SECTOR_COUNT, and
+ * a wrong answer is not a cosmetic problem -- an over-reported size lets the
+ * filesystem address sectors that do not exist. So a CSD that will not read or
+ * parse fails the session instead of falling back to an assumption. */
+static int32_t card_read_csd(void)
+{
+    uint8_t csd[16];
+    if (sd_cmd(s_dev, SD_CMD_SEND_CSD, 0, NULL) != 0x00) {
+        return ESP_LINK_SD_ERR_NO_CSD;
+    }
+    if (sd_read_data(s_dev, csd, sizeof(csd)) != 0) {
+        return ESP_LINK_SD_ERR_NO_CSD;
+    }
+
+    /* Byte i of the register holds bits (127-8i) down to (120-8i). */
+    if ((csd[0] >> 6) == 1) {
+        /* CSD v2 (SDHC/SDXC): C_SIZE is bits 69:48, capacity = (C_SIZE+1)*512KB. */
+        const uint32_t c_size = ((uint32_t)(csd[7] & 0x3Fu) << 16) |
+                                ((uint32_t)csd[8] << 8) | csd[9];
+        s_sectors = (c_size + 1u) * 1024u;
+    } else {
+        /* CSD v1: (C_SIZE+1) * 2^(C_SIZE_MULT+2) blocks of 2^READ_BL_LEN bytes. */
+        const uint32_t read_bl_len = csd[5] & 0x0Fu;
+        const uint32_t c_size = ((uint32_t)(csd[6] & 0x03u) << 10) |
+                                ((uint32_t)csd[7] << 2) | (uint32_t)(csd[8] >> 6);
+        const uint32_t c_mult = ((uint32_t)(csd[9] & 0x03u) << 1) |
+                                (uint32_t)(csd[10] >> 7);
+        const uint64_t bytes = (uint64_t)(c_size + 1u) << (c_mult + 2u + read_bl_len);
+        s_sectors = (uint32_t)(bytes / SD_BLOCK_LEN);
+    }
+
+    if (s_sectors == 0) {
+        return ESP_LINK_SD_ERR_NO_CSD;
+    }
+    s_st.flags2 |= ESP_LINK_SD_F2_CSD_OK;
+    return 0;
+}
+
+/* Send one data block and collect its data-response byte.
+ *
+ * The response is POLLED rather than read at a fixed offset after the CRC:
+ * the spec puts it "immediately" after the block, but cards differ on whether
+ * that means the very next byte, and a misread response looks exactly like a
+ * write error. Its shape is unmistakable (bit 0 set, bit 4 clear), so scan for
+ * it instead of counting bytes -- the same lesson as the R1 polling above. */
+static int32_t sd_write_data(spi_device_handle_t dev, uint8_t token,
+                             const uint8_t *src)
+{
+    s_tx[0] = token;
+    memcpy(&s_tx[1], src, SD_BLOCK_LEN);
+    /* Two dummy CRC bytes: CRC is off in SPI mode for everything but CMD0/CMD8,
+     * but the card still clocks the field in and would misframe without it. */
+    s_tx[SD_BLOCK_LEN + 1] = 0xFFu;
+    s_tx[SD_BLOCK_LEN + 2] = 0xFFu;
+    if (sd_txrx(dev, SD_BLOCK_LEN + 3) != ESP_OK) {
+        return ESP_LINK_SD_ERR_WRITE;
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        if (sd_clock_idle(dev, 1) != ESP_OK) return ESP_LINK_SD_ERR_WRITE;
+        if ((s_rx[0] & 0x11u) == 0x01u) {
+            s_st.last_token = s_rx[0];
+            if ((s_rx[0] & SD_DATA_RESP_MASK) != SD_DATA_RESP_ACCEPT) {
+                return ESP_LINK_SD_ERR_WRITE;
+            }
+            /* The card pulls MISO low while it commits. Nothing else may be
+             * clocked at it until it lets go. */
+            if (!sd_wait_not_busy(dev, SD_WRITE_BUSY_MS)) {
+                return ESP_LINK_SD_ERR_WRITE;
+            }
+            return 0;
+        }
+    }
+    s_st.last_token = s_rx[0];
+    return ESP_LINK_SD_ERR_WRITE;
+}
+
+/* End a CMD25 stream. A multi-block WRITE is terminated by a stop-tran TOKEN,
+ * not by CMD12 -- CMD12 stops a multi-block read. The idle byte before the
+ * token is the same byte-boundary separation SD_CMD_LEAD gives commands. */
+static int32_t sd_stop_write(spi_device_handle_t dev)
+{
+    s_tx[0] = 0xFFu;
+    s_tx[1] = SD_STOP_TRAN_TOKEN;
+    s_tx[2] = 0xFFu;
+    if (sd_txrx(dev, 3) != ESP_OK) {
+        return ESP_LINK_SD_ERR_WRITE;
+    }
+    if (!sd_wait_not_busy(dev, SD_WRITE_BUSY_MS)) {
+        return ESP_LINK_SD_ERR_WRITE;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------- block device (FatFs glue) */
+
+int32_t esp_link_sd_read_sectors(uint32_t lba, uint8_t *dst, uint32_t count)
+{
+    if (!s_dev || count == 0) return ESP_LINK_SD_ERR_NOT_TAKEN;
+    if (s_sectors && (lba + count) > s_sectors) return ESP_LINK_SD_ERR_READ;
+
+    if (count == 1) {
+        return card_read_sector(lba, dst);
+    }
+
+    if (sd_cmd(s_dev, SD_CMD_READ_MULTI, card_addr(lba), NULL) != 0x00) {
+        return ESP_LINK_SD_ERR_READ;
+    }
+    int32_t rc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        rc = sd_read_data(s_dev, dst + (size_t)i * SD_BLOCK_LEN, SD_BLOCK_LEN);
+        if (rc != 0) break;
+        s_st.sectors_read++;
+    }
+    /* CMD12 always goes out, even after a failed block: the card is streaming
+     * and would keep doing so. Its R1 is deliberately not checked -- a card
+     * answers CMD12 with a stuff byte first, and the busy wait is what actually
+     * establishes that the stream is over. */
+    (void)sd_cmd(s_dev, SD_CMD_STOP_TRANS, 0, NULL);
+    if (!sd_wait_not_busy(s_dev, SD_WRITE_BUSY_MS)) {
+        return ESP_LINK_SD_ERR_READ;
+    }
+    return rc;
+}
+
+int32_t esp_link_sd_write_sectors(uint32_t lba, const uint8_t *src, uint32_t count)
+{
+    if (!s_dev || count == 0) return ESP_LINK_SD_ERR_NOT_TAKEN;
+    if (s_sectors && (lba + count) > s_sectors) return ESP_LINK_SD_ERR_WRITE;
+
+    if (count == 1) {
+        if (sd_cmd(s_dev, SD_CMD_WRITE_BLOCK, card_addr(lba), NULL) != 0x00) {
+            return ESP_LINK_SD_ERR_WRITE;
+        }
+        int32_t rc = sd_write_data(s_dev, SD_DATA_TOKEN, src);
+        if (rc == 0) s_st.sectors_written++;
+        return rc;
+    }
+
+    /* ACMD23 tells the card how many blocks are coming so it can pre-erase
+     * them. Purely an optimisation -- a card that rejects it still writes
+     * correctly, just slower -- so its result is not checked. */
+    (void)sd_acmd(s_dev, SD_ACMD_SET_WR_ERASE, count);
+
+    if (sd_cmd(s_dev, SD_CMD_WRITE_MULTI, card_addr(lba), NULL) != 0x00) {
+        return ESP_LINK_SD_ERR_WRITE;
+    }
+    int32_t rc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        rc = sd_write_data(s_dev, SD_WRITE_MULTI_TOKEN,
+                           src + (size_t)i * SD_BLOCK_LEN);
+        if (rc != 0) break;
+        s_st.sectors_written++;
+    }
+    /* Close the stream either way: a half-written multi-block left open is how
+     * a card ends up busy forever with the RP2350 waiting to reclaim. */
+    const int32_t stop_rc = sd_stop_write(s_dev);
+    return (rc != 0) ? rc : stop_rc;
+}
+
 /* ------------------------------------------------------------------- public */
 
 int32_t esp_link_sd_take(const esp_link_sd_take_t *cfg)
 {
-    if (cfg->mode != ESP_LINK_SD_MODE_PROBE) {
-        /* MOUNT is Phase 1. Refuse loudly rather than half-doing it. */
+    if (cfg->mode != ESP_LINK_SD_MODE_PROBE &&
+        cfg->mode != ESP_LINK_SD_MODE_MOUNT) {
         s_st.state    = ESP_LINK_SD_ST_ERROR;
         s_st.last_err = ESP_LINK_SD_ERR_BAD_MODE;
         return ESP_LINK_SD_ERR_BAD_MODE;
@@ -372,6 +568,7 @@ int32_t esp_link_sd_take(const esp_link_sd_take_t *cfg)
 
     /* Fresh session: keep nothing but the counters the RP2350 may still read. */
     memset(&s_st, 0, sizeof(s_st));
+    s_sectors  = 0;
     s_st.state = ESP_LINK_SD_ST_ERROR;   /* until we get all the way through */
 
     s_tx = heap_caps_malloc(SD_SCRATCH_LEN, MALLOC_CAP_DMA);
@@ -406,9 +603,21 @@ int32_t esp_link_sd_take(const esp_link_sd_take_t *cfg)
         return rc;
     }
 
-    /* Phase 0 payload: sector 0 (fingerprinted so the RP2350 can prove we read
-     * what it reads) and the CID (proves a real card answered, not a floating
-     * bus returning 0x00/0xFF). */
+    /* Capacity, before anything can write: FatFs decides what is addressable
+     * from this number. */
+    rc = card_read_csd();
+    if (rc != 0) {
+        session_teardown();
+        s_st.last_err = rc;
+        return rc;
+    }
+    s_st.sector_count = s_sectors;
+
+    /* The handover fingerprint, taken in BOTH modes: sector 0 (which the RP2350
+     * compares against its own read to prove we clocked the same card) and the
+     * CID (which proves a real card answered, not a floating bus returning
+     * 0x00/0xFF). It costs one sector read and it is the only evidence that
+     * survives a session where everything else went wrong. */
     uint8_t *sector = heap_caps_malloc(SD_BLOCK_LEN, MALLOC_CAP_DEFAULT);
     if (!sector) {
         session_teardown();
@@ -433,10 +642,28 @@ int32_t esp_link_sd_take(const esp_link_sd_take_t *cfg)
         s_st.flags |= ESP_LINK_SD_F_CID_OK;
     }
 
-    s_st.state    = ESP_LINK_SD_ST_TAKEN;
+    s_st.state = ESP_LINK_SD_ST_TAKEN;
+
+    if (cfg->mode == ESP_LINK_SD_MODE_MOUNT) {
+        rc = esp_link_sd_fat_mount();
+        if (rc != 0) {
+            /* A card that will not mount here is still perfectly readable by
+             * the RP2350 -- most likely we are looking at a filesystem it has
+             * open. Hand the bus straight back rather than sitting on it. */
+            session_teardown();
+            s_st.state    = ESP_LINK_SD_ST_ERROR;
+            s_st.last_err = rc;
+            return rc;
+        }
+        s_st.flags2 |= ESP_LINK_SD_F2_FS_MOUNTED;
+        s_st.state   = ESP_LINK_SD_ST_MOUNTED;
+        esp_link_sd_fat_usage(&s_st.fs_total_kib, &s_st.fs_free_kib);
+    }
+
     s_st.last_err = 0;
-    ESP_LOGI(TAG, "lease taken: type=%u %u Hz crc32=%08x",
-             s_st.card_type, (unsigned)hz, (unsigned)s_st.sector0_crc32);
+    ESP_LOGI(TAG, "lease taken: type=%u %u Hz %u sectors crc32=%08x state=%u",
+             s_st.card_type, (unsigned)hz, (unsigned)s_sectors,
+             (unsigned)s_st.sector0_crc32, s_st.state);
     return 0;
 }
 
@@ -452,14 +679,21 @@ int32_t esp_link_sd_give(void)
         return 0;
     }
 
-    /* Let the card finish any internal commit before the bus goes away. Only
-     * advisory in Phase 0 (we never write), but it is the same wait the write
-     * path will need and costs nothing on an idle card. */
-    if (!sd_wait_not_busy(s_dev, 500)) {
+    /* Flush and unmount FIRST: the coherence rule is exactly one FatFs owner,
+     * and the RP2350 remounts the instant it gets its pads back. Anything still
+     * in FatFs's write-back window has to reach the card before then, while we
+     * still have a bus to put it on. */
+    esp_link_sd_fat_unmount();
+    s_st.flags2 &= (uint8_t)~ESP_LINK_SD_F2_FS_MOUNTED;
+
+    /* Then let the card finish its own internal commit before the bus goes
+     * away -- the unmount above may have left it writing. */
+    if (!sd_wait_not_busy(s_dev, SD_WRITE_BUSY_MS)) {
         ESP_LOGW(TAG, "card still busy at give");
     }
 
     session_teardown();
+    s_sectors  = 0;
     s_st.state = ESP_LINK_SD_ST_IDLE;
     return 0;
 }

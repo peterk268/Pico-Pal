@@ -38,3 +38,36 @@ CONFIG_BT_BLUEDROID_ENABLED=y
 CONFIG_BT_CLASSIC_ENABLED=y
 CONFIG_BT_A2DP_ENABLE=y
 CONFIG_BT_SPP_ENABLED=n
+
+# ---- FatFs on the leased SD card (Phase 1, esp_link_sd_fat.c) ----
+# These MUST match the RP2350's ext/FatFs_SPI/ff15/source/ffconf.h, because the
+# two chips take turns mounting the SAME card: long filenames on (heap-backed,
+# 255 chars), the UTF-8 API encoding, and code page 437. A mismatch here does
+# not fail loudly -- it silently mangles filenames written by one side and read
+# by the other.
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_FATFS_CODEPAGE_437=y
+# The RP2350 side has exFAT off, so a card this firmware can serve is always
+# FAT16/FAT32. Leaving exFAT off here keeps the two views of the card identical.
+
+# ---- WiFi/lwIP RAM trim (Phase 2, esp_link_wifi.c) ----
+# The Bluetooth Classic stack and the WiFi stack are both linked into this one
+# image (they are never USED at the same time -- a transfer session has no
+# audio -- but both reserve static DRAM at link time). With IDF's defaults the
+# two together overflow dram0_0_seg by ~10 KB and the image will not link.
+#
+# The static RX buffer pool is the biggest single lever: 10 buffers of ~1.6 KB
+# each, reserved in DRAM whether or not the radio is on. Four is enough for a
+# SoftAP serving one client at a time, and the dynamic pools (which come out of
+# the heap, only while WiFi is up) absorb bursts. AMPDU stays ENABLED -- that is
+# what actually carries throughput; the pool sizes mostly buy burst tolerance.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+# The HTTP server's 4 client sockets PLUS the 3 esp_http_server needs for itself
+# (listener + its internal UDP control pair). 6 is too few and makes httpd_start()
+# fail with ESP_ERR_INVALID_ARG; esp_link_http.c has a _Static_assert on this so
+# the coupling fails the build rather than the device.
+CONFIG_LWIP_MAX_SOCKETS=8
