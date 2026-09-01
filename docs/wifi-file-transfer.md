@@ -6,8 +6,11 @@ device hosts itself. You join that network from a phone or laptop, open
 `http://192.168.4.1/`, and drag ROMs, music and photos straight onto the card.
 
 Status: **HARDWARE-VALIDATED 2026-08-31** — AP, browser file manager, upload and
-delete all work against the leased card. ESP firmware **1.27**
-(`ESP_LINK_FW_EXPECTED_MINOR=27`).
+delete all work against the leased card. ESP firmware **1.30**
+(`ESP_LINK_FW_EXPECTED_MINOR=30`) — **the split give and the 16 MHz session
+clock were validated on hardware 2026-09-01**, after 20 MHz panicked the chip
+(§8c). Still unconfirmed on 1.30: Bluetooth audio after a session, and any
+measured throughput number for 16 vs 8 MHz.
 
 Built on the SD bus lease (`docs/esp-sd-handover.md`) — this is that plan's
 Phase 1 and Phase 3. Phase 2 (cart dumping) is skipped for now; it needs
@@ -169,6 +172,7 @@ The RP2350 embeds that image, so its UF2 grew ~537 KB to 6.6 MB, on 16 MB flash.
 | `XFER_WIFI_START` 0x17 | `esp_link_xfer_wifi_t` | Stop BT, raise the SoftAP |
 | `XFER_WIFI_STOP` 0x18 | — | Drop the server and AP, restart BT |
 | `XFER_STATUS` 0x19 | — | `esp_link_xfer_status_t`: clients, files, KiB, errors, free heap |
+| `SPI_RESUME` 0x1A | — | Re-arm the ESP's SPI slave. Second half of the split give — see below |
 
 `esp_link_sd_status_t` grew three fields at the END (`sector_count`,
 `fs_total_kib`, `fs_free_kib`) and reclaimed one padding byte as `flags2`. The
@@ -179,6 +183,16 @@ grows at the end, and only in lockstep with `ESP_LINK_FW_EXPECTED_MINOR`.**
 anything but `PROBE`). MOUNT initialises the card, reads the CSD for capacity,
 fingerprints sector 0, mounts FatFs, and — if the AP is already up — starts the
 HTTP server.
+
+**The give is split, and the order is electrical, not stylistic.** `SD_GIVE`
+stops the server, flushes and unmounts the ESP's FatFs and drops the SPI master
+— and stops there, with the slave still parked. The RP2350 then deasserts the
+card, re-attaches its own SCK/MOSI, and only then sends `SPI_RESUME`. The reason
+is that `spi_slave_initialize()` drives the MISO pad while a still-selected SD
+card is driving the same net push-pull, which is contention, not a data hazard.
+`esp-sd-handover.md` §6.1 has the full account, including the two things the
+split obliges: the dispatcher's parked-and-not-leased backstop, and a take
+timeout recovering via a give instead of grabbing its pads back.
 
 ## 7. Block layer (Phase 1)
 
@@ -206,7 +220,8 @@ opinions.
 
 ## 8. Hardware validation checklist
 
-Nothing below has run on hardware yet. In order:
+Steps 1-5 are the original bring-up, all of them since passed on hardware
+(2026-08-31). Step 6 is what 1.28 added and has **not** been run yet.
 
 **Step 1 — Phase 1, the filesystem.** Set `ESP_SD_FS_BRINGUP_TEST 1` in
 `settings_esp_link.h`, flash both chips, watch the serial console. It should
@@ -216,9 +231,12 @@ content through its own. A CRC mismatch here means the two filesystems disagree
 and **nothing further should be trusted**. Set the flag back to 0 afterwards,
 and delete `esptest.bin` from the card root (a fair first job for the app).
 
-**Step 2 — throughput.** Sweep `ESP_SD_FS_TEST_HZ` (0 = the ESP's 8 MHz default,
-then 12/16/20 MHz). The clock rides in `SD_TAKE`, so this needs **no ESP
-reflash**. Keep the fastest rate that still passes the CRC check.
+**Step 2 — throughput.** `FT_SESSION_HZ` is **16 MHz** (was 0, the ESP's 8 MHz
+default). 16 is not a cautious choice, it is the ceiling — see §8c. The clock
+rides in `SD_TAKE`, so changing it needs **no ESP reflash**, and `bus_up()` on
+the ESP clamps anything higher; `SD_STATUS.actual_hz` reports what the session
+really ran at. `ESP_SD_FS_TEST_HZ` in `sd_handover.h` is the separate knob for
+the bring-up test, and is still 0.
 
 **Step 3 — the app.** Open File Transfer. Note that the app powers the ESP up
 itself (`bt_esp_power_up_blocking()`) before its first UART call — the ESP is
@@ -236,6 +254,55 @@ BT teardown is not freeing what it should.
 over BT. This is the most likely regression in the whole change: BT now
 allocates its ring on the heap and is stopped and restarted around every
 session.
+
+**Step 6 — what 1.28–1.30 changed.** ✅ **PASSED 2026-09-01**: the lease is
+taken at 16 MHz, the AP comes up, the file manager serves, and the card comes
+back through the split give.
+
+Two items from this step are still open and worth one more session:
+- **Bluetooth after a session.** This is the specific regression the split give
+  could cause: the ESP's slave now returns on a separate `SPI_RESUME` command,
+  so if that command ever fails to land, the fat pipe stays down and BT audio is
+  silent while everything else looks fine. The serial log prints
+  `[esp_link] SPI resume: no response` when it does not land — and the ESP's
+  dispatcher backstop should recover it on the next command either way.
+- **A throughput number.** Upload something large (100 MB+) and time it. There
+  is still no measured figure for 16 MHz or for the 8 MHz it replaced, so the
+  speedup is inferred, not observed. `SD_STATUS.actual_hz` confirms the clock
+  that was really used.
+
+## 8c. Why the session clock stops at 16 MHz
+
+The limit is IDF's, and it has nothing to do with the card or the traces — the
+RP2350 drives this same card on this same bus at 24.3 MHz.
+
+Every transfer the ESP makes here is **full duplex** on purpose (SD needs MOSI
+held high while reading, and full duplex keeps IDF off its dummy-bit path).
+IDF refuses a full-duplex device whose clock is fast enough to need dummy
+cycles, and the threshold comes from the pin routing. SCK (ESP GPIO14) is the
+HSPI IOMUX pin, but **MOSI (25) and MISO (26) are not**, so the bus is
+GPIO-matrix routed and pays `GPIO_MATRIX_DELAY_NS` (25 ns) on top of the
+device's own `input_delay_ns` (25 ns). `spi_hal_cal_timing()` turns that into
+`delay_apb_n = 4` APB clocks and requires `80 MHz / clk > 4`:
+
+| Requested | 80 MHz / clk | Dummy cycles | Verdict |
+|---|---|---|---|
+| 20 MHz | 4 | 1 | rejected |
+| 16 MHz | 5 | 0 | **fastest legal rate** |
+| 8 MHz (default) | 10 | 0 | fine |
+
+So `ESP_LINK_SD_DEFAULT_HZ = 8000000` was never an arbitrary cautious value,
+and 20 MHz was never on the ladder.
+
+**The failure mode was far worse than a rejected config.** Asking for 20 MHz on
+hardware (2026-09-01) **panicked the ESP** mid-take rather than returning
+`ESP_ERR_NOT_SUPPORTED` the way the code expects — reaching this side only as an
+unexplained `SD_TAKE` timeout, several seconds after the AP had been confirmed
+up. The chip has no console, so the panic itself was invisible; what identified
+it was `esp_reset_reason()` in GET_INFO (`reset=PANIC`) plus `ap_up` going
+1 → 0. `bus_up()` therefore clamps the requested clock to
+`spi_get_freq_limit()` **before IDF ever sees it**, so an over-fast request now
+costs speed and never a session.
 
 ## 8b. Two traps this cost a hardware round to find
 
@@ -278,7 +345,9 @@ extend it when adding new failure paths.
   until this was removed. The cost is no download percentage in the browser.
 - **No progress on the device screen for an individual file** — only the running
   count. The per-file progress bar is in the browser, where the user is looking.
-- **The MISO overlap window** noted in `esp-sd-handover.md` §6.1 is still open:
-  `spi_slave_initialize()` inside the resume drives MISO for a few microseconds
-  while the card is still selected. Nothing clocks SCK then, but with real
-  writes now in flight this deserves the split-GIVE fix that document describes.
+- ~~**The MISO overlap window**~~ — **closed in 1.28.** `SD_GIVE` now only drops
+  the master; a separate `SPI_RESUME` (0x1A) re-arms the ESP's slave once the
+  RP2350 has deselected the card and taken its pads back. It mattered more than
+  the old wording suggested: a selected SD card drives DO push-pull, so the
+  overlap was two outputs on one net rather than a stale-data risk. Full
+  reasoning in `esp-sd-handover.md` §6.1.

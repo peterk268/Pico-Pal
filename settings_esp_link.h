@@ -325,7 +325,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 27   /* 1.27: file manager UX - chunked/Content-Length framing fix (Safari), inline image view, upload lock/cancel, hidden files */
+#define ESP_LINK_FW_EXPECTED_MINOR 30   /* 1.30: bus_up() clamps the session clock to IDF's full-duplex limit (16 MHz here); 20 MHz PANICKED the chip. SD_STATUS reports actual_hz */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

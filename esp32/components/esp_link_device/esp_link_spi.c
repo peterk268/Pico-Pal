@@ -333,15 +333,22 @@ int32_t esp_link_spi_resume(void)
         return ESP_OK;
     }
 
-    /* KNOWN WINDOW: spi_slave_initialize() routes the SPI Q signal to the MISO
-     * pad and enables its output, so between it and the miso_release() below we
-     * drive MISO for a few microseconds -- while the SD card, still selected by
-     * the RP2350 until it sees our ACK, is also driving it. Nothing is clocking
-     * SCK at that instant, so there is no transfer to corrupt, and this is the
-     * same window esp_link_spi_start() has had since the CS-gating fix landed.
-     * Phase 1 (which will have real writes in flight) should close it properly
-     * by splitting the give into "finish + drop the master" and "resume the
-     * slave", with the RP2350 deasserting the card between the two. */
+    /* WINDOW CLOSED -- do not move this call back inside the give.
+     *
+     * spi_slave_initialize() routes the SPI Q signal to the MISO pad and
+     * enables its output, so between it and the miso_release() below this chip
+     * DRIVES MISO. An SD card in SPI mode drives that same net push-pull for as
+     * long as its chip select is asserted -- it does not tristate between
+     * commands -- so while the resume lived inside esp_link_sd_give() (which
+     * returns before the RP2350 has seen the ACK, let alone deasserted the
+     * card) two push-pull outputs fought over one wire for a few microseconds
+     * on every single session. Nothing was clocking SCK, so nothing corrupted,
+     * but it was contention on real silicon, every time.
+     *
+     * The give is now split: SD_GIVE drops the master and leaves the slave
+     * parked, the RP2350 deasserts the card and re-attaches its own pads, and
+     * only then does SPI_RESUME land here. The pad is free before we drive it.
+     * (docs/esp-sd-handover.md 6.1) */
     esp_err_t err = slave_periph_init();
     if (err != ESP_OK) {
         return (int32_t)err;   /* stay parked; the stats will show init_err */
@@ -353,6 +360,11 @@ int32_t esp_link_spi_resume(void)
     s_parked = false;
     gpio_intr_enable(ESP_SPI_SLAVE_CS_GPIO);
     return ESP_OK;
+}
+
+bool esp_link_spi_is_parked(void)
+{
+    return s_parked;
 }
 
 void esp_link_spi_start(void)

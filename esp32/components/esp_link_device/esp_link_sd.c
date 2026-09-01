@@ -111,6 +111,12 @@ uint32_t esp_link_sd_sector_count(void)
     return s_sectors;
 }
 
+bool esp_link_sd_leased(void)
+{
+    return s_st.state == ESP_LINK_SD_ST_TAKEN ||
+           s_st.state == ESP_LINK_SD_ST_MOUNTED;
+}
+
 /* ------------------------------------------------------------ SPI plumbing */
 
 static esp_err_t sd_txrx(spi_device_handle_t dev, size_t n)
@@ -276,7 +282,34 @@ static esp_err_t bus_up(uint32_t session_hz)
         return err;
     }
 
-    dev.clock_speed_hz = (int)session_hz;
+    /* CLAMP -- do not remove, and do not "fix" it by raising the request.
+     *
+     * Every transfer on this bus is FULL DUPLEX on purpose (SD needs MOSI held
+     * high while reading). IDF refuses a full-duplex device whose clock is fast
+     * enough to require dummy cycles, and on the classic ESP32 that ceiling
+     * comes from the pin routing: SCK (14) is the HSPI IOMUX pin but MOSI (25)
+     * and MISO (26) are not, so the bus is GPIO-matrix routed and pays
+     * GPIO_MATRIX_DELAY_NS (25) on top of our input_delay_ns (25).
+     * spi_hal_cal_timing() then works out delay_apb_n = 4 APB clocks, and needs
+     * 80 MHz / clk > 4 -- i.e. anything at or above 20 MHz needs a dummy cycle
+     * and is rejected. 16 MHz (80/5) is the fastest legal rate here.
+     *
+     * Asking for 20 MHz did NOT come back as a clean error on hardware
+     * (2026-09-01): the chip panicked and rebooted mid-take, which reached this
+     * side only as an unexplained SD_TAKE timeout. So the range check happens
+     * HERE, before IDF ever sees the value -- an over-fast request now costs
+     * speed instead of the whole session. */
+    const int limit = spi_get_freq_limit(true /* GPIO-matrix routed */,
+                                         dev.input_delay_ns);
+    uint32_t hz = session_hz;
+    if (limit > 0 && hz > (uint32_t)limit) {
+        ESP_LOGW(TAG, "clamping %u Hz -> %d Hz (full-duplex limit)",
+                 (unsigned)hz, limit);
+        hz = (uint32_t)limit;
+    }
+    s_st.actual_hz = hz;
+
+    dev.clock_speed_hz = (int)hz;
     err = spi_bus_add_device(ESP_SPI_SLAVE_HOST, &dev, &s_dev);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "add_device(fast): %s", esp_err_to_name(err));
@@ -299,11 +332,14 @@ static void scratch_free(void)
 }
 
 /* Release everything and hand the peripheral back to the SPI slave. */
+/* Drop the SD master and free its scratch. Deliberately does NOT resume the SPI
+ * slave: that is the RP2350's SPI_RESUME command, sent once it has deasserted
+ * the card, because resuming here would drive MISO against a card that is still
+ * selected. See esp_link_spi_resume() and docs/esp-sd-handover.md 6.1. */
 static void session_teardown(void)
 {
     bus_down();
     scratch_free();
-    esp_link_spi_resume();
 }
 
 /* ------------------------------------------------------------- card bring-up */
@@ -662,7 +698,7 @@ int32_t esp_link_sd_take(const esp_link_sd_take_t *cfg)
 
     s_st.last_err = 0;
     ESP_LOGI(TAG, "lease taken: type=%u %u Hz %u sectors crc32=%08x state=%u",
-             s_st.card_type, (unsigned)hz, (unsigned)s_sectors,
+             s_st.card_type, (unsigned)s_st.actual_hz, (unsigned)s_sectors,
              (unsigned)s_st.sector0_crc32, s_st.state);
     return 0;
 }
@@ -671,10 +707,9 @@ int32_t esp_link_sd_give(void)
 {
     if (s_st.state != ESP_LINK_SD_ST_TAKEN &&
         s_st.state != ESP_LINK_SD_ST_MOUNTED) {
-        /* Not ours to give. Still make sure the slave is back: a failed take
-         * already tore down, and the RP2350 is about to reclaim its pads either
-         * way, so leaving the peripheral parked would strand the fat pipe. */
-        esp_link_spi_resume();
+        /* Not ours to give -- a failed take already tore down. Nothing to do
+         * here; the slave comes back on the RP2350's SPI_RESUME, which it sends
+         * after every lease attempt, successful or not. */
         s_st.state = ESP_LINK_SD_ST_IDLE;
         return 0;
     }

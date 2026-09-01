@@ -50,8 +50,14 @@ typedef struct {
     uint8_t fw_major;
     uint8_t fw_minor;
     uint8_t ota_pending;
+    uint8_t reset_reason;   /* esp_reset_reason() of the ESP's current boot */
     uint8_t mac[6];
 } esp_link_info_t;
+
+/* Decodes esp_link_info_t.reset_reason. The ESP's console is disabled (UART0
+ * carries this protocol), so this is the only way a panic, brownout or watchdog
+ * on that chip is ever visible from here. */
+const char *esp_link_reset_reason_name(uint8_t r);
 
 /* Power the ESP32 (IOX_ESP_EN high), bring up uart1, wait for ESP boot.
  * Safe to call once after init_i2c()/config_iox_ports(). */
