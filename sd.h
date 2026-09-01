@@ -4264,6 +4264,149 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Load any picture the device understands into a fresh RGB565 buffer: PNG
+// through the inflate decoder above, JPEG through TJpgDec (jpeg.h). The JPEG
+// path also SCALES — a phone photo comes back already fitted to the panel —
+// while PNGs decode 1:1 exactly as they always have.
+//
+// Use this (not png_load_rgb565_inflate) anywhere a user-supplied picture is
+// read off the card; the caller frees *out_pixels with free().
+// ---------------------------------------------------------------------------
+static bool img_load_rgb565(const char *path,
+                            uint16_t **out_pixels, int *out_w, int *out_h) {
+    if (jpg_is_jpeg_name(path))
+        return jpg_load_rgb565(path, out_pixels, out_w, out_h);
+    return png_load_rgb565_inflate(path, out_pixels, out_w, out_h);
+}
+
+// ---------------------------------------------------------------------------
+// Pre-scaled wallpaper cache (".565").
+//
+// The homescreen picture is always drawn at panel size, so keeping the ORIGINAL
+// on the card costs twice over: a phone JPEG is megabytes of SD space, and every
+// single boot pays for decoding and scaling it down again to the same 160x144.
+// The cache is that end result, stored once: a small header plus raw RGB565,
+// which boot reads in one f_read with no decoder involved at all.
+//
+// It is written by "Set as Wallpaper" (straight from the picture already
+// decoded on screen) and, for a wallpaper the user drops on the card by hand,
+// by the launcher itself the first time it decodes that file.
+//
+// A cache made from a dropped bg.png/bg.jpg records that file's size and
+// timestamp, so replacing the file invalidates the cache instead of silently
+// keeping the old picture. src_kind BG_SRC_NONE means "no source file" -- the
+// cache IS the wallpaper, which is what "Set as Wallpaper" writes.
+//
+// Layout (little-endian, native RGB565 -- this file never leaves the device):
+//   0  magic "PPB1"      8  flags (bit0 = LV_COLOR_16_SWAP)
+//   4  u16 w             9  u8  src_kind
+//   6  u16 h            10  u32 src_size      14  u32 src_mtime (fdate<<16|ftime)
+//   18 .. w*h*2 pixels
+// ---------------------------------------------------------------------------
+#define BG_CACHE_HDR_BYTES  18
+#define BG_SRC_NONE  0
+#define BG_SRC_PNG   1
+#define BG_SRC_JPG   2
+
+#if defined(LV_COLOR_16_SWAP) && LV_COLOR_16_SWAP
+#define BG_CACHE_FLAGS 0x01
+#else
+#define BG_CACHE_FLAGS 0x00
+#endif
+
+static inline void bg_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static inline void bg_put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+static inline uint16_t bg_get16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static inline uint32_t bg_get32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+// Write `pix` (w x h) as a wallpaper cache, point-sampled down to the panel if
+// it is bigger. The sampling is done a row at a time straight into the file, so
+// this never allocates a second copy of the picture -- only a 320-byte row.
+static bool bg_cache_write(const char *path, const uint16_t *pix, int w, int h,
+                           uint8_t src_kind, uint32_t src_size, uint32_t src_mtime) {
+    if (!pix || w <= 0 || h <= 0) return false;
+
+    int ow = w, oh = h;
+    if (ow > DISP_HOR_RES) { oh = (int)(((int64_t)oh * DISP_HOR_RES + ow / 2) / ow); ow = DISP_HOR_RES; }
+    if (oh > DISP_VER_RES) { ow = (int)(((int64_t)ow * DISP_VER_RES + oh / 2) / oh); oh = DISP_VER_RES; }
+    if (ow < 1) ow = 1;
+    if (oh < 1) oh = 1;
+
+    uint8_t hdr[BG_CACHE_HDR_BYTES];
+    memcpy(hdr, "PPB1", 4);
+    bg_put16(hdr + 4, (uint16_t)ow);
+    bg_put16(hdr + 6, (uint16_t)oh);
+    hdr[8] = BG_CACHE_FLAGS;
+    hdr[9] = src_kind;
+    bg_put32(hdr + 10, src_size);
+    bg_put32(hdr + 14, src_mtime);
+
+    FIL      *fp  = (FIL *)malloc(sizeof(FIL));
+    uint16_t *row = (uint16_t *)malloc((size_t)ow * sizeof(uint16_t));
+    bool ok = false;
+    if (!fp || !row) { free(fp); free(row); return false; }
+
+    if (f_open(fp, path, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) { free(fp); free(row); return false; }
+    UINT bw = 0;
+    ok = (f_write(fp, hdr, BG_CACHE_HDR_BYTES, &bw) == FR_OK && bw == BG_CACHE_HDR_BYTES);
+    for (int y = 0; ok && y < oh; y++) {
+        const uint16_t *srow = pix + (size_t)(((int64_t)y * h) / oh) * w;
+        for (int x = 0; x < ow; x++) row[x] = srow[((int64_t)x * w) / ow];
+        ok = (f_write(fp, row, (UINT)ow * 2, &bw) == FR_OK && bw == (UINT)ow * 2);
+        watchdog_update();
+    }
+    if (f_close(fp) != FR_OK) ok = false;
+    free(fp); free(row);
+    if (!ok) {
+        printf("[bg] cache write FAILED %s -- removing partial\n", path);
+        f_unlink(path);      // a short file would just fail validation next boot
+    }
+    return ok;
+}
+
+// Load a cache, but only if it still describes the source it was made from --
+// the header is checked BEFORE the pixels are read, so a stale cache costs one
+// open and 18 bytes, not a whole picture.
+static bool bg_cache_load_if_fresh(const char *path,
+                                   uint8_t want_kind, uint32_t want_size, uint32_t want_mtime,
+                                   uint16_t **out_pixels, int *out_w, int *out_h) {
+    if (!out_pixels || !out_w || !out_h) return false;
+    *out_pixels = NULL; *out_w = *out_h = 0;
+
+    FIL *fp = (FIL *)malloc(sizeof(FIL));
+    if (!fp) return false;
+    if (f_open(fp, path, FA_READ) != FR_OK) { free(fp); return false; }
+
+    uint8_t hdr[BG_CACHE_HDR_BYTES];
+    UINT br = 0;
+    bool ok = (f_read(fp, hdr, BG_CACHE_HDR_BYTES, &br) == FR_OK && br == BG_CACHE_HDR_BYTES &&
+               memcmp(hdr, "PPB1", 4) == 0 && hdr[8] == BG_CACHE_FLAGS);
+    int w = ok ? (int)bg_get16(hdr + 4) : 0;
+    int h = ok ? (int)bg_get16(hdr + 6) : 0;
+    if (ok && (w < 1 || h < 1 || w > DISP_HOR_RES || h > DISP_VER_RES)) ok = false;
+    if (ok && f_size(fp) != (FSIZE_t)BG_CACHE_HDR_BYTES + (FSIZE_t)w * h * 2) ok = false;
+    if (ok && (hdr[9] != want_kind ||
+               bg_get32(hdr + 10) != want_size || bg_get32(hdr + 14) != want_mtime)) {
+        printf("[bg] cache %s is stale (source changed) -- re-decoding\n", path);
+        ok = false;
+    }
+
+    uint16_t *pix = NULL;
+    if (ok) {
+        size_t bytes = (size_t)w * h * 2;
+        pix = (uint16_t *)malloc(bytes);
+        ok = pix && (f_read(fp, pix, (UINT)bytes, &br) == FR_OK && br == bytes);
+        if (!ok) printf("[bg] cache %s read failed\n", path);
+    }
+    f_close(fp);
+    free(fp);
+    if (!ok) { free(pix); return false; }
+
+    *out_pixels = pix; *out_w = w; *out_h = h;
+    return true;
+}
+
 static int str_endswith_ci(const char *s, const char *suffix) {
     size_t ls = strlen(s), lf = strlen(suffix);
     if (lf > ls) return 0;
@@ -5627,6 +5770,35 @@ void print_sd_free_space(void) {
 #define LAUNCHER_BG_NIGHT_PATH  "homescreen/bg_night.png"  // night wallpaper
 #endif
 
+// Same two slots as .jpg. "Set as Wallpaper" on a JPEG photo installs it under
+// these names rather than re-encoding the picture as a PNG, so each slot holds
+// EITHER a .png or a .jpg -- photo_copy_to_wallpaper() deletes the other
+// extension when it writes one, and the launcher tries .png first purely
+// because that is what every existing card already has.
+#ifndef LAUNCHER_BG_JPG_PATH
+#define LAUNCHER_BG_JPG_PATH        "homescreen/bg.jpg"
+#endif
+#ifndef LAUNCHER_BG_NIGHT_JPG_PATH
+#define LAUNCHER_BG_NIGHT_JPG_PATH  "homescreen/bg_night.jpg"
+#endif
+
+// The pre-scaled cache for each slot (see bg_cache_write): what boot actually
+// reads. "Set as Wallpaper" writes ONLY this -- no copy of the original -- and
+// a hand-dropped .png/.jpg gets one written the first time it is decoded.
+#ifndef LAUNCHER_BG_CACHE_PATH
+#define LAUNCHER_BG_CACHE_PATH        "homescreen/bg.565"
+#endif
+#ifndef LAUNCHER_BG_NIGHT_CACHE_PATH
+#define LAUNCHER_BG_NIGHT_CACHE_PATH  "homescreen/bg_night.565"
+#endif
+
+// One wallpaper slot: the cache plus the two formats the user can drop in.
+typedef struct {
+    const char *cache;
+    const char *png;
+    const char *jpg;
+} launcher_bg_slot_t;
+
 // How long the homescreen picture takes to fade in over the white theme (ms).
 #ifndef LAUNCHER_BG_FADE_MS
 #define LAUNCHER_BG_FADE_MS   200
@@ -5966,34 +6138,81 @@ static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
 // whole decode (see [[project_sd_25mhz_hangs]]), and we were throwing the
 // wallpaper away for the rest of the session over one bad block.
 // ---------------------------------------------------------------------------
-static bool launcher_try_bg(lv_obj_t *cont, sd_card_t *pSD, const char *rel) {
-    char path[PATH_MAX_LEN];
-    snprintf(path, sizeof(path), "%s/%s", pSD->pcName, rel);
+// `out_missing` (optional) reports "this slot is empty", which is the normal
+// case for the phase the user has not set a wallpaper for -- the caller uses it
+// to skip the recovering re-mount, which is only worth doing after a real read
+// error.
+//
+// Order within a slot: the pre-scaled cache first (one f_read, no decoder), and
+// only if it is absent or stale does the hand-dropped .png/.jpg get decoded --
+// and that decode then writes the cache, so it happens once per file, not once
+// per boot.
+static bool launcher_try_bg(lv_obj_t *cont, sd_card_t *pSD,
+                            const launcher_bg_slot_t *slot, bool *out_missing) {
+    if (out_missing) *out_missing = false;
 
+    char cpath[PATH_MAX_LEN], spath[PATH_MAX_LEN];
+    snprintf(cpath, sizeof(cpath), "%s/%s", pSD->pcName, slot->cache);
+
+    // Which source file is in this slot? A .png wins over a .jpg, matching the
+    // order the two candidates used to be tried in.
     // FILINFO carries a 256-char LFN -- off the stack (8KB core stacks).
     FILINFO *fi = (FILINFO *)malloc(sizeof(FILINFO));
-    if (!fi) { printf("[bg] %s: FILINFO malloc failed\n", rel); return false; }
-    FRESULT fr = f_stat(path, fi);
-    if (fr != FR_OK) {
-        printf("[bg] %s: not on card (%s)\n", rel, FRESULT_str(fr));
-        free(fi);
-        return false;
+    if (!fi) { printf("[bg] FILINFO malloc failed\n"); return false; }
+    uint8_t     kind   = BG_SRC_NONE;
+    uint32_t    ssize  = 0, smtime = 0;
+    const char *srel   = NULL;
+    unsigned long fsize = 0;
+    for (int i = 0; i < 2 && kind == BG_SRC_NONE; i++) {
+        const char *rel = i ? slot->jpg : slot->png;
+        snprintf(spath, sizeof(spath), "%s/%s", pSD->pcName, rel);
+        if (f_stat(spath, fi) != FR_OK) continue;
+        kind   = i ? BG_SRC_JPG : BG_SRC_PNG;
+        srel   = rel;
+        ssize  = (uint32_t)fi->fsize;
+        smtime = ((uint32_t)fi->fdate << 16) | fi->ftime;
+        fsize  = (unsigned long)fi->fsize;
     }
-    unsigned long fsize = (unsigned long)fi->fsize;
     free(fi);
 
+    // 1. The cache, if it matches the source that produced it. With no source
+    //    file at all a cache written by "Set as Wallpaper" (src_kind NONE) is
+    //    the wallpaper itself.
+    uint16_t *pix = NULL; int w = 0, h = 0;
+    if (bg_cache_load_if_fresh(cpath, kind, ssize, smtime, &pix, &w, &h)) {
+        if (launcher_apply_bg(cont, pix, w, h)) {
+            printf("[bg] %s: %dx%d from cache\n", slot->cache, w, h);
+            return true;
+        }
+        printf("[bg] %s: apply failed (out of heap)\n", slot->cache);
+        return false;
+    }
+
+    if (!srel) {                       // nothing in this slot at all
+        printf("[bg] %s: slot empty\n", slot->cache);
+        if (out_missing) *out_missing = true;
+        return false;
+    }
+    snprintf(spath, sizeof(spath), "%s/%s", pSD->pcName, srel);
+
+    // 2. Decode the source the user dropped in, then leave a cache behind so
+    //    the next boot skips all of this.
     for (int attempt = 1; attempt <= 2; attempt++) {
-        uint16_t *pix = NULL; int w = 0, h = 0;
-        if (png_load_rgb565_inflate(path, &pix, &w, &h)) {
+        pix = NULL; w = h = 0;
+        if (img_load_rgb565(spath, &pix, &w, &h)) {
+            // Written BEFORE apply: apply hands ownership of `pix` to the
+            // background globals on success, and frees it on failure.
+            if (bg_cache_write(cpath, pix, w, h, kind, ssize, smtime))
+                printf("[bg] %s: cached %dx%d for next boot\n", slot->cache, w, h);
             if (launcher_apply_bg(cont, pix, w, h)) {
-                printf("[bg] %s: %dx%d ok%s\n", rel, w, h, attempt > 1 ? " (on retry)" : "");
+                printf("[bg] %s: %dx%d ok%s\n", srel, w, h, attempt > 1 ? " (on retry)" : "");
                 return true;
             }
-            printf("[bg] %s: apply failed (out of heap) -- not retrying\n", rel);
+            printf("[bg] %s: apply failed (out of heap) -- not retrying\n", srel);
             return false;
         }
         printf("[bg] %s: decode FAILED (attempt %d, %lu bytes on card)\n",
-               rel, attempt, fsize);
+               srel, attempt, fsize);
         watchdog_update();
         // The read that failed may have left the card desynced mid-block, in
         // which case retrying the decode just re-reads a dead bus. Bring it
@@ -6497,18 +6716,26 @@ launcher_app_t run_launcher(void) {
             // Night phase first when we're in it, day first otherwise; the
             // other one is the fallback so a user who only set ONE wallpaper
             // still gets it around the clock.
-            const char *cand[2];
+            // Two slots: this phase's wallpaper, then the other phase's as a
+            // fallback so a user who set only ONE still gets it around the clock.
+            static const launcher_bg_slot_t day_slot   = {
+                LAUNCHER_BG_CACHE_PATH, LAUNCHER_BG_PATH, LAUNCHER_BG_JPG_PATH };
+            static const launcher_bg_slot_t night_slot = {
+                LAUNCHER_BG_NIGHT_CACHE_PATH, LAUNCHER_BG_NIGHT_PATH, LAUNCHER_BG_NIGHT_JPG_PATH };
+            const launcher_bg_slot_t *cand[2];
             bool night = (g_active_profile == NIGHT_PROFILE_NIGHT);
-            if (night) { cand[0] = LAUNCHER_BG_NIGHT_PATH; cand[1] = LAUNCHER_BG_PATH; }
-            else       { cand[0] = LAUNCHER_BG_PATH;       cand[1] = LAUNCHER_BG_NIGHT_PATH; }
+            if (night) { cand[0] = &night_slot; cand[1] = &day_slot; }
+            else       { cand[0] = &day_slot;   cand[1] = &night_slot; }
             printf("[bg] phase=%s, trying %s then %s\n",
-                   night ? "NIGHT" : "DAY", cand[0], cand[1]);
+                   night ? "NIGHT" : "DAY", cand[0]->cache, cand[1]->cache);
             for (int c = 0; c < 2 && !have_bg; c++) {
-                have_bg = launcher_try_bg(cont, pSD, cand[c]);
+                bool missing = false;
+                have_bg = launcher_try_bg(cont, pSD, cand[c], &missing);
                 // A failed candidate may have wedged the card (see
                 // sd_mount_retry). Re-mount before the next one rather than
-                // reading the whole rest of the boot off a dead bus.
-                if (!have_bg && !sd_mount_retry("bg-remount")) break;
+                // reading the whole rest of the boot off a dead bus -- but not
+                // for a candidate that was merely absent, which touched nothing.
+                if (!have_bg && !missing && !sd_mount_retry("bg-remount")) break;
             }
             f_unmount(pSD->pcName);
         }

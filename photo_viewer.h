@@ -1,17 +1,29 @@
 // photo_viewer.h — Home-screen Photo Viewer app (APP_PHOTOS).
 //
-// A full-screen picture browser for every .png on the SD card (game
-// screenshots live in GBC/Saves/<rom>/screenshotN.png; a future camera will
-// drop shots here too). Pictures are shown one at a time, native size
-// (screenshots are already 160x144 = the panel's native res, hardware-upscaled
-// like every other UI, so no scaling is needed), newest-first by FAT creation
-// date.
+// A full-screen picture browser for every .png / .jpg / .jpeg on the SD card
+// (game screenshots live in GBC/Saves/<rom>/screenshotN.png; a future camera
+// will drop shots here too). Pictures are shown one at a time, newest-first by
+// FAT creation date. PNGs are drawn at native size (screenshots are already
+// 160x144 = the panel's native res, hardware-upscaled like every other UI, so
+// no scaling is needed); JPEGs come off phones and cameras at sizes no heap
+// here could hold, so jpeg.h scales them down to fit the panel during the
+// decode and rotates them upright per their EXIF orientation.
 //
 //   Left / Right   previous / next picture
 //   Up   / Down    jump back / forward 5
 //   A              overlay menu: Set as Wallpaper / Delete / Info / Exit
 //                  ("Set as Wallpaper" opens a second popup: Day / Night / Both)
 //   B              exit to the home screen (reboots, like Settings)
+//
+// All of those work DURING a slow JPEG decode too: the decoder polls back into
+// photo_decode_cancel_cb(), so a press abandons the picture and the direction is
+// applied the moment it unwinds -- paging through a folder never gets stuck
+// waiting on a 12MP photo it is about to leave anyway.
+//
+// "Set as Wallpaper" does not copy the file. The picture on screen has already
+// been decoded and fitted to the panel, so it is written out as a pre-scaled
+// cache (bg_cache_write in sd.h) -- 46KB on the card instead of a multi-MB
+// original, and boot reads it with no decoder at all.
 //
 // A bottom overlay shows "N/M" and the picture's capture date/time; in-game
 // screenshots also get a top banner with the game title. The title is recovered
@@ -42,6 +54,15 @@
 #ifndef PHOTO_WALLPAPER_NIGHT_PATH
 #define PHOTO_WALLPAPER_NIGHT_PATH  "homescreen/bg_night.png"
 #endif
+// The same two slots for a JPEG photo: rather than re-encoding it as a PNG the
+// file is copied under its own extension and the launcher looks for both.
+// Kept in sync with LAUNCHER_BG_JPG_PATH / LAUNCHER_BG_NIGHT_JPG_PATH in sd.h.
+#ifndef PHOTO_WALLPAPER_DAY_JPG_PATH
+#define PHOTO_WALLPAPER_DAY_JPG_PATH    "homescreen/bg.jpg"
+#endif
+#ifndef PHOTO_WALLPAPER_NIGHT_JPG_PATH
+#define PHOTO_WALLPAPER_NIGHT_JPG_PATH  "homescreen/bg_night.jpg"
+#endif
 
 #define PHOTO_PATH_MAX     256    // per-entry stored path cap (longer paths skipped)
 #define PHOTO_MAX_COUNT    1200   // list cap (lives in PSRAM: ~305KB at this cap)
@@ -70,6 +91,17 @@ static int            g_pv_rom_count  = 0;
 // The decoded pixel buffer currently on screen (owned here; freed on swap/exit).
 static uint16_t      *g_photo_pix  = NULL;
 static lv_img_dsc_t  *g_photo_dsc  = NULL;
+
+// Shown in place of a picture the decoder could not read: a corrupt file, or a
+// progressive JPEG (jpeg.h is baseline-only). Built once with the rest of the
+// UI; photo_show_current() shows/hides it. NULL until then.
+static lv_obj_t      *g_photo_err_lbl = NULL;
+
+// The picture's size in the FILE, which is what Info shows. For a PNG it is the
+// decoded size; a JPEG is scaled down during the decode, so the two differ and
+// Info shows both ("3024x4032 -> 108x144").
+static int            g_photo_src_w = 0;
+static int            g_photo_src_h = 0;
 
 // ---------------------------------------------------------------
 // FAT date/time formatting: "YYYY-MM-DD HH:MM" from the packed crt.
@@ -182,9 +214,11 @@ static bool photo_rom_title(const char *path, char *out, size_t out_sz) {
 // path, not just the tail, so a photo the user happens to store as
 // "vacation/bg.png" is still listed.
 static bool photo_is_wallpaper_path(const char *path) {
-    static const char *const wp[2] = { PHOTO_WALLPAPER_DAY_PATH,
-                                       PHOTO_WALLPAPER_NIGHT_PATH };
-    for (int i = 0; i < 2; i++)
+    static const char *const wp[4] = { PHOTO_WALLPAPER_DAY_PATH,
+                                       PHOTO_WALLPAPER_NIGHT_PATH,
+                                       PHOTO_WALLPAPER_DAY_JPG_PATH,
+                                       PHOTO_WALLPAPER_NIGHT_JPG_PATH };
+    for (int i = 0; i < 4; i++)
         if (strlen(path) == strlen(wp[i]) && str_endswith_ci(path, wp[i])) return true;
     return false;
 }
@@ -221,7 +255,7 @@ static bool photo_scan_dir(const char *dir) {
 
         if (fno->fattrib & AM_DIR) {
             if (!photo_scan_dir(child)) { alive = false; break; }
-        } else if (str_endswith_ci(name, ".png")) {
+        } else if (str_endswith_ci(name, ".png") || jpg_is_jpeg_name(name)) {
             // Skip the launcher's wallpapers: they're byte copies made by
             // "Set as Wallpaper", not real photos, so listing them would just
             // duplicate the original the user copied from.
@@ -254,27 +288,135 @@ static int photo_cmp_newest(const void *a, const void *b) {
     return strcmp(x->path, y->path);
 }
 
+static void photo_shutdown_and_reboot(void);   // defined with the exit paths below
+
+// ---------------------------------------------------------------
+// Mid-decode skip.
+//
+// A phone JPEG can be several seconds of blocking decode, and being stuck in
+// one is exactly what happens when you are paging THROUGH a folder rather than
+// looking at it. So the decoder polls back into here (g_jpg_cancel_cb) and a
+// press abandons the picture: the direction is remembered and applied the
+// moment the decode unwinds, so Left/Right/Up/Down keep navigating at button
+// speed and B still leaves the app.
+//
+// The poll is throttled and only touches the I2C expander when nINT says
+// something actually changed -- it runs inside the decode's inner loop.
+// ---------------------------------------------------------------
+#define PHOTO_CANCEL_POLL_US  40000   // at most 25 button polls a second
+
+static int  g_photo_cancel_step = 0;      // list step to apply after an abort
+static bool g_photo_cancel_exit = false;  // B was pressed: leave the app
+static uint64_t s_pv_poll_next  = 0;
+static bool s_pv_pu = 1, s_pv_pd = 1, s_pv_pl = 1, s_pv_pr = 1, s_pv_pb = 1;
+
+// Snapshot the buttons as they are NOW, so the decode's poll only reacts to
+// presses that happen from here on.
+static void photo_cancel_arm(void) {
+    g_photo_cancel_step = 0;
+    g_photo_cancel_exit = false;
+    read_io_expander_states(0);
+    s_pv_pu = gpio_read(IOX_B_UP);   s_pv_pd = gpio_read(IOX_B_DOWN);
+    s_pv_pl = gpio_read(IOX_B_LEFT); s_pv_pr = gpio_read(IOX_B_RIGHT);
+    s_pv_pb = gpio_read(IOX_B_B);
+    s_pv_poll_next = time_us_64() + PHOTO_CANCEL_POLL_US;
+}
+
+static bool photo_decode_cancel_cb(void) {
+    uint64_t now = time_us_64();
+    if (now < s_pv_poll_next) return false;
+    s_pv_poll_next = now + PHOTO_CANCEL_POLL_US;
+    if (gpio_read(GPIO_IOX_nINT)) return false;   // nothing changed on the expander
+
+    read_io_expander_states(0);
+    bool u = gpio_read(IOX_B_UP),   d = gpio_read(IOX_B_DOWN);
+    bool l = gpio_read(IOX_B_LEFT), r = gpio_read(IOX_B_RIGHT);
+    bool b = gpio_read(IOX_B_B);
+
+    int  step = 0;
+    if      (pressed_edge(s_pv_pl, l)) step = -1;
+    else if (pressed_edge(s_pv_pr, r)) step = +1;
+    else if (pressed_edge(s_pv_pu, u)) step = +PHOTO_JUMP_STEP;   // Up = forward
+    else if (pressed_edge(s_pv_pd, d)) step = -PHOTO_JUMP_STEP;
+    bool leave = pressed_edge(s_pv_pb, b);
+
+    s_pv_pu = u; s_pv_pd = d; s_pv_pl = l; s_pv_pr = r; s_pv_pb = b;
+
+    if (!step && !leave) return false;
+    g_photo_cancel_step = step;
+    g_photo_cancel_exit = leave;
+    return true;
+}
+
+// Keep g_photo_sel inside the list. Both photo_update_overlay() and
+// photo_show_current() call this, because the overlay now runs FIRST (see
+// below) and would otherwise index the list with an unclamped selection.
+static void photo_clamp_sel(void) {
+    if (g_photo_sel < 0) g_photo_sel = 0;
+    if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
+}
+
 // ---------------------------------------------------------------
 // Decode + display the picture at g_photo_sel. Frees the previous buffer first
 // to keep the SRAM peak to one image. `img` is the persistent full-screen
 // lv_img; on failure it's hidden and false is returned.
 // ---------------------------------------------------------------
 static bool photo_show_current(lv_obj_t *img) {
-    // Drop the old image first (one decode's worth of SRAM, not two).
+    // Drop the old image first (one decode's worth of SRAM, not two). The
+    // widget has to let go of the descriptor BEFORE it is freed: the "Loading"
+    // repaint below runs LVGL while no picture is decoded, and a stale src
+    // would have it drawing out of freed memory. (The image cache is off --
+    // LV_IMG_CACHE_DEF_SIZE 0 -- so nothing else holds on to the buffer.)
+    lv_img_set_src(img, NULL);
+    lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
     if (g_photo_dsc) { free(g_photo_dsc); g_photo_dsc = NULL; }
     if (g_photo_pix) { free(g_photo_pix); g_photo_pix = NULL; }
 
-    if (g_photo_count <= 0) { lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN); return false; }
-    if (g_photo_sel < 0) g_photo_sel = 0;
-    if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
+    if (g_photo_count <= 0) return false;
+    photo_clamp_sel();
 
+    const char *path = g_photos[g_photo_sel].path;
     uint16_t *pix = NULL; int w = 0, h = 0;
-    if (!png_load_rgb565_inflate(g_photos[g_photo_sel].path, &pix, &w, &h)) {
-        lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+    bool ok;
+    g_photo_src_w = g_photo_src_h = 0;
+    if (jpg_is_jpeg_name(path)) {
+        // A multi-megapixel JPEG is seconds of blocking decode (SD read +
+        // huffman), with no LVGL running inside it -- say so first, and paint
+        // it, or the browser just looks wedged on the previous picture.
+        if (g_photo_err_lbl) {
+            lv_label_set_text(g_photo_err_lbl, "Loading...");
+            lv_obj_clear_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(g_photo_err_lbl);
+            lv_tick_inc(1); lv_timer_handler();
+        }
+        // Fitted to the panel and rotated upright inside the decoder, so the
+        // buffer that comes back is the same shape a screenshot's would be.
+        // The hook is only installed around THIS call: a PNG decodes fast
+        // enough not to need it, and nothing else in the firmware wants the
+        // photo viewer's buttons.
+        photo_cancel_arm();
+        g_jpg_cancel_cb = photo_decode_cancel_cb;
+        ok = jpg_load_rgb565_fit(path, DISP_HOR_RES, DISP_VER_RES,
+                                 &pix, &w, &h, &g_photo_src_w, &g_photo_src_h);
+        g_jpg_cancel_cb = NULL;
+    } else {
+        ok = png_load_rgb565_inflate(path, &pix, &w, &h);
+        g_photo_src_w = w; g_photo_src_h = h;
+    }
+    if (!ok) {
+        // A skip is not a failure -- the caller is about to show something
+        // else, so leave the notice on "Loading..." rather than blaming the file.
+        if (g_photo_cancel_step || g_photo_cancel_exit) return false;
+        if (g_photo_err_lbl) {
+            lv_label_set_text(g_photo_err_lbl, "Can't show this picture");
+            lv_obj_clear_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(g_photo_err_lbl);
+        }
         return false;
     }
+    if (g_photo_err_lbl) lv_obj_add_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_img_dsc_t *dsc = launcher_wrap_img(pix, w, h, false);
-    if (!dsc) { free(pix); lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN); return false; }
+    if (!dsc) { free(pix); return false; }   // already hidden above
 
     g_photo_pix = pix;
     g_photo_dsc = dsc;
@@ -288,6 +430,7 @@ static bool photo_show_current(lv_obj_t *img) {
 // Update the overlays: N/M hugs the left, date/time hugs the right, and the top
 // ROM-name banner (shown only for in-game screenshots, hidden otherwise).
 static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t *rom_lbl) {
+    photo_clamp_sel();
     char idx[16];
     snprintf(idx, sizeof(idx), "%d/%d", g_photo_count ? g_photo_sel + 1 : 0, g_photo_count);
     lv_label_set_text(idx_lbl, idx);
@@ -305,6 +448,36 @@ static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t
         lv_obj_move_foreground(bar);
     } else {
         lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// ---------------------------------------------------------------
+// Refresh the bars, then decode + show the selection, honouring a mid-decode
+// skip: a button pressed inside a slow JPEG aborts it and its direction is
+// applied here, so holding Right through a folder of phone photos pages at
+// button speed instead of decoding every one of them in full.
+//
+// The overlay is refreshed BEFORE the decode: photo_show_current() paints a
+// "Loading..." frame for a JPEG, and whatever the bars say at that moment is
+// what the user reads -- stale bars there showed the PREVIOUS picture's ROM
+// banner, index and date.
+// ---------------------------------------------------------------
+static void photo_show_with_skip(lv_obj_t *img, lv_obj_t *ov,
+                                 lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t *rom_lbl) {
+    for (;;) {
+        photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
+        lv_obj_move_foreground(ov);        // keep the overlay above the picture
+        photo_show_current(img);
+
+        if (g_photo_cancel_exit) photo_shutdown_and_reboot();
+        if (!g_photo_cancel_step) return;
+
+        g_photo_sel += g_photo_cancel_step;
+        photo_clamp_sel();
+        g_photo_cancel_step = 0;
+        // If the clamp left the selection where it was (the end of the list),
+        // the next pass simply decodes this picture properly rather than
+        // leaving a blank screen -- and can be skipped again by another press.
     }
 }
 
@@ -505,8 +678,20 @@ static void photo_info_modal(lv_obj_t *cont) {
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
 
-    int w = g_photo_dsc ? (int)g_photo_dsc->header.w : 0;
-    int h = g_photo_dsc ? (int)g_photo_dsc->header.h : 0;
+    // Dimensions: the file's own size, plus the on-screen size when the decode
+    // had to shrink it (every JPEG bigger than the panel).
+    int w = g_photo_src_w, h = g_photo_src_h;
+    int sw = g_photo_dsc ? (int)g_photo_dsc->header.w : 0;
+    int sh = g_photo_dsc ? (int)g_photo_dsc->header.h : 0;
+    char dims[40];
+    // "3024x4032 -> 108x144" is ~20 characters: still one line in the 142px
+    // label, so the panel keeps its height.
+    if (w <= 0 || h <= 0)
+        snprintf(dims, sizeof(dims), "size unknown");   // the decode failed
+    else if (sw && sh && (sw != w || sh != h))
+        snprintf(dims, sizeof(dims), "%dx%d -> %dx%d", w, h, sw, sh);
+    else
+        snprintf(dims, sizeof(dims), "%dx%d", w, h);
     char date[24];
     photo_format_date(g_photos[g_photo_sel].crt, date, sizeof(date));
     char rom_title[96];
@@ -529,11 +714,11 @@ static void photo_info_modal(lv_obj_t *cont) {
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(l, 142);
     lv_obj_align(l, LV_ALIGN_TOP_LEFT, 0, 0);
-    char buf[160];
+    char buf[200];
     if (has_rom)
-        snprintf(buf, sizeof(buf), "%s\nGame: %s\n%dx%d\n%s", base, rom_title, w, h, date);
+        snprintf(buf, sizeof(buf), "%s\nGame: %s\n%s\n%s", base, rom_title, dims, date);
     else
-        snprintf(buf, sizeof(buf), "%s\n%dx%d\n%s", base, w, h, date);
+        snprintf(buf, sizeof(buf), "%s\n%s\n%s", base, dims, date);
     lv_label_set_text(l, buf);
 
     bool a=1, b=1, pa=1, pb=1;
@@ -555,41 +740,31 @@ static void photo_info_modal(lv_obj_t *cont) {
 }
 
 // ---------------------------------------------------------------
-// Copy the current picture over one of the launcher's wallpapers. Both live on
-// the already-mounted card. Skips a no-op self-copy (the picture already IS
-// that wallpaper). Returns true on success.
+// Install the current picture as one of the launcher's wallpapers.
+//
+// Nothing is copied: the picture on screen has ALREADY been decoded and fitted
+// to the panel, which is exactly what the launcher wants, so it is written
+// straight out as a pre-scaled cache (bg_cache_write, see sd.h). A 4MB phone
+// JPEG therefore costs 46KB on the card instead of 4MB, and boot reads it in
+// one f_read with no decoder at all -- the picture is never scaled down twice.
+//
+// The slot's hand-droppable .png/.jpg are removed on success: they would be a
+// stale second wallpaper for the same slot, and the launcher prefers them over
+// a cache whose source no longer matches.
 // ---------------------------------------------------------------
-static bool photo_copy_to_wallpaper(const char *dest) {
-    const char *src = g_photos[g_photo_sel].path;
-    if (photo_is_wallpaper_path(src) && str_endswith_ci(src, dest))
-        return true;   // already installed in this slot
+static bool photo_install_wallpaper(const char *cache, const char *png, const char *jpg) {
+    if (!g_photo_pix || !g_photo_dsc) return false;   // nothing decoded (bad file)
 
     f_mkdir("homescreen");   // FR_EXIST is fine
 
-    FIL *fin  = (FIL *)malloc(sizeof(FIL));
-    FIL *fout = (FIL *)malloc(sizeof(FIL));
-    uint8_t *buf = (uint8_t *)malloc(4096);
-    bool ok = false;
-    if (!fin || !fout || !buf) goto done;
+    if (!bg_cache_write(cache, g_photo_pix,
+                        (int)g_photo_dsc->header.w, (int)g_photo_dsc->header.h,
+                        BG_SRC_NONE, 0, 0))
+        return false;
 
-    if (f_open(fin, src, FA_READ) != FR_OK) goto done;
-    if (f_open(fout, dest, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
-        f_close(fin); goto done;
-    }
-    ok = true;
-    for (;;) {
-        UINT br = 0, bw = 0;
-        if (f_read(fin, buf, 4096, &br) != FR_OK) { ok = false; break; }
-        if (br == 0) break;
-        if (f_write(fout, buf, br, &bw) != FR_OK || bw != br) { ok = false; break; }
-        watchdog_update();
-    }
-    f_close(fin);
-    if (f_close(fout) != FR_OK) ok = false;
-
-done:
-    free(fin); free(fout); free(buf);
-    return ok;
+    f_unlink(png);           // FR_NO_FILE is fine (usually nothing there)
+    f_unlink(jpg);
+    return true;
 }
 
 // Install the current picture into every slot named by `slots` (PHOTO_WP_*).
@@ -597,8 +772,12 @@ done:
 // still leaves whichever copy fits; false if any one of them failed.
 static bool photo_set_wallpaper(uint8_t slots) {
     bool ok = true;
-    if (slots & PHOTO_WP_DAY)   ok &= photo_copy_to_wallpaper(PHOTO_WALLPAPER_DAY_PATH);
-    if (slots & PHOTO_WP_NIGHT) ok &= photo_copy_to_wallpaper(PHOTO_WALLPAPER_NIGHT_PATH);
+    if (slots & PHOTO_WP_DAY)
+        ok &= photo_install_wallpaper(LAUNCHER_BG_CACHE_PATH,
+                                      PHOTO_WALLPAPER_DAY_PATH, PHOTO_WALLPAPER_DAY_JPG_PATH);
+    if (slots & PHOTO_WP_NIGHT)
+        ok &= photo_install_wallpaper(LAUNCHER_BG_NIGHT_CACHE_PATH,
+                                      PHOTO_WALLPAPER_NIGHT_PATH, PHOTO_WALLPAPER_NIGHT_JPG_PATH);
     return ok;
 }
 
@@ -743,8 +922,8 @@ void run_photo_viewer(void) {
     __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
     lv_tick_inc(1); lv_timer_handler();
 
-    // --- Scan the whole card: collect .png pictures (newest-first) and, in the
-    //     same pass, real ROM basenames for exact screenshot title recovery. ---
+    // --- Scan the whole card: collect .png/.jpg pictures (newest-first) and, in
+    //     the same pass, real ROM basenames for exact screenshot title recovery. ---
     if (mounted) {
         g_photos = (photo_entry_t *)psram_malloc(sizeof(photo_entry_t) * PHOTO_MAX_COUNT);
         g_roms   = (char (*)[PHOTO_ROM_NAME_MAX])psram_malloc(PHOTO_ROM_MAX * PHOTO_ROM_NAME_MAX);
@@ -776,10 +955,23 @@ void run_photo_viewer(void) {
         }
     }
 
+    // Undecodable-picture notice, hidden until a decode fails.
+    g_photo_err_lbl = lv_label_create(cont);
+    lv_obj_set_style_text_font(g_photo_err_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(g_photo_err_lbl, lv_color_white(), 0);
+    lv_obj_set_style_text_align(g_photo_err_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_bg_color(g_photo_err_lbl, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(g_photo_err_lbl, LV_OPA_80, 0);
+    lv_obj_set_style_pad_all(g_photo_err_lbl, 4, 0);
+    lv_obj_set_style_radius(g_photo_err_lbl, 6, 0);
+    lv_label_set_long_mode(g_photo_err_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_photo_err_lbl, 130);
+    lv_label_set_text(g_photo_err_lbl, "Can't show this picture");
+    lv_obj_align(g_photo_err_lbl, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
+
     // --- Show the first (newest) picture. ---
-    photo_show_current(img);
-    photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
-    lv_obj_move_foreground(ov);   // keep the overlay above the picture
+    photo_show_with_skip(img, ov, idx_lbl, date_lbl, rom_lbl);
 
     // --- Input loop. ---
     bool up=1, down=1, left=1, right=1, a=1, b=1;
@@ -822,9 +1014,13 @@ void run_photo_viewer(void) {
         if (g_photo_sel < 0) g_photo_sel = 0;
         if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
         if (g_photo_sel != old_sel) {
-            photo_show_current(img);
-            photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
-            lv_obj_move_foreground(ov);
+            photo_show_with_skip(img, ov, idx_lbl, date_lbl, rom_lbl);
+            // A skip consumed button edges of its own; re-seed the loop's
+            // previous states or the press that skipped fires a second time.
+            read_io_expander_states(0);
+            up = pu = gpio_read(IOX_B_UP);    down  = pd = gpio_read(IOX_B_DOWN);
+            left = pl = gpio_read(IOX_B_LEFT); right = pr = gpio_read(IOX_B_RIGHT);
+            a = pa = gpio_read(IOX_B_A);      b     = pb = gpio_read(IOX_B_B);
         }
 
         // A → overlay menu.
@@ -846,7 +1042,7 @@ void run_photo_viewer(void) {
                             photo_toast(cont, "No photos left", 900);
                             photo_shutdown_and_reboot();
                         }
-                        photo_show_current(img);
+                        photo_show_with_skip(img, ov, idx_lbl, date_lbl, rom_lbl);
                     } else {
                         photo_toast(cont, "Delete Failed", 900);
                     }
@@ -858,10 +1054,13 @@ void run_photo_viewer(void) {
             }
             photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
             lv_obj_move_foreground(ov);
-            // The menu's A/B press is drained by its own edge loop; re-seed prev.
+            // The menu's A/B press is drained by its own edge loop, and a
+            // post-delete decode may have consumed d-pad edges of its own
+            // (photo_decode_cancel_cb) -- re-seed every button, not just A/B.
             read_io_expander_states(0);
-            a = pa = gpio_read(IOX_B_A);
-            b = pb = gpio_read(IOX_B_B);
+            up   = pu = gpio_read(IOX_B_UP);    down  = pd = gpio_read(IOX_B_DOWN);
+            left = pl = gpio_read(IOX_B_LEFT);  right = pr = gpio_read(IOX_B_RIGHT);
+            a    = pa = gpio_read(IOX_B_A);     b     = pb = gpio_read(IOX_B_B);
         }
 
         pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;

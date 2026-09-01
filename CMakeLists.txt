@@ -85,6 +85,11 @@ set(RP2350_GBC_APP_SOURCES
     ext/aac/dct4.c
     ext/aac/fft.c
     ext/aac/filefmt.c
+    # Baseline JPEG decode (photo viewer + .jpg wallpapers) — TJpgDec R0.03,
+    # vendored from ext/lvgl/src/extra/libs/sjpg with LVGL's LV_USE_SJPG gate
+    # removed and its own tjpgdcnf.h (RGB565 out, descaling on). LVGL's own
+    # SJPG decoder stays disabled; jpeg.h drives TJpgDec directly.
+    ext/tjpgd/tjpgd.c
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
@@ -143,7 +148,7 @@ pico_generate_pio_header(RP2350_GBC ${CMAKE_CURRENT_LIST_DIR}/ext/i2s/audio_i2s.
 pico_enable_stdio_uart(RP2350_GBC 1)
 pico_enable_stdio_usb(RP2350_GBC 1)
 
-target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s ${CMAKE_BINARY_DIR})
+target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s ext/tjpgd ${CMAKE_BINARY_DIR})
 
 # Embed launcher icons + default background from images/*.png into a generated
 # header. Drop PNGs (games.png, music.png, alarm.png, gmeter.png, wallpaper.png)

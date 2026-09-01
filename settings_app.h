@@ -61,6 +61,10 @@ static void settings_reset_wallpaper(void) {
     if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
         f_unlink(LAUNCHER_BG_PATH);         // FR_NO_FILE is fine (nothing to clear)
         f_unlink(LAUNCHER_BG_NIGHT_PATH);
+        f_unlink(LAUNCHER_BG_JPG_PATH);     // either slot may hold a JPEG photo
+        f_unlink(LAUNCHER_BG_NIGHT_JPG_PATH);
+        f_unlink(LAUNCHER_BG_CACHE_PATH);   // ...and the pre-scaled cache both use
+        f_unlink(LAUNCHER_BG_NIGHT_CACHE_PATH);
         f_unmount(pSD->pcName);
     }
     watchdog_update();
