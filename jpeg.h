@@ -344,6 +344,8 @@ static bool jpg_load_rgb565_fit(const char *path, int max_w, int max_h,
     int ow = jpg_orient_swaps(orient) ? dh : dw;
     int oh = jpg_orient_swaps(orient) ? dw : dh;
 
+    // Plain malloc: SRAM-first, spilling into the big PSRAM pool for an
+    // over-sized target such as the photo viewer's zoom source.
     dst = (uint16_t *)malloc((size_t)ow * oh * sizeof(uint16_t));
     if (!dst) {
         printf("E jpg OOM: %dx%d dest (%lu B)\n", ow, oh,
@@ -372,7 +374,8 @@ static bool jpg_load_rgb565_fit(const char *path, int max_w, int max_h,
 done:
     f_close(fp);
 done_nofile:
-    free(dst); free(pool); free(jd); free(fp);
+    free(dst);           // NULL unless the decode failed after allocating it
+    free(pool); free(jd); free(fp);
     return ok;
 }
 

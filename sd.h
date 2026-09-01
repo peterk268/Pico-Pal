@@ -4275,14 +4275,17 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
 // long as the picture is on screen. On a failed allocation the original is left
 // alone and false is returned: an unfitted picture still displays.
 // ---------------------------------------------------------------------------
-static bool img_fit_to_panel(uint16_t **pix, int *w, int *h) {
+// `max_w`/`max_h` is usually the panel, but the photo viewer's zoom builds a
+// larger working copy with it. Plain malloc throughout: SRAM-first, spilling
+// into the big PSRAM pool when the picture is too big for SRAM.
+static bool img_fit_to(uint16_t **pix, int *w, int *h, int max_w, int max_h) {
     if (!pix || !*pix || !w || !h) return false;
     int sw = *w, sh = *h;
-    if (sw <= DISP_HOR_RES && sh <= DISP_VER_RES) return true;   // already fits
+    if (sw <= max_w && sh <= max_h) return true;   // already fits
 
     int ow = sw, oh = sh;
-    if (ow > DISP_HOR_RES) { oh = (int)(((int64_t)oh * DISP_HOR_RES + ow / 2) / ow); ow = DISP_HOR_RES; }
-    if (oh > DISP_VER_RES) { ow = (int)(((int64_t)ow * DISP_VER_RES + oh / 2) / oh); oh = DISP_VER_RES; }
+    if (ow > max_w) { oh = (int)(((int64_t)oh * max_w + ow / 2) / ow); ow = max_w; }
+    if (oh > max_h) { ow = (int)(((int64_t)ow * max_h + oh / 2) / oh); oh = max_h; }
     if (ow < 1) ow = 1;
     if (oh < 1) oh = 1;
 
@@ -4301,6 +4304,11 @@ static bool img_fit_to_panel(uint16_t **pix, int *w, int *h) {
     *pix = dst; *w = ow; *h = oh;
     printf("[img] fitted %dx%d -> %dx%d\n", sw, sh, ow, oh);
     return true;
+}
+
+// The common case: fit a picture to the panel, on the ordinary heap.
+static bool img_fit_to_panel(uint16_t **pix, int *w, int *h) {
+    return img_fit_to(pix, w, h, DISP_HOR_RES, DISP_VER_RES);
 }
 
 // ---------------------------------------------------------------------------

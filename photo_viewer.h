@@ -65,7 +65,7 @@
 #endif
 
 #define PHOTO_PATH_MAX     256    // per-entry stored path cap (longer paths skipped)
-#define PHOTO_MAX_COUNT    1200   // list cap (lives in PSRAM: ~305KB at this cap)
+#define PHOTO_MAX_COUNT    1200   // list cap (~305KB at this cap, see below)
 #define PHOTO_ROM_MAX      512    // real ROM basenames collected for name recovery
 #define PHOTO_ROM_NAME_MAX 96     // stored ROM basename cap (ext stripped)
 #define PHOTO_JUMP_STEP    5      // Up/Down skip distance
@@ -78,14 +78,21 @@ typedef struct {
     uint32_t crt;   // packed (fcrdate<<16 | fcrtime); newest = largest
 } photo_entry_t;
 
-// Session state (heap/PSRAM, freed on exit).
-static photo_entry_t *g_photos     = NULL;   // PSRAM list
+// Session state, freed on exit.
+//
+// The two lists are allocated at their FULL cap up front (the scan does not
+// know the count in advance) -- ~353KB together. They go through plain malloc,
+// which is SRAM-first and spills into the big PSRAM pool: NOT psram_malloc,
+// whose 384KB explicit heap exists for the audio PCM buffers. Taking 92% of
+// that heap for a picture list is what left the zoom with nowhere to allocate
+// (see photo_zoom_build_src), and it squeezed everything else that shares it.
+static photo_entry_t *g_photos     = NULL;   // picture list
 static int            g_photo_count = 0;
 static int            g_photo_sel   = 0;
 
 // Real ROM basenames (extension stripped) found during the same card scan, used
 // to recover a screenshot's exact original game title from its sanitized folder.
-static char         (*g_roms)[PHOTO_ROM_NAME_MAX] = NULL;   // PSRAM list
+static char         (*g_roms)[PHOTO_ROM_NAME_MAX] = NULL;   // ROM-name list
 static int            g_pv_rom_count  = 0;
 
 // The decoded pixel buffer currently on screen (owned here; freed on swap/exit).
@@ -102,6 +109,99 @@ static lv_obj_t      *g_photo_err_lbl = NULL;
 // Info shows both ("3024x4032 -> 108x144").
 static int            g_photo_src_w = 0;
 static int            g_photo_src_h = 0;
+
+// ---------------------------------------------------------------
+// Zoom / crop.
+//
+// The picture on screen is scaled to fit the panel, so on a big photo every
+// detail is thrown away before it is ever drawn. Zoom decodes the SAME file a
+// second time at several times panel size, then point-samples a moving window
+// of that into the display buffer -- so panning and zooming are a resample, not
+// a re-decode, and stay instant.
+//
+// The working copy goes through PLAIN malloc, which is SRAM-first and spills
+// into the big PSRAM pool when (as here) it cannot fit. NOT psram_malloc: that
+// serves a separate 384KB explicit heap which this very app has already spent
+// ~353KB of on the picture list and ROM names, so every zoom failed on it.
+//
+// The framing survives leaving zoom mode, and "Set as Wallpaper" writes
+// whatever is on screen, which is the whole point: it is how you crop a photo
+// into a 160x144 wallpaper instead of accepting the letterboxed fit.
+// ---------------------------------------------------------------
+#define PHOTO_ZOOM_SRC_W   480    // 3x panel: ~414KB, and for a big JPEG still
+#define PHOTO_ZOOM_SRC_H   432    // the cheap 1/8 TJpgDec descale
+#define PHOTO_ZOOM_MAX_LVL 3      // 1 = fill the screen, 2 = 2x that, 3 = 3x
+#define PHOTO_ZOOM_PAN_DIV 4      // one press pans a quarter of the viewport
+
+static uint16_t     *g_zoom_src = NULL;     // working copy (ordinary heap)
+static int           g_zoom_src_w = 0, g_zoom_src_h = 0;
+static uint16_t     *g_zoom_pix = NULL;     // 160x144 render target (SRAM)
+static lv_img_dsc_t *g_zoom_dsc = NULL;
+static int           g_zoom_level = 0;      // 0 = not zoomed (the fitted view)
+static int           g_zoom_cx = 0, g_zoom_cy = 0;   // viewport centre, src coords
+
+static const char *photo_zoom_level_name(void) {
+    switch (g_zoom_level) {
+        case 1:  return "Fill";
+        case 2:  return "2x";
+        default: return "3x";
+    }
+}
+
+// Drop every zoom buffer and go back to "showing the fitted decode". Called
+// whenever the picture changes and on the way out of the app.
+static void photo_zoom_free(void) {
+    if (g_zoom_dsc) { free(g_zoom_dsc); g_zoom_dsc = NULL; }
+    if (g_zoom_pix) { free(g_zoom_pix); g_zoom_pix = NULL; }
+    if (g_zoom_src) { free(g_zoom_src); g_zoom_src = NULL; }
+    g_zoom_src_w = g_zoom_src_h = 0;
+    g_zoom_level = 0;
+}
+
+// The source rectangle shown at the current level: the largest window with the
+// panel's aspect ratio that fits the source, divided down by the level.
+static void photo_zoom_viewport(int *vw, int *vh) {
+    int fw, fh;
+    if ((int64_t)g_zoom_src_w * DISP_VER_RES >= (int64_t)g_zoom_src_h * DISP_HOR_RES) {
+        fh = g_zoom_src_h;                                        // height-limited
+        fw = (int)(((int64_t)g_zoom_src_h * DISP_HOR_RES) / DISP_VER_RES);
+    } else {
+        fw = g_zoom_src_w;                                        // width-limited
+        fh = (int)(((int64_t)g_zoom_src_w * DISP_VER_RES) / DISP_HOR_RES);
+    }
+    int lvl = g_zoom_level < 1 ? 1 : g_zoom_level;
+    *vw = fw / lvl; if (*vw < 1) *vw = 1;
+    *vh = fh / lvl; if (*vh < 1) *vh = 1;
+}
+
+// Point-sample the current window into the 160x144 display buffer. Column and
+// row source indices are worked out once each, not per pixel -- the inner loop
+// is then a straight gather, which keeps a pan responsive even though every
+// read comes from PSRAM.
+static void photo_zoom_render(void) {
+    if (!g_zoom_src || !g_zoom_pix) return;
+    int vw, vh;
+    photo_zoom_viewport(&vw, &vh);
+
+    int x0 = g_zoom_cx - vw / 2, y0 = g_zoom_cy - vh / 2;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x0 > g_zoom_src_w - vw) x0 = g_zoom_src_w - vw;
+    if (y0 > g_zoom_src_h - vh) y0 = g_zoom_src_h - vh;
+
+    static uint16_t colx[DISP_HOR_RES];
+    for (int x = 0; x < DISP_HOR_RES; x++)
+        colx[x] = (uint16_t)(x0 + ((int64_t)x * vw) / DISP_HOR_RES);
+
+    for (int y = 0; y < DISP_VER_RES; y++) {
+        const uint16_t *srow = g_zoom_src +
+            (size_t)(y0 + ((int64_t)y * vh) / DISP_VER_RES) * g_zoom_src_w;
+        uint16_t *drow = g_zoom_pix + (size_t)y * DISP_HOR_RES;
+        for (int x = 0; x < DISP_HOR_RES; x++) drow[x] = srow[colx[x]];
+        watchdog_update();
+    }
+    if (g_zoom_dsc) lv_obj_invalidate(lv_scr_act());
+}
 
 // ---------------------------------------------------------------
 // FAT date/time formatting: "YYYY-MM-DD HH:MM" from the packed crt.
@@ -289,6 +389,7 @@ static int photo_cmp_newest(const void *a, const void *b) {
 }
 
 static void photo_shutdown_and_reboot(void);   // defined with the exit paths below
+static bool photo_set_wallpaper(uint8_t slots); // zoom mode can install directly
 
 // ---------------------------------------------------------------
 // Mid-decode skip.
@@ -369,6 +470,7 @@ static bool photo_show_current(lv_obj_t *img) {
     // LV_IMG_CACHE_DEF_SIZE 0 -- so nothing else holds on to the buffer.)
     lv_img_set_src(img, NULL);
     lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+    photo_zoom_free();          // the zoom belongs to the picture leaving the screen
     if (g_photo_dsc) { free(g_photo_dsc); g_photo_dsc = NULL; }
     if (g_photo_pix) { free(g_photo_pix); g_photo_pix = NULL; }
 
@@ -436,8 +538,12 @@ static bool photo_show_current(lv_obj_t *img) {
 // ROM-name banner (shown only for in-game screenshots, hidden otherwise).
 static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t *rom_lbl) {
     photo_clamp_sel();
-    char idx[16];
-    snprintf(idx, sizeof(idx), "%d/%d", g_photo_count ? g_photo_sel + 1 : 0, g_photo_count);
+    char idx[24];
+    if (g_zoom_level > 0)   // a crop survives leaving zoom mode -- say so
+        snprintf(idx, sizeof(idx), "%d/%d  %s", g_photo_count ? g_photo_sel + 1 : 0,
+                 g_photo_count, photo_zoom_level_name());
+    else
+        snprintf(idx, sizeof(idx), "%d/%d", g_photo_count ? g_photo_sel + 1 : 0, g_photo_count);
     lv_label_set_text(idx_lbl, idx);
 
     char date[24];
@@ -523,7 +629,7 @@ static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
 // Generic overlay list: an optional dimmed `title` line above `count` rows.
 // Returns the picked index (0..count-1) or -1 on cancel (B). Both the top-level
 // A menu and the "Set as:" wallpaper-slot popup are built from this.
-#define PHOTO_MODAL_MAX_ROWS  4
+#define PHOTO_MODAL_MAX_ROWS  5   // == the longest menu below, exactly
 #define PHOTO_MODAL_ROW_H     18
 
 static int photo_list_modal(lv_obj_t *cont, const char *title,
@@ -597,8 +703,9 @@ static int photo_list_modal(lv_obj_t *cont, const char *title,
 
 // Top-level A menu.
 static int photo_menu_modal(lv_obj_t *cont) {
-    static const char *const opts[] = { "Set as Wallpaper", "Delete", "Info", "Exit" };
-    return photo_list_modal(cont, NULL, opts, 4);
+    static const char *const opts[] = { "Set as Wallpaper", "Zoom & Crop",
+                                        "Delete", "Info", "Exit" };
+    return photo_list_modal(cont, NULL, opts, 5);
 }
 
 // Second popup: which wallpaper slot(s) the picture goes into. Returns a
@@ -677,6 +784,184 @@ static bool photo_confirm_delete(lv_obj_t *cont) {
     return result;
 }
 
+// ---------------------------------------------------------------
+// Decode the current picture a second time, several times panel size, into
+// PSRAM. Everything the zoom view draws comes from this one buffer.
+//
+// Everything here is ordinary heap (free()), so ownership stays uniform however
+// the picture arrived. A PNG that is already inside the box is kept as it is --
+// it is the decode buffer, no copy needed.
+// ---------------------------------------------------------------
+static bool photo_zoom_take(uint16_t **pix, int *w, int *h) {
+    if (*w > PHOTO_ZOOM_SRC_W || *h > PHOTO_ZOOM_SRC_H)
+        return img_fit_to(pix, w, h, PHOTO_ZOOM_SRC_W, PHOTO_ZOOM_SRC_H);
+    return true;
+}
+
+static bool photo_zoom_build_src(void) {
+    if (g_zoom_src) return true;                    // already built for this picture
+    const char *path = g_photos[g_photo_sel].path;
+
+    if (g_photo_err_lbl) {                          // the decode blocks; say so
+        lv_label_set_text(g_photo_err_lbl, "Loading...");
+        lv_obj_clear_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(g_photo_err_lbl);
+        lv_tick_inc(1); lv_timer_handler();
+    }
+
+    uint16_t *pix = NULL; int w = 0, h = 0;
+    bool ok;
+    photo_cancel_arm();
+    g_jpg_cancel_cb = photo_decode_cancel_cb;
+    if (jpg_is_jpeg_name(path)) {
+        ok = jpg_load_rgb565_fit(path, PHOTO_ZOOM_SRC_W, PHOTO_ZOOM_SRC_H,
+                                 &pix, &w, &h, NULL, NULL);
+    } else {
+        ok = png_load_rgb565_inflate(path, &pix, &w, &h);
+        if (ok && !photo_zoom_take(&pix, &w, &h)) { free(pix); pix = NULL; ok = false; }
+    }
+    g_jpg_cancel_cb = NULL;
+
+    // A button pressed during the decode means "forget it" -- but B still
+    // leaves the app. Either way the flags are consumed here, or they would
+    // fire as a navigation the next time a picture is shown.
+    if (g_photo_cancel_exit) photo_shutdown_and_reboot();
+    bool cancelled = (g_photo_cancel_step != 0);
+    g_photo_cancel_step = 0;
+    g_photo_cancel_exit = false;
+
+    if (g_photo_err_lbl) lv_obj_add_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
+    if (!ok) return false;                          // pix is NULL on every failure
+    if (cancelled) { free(pix); return false; }
+
+    g_zoom_src = pix; g_zoom_src_w = w; g_zoom_src_h = h;
+    g_zoom_cx = w / 2; g_zoom_cy = h / 2;
+    printf("[zoom] source %dx%d (%lu KB)\n", w, h,
+           (unsigned long)(((size_t)w * h * sizeof(uint16_t)) / 1024));
+    return true;
+}
+
+// Keep the viewport centre inside the source for the current level.
+static void photo_zoom_clamp(void) {
+    int vw, vh;
+    photo_zoom_viewport(&vw, &vh);
+    int minx = vw / 2, maxx = g_zoom_src_w - vw / 2;
+    int miny = vh / 2, maxy = g_zoom_src_h - vh / 2;
+    if (maxx < minx) maxx = minx;
+    if (maxy < miny) maxy = miny;
+    if (g_zoom_cx < minx) g_zoom_cx = minx;
+    if (g_zoom_cx > maxx) g_zoom_cx = maxx;
+    if (g_zoom_cy < miny) g_zoom_cy = miny;
+    if (g_zoom_cy > maxy) g_zoom_cy = maxy;
+}
+
+// ---------------------------------------------------------------
+// Zoom / crop mode. D-pad pans, A steps the zoom, START installs what is on
+// screen as a wallpaper, B leaves -- KEEPING the framing, so the ordinary A
+// menu can set it too and the bottom bar keeps showing the level.
+// ---------------------------------------------------------------
+static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
+    if (!photo_zoom_build_src()) {
+        photo_toast(cont, "Zoom unavailable", 900);
+        return;
+    }
+    if (!g_zoom_pix) {
+        g_zoom_pix = (uint16_t *)malloc((size_t)DISP_HOR_RES * DISP_VER_RES * sizeof(uint16_t));
+        if (!g_zoom_pix) { photo_toast(cont, "Zoom unavailable", 900); return; }
+        g_zoom_dsc = launcher_wrap_img(g_zoom_pix, DISP_HOR_RES, DISP_VER_RES, false);
+        if (!g_zoom_dsc) { free(g_zoom_pix); g_zoom_pix = NULL; photo_toast(cont, "Zoom unavailable", 900); return; }
+    }
+    if (g_zoom_level < 1) g_zoom_level = 1;
+    photo_zoom_clamp();
+    photo_zoom_render();
+    lv_img_set_src(img, g_zoom_dsc);
+    lv_obj_center(img);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_background(img);
+
+    // The zoom hint lives where the N/M bar does, so that bar steps aside for
+    // the duration. The main loop's fade puts it back (and photo_update_overlay
+    // then shows the level it was left at).
+    lv_obj_add_flag(ov, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *hint = lv_label_create(cont);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(hint, lv_color_white(), 0);
+    lv_obj_set_style_bg_color(hint, lv_color_hex(0x101010), 0);
+    lv_obj_set_style_bg_opa(hint, LV_OPA_70, 0);
+    lv_obj_set_style_pad_all(hint, 2, 0);
+    lv_obj_set_style_radius(hint, 4, 0);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_move_foreground(hint);
+
+    bool up=1, down=1, left=1, right=1, a=1, b=1, start=1;
+    bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1, ps=1;
+    read_io_expander_states(0);
+    pu = gpio_read(IOX_B_UP);   pd = gpio_read(IOX_B_DOWN);
+    pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
+    pa = gpio_read(IOX_B_A);    pb = gpio_read(IOX_B_B);
+    ps = gpio_read(IOX_B_START);
+
+    bool redraw = true;
+    while (true) {
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            up    = gpio_read(IOX_B_UP);    down  = gpio_read(IOX_B_DOWN);
+            left  = gpio_read(IOX_B_LEFT);  right = gpio_read(IOX_B_RIGHT);
+            a     = gpio_read(IOX_B_A);     b     = gpio_read(IOX_B_B);
+            start = gpio_read(IOX_B_START);
+        }
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) photo_shutdown_and_reboot();
+        if (pressed_edge(pb, b)) break;
+
+        int vw, vh;
+        photo_zoom_viewport(&vw, &vh);
+        int stepx = vw / PHOTO_ZOOM_PAN_DIV, stepy = vh / PHOTO_ZOOM_PAN_DIV;
+        if (stepx < 1) stepx = 1;
+        if (stepy < 1) stepy = 1;
+
+        if (pressed_edge(pl, left))  { g_zoom_cx -= stepx; redraw = true; }
+        if (pressed_edge(pr, right)) { g_zoom_cx += stepx; redraw = true; }
+        if (pressed_edge(pu, up))    { g_zoom_cy -= stepy; redraw = true; }
+        if (pressed_edge(pd, down))  { g_zoom_cy += stepy; redraw = true; }
+        if (pressed_edge(pa, a)) {
+            g_zoom_level = (g_zoom_level % PHOTO_ZOOM_MAX_LVL) + 1;
+            redraw = true;
+        }
+        if (pressed_edge(ps, start)) {
+            uint8_t slots = photo_wallpaper_slot_modal(cont);
+            if (slots) {
+                bool ok = photo_set_wallpaper(slots);
+                photo_toast(cont, ok ? "Wallpaper Set!" : "Set Failed", 900);
+            }
+            // The slot modal ran its own edge loop; re-seed every button.
+            read_io_expander_states(0);
+            up = pu = gpio_read(IOX_B_UP);     down  = pd = gpio_read(IOX_B_DOWN);
+            left = pl = gpio_read(IOX_B_LEFT); right = pr = gpio_read(IOX_B_RIGHT);
+            a = pa = gpio_read(IOX_B_A);       b     = pb = gpio_read(IOX_B_B);
+            start = ps = gpio_read(IOX_B_START);
+            lv_obj_move_foreground(hint);
+        }
+
+        if (redraw) {
+            photo_zoom_clamp();
+            photo_zoom_render();
+            char t[40];
+            snprintf(t, sizeof(t), "%s  A:zoom START:set B:ok", photo_zoom_level_name());
+            lv_label_set_text(hint, t);
+            lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -2);
+            redraw = false;
+        }
+
+        pu=up; pd=down; pl=left; pr=right; pa=a; pb=b; ps=start;
+        lv_tick_inc(5); lv_timer_handler();
+        watchdog_update();
+        sleep_ms(5);
+    }
+    lv_obj_del(hint);
+    lv_obj_clear_flag(ov, LV_OBJ_FLAG_HIDDEN);
+}
+
 // Info modal: path (basename), dimensions, capture date. Dismiss with A or B.
 static void photo_info_modal(lv_obj_t *cont) {
     const char *path = g_photos[g_photo_sel].path;
@@ -686,8 +971,9 @@ static void photo_info_modal(lv_obj_t *cont) {
     // Dimensions: the file's own size, plus the on-screen size when the decode
     // had to shrink it (every JPEG bigger than the panel).
     int w = g_photo_src_w, h = g_photo_src_h;
-    int sw = g_photo_dsc ? (int)g_photo_dsc->header.w : 0;
-    int sh = g_photo_dsc ? (int)g_photo_dsc->header.h : 0;
+    const lv_img_dsc_t *shown = g_zoom_pix ? g_zoom_dsc : g_photo_dsc;
+    int sw = shown ? (int)shown->header.w : 0;
+    int sh = shown ? (int)shown->header.h : 0;
     char dims[40];
     // "3024x4032 -> 108x144" is ~20 characters: still one line in the 142px
     // label, so the panel keeps its height.
@@ -758,12 +1044,15 @@ static void photo_info_modal(lv_obj_t *cont) {
 // a cache whose source no longer matches.
 // ---------------------------------------------------------------
 static bool photo_install_wallpaper(const char *cache, const char *png, const char *jpg) {
-    if (!g_photo_pix || !g_photo_dsc) return false;   // nothing decoded (bad file)
+    // Whatever is on screen: the zoom render when the user has cropped one,
+    // the fitted decode otherwise.
+    const uint16_t     *pix = g_zoom_pix ? g_zoom_pix : g_photo_pix;
+    const lv_img_dsc_t *dsc = g_zoom_pix ? g_zoom_dsc : g_photo_dsc;
+    if (!pix || !dsc) return false;                   // nothing decoded (bad file)
 
     f_mkdir("homescreen");   // FR_EXIST is fine
 
-    if (!bg_cache_write(cache, g_photo_pix,
-                        (int)g_photo_dsc->header.w, (int)g_photo_dsc->header.h,
+    if (!bg_cache_write(cache, pix, (int)dsc->header.w, (int)dsc->header.h,
                         BG_SRC_NONE, 0, 0))
         return false;
 
@@ -796,12 +1085,13 @@ static void photo_drop_current(void) {
     if (g_photo_sel < 0) g_photo_sel = 0;
 }
 
-// Free the PSRAM list + the on-screen decode. Called on every exit path.
+// Free the card lists + the on-screen decode. Called on every exit path.
 static void photo_free_all(void) {
+    photo_zoom_free();
     if (g_photo_dsc) { free(g_photo_dsc); g_photo_dsc = NULL; }
     if (g_photo_pix) { free(g_photo_pix); g_photo_pix = NULL; }
-    if (g_photos)    { psram_free(g_photos); g_photos = NULL; }
-    if (g_roms)      { psram_free(g_roms); g_roms = NULL; }
+    if (g_photos)    { free(g_photos); g_photos = NULL; }
+    if (g_roms)      { free(g_roms); g_roms = NULL; }
     g_photo_count = 0;
     g_photo_sel   = 0;
     g_pv_rom_count   = 0;
@@ -930,8 +1220,8 @@ void run_photo_viewer(void) {
     // --- Scan the whole card: collect .png/.jpg pictures (newest-first) and, in
     //     the same pass, real ROM basenames for exact screenshot title recovery. ---
     if (mounted) {
-        g_photos = (photo_entry_t *)psram_malloc(sizeof(photo_entry_t) * PHOTO_MAX_COUNT);
-        g_roms   = (char (*)[PHOTO_ROM_NAME_MAX])psram_malloc(PHOTO_ROM_MAX * PHOTO_ROM_NAME_MAX);
+        g_photos = (photo_entry_t *)malloc(sizeof(photo_entry_t) * PHOTO_MAX_COUNT);
+        g_roms   = (char (*)[PHOTO_ROM_NAME_MAX])malloc(PHOTO_ROM_MAX * PHOTO_ROM_NAME_MAX);
         g_photo_count = 0;
         g_pv_rom_count   = 0;
         g_photo_sel   = 0;
@@ -1037,7 +1327,9 @@ void run_photo_viewer(void) {
                     bool ok = photo_set_wallpaper(slots);
                     photo_toast(cont, ok ? "Wallpaper Set!" : "Set Failed", 900);
                 }
-            } else if (choice == 1) {                // Delete (hold-to-confirm)
+            } else if (choice == 1) {                // Zoom & Crop
+                photo_zoom_modal(cont, img, ov);
+            } else if (choice == 2) {                // Delete (hold-to-confirm)
                 if (photo_confirm_delete(cont)) {
                     if (f_unlink(g_photos[g_photo_sel].path) == FR_OK) {
                         photo_drop_current();
@@ -1052,9 +1344,9 @@ void run_photo_viewer(void) {
                         photo_toast(cont, "Delete Failed", 900);
                     }
                 }
-            } else if (choice == 2) {                // Info
+            } else if (choice == 3) {                // Info
                 photo_info_modal(cont);
-            } else if (choice == 3) {                // Exit
+            } else if (choice == 4) {                // Exit
                 photo_shutdown_and_reboot();
             }
             photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
