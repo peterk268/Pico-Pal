@@ -12,6 +12,11 @@ clock were validated on hardware 2026-09-01**, after 20 MHz panicked the chip
 (§8c). Still unconfirmed on 1.30: Bluetooth audio after a session, and any
 measured throughput number for 16 vs 8 MHz.
 
+**This is one of the app's two transports.** It opens in USB mode instead —
+the card mounts on a computer as a drive, with no co-processor involved — and
+`A` switches between the two. See `docs/usb-file-transfer.md`, whose §1 explains
+why USB is the default and §2 how the card is handed between them.
+
 Built on the SD bus lease (`docs/esp-sd-handover.md`) — this is that plan's
 Phase 1 and Phase 3. Phase 2 (cart dumping) is skipped for now; it needs
 hardware that does not exist yet, and nothing here depends on it.

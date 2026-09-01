@@ -92,7 +92,11 @@
 // After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
 #include "sd_gate.h"
 #include "sd_handover.h"   /* SD bus lease phase-0 proof; needs sd.h's mount retry */
-// After sd.h + esp_link.h + battery.h: the WiFi File Transfer app (APP_TRANSFER).
+// After sd.h (raw block API via the SD driver): USB mass storage -- the whole
+// USB descriptor set plus the SCSI callbacks behind File Transfer's USB mode.
+#include "usb_msc.h"
+// After sd.h + usb_msc.h + esp_link.h + battery.h: the File Transfer app
+// (APP_TRANSFER) -- USB mass storage, and Wi-Fi when there is an ESP to host it.
 #include "file_transfer.h"
 // After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
 #include "esp_link_ui.h"
@@ -559,9 +563,9 @@ int main(void)
 		// Steps: pedometer dashboard (big daily total; sleeps in-pocket; B reboots home).
 		if (chosen == APP_STEPS)  { run_step_app(); while (1) { tight_loop_contents(); } }
 		// Settings: edit prefs, then B saves (system.bin + mp3.bin) and reboots.
-#if ENABLE_ESP
+		// Transfer: USB mass storage, plus Wi-Fi file drop where there is
+		// an ESP. USB needs no co-processor, so this is no longer ESP-gated.
 		if (chosen == APP_TRANSFER) { run_file_transfer_app(); while (1) { tight_loop_contents(); } }
-#endif
 		if (chosen == APP_SETTINGS) { run_settings_app(); while (1) { tight_loop_contents(); } }
 		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
 	}

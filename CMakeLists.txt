@@ -148,7 +148,10 @@ pico_generate_pio_header(RP2350_GBC ${CMAKE_CURRENT_LIST_DIR}/ext/i2s/audio_i2s.
 pico_enable_stdio_uart(RP2350_GBC 1)
 pico_enable_stdio_usb(RP2350_GBC 1)
 
-target_include_directories(RP2350_GBC BEFORE PRIVATE inc ext/minigb_apu ext/i2s ext/tjpgd ${CMAKE_BINARY_DIR})
+# `usb` MUST stay ahead of the SDK's own include dir: usb/tusb_config.h shadows
+# pico_stdio_usb/include/tusb_config.h, which compiles to nothing once we link
+# tinyusb_device (see the comment at the top of usb/tusb_config.h).
+target_include_directories(RP2350_GBC BEFORE PRIVATE usb inc ext/minigb_apu ext/i2s ext/tjpgd ${CMAKE_BINARY_DIR})
 
 # Embed launcher icons + default background from images/*.png into a generated
 # header. Drop PNGs (games.png, music.png, alarm.png, gmeter.png, wallpaper.png)
@@ -208,6 +211,11 @@ target_link_libraries(RP2350_GBC
         hardware_sleep hardware_adc
         pico_binary_info
         pico_scanvideo_dpi
+        # USB mass storage for the File Transfer app's USB mode (usb_msc.h).
+        # Linking this defines LIB_TINYUSB_DEVICE, which flips every
+        # PICO_STDIO_USB_* default below to "the app drives TinyUSB itself" --
+        # hence the explicit re-enables.
+        tinyusb_device
         sparkfun_pico)
 
 target_compile_options(RP2350_GBC PRIVATE
@@ -228,6 +236,20 @@ if(ENABLE_APP_LTO)
         $<$<CONFIG:Release>:-flto>
     )
 endif()
+
+# Linking tinyusb_device tells pico_stdio_usb that the application is using
+# TinyUSB directly, which silently turns OFF everything USB stdio needs. We take
+# over exactly one of those things -- the descriptors, so an MSC interface can be
+# appended (usb_msc.h) -- and hand the rest straight back, so USB serial and
+# picotool's BOOTSEL reset keep working exactly as they did before.
+# PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS is deliberately left at its new default
+# of 0: that is what stops stdio_usb_descriptors.c colliding with ours.
+target_compile_definitions(RP2350_GBC PRIVATE
+        PICO_STDIO_USB_ENABLE_TINYUSB_INIT=1
+        PICO_STDIO_USB_ENABLE_IRQ_BACKGROUND_TASK=1
+        PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=1
+        PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=1
+)
 
 target_compile_definitions(RP2350_GBC PRIVATE
         PARAM_ASSERTIONS_DISABLE_ALL=1
