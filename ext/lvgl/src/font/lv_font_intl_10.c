@@ -16,6 +16,14 @@
 
 #if LV_FONT_INTL_10
 
+/* PROJECT EDIT (re-apply after regenerating this file):
+ * Third font in the chain -- Japanese/CJK glyphs. See lv_font_jp_10.c.
+ * Kept OUT of this file so each regen stays a manageable lv_font_conv run, and
+ * because the fullwidth punctuation aliased below (U+FF0F, U+FF1F, ...) must be
+ * found HERE first so it renders narrow rather than as Noto's fullwidth form.
+ */
+LV_FONT_DECLARE(lv_font_jp_10);
+
 /*-----------------
  *    BITMAPS
  *----------------*/
@@ -4327,7 +4335,7 @@ lv_font_t lv_font_intl_10 = {
 #endif
     .dsc = &font_dsc,          /*The custom font data. Will be accessed by `get_glyph_bitmap/dsc` */
 #if LV_VERSION_CHECK(8, 2, 0) || LVGL_VERSION_MAJOR >= 9
-    .fallback = NULL,
+    .fallback = &lv_font_jp_10,   /* PROJECT EDIT: Japanese/CJK glyphs (see note above) */
 #endif
     .user_data = NULL,
 };
