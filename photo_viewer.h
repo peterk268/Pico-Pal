@@ -81,11 +81,11 @@ typedef struct {
 // Session state, freed on exit.
 //
 // The two lists are allocated at their FULL cap up front (the scan does not
-// know the count in advance) -- ~353KB together. They go through plain malloc,
-// which is SRAM-first and spills into the big PSRAM pool: NOT psram_malloc,
-// whose 384KB explicit heap exists for the audio PCM buffers. Taking 92% of
-// that heap for a picture list is what left the zoom with nowhere to allocate
-// (see photo_zoom_build_src), and it squeezed everything else that shares it.
+// know the count in advance) -- ~353KB together. Plain malloc: SRAM first,
+// spilling into the big PSRAM pool. psram_malloc() is only for an allocation
+// that must be FORCED out of SRAM, and it serves a 384KB explicit heap -- these
+// lists took 92% of it for no reason, which is what left Zoom & Crop with
+// nowhere to allocate (see photo_zoom_build_src).
 static photo_entry_t *g_photos     = NULL;   // picture list
 static int            g_photo_count = 0;
 static int            g_photo_sel   = 0;
@@ -120,9 +120,10 @@ static int            g_photo_src_h = 0;
 // a re-decode, and stay instant.
 //
 // The working copy goes through PLAIN malloc, which is SRAM-first and spills
-// into the big PSRAM pool when (as here) it cannot fit. NOT psram_malloc: that
-// serves a separate 384KB explicit heap which this very app has already spent
-// ~353KB of on the picture list and ROM names, so every zoom failed on it.
+// into the big PSRAM pool when (as here) it cannot fit. psram_malloc() is only
+// for forcing an allocation out of SRAM -- it serves a separate 384KB explicit
+// heap, and using it here (while the picture lists were also on it) is what
+// made every zoom fail with "Zoom unavailable".
 //
 // The framing survives leaving zoom mode, and "Set as Wallpaper" writes
 // whatever is on screen, which is the whole point: it is how you crop a photo
