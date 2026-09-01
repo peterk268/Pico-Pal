@@ -463,17 +463,22 @@ static void photo_clamp_sel(void) {
 // to keep the SRAM peak to one image. `img` is the persistent full-screen
 // lv_img; on failure it's hidden and false is returned.
 // ---------------------------------------------------------------
-static bool photo_show_current(lv_obj_t *img) {
-    // Drop the old image first (one decode's worth of SRAM, not two). The
-    // widget has to let go of the descriptor BEFORE it is freed: the "Loading"
-    // repaint below runs LVGL while no picture is decoded, and a stale src
-    // would have it drawing out of freed memory. (The image cache is off --
-    // LV_IMG_CACHE_DEF_SIZE 0 -- so nothing else holds on to the buffer.)
+// Let go of whatever is on screen: one decode's worth of SRAM, not two. The
+// widget releases the descriptor BEFORE it is freed -- the "Loading" repaint
+// runs LVGL while no picture is decoded, and a stale src would have it drawing
+// out of freed memory. (The image cache is off, LV_IMG_CACHE_DEF_SIZE 0, so
+// nothing else holds on to the buffer.) The zoom goes with it: a crop belongs
+// to the picture that is leaving. Idempotent.
+static void photo_release_shown(lv_obj_t *img) {
     lv_img_set_src(img, NULL);
     lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
-    photo_zoom_free();          // the zoom belongs to the picture leaving the screen
+    photo_zoom_free();
     if (g_photo_dsc) { free(g_photo_dsc); g_photo_dsc = NULL; }
     if (g_photo_pix) { free(g_photo_pix); g_photo_pix = NULL; }
+}
+
+static bool photo_show_current(lv_obj_t *img) {
+    photo_release_shown(img);
 
     if (g_photo_count <= 0) return false;
     photo_clamp_sel();
@@ -577,6 +582,7 @@ static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t
 static void photo_show_with_skip(lv_obj_t *img, lv_obj_t *ov,
                                  lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t *rom_lbl) {
     for (;;) {
+        photo_release_shown(img);          // clears the zoom BEFORE the bars read it
         photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
         lv_obj_move_foreground(ov);        // keep the overlay above the picture
         photo_show_current(img);
