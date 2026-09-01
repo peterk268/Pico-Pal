@@ -6609,7 +6609,7 @@ launcher_app_t run_launcher(void) {
     st->hint[APP_PHOTOS]   = "View your pics";
     st->hint[APP_STEPS]    = "Take a walk";
     st->hint[APP_GMETER]   = "Drive your car";
-    st->hint[APP_TRANSFER] = "Wi-Fi file drop";
+    st->hint[APP_TRANSFER] = "Move your files";
     st->hint[APP_SETTINGS] = "Perfect your Pal";
 
     // Build the carousel order: every app the user hasn't hidden, in enum order.
@@ -6618,11 +6618,9 @@ launcher_app_t run_launcher(void) {
     st->vis_n = 0;
     for (int i = 0; i < APP_COUNT; i++) {
         if (i != APP_SETTINGS && (g_hidden_apps & (1u << i))) continue;
-#if !ENABLE_ESP
-        // File Transfer is the ESP co-processor's app; a legacy board has no
-        // radio to host the network on, so the slot simply does not exist.
-        if (i == APP_TRANSFER) continue;
-#endif
+        // File Transfer is NOT ESP-gated: its USB half is pure RP2350 + TinyUSB
+        // (usb_msc.h), so a board with no co-processor still gets the app --
+        // just without the Wi-Fi transport the A button would otherwise offer.
         st->vis[st->vis_n++] = (uint8_t)i;
     }
 
