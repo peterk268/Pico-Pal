@@ -235,13 +235,35 @@ is what the File Transfer app does.
    regressed by a resume. Safe because the RP2350 keeps `IOX_ESP_nCS`
    **deasserted** for the whole lease, so the CS ISR never fires and the slave
    task can't wake and race the master.
-   **Residual, documented in code:** `spi_slave_initialize()` inside resume
-   drives MISO for a few µs before `miso_release()` Hi-Zs it, while the card is
-   still selected. Nothing is clocking SCK then, so there is no transfer to
-   corrupt, and it is the same window `esp_link_spi_start()` has had since the
-   CS-gating fix. **Phase 1 should close it** by splitting GIVE into "finish +
-   drop the master" / "resume the slave", with the RP2350 deasserting the card
-   between the two — that matters once real writes are in flight.
+   **Residual — CLOSED (ESP fw 1.28, the split give). HW-validated 2026-09-01.**
+   `spi_slave_initialize()` inside resume drives MISO for a few µs before
+   `miso_release()` Hi-Zs it. The point this understated: an SD card in SPI mode
+   drives DO push-pull for as long as its chip select is asserted — it does
+   **not** tristate between commands — so this was not merely an idle-bus data
+   hazard, it was **two push-pull outputs on one net**, every session. Nothing
+   was clocking SCK, so nothing corrupted; it was still contention on real
+   silicon.
+
+   The fix is the split this entry called for. `SD_GIVE` now drops the master
+   and leaves the slave **parked**; the RP2350 deasserts the card and re-attaches
+   its own pads; only then does a new `SPI_RESUME` (0x1A) command re-arm the
+   slave. `session_teardown()` on the ESP no longer resumes, so every exit from a
+   lease — clean give, failed take, silent ESP — takes the same ordered path
+   (`esp_spi_bus_reclaim()` on the RP2350 side).
+
+   Two consequences of the split that must stay:
+   - **The ESP's dispatcher resumes on any other command while parked and not
+     leased.** Without it, an RP2350 that resets between the give and the resume
+     would strand the fat pipe (so: no BT audio) until the ESP power-cycled.
+     The `!esp_link_sd_leased()` half of that condition is load-bearing —
+     `SD_STATUS` and `XFER_STATUS` are polled every 500 ms *throughout* a
+     session, and resuming on one of those would drive MISO into a transfer in
+     progress, i.e. cause the exact fault the split exists to prevent.
+   - **A take that times out now sends a give instead of grabbing its pads
+     back.** A silent ESP may be part way through card init and still driving
+     SCK, so the pads cannot simply be re-attached. The old code returned
+     straight out of `esp_link_sd_take_mode()`, leaving our pads Hi-Z and the
+     card selected — i.e. no SD card at all until the next boot.
 2. ~~**Dummy CS GPIO for sdspi**~~ — MOOT: `spics_io_num = -1` means nothing on
    the ESP drives a chip select, so no pin is needed. Applies to `sdspi` too if
    Phase 1 adopts it.

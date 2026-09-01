@@ -23,6 +23,7 @@
 
 #include "esp_link_device.h"
 #include "esp_link_proto.h"
+#include "esp_system.h"   /* esp_reset_reason() */
 #include "esp_link_spi.h"   /* esp_link_spi_get_stats() */
 #include "esp_link_bt.h"    /* esp_link_bt_state() */
 #include "esp_link_ir.h"    /* IR (SIR) transmit path */
@@ -163,7 +164,10 @@ static void handle_get_info(void)
     info.fw_major     = s_cfg->fw_major;
     info.fw_minor     = s_cfg->fw_minor;
     info.ota_pending  = 0;
-    info.reserved     = 0;
+    /* The only channel a spontaneous reset on this chip has: the console is
+     * disabled (UART0 is this protocol), so a panic or brownout is otherwise
+     * completely silent and the RP2350 just sees state that went virgin. */
+    info.reset_reason = (uint8_t)esp_reset_reason();
     esp_read_mac(info.mac, ESP_MAC_WIFI_STA);
     send_frame(ESP_LINK_RESP_INFO, (const uint8_t *)&info, sizeof(info));
 }
@@ -313,6 +317,16 @@ static void handle_sd_give(void)
     esp_link_http_stop();
     int32_t err = esp_link_sd_give();
     send_frame(ESP_LINK_RESP_SD_GIVE, (const uint8_t *)&err, sizeof(err));
+}
+
+/* Second half of the split give (docs/esp-sd-handover.md 6.1). SD_GIVE drops
+ * the master and leaves the slave parked; this is what brings the fat pipe
+ * back, and the RP2350 only sends it once the card is deselected and its own
+ * pads are re-attached, so the MISO net is free before we drive it. */
+static void handle_spi_resume(void)
+{
+    int32_t err = esp_link_spi_resume();
+    send_frame(ESP_LINK_RESP_SPI_RESUME, (const uint8_t *)&err, sizeof(err));
 }
 
 static void handle_sd_status(void)
@@ -469,6 +483,20 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
         if (!recv_frame(&cmd, payload, &len)) {
             continue;
         }
+        /* Backstop for the split give: the slave is meant to come back on
+         * SPI_RESUME, but if the RP2350 resets between the give and that
+         * command nothing would ever send it and the fat pipe would stay dead
+         * until the next ESP power cycle. Any other command proves the RP2350
+         * is alive and not mid-lease, so bring it back then.
+         *
+         * The lease check is load-bearing, not defensive: SD_STATUS and
+         * XFER_STATUS are polled every 500 ms THROUGHOUT a session, and
+         * resuming on one of those would drive MISO straight into a transfer in
+         * progress -- the exact fault the split exists to prevent. */
+        if (cmd != ESP_LINK_CMD_SD_TAKE && cmd != ESP_LINK_CMD_SPI_RESUME &&
+            esp_link_spi_is_parked() && !esp_link_sd_leased()) {
+            esp_link_spi_resume();
+        }
         switch (cmd) {
         case ESP_LINK_CMD_PING:
             handle_ping();
@@ -529,6 +557,9 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_SD_SELFTEST:
             handle_sd_selftest(payload, len);
+            break;
+        case ESP_LINK_CMD_SPI_RESUME:
+            handle_spi_resume();
             break;
         case ESP_LINK_CMD_XFER_WIFI_START:
             handle_xfer_wifi_start(payload, len);

@@ -29,6 +29,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "esp_link_proto.h"   /* esp_link_sd_take_t / esp_link_sd_status_t */
 
@@ -77,6 +78,12 @@ void esp_link_sd_get_status(esp_link_sd_status_t *out);
 
 /* Card capacity in 512-byte sectors, parsed from the CSD. 0 until a take. */
 uint32_t esp_link_sd_sector_count(void);
+
+/* True while this chip owns the card (TAKEN or MOUNTED). The dispatcher's
+ * resume backstop is gated on it: the RP2350 polls SD_STATUS and XFER_STATUS
+ * throughout a lease, and resuming the slave on one of those polls would drive
+ * MISO into a transfer in progress. */
+bool esp_link_sd_leased(void);
 
 /* Multi-sector transfers use CMD18/CMD25 streams; `count == 1` falls back to
  * the single-block commands. `dst`/`src` need not be DMA-capable -- everything

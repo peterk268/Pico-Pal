@@ -54,11 +54,25 @@
 #define FT_WATCHDOG_MS  8000
 #endif
 
-// Session clock for the lease. 0 = the ESP's own default (8 MHz, the value
-// phase 0 validated). Raise once ESP_SD_FS_BRINGUP_TEST has measured a faster
-// one as clean — the clock rides in SD_TAKE, so it needs no ESP reflash.
+// Session clock for the lease, sent to the ESP in SD_TAKE (0 = the ESP's own
+// 8 MHz default). 16 MHz is the CEILING here, and it is set by IDF, not by the
+// card or the traces:
+//
+//   Every transfer on that bus is full duplex (SD needs MOSI high while
+//   reading), and IDF refuses a full-duplex device fast enough to need dummy
+//   cycles. SCK (ESP GPIO14) is the HSPI IOMUX pin but MOSI (25) and MISO (26)
+//   are not, so the bus is GPIO-matrix routed and pays 25 ns of matrix delay on
+//   top of its 25 ns input_delay_ns. That works out to 4 APB clocks, and the
+//   rule is 80 MHz / clk > 4 -- so 20 MHz needs a dummy cycle and is rejected,
+//   and 16 MHz (80/5) is the fastest legal rate.
+//
+// 20 MHz was tried on hardware 2026-09-01 and PANICKED the ESP mid-take (it
+// came back as an unexplained SD_TAKE timeout). bus_up() on the ESP now clamps,
+// so an over-fast value here costs speed rather than the session -- but set it
+// to something legal anyway. The clock rides in the take request, so changing
+// it needs no ESP reflash; SD_STATUS reports actual_hz if the clamp engages.
 #ifndef FT_SESSION_HZ
-#define FT_SESSION_HZ   0
+#define FT_SESSION_HZ   16000000
 #endif
 
 // ---------------------------------------------------------------- credentials
@@ -179,6 +193,12 @@ void run_file_transfer_app(void) {
 
     char ssid[33] = "", pass[16] = "", buf[48];
     bool leased = false, wifi_up = false, unmounted = false;
+    // Why this is not just an lv_label_set_text at each failure site: the
+    // finish: path below overwrites l_stat with "Finishing...", and then only
+    // rewrites it in the leased case -- so a failure BEFORE the lease left its
+    // real message erased and the user staring at "Finishing..." forever. Hold
+    // the reason here and put it back at the end.
+    const char *fail_msg = NULL;
     sd_card_t *pSD = sd_get_by_num(0);
 
     // --- Power the ESP first. THIS IS NOT OPTIONAL ---
@@ -226,6 +246,30 @@ void run_file_transfer_app(void) {
     }
     wifi_up = true;
 
+    // XFER_WIFI_START ACKing is not the same as an AP on the air, and the gap
+    // between them is exactly where a reset on the ESP hides: it answers the
+    // command, restarts, and comes back with no AP and a virgin state -- which
+    // then shows up as an unexplained SD_TAKE timeout several seconds later,
+    // pointing at the wrong subsystem entirely. One poll here separates
+    // "the radio did not come up" from "the handover failed", and free_heap is
+    // the number that says which (WiFi and BT are tight together on that chip).
+    {
+        esp_link_xfer_status_t xs0;
+        if (!esp_link_xfer_get_status(&xs0)) {
+            printf("[file_transfer] AP check: no status reply after wifi start\n");
+            fail_msg = "Wi-Fi did not come up";
+            lv_label_set_text(l_head, "Co-processor stopped responding");
+            goto finish;
+        }
+        printf("[file_transfer] AP up=%u http=%u free_heap=%lu\n",
+               xs0.ap_up, xs0.http_up, (unsigned long)xs0.free_heap);
+        if (!xs0.ap_up) {
+            fail_msg = "Wi-Fi did not come up";
+            lv_label_set_text(l_head, "Wi-Fi did not come up");
+            goto finish;
+        }
+    }
+
     snprintf(buf, sizeof(buf), "Wi-Fi: %s", ssid);
     lv_label_set_text(l_ssid, buf);
     snprintf(buf, sizeof(buf), "Password: %s", pass);
@@ -238,15 +282,45 @@ void run_file_transfer_app(void) {
     // --- 2. Hand the card over. Our FatFs must be gone BEFORE the ESP mounts:
     //        two filesystems over one card is silent corruption. ---
     if (!sd_mount_retry("file_transfer")) {
-        lv_label_set_text(l_stat, "SD card not readable");
+        fail_msg = "SD card not readable";
         goto finish;
     }
     f_unmount(pSD->pcName);
     unmounted = true;
 
     if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, FT_SESSION_HZ)) {
+        // Post-recovery view. esp_link_sd_take_mode() already dumped the state
+        // as of the timeout itself, before its recovery give reset it to IDLE.
+        printf("[file_transfer] --- lease state after recovery ---\n");
         esp_link_dump_sd_status();      // serial only; the screen stays readable
-        lv_label_set_text(l_stat, "Could not hand over the card");
+        // A take that fails with the ESP's SD stage flags ALL CLEAR did not
+        // fail on the card -- it never ran a single SPI cycle, so the session
+        // clock and the bus wiring are not on trial. The two things that
+        // actually produce that are a reset on the ESP (its state is virgin
+        // because the chip is) and a command that never arrived. Read the reset
+        // reason back; it separates them in one line.
+        // NOTE on reading reset=: this app power-cycles the ESP itself
+        // (bt_esp_power_up_blocking), so "power-on" is the HONEST answer for a
+        // healthy run and does NOT rule out a second reset of the same kind.
+        // PANIC / BROWNOUT / any WDT is conclusive on its own; for the rest,
+        // ap_up is the discriminator. It was verified 1 a few seconds ago, and
+        // only a restart of the chip can take it back to 0.
+        esp_link_info_t post;
+        if (esp_link_get_info(&post)) {
+            printf("[file_transfer] ESP after failed take: fw=%u.%u reset=%s\n",
+                   post.fw_major, post.fw_minor,
+                   esp_link_reset_reason_name(post.reset_reason));
+        } else {
+            printf("[file_transfer] ESP after failed take: not answering at all\n");
+        }
+        esp_link_xfer_status_t xs1;
+        if (esp_link_xfer_get_status(&xs1)) {
+            printf("[file_transfer] ESP after failed take: ap_up=%u http=%u "
+                   "free_heap=%lu%s\n",
+                   xs1.ap_up, xs1.http_up, (unsigned long)xs1.free_heap,
+                   xs1.ap_up ? "" : "  <-- AP WAS UP AND IS NOW GONE: the ESP reset");
+        }
+        fail_msg = "Could not hand over the card";
         goto finish;
     }
     leased = true;
@@ -372,6 +446,13 @@ finish:
         lv_label_set_text(l_pass, "");
         lv_label_set_text(l_url, "");
         lv_label_set_text(l_stat, "Wi-Fi off. Card is back.");
+    } else {
+        // Never leased: say why, not "Finishing...". The serial log carries the
+        // detail; this line just has to stop the screen from lying.
+        lv_label_set_text(l_ssid, "");
+        lv_label_set_text(l_pass, "");
+        lv_label_set_text(l_url, "");
+        lv_label_set_text(l_stat, fail_msg ? fail_msg : "Nothing to transfer");
     }
 
 wait_exit:

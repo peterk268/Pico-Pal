@@ -22,6 +22,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "esp_link_proto.h"   /* esp_link_spi_stats_payload_t */
 
@@ -73,9 +74,20 @@ void esp_link_spi_start(void);
  *
  * Safe because the RP2350 leaves IOX_ESP_nCS DEASSERTED for the whole lease --
  * the CS ISR never fires, so the slave task cannot wake and race the master.
- * Both return an esp_err_t (0 == OK) and are idempotent. */
+ * Both return an esp_err_t (0 == OK) and are idempotent.
+ *
+ * RESUME is NOT called from the give path. It is driven by its own UART
+ * command (ESP_LINK_CMD_SPI_RESUME), which the RP2350 sends only after it has
+ * deasserted the card and taken its own pads back -- resuming any earlier puts
+ * this chip's MISO driver against the card's, on the same net. See the comment
+ * on the resume itself. */
 int32_t esp_link_spi_park(void);
 int32_t esp_link_spi_resume(void);
+
+/* True while the peripheral is released to the SD master. Used by the command
+ * dispatcher as a backstop: if the RP2350 dies between the give and the resume,
+ * the next link command of any kind brings the fat pipe back. */
+bool esp_link_spi_is_parked(void);
 
 #ifdef __cplusplus
 }

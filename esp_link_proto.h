@@ -76,6 +76,19 @@
 #define ESP_LINK_CMD_SD_STATUS          0x15u  /* -> esp_link_sd_status_t      */
 #define ESP_LINK_CMD_SD_SELFTEST        0x16u  /* payload: esp_link_sd_selftest_req_t */
 
+/* Second half of the split give: bring the ESP's SPI SLAVE back up.
+ *
+ * SD_GIVE drops the master and leaves the slave parked; it does NOT restore
+ * the fat pipe. That separation exists because spi_slave_initialize() drives
+ * the MISO pad, and the SD card drives that same net push-pull for as long as
+ * its chip select is asserted -- which it still is when the give is ACKed.
+ * Resuming inside the give therefore put two outputs on one wire for a few
+ * microseconds every session. The RP2350 now deasserts the card and re-attaches
+ * its own pads BETWEEN the two commands, so the pad is free before the ESP ever
+ * drives it. Send it after every lease, successful or not.
+ * (docs/esp-sd-handover.md 6.1) */
+#define ESP_LINK_CMD_SPI_RESUME         0x1Au  /* -> int32 esp_err_t           */
+
 /* ---- WiFi file transfer (docs/wifi-file-transfer.md) ---- */
 #define ESP_LINK_CMD_XFER_WIFI_START    0x17u  /* payload: esp_link_xfer_wifi_t */
 #define ESP_LINK_CMD_XFER_WIFI_STOP     0x18u  /* -> int32 esp_err_t            */
@@ -106,6 +119,7 @@
 #define ESP_LINK_RESP_XFER_WIFI_START (ESP_LINK_CMD_XFER_WIFI_START | ESP_LINK_RESP_FLAG) /* 0x97 */
 #define ESP_LINK_RESP_XFER_WIFI_STOP  (ESP_LINK_CMD_XFER_WIFI_STOP  | ESP_LINK_RESP_FLAG) /* 0x98 */
 #define ESP_LINK_RESP_XFER_STATUS     (ESP_LINK_CMD_XFER_STATUS     | ESP_LINK_RESP_FLAG) /* 0x99 */
+#define ESP_LINK_RESP_SPI_RESUME    (ESP_LINK_CMD_SPI_RESUME    | ESP_LINK_RESP_FLAG) /* 0x9A */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -315,6 +329,12 @@ typedef struct {
     uint32_t sector_count;     /* card capacity in 512-byte sectors (CSD)     */
     uint32_t fs_total_kib;     /* filesystem size, MOUNT mode only (0 if n/a) */
     uint32_t fs_free_kib;
+    /* The clock the session ACTUALLY ran at, after bus_up()'s clamp. Not the
+     * value the RP2350 asked for: IDF caps a full-duplex device at a frequency
+     * that needs no dummy cycles, which on these GPIO-matrix pins is 16 MHz, so
+     * a faster request is silently lowered rather than refused. Without this
+     * field there is no way to tell a clamp from a compliant ESP. */
+    uint32_t actual_hz;
 } esp_link_sd_status_t;
 
 /* SD_SELFTEST (Phase 1 throughput + filesystem proof). The ESP writes a file of
@@ -410,7 +430,13 @@ typedef struct {
     uint8_t fw_major;
     uint8_t fw_minor;
     uint8_t ota_pending;   /* 1 if running image is pending rollback validation */
-    uint8_t reserved;
+    /* esp_reset_reason() of the CURRENT boot. The ESP has no console, so a
+     * spontaneous reset used to be invisible from this side -- it looked like a
+     * dead link, or (worse) like a live one whose state had silently gone
+     * virgin. ESP_RST_POWERON here after a lease attempt means the chip
+     * restarted underneath us. Fits the byte that was already reserved, so the
+     * 12-byte payload is unchanged and the size gate is untouched. */
+    uint8_t reset_reason;
     uint8_t mac[6];        /* base MAC */
 } esp_link_info_payload_t;
 

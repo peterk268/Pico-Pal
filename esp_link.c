@@ -249,6 +249,7 @@ bool esp_link_get_info(esp_link_info_t *out)
         out->fw_major     = p->fw_major;
         out->fw_minor     = p->fw_minor;
         out->ota_pending  = p->ota_pending;
+        out->reset_reason = p->reset_reason;
         memcpy(out->mac, p->mac, 6);
     }
     return true;
@@ -567,6 +568,26 @@ void esp_link_ir_bringup_test(void)
  * so any log text would corrupt framing), which means its own ESP_LOGE
  * explaining a failure goes nowhere and this side sees only a number. Decoding
  * the common esp_err_t values here is the whole debug channel. */
+/* esp_reset_reason() values (esp_system.h). Kept as a plain table rather than
+ * including the IDF header: this side has no IDF, and the enum is stable. */
+const char *esp_link_reset_reason_name(uint8_t r)
+{
+    switch (r) {
+    case 0:  return "unknown";
+    case 1:  return "power-on";
+    case 2:  return "ext-reset";
+    case 3:  return "sw-restart";
+    case 4:  return "PANIC";
+    case 5:  return "INT-WDT";
+    case 6:  return "TASK-WDT";
+    case 7:  return "other-WDT";
+    case 8:  return "deep-sleep";
+    case 9:  return "BROWNOUT";
+    case 10: return "sdio";
+    default: return "?";
+    }
+}
+
 static const char *esp_link_err_name(int32_t err)
 {
     switch (err) {
@@ -627,6 +648,48 @@ static void esp_spi_pads_reclaim(void)
     gpio_set_slew_rate(ESP_LINK_SPI0_MOSI_PIN, GPIO_SLEW_RATE_FAST);
 }
 
+/* Second half of the split give (docs/esp-sd-handover.md 6.1): tell the ESP to
+ * bring its SPI slave back up. It does NOT do this inside SD_GIVE, because
+ * spi_slave_initialize() drives the MISO pad and the SD card drives that same
+ * net push-pull for as long as its chip select is asserted -- which it still is
+ * when the give is ACKed. So the order is: give (ESP drops the master) ->
+ * deassert the card -> re-attach our pads -> this. Short timeout: all the ESP
+ * does here is re-create the peripheral.
+ *
+ * A failure here costs the fat pipe (SPI, so BT audio), not the card, and the
+ * ESP's dispatcher resumes on the next link command of any kind anyway. */
+static bool esp_link_spi_resume_remote(void)
+{
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_SPI_RESUME, NULL, 0,
+                       ESP_LINK_RESP_SPI_RESUME, resp, sizeof(resp), &rlen, 2000)) {
+        printf("[esp_link] SPI resume: no response (ESP will resume on its next command)\n");
+        return false;
+    }
+    if (rlen < sizeof(int32_t)) {
+        return false;
+    }
+    int32_t err;
+    memcpy(&err, resp, sizeof(err));
+    if (err != 0) {
+        printf("[esp_link] SPI resume FAILED on ESP: err=%ld (%s)\n",
+               (long)err, esp_link_err_name(err));
+    }
+    return err == 0;
+}
+
+/* Undo everything a lease took, in the only order that is electrically safe:
+ * the card goes first (so nothing but the RP2350 can be driving MISO), then our
+ * pads come back, then the ESP re-arms its slave. Every exit from a lease --
+ * clean give, failed take, silent ESP -- goes through here. */
+static void esp_spi_bus_reclaim(void)
+{
+    gpio_write(ESP_LINK_IOX_SD_CS, 0);   /* deselect (active-HIGH) */
+    esp_spi_pads_reclaim();
+    esp_link_spi_resume_remote();
+}
+
 bool esp_link_sd_take(uint32_t clock_hz)
 {
     return esp_link_sd_take_mode(ESP_LINK_SD_MODE_PROBE, clock_hz);
@@ -654,9 +717,24 @@ bool esp_link_sd_take_mode(uint8_t mode, uint32_t clock_hz)
     if (!esp_link_xfer(ESP_LINK_CMD_SD_TAKE, (const uint8_t *)&cfg, sizeof(cfg),
                        ESP_LINK_RESP_SD_TAKE, resp, sizeof(resp), &rlen, 4000)) {
         printf("[esp_link] SD take: no response from ESP\n");
+        /* Capture the lease state BEFORE the recovery give below. The give
+         * resets the ESP's state to IDLE, so a dump taken afterwards has lost
+         * the one field that says how far the take got. (The stage FLAGS
+         * survive a give; `state` does not -- so read the flags, not the state,
+         * when the two disagree.) */
+        printf("[esp_link] --- lease state AT THE TIMEOUT (pre-recovery) ---\n");
+        esp_link_dump_sd_status();
+        /* A silent ESP is NOT the same as a reported failure: it may be part
+         * way through card init and still driving SCK, so we cannot simply grab
+         * the pads back. Send a give instead -- it forces the ESP's teardown,
+         * is a no-op if it never took the bus, and reclaims everything on the
+         * way out. Returning here without it would leave our pads Hi-Z and the
+         * card selected, i.e. no SD card at all until the next boot. */
+        esp_link_sd_give();
         return false;
     }
     if (rlen < sizeof(int32_t)) {
+        esp_link_sd_give();
         return false;
     }
     int32_t err;
@@ -665,10 +743,10 @@ bool esp_link_sd_take_mode(uint8_t mode, uint32_t clock_hz)
         printf("[esp_link] SD take FAILED on ESP: err=%ld (%s)\n",
                (long)err, esp_link_err_name(err));
         /* The ESP releases the bus itself on any take failure, but our pads are
-         * still Hi-Z and the card is still selected -- undo both, or the caller
-         * is left with no SD card and no way to notice why. */
-        gpio_write(ESP_LINK_IOX_SD_CS, 0);
-        esp_spi_pads_reclaim();
+         * still Hi-Z, the card is still selected and the ESP's slave is still
+         * parked -- undo all three, or the caller is left with no SD card, no
+         * fat pipe, and no way to notice why. */
+        esp_spi_bus_reclaim();
         return false;
     }
     return true;
@@ -692,9 +770,11 @@ bool esp_link_sd_give(void)
 
     /* The reclaim runs whether or not the ESP answered. A silent ESP must not
      * cost the board its SD card until the next power cycle; the card is
-     * re-initialised from CMD0 by the caller's mount retry either way. */
-    gpio_write(ESP_LINK_IOX_SD_CS, 0);   /* deselect (active-HIGH) */
-    esp_spi_pads_reclaim();
+     * re-initialised from CMD0 by the caller's mount retry either way. This is
+     * also where the ESP's slave comes back -- deliberately AFTER the card is
+     * deselected and our pads are re-attached, so it never drives MISO into a
+     * card that is still selected. */
+    esp_spi_bus_reclaim();
 
     if (!acked || rlen < sizeof(int32_t)) {
         return false;
@@ -814,6 +894,9 @@ void esp_link_dump_sd_status(void)
            (st.card_type < 4) ? types[st.card_type] : "?",
            st.flags, st.last_cmd, (long)st.last_err,
            (unsigned long)st.r1_history);
+    printf("[esp_link]   clock: %lu Hz actually used%s\n",
+           (unsigned long)st.actual_hz,
+           st.actual_hz ? "" : " (never got as far as the bus)");
     printf("[esp_link]   stage: PARKED=%d MASTER=%d CMD0=%d CMD8=%d ACMD41=%d "
            "OCR=%d READ=%d CID=%d\n",
            !!(st.flags & ESP_LINK_SD_F_SLAVE_PARKED),
@@ -1163,9 +1246,10 @@ void esp_link_bringup_test(void)
     if (have_pre) {
         pre_major = info.fw_major;
         pre_minor = info.fw_minor;
-        printf("[esp_link] INFO: proto=%u fw=%u.%u "
+        printf("[esp_link] INFO: proto=%u fw=%u.%u reset=%s "
                "mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
                info.proto_ver, info.fw_major, info.fw_minor,
+               esp_link_reset_reason_name(info.reset_reason),
                info.mac[0], info.mac[1], info.mac[2],
                info.mac[3], info.mac[4], info.mac[5]);
     }
