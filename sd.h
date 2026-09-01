@@ -4265,10 +4265,48 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
 }
 
 // ---------------------------------------------------------------------------
-// Load any picture the device understands into a fresh RGB565 buffer: PNG
-// through the inflate decoder above, JPEG through TJpgDec (jpeg.h). The JPEG
-// path also SCALES — a phone photo comes back already fitted to the panel —
-// while PNGs decode 1:1 exactly as they always have.
+// Shrink an over-sized picture to fit the panel, preserving aspect. A JPEG comes
+// out of jpeg.h already fitted (it scales inside the decode), but a PNG decodes
+// 1:1 — so a 1200x800 PNG used to be shown, and applied as a wallpaper, CENTRE-
+// CROPPED to 160x144 while the same photo as a JPEG was shown whole.
+//
+// Point-samples into a fresh (small) buffer and frees the original, so the big
+// decode is handed back to the heap right away instead of being held for as
+// long as the picture is on screen. On a failed allocation the original is left
+// alone and false is returned: an unfitted picture still displays.
+// ---------------------------------------------------------------------------
+static bool img_fit_to_panel(uint16_t **pix, int *w, int *h) {
+    if (!pix || !*pix || !w || !h) return false;
+    int sw = *w, sh = *h;
+    if (sw <= DISP_HOR_RES && sh <= DISP_VER_RES) return true;   // already fits
+
+    int ow = sw, oh = sh;
+    if (ow > DISP_HOR_RES) { oh = (int)(((int64_t)oh * DISP_HOR_RES + ow / 2) / ow); ow = DISP_HOR_RES; }
+    if (oh > DISP_VER_RES) { ow = (int)(((int64_t)ow * DISP_VER_RES + oh / 2) / oh); oh = DISP_VER_RES; }
+    if (ow < 1) ow = 1;
+    if (oh < 1) oh = 1;
+
+    uint16_t *dst = (uint16_t *)malloc((size_t)ow * oh * sizeof(uint16_t));
+    if (!dst) {
+        printf("E img fit OOM: %dx%d -> %dx%d\n", sw, sh, ow, oh);
+        return false;
+    }
+    for (int y = 0; y < oh; y++) {
+        const uint16_t *srow = *pix + (size_t)(((int64_t)y * sh) / oh) * sw;
+        uint16_t       *drow = dst + (size_t)y * ow;
+        for (int x = 0; x < ow; x++) drow[x] = srow[((int64_t)x * sw) / ow];
+        watchdog_update();
+    }
+    free(*pix);
+    *pix = dst; *w = ow; *h = oh;
+    printf("[img] fitted %dx%d -> %dx%d\n", sw, sh, ow, oh);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Load any picture the device understands into a fresh RGB565 buffer, scaled to
+// fit the panel: PNG through the inflate decoder above (then img_fit_to_panel),
+// JPEG through TJpgDec (jpeg.h), which scales inside the decode.
 //
 // Use this (not png_load_rgb565_inflate) anywhere a user-supplied picture is
 // read off the card; the caller frees *out_pixels with free().
@@ -4277,7 +4315,9 @@ static bool img_load_rgb565(const char *path,
                             uint16_t **out_pixels, int *out_w, int *out_h) {
     if (jpg_is_jpeg_name(path))
         return jpg_load_rgb565(path, out_pixels, out_w, out_h);
-    return png_load_rgb565_inflate(path, out_pixels, out_w, out_h);
+    if (!png_load_rgb565_inflate(path, out_pixels, out_w, out_h)) return false;
+    img_fit_to_panel(out_pixels, out_w, out_h);   // no-op for a 160x144 screenshot
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -4298,8 +4338,15 @@ static bool img_load_rgb565(const char *path,
 // keeping the old picture. src_kind BG_SRC_NONE means "no source file" -- the
 // cache IS the wallpaper, which is what "Set as Wallpaper" writes.
 //
+// The magic doubles as the format version: bump it whenever the PIXELS a given
+// source would produce change, not just the header layout. "PPB2" retired the
+// first caches, which were written before over-sized PNGs were fitted to the
+// panel (img_fit_to_panel) and so held a centre-cropped picture. A retired
+// cache is re-decoded from its .png/.jpg; one written by "Set as Wallpaper"
+// has no source to rebuild from, so that wallpaper needs setting again.
+//
 // Layout (little-endian, native RGB565 -- this file never leaves the device):
-//   0  magic "PPB1"      8  flags (bit0 = LV_COLOR_16_SWAP)
+//   0  magic "PPB2"      8  flags (bit0 = LV_COLOR_16_SWAP)
 //   4  u16 w             9  u8  src_kind
 //   6  u16 h            10  u32 src_size      14  u32 src_mtime (fdate<<16|ftime)
 //   18 .. w*h*2 pixels
@@ -4334,7 +4381,7 @@ static bool bg_cache_write(const char *path, const uint16_t *pix, int w, int h,
     if (oh < 1) oh = 1;
 
     uint8_t hdr[BG_CACHE_HDR_BYTES];
-    memcpy(hdr, "PPB1", 4);
+    memcpy(hdr, "PPB2", 4);
     bg_put16(hdr + 4, (uint16_t)ow);
     bg_put16(hdr + 6, (uint16_t)oh);
     hdr[8] = BG_CACHE_FLAGS;
@@ -4381,7 +4428,7 @@ static bool bg_cache_load_if_fresh(const char *path,
     uint8_t hdr[BG_CACHE_HDR_BYTES];
     UINT br = 0;
     bool ok = (f_read(fp, hdr, BG_CACHE_HDR_BYTES, &br) == FR_OK && br == BG_CACHE_HDR_BYTES &&
-               memcmp(hdr, "PPB1", 4) == 0 && hdr[8] == BG_CACHE_FLAGS);
+               memcmp(hdr, "PPB2", 4) == 0 && hdr[8] == BG_CACHE_FLAGS);
     int w = ok ? (int)bg_get16(hdr + 4) : 0;
     int h = ok ? (int)bg_get16(hdr + 6) : 0;
     if (ok && (w < 1 || h < 1 || w > DISP_HOR_RES || h > DISP_VER_RES)) ok = false;

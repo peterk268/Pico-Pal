@@ -401,7 +401,12 @@ static bool photo_show_current(lv_obj_t *img) {
         g_jpg_cancel_cb = NULL;
     } else {
         ok = png_load_rgb565_inflate(path, &pix, &w, &h);
+        // Record the file's own size for Info BEFORE fitting: a PNG decodes
+        // 1:1, so anything bigger than the panel used to be shown centre-
+        // cropped (and installed as a cropped wallpaper) while the same photo
+        // as a JPEG was shown whole.
         g_photo_src_w = w; g_photo_src_h = h;
+        if (ok) img_fit_to_panel(&pix, &w, &h);
     }
     if (!ok) {
         // A skip is not a failure -- the caller is about to show something
