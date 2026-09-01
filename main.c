@@ -64,6 +64,7 @@
 #if ENABLE_PSRAM
 #include "psram.h"
 #endif
+#include "jpeg.h"  /* baseline JPEG -> RGB565 (TJpgDec); used by sd.h + photo_viewer.h */
 #include "sd.h"
 #include "audio.h"
 #include "rtc.h"

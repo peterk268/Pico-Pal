@@ -39,9 +39,15 @@ libraries in this tree that would block it (see inventory below).
 | minigb_apu | `ext/minigb_apu/` | MIT |
 | LVGL | `ext/lvgl/` | MIT |
 | FatFs / FatFs_SPI | `ext/FatFs_SPI/` | BSD-style (ChaN) / Apache-2.0 |
+| TJpgDec (baseline JPEG decoder) | `ext/tjpgd/` | free/permissive (ChaN) |
 | esp-serial-flasher | `ext/esp-serial-flasher/` | Apache-2.0 |
 | pico_hdmi | `ext/pico_hdmi/` | public domain (Unlicense) |
 | Raspberry Pi Pico SDK | (external) | BSD-3-Clause |
+
+(`ext/tjpgd/` is TJpgDec R0.03 by ChaN, vendored from LVGL's bundled copy with
+its `LV_USE_SJPG` gate removed and a local `tjpgdcnf.h`; its licence allows use,
+modification and redistribution provided the copyright notice at the top of
+`tjpgd.c` is retained, which it is.)
 
 (`ext/FatFs_SPI/sd_driver/demo_logging.c` carries a FreeRTOS-style GPL **with a
 linking exception**, which does not impose GPL on the rest of the firmware.)
