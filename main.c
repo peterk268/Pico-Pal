@@ -303,7 +303,18 @@ int main(void)
 	// Initialize I2S sound driver
 	i2s_config = i2s_get_default_config();
 	i2s_config.sample_freq=AUDIO_SAMPLE_RATE;
+#if ENABLE_STARTUP_SOUND
+	// The power-on chime is fired as ONE DMA transfer out of dma_buf (chunked
+	// streaming gaps audibly -- a single buffer has no refill slack, and nothing
+	// can be allocated at the homescreen, where SRAM has ~8KB largest hole). So
+	// size dma_buf for the chime HERE, at boot, while SRAM is still empty enough
+	// to serve it -- this is an allocation size, not a realloc. It is the same
+	// PCM_FRAME_COUNT the MP3/alarm paths use, so those cost nothing extra;
+	// startup_chime_finish() drops it back to the gameplay size afterwards.
+	i2s_config.dma_trans_count = PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME;
+#else
 	i2s_config.dma_trans_count = (is_mp3_app ? PCM_FRAME_COUNT : AUDIO_SAMPLES) * I2S_DMA_WORDS_PER_FRAME;
+#endif
 	i2s_config.mclk_enabled = (USE_MCLK != 0);
 	// Keep MCLK aligned with codec clock tree in setup_dac().
 	i2s_config.mclk_mult = DAC_MCLK_FS_RATIO;
@@ -517,6 +528,9 @@ int main(void)
 	}
 	if (!gpio_read(IOX_B_DOWN)) {
 		last_used_app = APP_GMETER;
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+		startup_chime_finish();   // no chime on a bypass; reclaim the chime-sized dma_buf
+#endif
 		underclock_cpu(true); // 10mA saved
 #if ENABLE_ESP
 		bt_app_release_esp();   // no audio here either — see the Alarm path above
@@ -542,7 +556,7 @@ int main(void)
 		launcher_app_t chosen = run_launcher();
 #if ENABLE_SOUND && ENABLE_STARTUP_SOUND
 		// Backstop join for the power-on chime the launcher started. Its own loop
-		// normally reaps the staging buffer long before this, but every dispatch
+		// normally finishes the chime long before this, but every dispatch
 		// path below can i2s_resize_dma(), which assumes nothing is in flight on
 		// the shared audio DMA channel -- so guarantee it rather than assume it.
 		// Almost always already done, in which case this costs nothing.
@@ -578,6 +592,15 @@ int main(void)
 		if (chosen == APP_SETTINGS) { run_settings_app(); while (1) { tight_loop_contents(); } }
 		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
 	}
+
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+	// Games is reachable WITHOUT the launcher (A / START held, or a battery
+	// resume), so those paths never hit the join after run_launcher(). Do it here:
+	// gameplay's i2s_dma_write() copies dma_trans_count words out of the much
+	// smaller gb_stream_int32, so a still-chime-sized dma_buf would read off the
+	// end of it. Idempotent -- normally already done.
+	startup_chime_finish();
+#endif
 
 // MARK: - Infinite Loop
 while(true)

@@ -31,7 +31,9 @@
 #include "pico/time.h"   // time_us_64()
 
 #ifndef PCM_FRAME_COUNT
+#ifndef PCM_FRAME_COUNT
 #define PCM_FRAME_COUNT 6144 // 16384 takes too long to load next
+#endif
 #endif
 
 // FLAC dynamic seek cache (built while playing for files without an embedded seektable)

@@ -6857,8 +6857,8 @@ launcher_app_t run_launcher(void) {
     // Living in the launcher (not main) is deliberate twice over: the held-button
     // quick-launches bypass this function entirely, so they correctly get no
     // chime, and the transfer is DMA-backed so it costs the fade nothing -- the
-    // call only expands the table and arms the channel, then returns. The loop
-    // below reaps the staging buffer once it has drained.
+    // call expands the whole chime into dma_buf and arms ONE transfer, then
+    // returns; main.c joins it after this function.
     play_startup_chime();
 #endif
 
@@ -6924,11 +6924,6 @@ launcher_app_t run_launcher(void) {
         ui_animating = false;
 
         watchdog_update();   // power is latched for the whole launcher session
-#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
-        // Hand back the chime's ~57KB staging buffer the moment its DMA drains,
-        // instead of pinning it for the whole session. No-op after that.
-        startup_chime_reap();
-#endif
 
         // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
         // always consume it to tick the top-bar clock (RTC read), and only run

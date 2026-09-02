@@ -2,7 +2,6 @@
 // Power-on chime (audio.h). Declared here because the launcher in sd.h starts
 // it, and sd.h is included BEFORE audio.h.
 void play_startup_chime(void);
-void startup_chime_reap(void);
 void startup_chime_finish(void);
 #endif
 
