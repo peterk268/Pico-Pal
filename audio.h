@@ -15,6 +15,16 @@
 #define DAC_BCLK_FS_RATIO 32  // 16-bit I2S: 32 BCLKs per stereo frame
 #endif
 
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+#include "startup_chime.h"   /* power-on chime PCM (mono s16 @ 44100) */
+/* Playback trim for the chime, Q8 (256 == the table's own level). The table is
+ * mastered near full scale so it keeps its headroom on disk; this is the knob
+ * to turn if the power-on beep is too loud or too quiet on hardware. */
+#ifndef STARTUP_CHIME_GAIN_Q8
+#define STARTUP_CHIME_GAIN_Q8 50
+#endif
+#endif
+
 uint16_t current_volume_level = 0;
 #if ENABLE_ESP
 // Q8 amplitude gain (256 == unity, 0 == silence) applied to PCM sent over BT.
@@ -626,6 +636,117 @@ void read_volume() {
     // Update the previous state for next check
     prev_headphones_present = headphones_present;
 }
+
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+/* Power-on chime. play_startup_chime() STARTS it and returns immediately;
+ * startup_chime_finish() joins. Both are called from main().
+ *
+ * The chime is 167ms of audio and that duration is fixed by the sample rate --
+ * the I2S state machine drains at exactly AUDIO_SAMPLE_RATE no matter how the
+ * samples get to it, so DMA does not make it play faster. What it buys is the
+ * CPU: the transfer runs in the background while boot continues into
+ * sd_boot_gate(), so the chime overlaps the SD mount instead of being 167ms
+ * bolted onto boot.
+ *
+ * The cost is a staging buffer. The table is mono s16 to keep it small in
+ * flash, but the DMA is a straight word copy -- it cannot widen s16 to the
+ * 32-bit frame or duplicate mono to L/R on the fly -- so the expanded frames
+ * have to exist in memory. ~57KB, malloc'd here and freed at the join, so
+ * nothing is held past boot. Plain malloc on purpose: it takes SRAM if there is
+ * room and spills to the big PSRAM pool if not, and the music path already
+ * proves the audio DMA reads PSRAM fine at this rate. If it fails anyway we
+ * simply fall back to the blocking FIFO feed rather than losing the sound.
+ */
+static i2s_sample_t *startup_chime_buf = NULL;
+
+void play_startup_chime(void)
+{
+    /* The DAC is unmuted and the class-D amp is powered by setup_dac(), but the
+     * digital volume has never been written -- read_volume() is what maps the
+     * pot onto it. Without this the chime would come out at whatever the codec
+     * powers up at, ignoring the knob. */
+    read_volume();
+
+    /* Volume all the way down -> no startup sound at all. read_volume() has
+     * already muted the DAC by here, so this is not needed for silence -- it is
+     * needed so a muted boot does not still push a chime nobody can hear.
+     * startup_chime_buf stays NULL, which makes the join a no-op. */
+    if (is_muted || current_volume_level <= MUTE_THRESH)
+        return;
+
+    const uint32_t words = STARTUP_CHIME_SAMPLES * 2u;   /* L+R per sample */
+
+#if USE_I2S_32BIT
+    startup_chime_buf = (i2s_sample_t *)malloc(words * sizeof(i2s_sample_t));
+    if (startup_chime_buf) {
+        for (uint32_t i = 0; i < STARTUP_CHIME_SAMPLES; i++) {
+            int32_t v = ((int32_t)startup_chime_pcm[i] * STARTUP_CHIME_GAIN_Q8) >> 8;
+            /* Sample in the top half (int16 << 16) -- the same convention the
+             * MP3 decode path uses. Mono source, so L and R get the same word. */
+            startup_chime_buf[2u * i] = startup_chime_buf[2u * i + 1u] = (i2s_sample_t)(v << 16);
+        }
+        /* One shot, whole chime. Safe to reprogram the channel directly: this
+         * runs once at boot before any other audio, so nothing is in flight,
+         * and read-increment is still on from i2s_init() (only music's
+         * released-dma_buf silence path ever clears it, which cannot have run
+         * yet). Every later user -- i2s_dma_write*, I2S_START_SILENCE -- sets
+         * read address and count itself, so the channel needs no restoring
+         * beyond waiting for this to drain. */
+        dma_channel_transfer_from_buffer_now(i2s_config.dma_channel,
+                                             startup_chime_buf, words);
+        return;
+    }
+#endif
+
+    /* Fallback: no staging buffer, so feed the FIFO directly and block. Also the
+     * only path in legacy 16-bit mode, which packs BOTH channels into one 32-bit
+     * FIFO word -- a shape i2s_write() cannot express (its element type is
+     * int16_t, so it would push two half-filled words and desync L/R). */
+    for (uint32_t i = 0; i < STARTUP_CHIME_SAMPLES; i++) {
+        int32_t v = ((int32_t)startup_chime_pcm[i] * STARTUP_CHIME_GAIN_Q8) >> 8;
+#if USE_I2S_32BIT
+        i2s_sample_t frame[2];
+        frame[0] = frame[1] = (i2s_sample_t)(v << 16);
+        i2s_write(&i2s_config, frame, 2);
+#else
+        pio_sm_put_blocking(i2s_config.pio, i2s_config.sm,
+                            ((uint32_t)(uint16_t)v << 16) | (uint16_t)v);
+#endif
+    }
+    watchdog_update();
+}
+
+/* Non-blocking reap: free the staging buffer as soon as the transfer has
+ * drained. Called every launcher frame so the ~57KB comes back ~167ms into the
+ * session instead of being pinned for however long the user browses the home
+ * screen -- which matters, because the launcher's music prefetch is allocating
+ * on the same heap right behind us. Costs a pointer test once the buffer is
+ * gone. */
+void startup_chime_reap(void)
+{
+    if (!startup_chime_buf) return;
+    if (dma_channel_is_busy(i2s_config.dma_channel)) return;
+    free(startup_chime_buf);
+    startup_chime_buf = NULL;
+}
+
+/* Join the background chime and release its staging buffer. MUST be called
+ * before anything else touches the I2S DMA channel -- i2s_resize_dma() and the
+ * alarm/app feeders all assume no transfer is in flight, and reprogramming the
+ * channel mid-chime would cut the sound off or, worse, point the still-running
+ * transfer at a freed buffer. No-op when the chime was skipped (muted) or took
+ * the blocking fallback. In practice the transfer is long finished by the call
+ * site and this returns immediately; it exists so the ordering is guaranteed
+ * rather than assumed. */
+void startup_chime_finish(void)
+{
+    if (!startup_chime_buf) return;
+    dma_channel_wait_for_finish_blocking(i2s_config.dma_channel);
+    free(startup_chime_buf);
+    startup_chime_buf = NULL;
+    watchdog_update();
+}
+#endif /* ENABLE_SOUND && ENABLE_STARTUP_SOUND */
 
 static void build_lut(uint8_t *lut, uint8_t max_vol) {
     for (int i = 0; i < VOL_LUT_SIZE; i++) {
