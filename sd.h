@@ -6847,6 +6847,21 @@ launcher_app_t run_launcher(void) {
         lv_timer_handler();
     }
 
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+    // Power-on chime, started HERE so it lands with the homescreen reveal: the
+    // wallpaper's LAUNCHER_BG_FADE_MS fade is armed and the first full frame has
+    // been flushed just above, so the 167ms of audio and the 200ms fade bloom
+    // together and finish within ~30ms of each other -- the sound IS the reveal,
+    // rather than a beep bolted on after it.
+    //
+    // Living in the launcher (not main) is deliberate twice over: the held-button
+    // quick-launches bypass this function entirely, so they correctly get no
+    // chime, and the transfer is DMA-backed so it costs the fade nothing -- the
+    // call only expands the table and arms the channel, then returns. The loop
+    // below reaps the staging buffer once it has drained.
+    play_startup_chime();
+#endif
+
     // Input loop (mirrors rom_file_selector cadence + battery handling).
     bool up = true, down = true, left = true, right = true, a = true, b = true, start = true;
     static bool prev_left = true, prev_right = true, prev_a = true, prev_start = true;
@@ -6909,6 +6924,11 @@ launcher_app_t run_launcher(void) {
         ui_animating = false;
 
         watchdog_update();   // power is latched for the whole launcher session
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+        // Hand back the chime's ~57KB staging buffer the moment its DMA drains,
+        // instead of pinning it for the whole session. No-op after that.
+        startup_chime_reap();
+#endif
 
         // The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
         // always consume it to tick the top-bar clock (RTC read), and only run

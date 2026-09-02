@@ -2,6 +2,10 @@
 #define ENABLE_LCD	1
 #define ENABLE_RTC 0
 #define ENABLE_SOUND	1
+// Power-on chime: three gated sine tones (~167ms) played as the LEDs phase in.
+// PCM table lives in inc/startup_chime.h; trim the level with
+// STARTUP_CHIME_GAIN_Q8 in audio.h. Costs ~14.7KB of flash when on.
+#define ENABLE_STARTUP_SOUND 1
 #define ENABLE_SDCARD	1
 #define ENABLE_ROM_SELECTOR	1
 // Pretend the ROM picker has this many pages, so the page dots in the bottom

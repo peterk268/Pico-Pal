@@ -540,6 +540,15 @@ int main(void)
 	// No bypass shortcut held: show the 320x288 home / launcher screen.
 	if (!(hold_games || hold_start || battery_resume_pending)) {
 		launcher_app_t chosen = run_launcher();
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+		// Backstop join for the power-on chime the launcher started. Its own loop
+		// normally reaps the staging buffer long before this, but every dispatch
+		// path below can i2s_resize_dma(), which assumes nothing is in flight on
+		// the shared audio DMA channel -- so guarantee it rather than assume it.
+		// Almost always already done, in which case this costs nothing.
+		startup_chime_finish();
+#endif
+
 		sleep_ms(10); // let the launcher clean up
 		if (chosen == APP_ALARM)  {
 #if ENABLE_SOUND

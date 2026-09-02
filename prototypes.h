@@ -1,3 +1,11 @@
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+// Power-on chime (audio.h). Declared here because the launcher in sd.h starts
+// it, and sd.h is included BEFORE audio.h.
+void play_startup_chime(void);
+void startup_chime_reap(void);
+void startup_chime_finish(void);
+#endif
+
 void shutdown_screen(uint32_t duration_ms);
 void run_alarm_clock(void);
 void sleep_and_shutdown_peripherals();
