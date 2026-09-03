@@ -21,7 +21,7 @@
  * mastered near full scale so it keeps its headroom on disk; this is the knob
  * to turn if the power-on beep is too loud or too quiet on hardware. */
 #ifndef STARTUP_CHIME_GAIN_Q8
-#define STARTUP_CHIME_GAIN_Q8 50
+#define STARTUP_CHIME_GAIN_Q8 70
 #endif
 #endif
 
