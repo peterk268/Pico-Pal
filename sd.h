@@ -5339,6 +5339,10 @@ typedef struct {
 #define SETTINGS_IDLE_ENABLED   0x01
 #define SETTINGS_POCKET_ENABLED 0x02   // g_pocket_detect (IMU pocket detection)
 #define SETTINGS_TWISTMENU_ENABLED 0x04  // g_imu_menu_gesture (twist-to-menu gesture)
+// INVERTED on purpose: the power-on chime defaults to ON, and every existing
+// file zeroed this byte, so the bit has to mean DISABLED for those files to read
+// back as "chime on". (The three flags above default to off, hence "enabled".)
+#define SETTINGS_CHIME_DISABLED    0x08  // !g_startup_chime (power-on chime off)
     // Home-screen app visibility bitmask (g_hidden_apps): bit N = launcher_app_t
     // N is HIDDEN. Lands in the 284-byte layout's TRAILING PADDING, so sizeof
     // doesn't move and no new tolerant-read tier is needed: existing files wrote
@@ -5443,7 +5447,8 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .bright_fmt = 1,   // brightness_* fields are level indices
         .idle_flags = (uint8_t)((g_idle_checkin ? SETTINGS_IDLE_ENABLED : 0) |
                                 (g_pocket_detect ? SETTINGS_POCKET_ENABLED : 0) |
-                                (g_imu_menu_gesture ? SETTINGS_TWISTMENU_ENABLED : 0)),
+                                (g_imu_menu_gesture ? SETTINGS_TWISTMENU_ENABLED : 0) |
+                                (g_startup_chime ? 0 : SETTINGS_CHIME_DISABLED)),
         // Settings can never be hidden (see g_hidden_apps) — mask its bit off on
         // the way out so a stale/garbage file can't persist an unreachable state.
         .hidden_apps = (uint8_t)(g_hidden_apps & ~(1u << APP_SETTINGS)),
@@ -5515,7 +5520,9 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     if (!has_disp) {
         // Files predating the display-offset block: default the offset and the
         // always-on flag (the latter lives in the same appended block). The idle
-        // check-in flags live in the same block too; 0 = both OFF (default).
+        // check-in flags live in the same block too; 0 = both OFF (default) --
+        // and 0 is also "startup chime ON", which is why that bit is stored
+        // inverted (SETTINGS_CHIME_DISABLED).
         s.top_padding = TOP_PADDING;
         s.always_on   = 0;
         s.idle_flags  = 0;
@@ -5579,6 +5586,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_idle_checkin        = (s.idle_flags & SETTINGS_IDLE_ENABLED) != 0;
     g_pocket_detect       = (s.idle_flags & SETTINGS_POCKET_ENABLED) != 0;
     g_imu_menu_gesture    = (s.idle_flags & SETTINGS_TWISTMENU_ENABLED) != 0;
+    g_startup_chime       = (s.idle_flags & SETTINGS_CHIME_DISABLED) == 0;
     // Clamp to real apps and force Settings visible: the launcher walks this mask
     // to build its carousel, so a bit for an app that no longer exists (or for
     // Settings itself) would hide a slot the user can't get back.
@@ -6859,7 +6867,11 @@ launcher_app_t run_launcher(void) {
     // chime, and the transfer is DMA-backed so it costs the fade nothing -- the
     // call expands the whole chime into dma_buf and arms ONE transfer, then
     // returns; main.c joins it after this function.
-    play_startup_chime();
+    // ...and it is the user's to switch off: g_startup_chime comes from
+    // system.bin, which is read long before the launcher draws. Skipping the
+    // call is all that is needed -- main.c's startup_chime_finish() is a no-op
+    // when nothing was armed, so dma_buf still drops back to the gameplay size.
+    if (g_startup_chime) play_startup_chime();
 #endif
 
     // Input loop (mirrors rom_file_selector cadence + battery handling).
