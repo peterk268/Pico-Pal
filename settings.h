@@ -9,6 +9,9 @@
 // transfer out of i2s_config.dma_buf, which main.c sizes to PCM_FRAME_COUNT at
 // boot for exactly this reason. That is also why the chime's LENGTH is capped:
 // audio.h static-asserts it fits, so a longer chime fails the build.
+// This is the BUILD switch (0 compiles the table and the row out entirely). The
+// user-facing on/off is g_startup_chime, a Settings-app-only toggle persisted in
+// system.bin; the launcher checks it right before firing the chime.
 #define ENABLE_STARTUP_SOUND 1
 
 // Frames per audio DMA buffer for the MP3/alarm feeders -- and the ceiling on

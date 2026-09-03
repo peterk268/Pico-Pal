@@ -9,6 +9,7 @@
 //   Time & Battery ->            opens the existing RTC + battery screen
 //   Game Settings ->             the in-game menu's persistent prefs (MENU_SCOPE_PREFS)
 //   Music Settings ->            the now-playing menu's audio prefs (MENU_SCOPE_PREFS)
+//   Startup Chime                power-on chime on/off (lives ONLY here)
 //   Hide Apps ->                 per-app home-screen visibility toggles
 //   Hotkeys ->                   read-only button-combo reference (Games/Music/G-Meter)
 //
@@ -31,7 +32,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    16
+#define SETTINGS_HUB_MAX    17
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
@@ -48,6 +49,21 @@ static void settings_disp_offset_dec(void) {
     g_top_padding = (g_top_padding < DISP_OFFSET_STEP)
                   ? 0 : g_top_padding - DISP_OFFSET_STEP;
 }
+
+// --- Startup Chime: the power-on tones the launcher fires with the homescreen
+//     reveal. Deliberately a SETTINGS-ONLY row (no in-game / now-playing twin,
+//     unlike Idle Check-In or Pocket Detect): it can only ever be heard at boot,
+//     so the hub is the one place it makes sense. Value-only, like every other
+//     toggle here -- it takes effect on the next boot, and persists through the
+//     hub's own save (system.bin idle_flags). ---
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+static void settings_get_startup_chime_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_startup_chime ? "ON" : "OFF");
+}
+static void settings_toggle_startup_chime(void) {
+    g_startup_chime = !g_startup_chime;
+}
+#endif
 
 // --- Reset Wallpaper: delete BOTH of the user's wallpapers (the day and night
 //     pictures the Photo Viewer's "Set as Wallpaper" writes) so the launcher
@@ -455,8 +471,15 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){
         "Twist to Menu ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
         ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+    // Power-on chime on/off. Only offered here -- see the helpers above.
     SET_PUT(((ig_menu_item_t){
-        "Display Offset ", IG_ITEM_VALUE, settings_get_disp_offset_text,
+        "Startup Chime ", IG_ITEM_TOGGLE, settings_get_startup_chime_text,
+        settings_toggle_startup_chime, settings_toggle_startup_chime,
+        settings_toggle_startup_chime, IG_ACT_NONE }));
+#endif
+    SET_PUT(((ig_menu_item_t){
+        "Display Offset  ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
     // Reset the Photo Viewer's day + night wallpapers (revert to the built-in default).
     SET_PUT(((ig_menu_item_t){ "Reset Wallpaper", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_wallpaper, IG_ACT_NONE }));

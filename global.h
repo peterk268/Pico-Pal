@@ -240,6 +240,16 @@ bool g_idle_checkin = false;
 bool g_pocket_detect = false;
 #define GAME_POCKET_SLEEP_US     (2ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
 
+// Power-on chime (the three gated sine tones fired with the homescreen reveal).
+// User-facing OFF switch for it, offered ONLY in the Settings app -- there is no
+// game/music-menu row, the chime is a boot-time thing and the launcher is the
+// only place it can be heard. Default ON, so it is persisted INVERTED in
+// system.bin's idle_flags byte (SETTINGS_CHIME_DISABLED): existing files wrote
+// that byte zeroed, and 0 must read back as "chime on".
+// Compiling ENABLE_STARTUP_SOUND to 0 removes the chime entirely and this flag
+// then has nothing to gate.
+bool g_startup_chime = true;
+
 // Home-screen app visibility. Bit N (N = launcher_app_t) set = that app is
 // HIDDEN from the launcher carousel. Settings is never hideable — it is the only
 // way back to this screen, so hiding it would strand the user — and the Hide Apps
