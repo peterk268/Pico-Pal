@@ -391,6 +391,27 @@ bool my_spi_init(spi_t *pSPI) {
                                                        : DREQ_SPI0_RX);
         channel_config_set_read_increment(&pSPI->rx_dma_cfg, false);
 
+        // LOCAL CHANGE RP2350-GBC: the RX channel MUST be HIGH_PRIORITY.
+        // Root cause of the recurring "ror=1" RX FIFO overrun (see the
+        // spi_transfer() timeout dump): on RP2350 a low-priority channel is only
+        // serviced when NO high-priority channel is requesting, and setup_dpi()
+        // marks the scanline feed channels (0..4) high priority. The PL022's RX
+        // FIFO is 8 bytes deep, so at 24.3MHz we have just ~2.6us of slack --
+        // one scanline burst holding the DMA past that drops a byte outright,
+        // and the byte is gone (an overrun is OUR side losing data, never a slow
+        // card). That is why SRAM staging (spi_rx_bounce) did NOT fix it: the
+        // stall is bus arbitration, not the QMI write side, so a read into SRAM
+        // overruns exactly the same. Long multi-block CMD18 streams (e.g. the
+        // 63-block wallpaper cache read) are the most exposed.
+        // Cost to video is negligible: this moves ONE BYTE per SPI frame out of
+        // an APB register into SRAM (~3M slots/s, only while a read is in
+        // flight), versus the long PSRAM/QMI reads the white-line fix was
+        // actually written to beat -- equal priority just round-robins.
+        // TX is deliberately left LOW: a TX-side stall is self-limiting (the
+        // PL022 simply stops clocking SCK, so the RX FIFO cannot overrun), so
+        // promoting it would add bus load for no benefit.
+        channel_config_set_high_priority(&pSPI->rx_dma_cfg, true);
+
         /* Theory: we only need an interrupt on rx complete,
         since if rx is complete, tx must also be complete. */
 
