@@ -5819,6 +5819,29 @@ void print_sd_free_space(void) {
 // card so it remains user-editable.
 #include "launcher_assets.h"
 
+// --- LAUNCHER_LEGACY_STYLE --------------------------------------------------
+// Build-time revert of the 2026-09-04 homescreen cleanup. 0 (default) is the
+// current look; 1 restores every part of what was there before, as one switch:
+//
+//     top bar     rule under it + a faint LV_OPA_10/2 grey wash behind it
+//     bottom bar  back, carrying the one-line app blurb ("Play a game")
+//     container   the default theme's rounded grey card frame, so the
+//                 wallpaper's square corners run past it again
+//     app name    the montserrat_10 label under the icon
+//     strip       sits 6px higher (LAUNCHER_CF_Y -8), balancing icon + name
+//     D-pad       Up/Down NOT inverted -- Up == Left == previous app
+//
+// Set it from CMake (target_compile_definitions ... LAUNCHER_LEGACY_STYLE=1)
+// or just flip the default below. It touches the homescreen ONLY: the ROM
+// selector, Music, Settings etc. never took these changes.
+//
+// Everything the legacy build needs -- the hint[] strings, the name label, the
+// bottom bar -- is compiled out entirely at 0, so the default build pays no
+// flash or RAM for the switch being here.
+#ifndef LAUNCHER_LEGACY_STYLE
+#define LAUNCHER_LEGACY_STYLE  0
+#endif
+
 // Day / night wallpapers, both user-editable on the SD card. Which one the
 // launcher shows follows the SAME day/night phase the LED brightness profiles
 // use (g_active_profile, picked from the wall clock in
@@ -5917,7 +5940,16 @@ typedef struct {
 // into the PNG's alpha, which scales with the zoom for free), not in a style
 // applied to a box that doesn't match what's drawn.
 #ifndef LAUNCHER_CF_Y
-#define LAUNCHER_CF_Y          -2          // strip's vertical offset from centre
+#if LAUNCHER_LEGACY_STYLE
+#define LAUNCHER_CF_Y          -8          // strip's vertical offset from centre
+#else
+#define LAUNCHER_CF_Y          -2          // (legacy sat 6px higher to leave
+#endif                                     //  room for the name label below)
+#endif
+#if LAUNCHER_LEGACY_STYLE
+#ifndef LAUNCHER_CF_NAME_Y
+#define LAUNCHER_CF_NAME_Y     36          // app-name label's offset from centre
+#endif
 #endif
 // At SPACING 52 / SIDE_ZOOM 160 the icons touch but never overlap (centre spans
 // +/-32, the neighbour 32..72), so the draw order never has to be reshuffled.
@@ -6008,6 +6040,10 @@ typedef struct {
     uint16_t     *icon_pix[APP_COUNT];
     const unsigned char *icon_data[APP_COUNT];
     unsigned icon_data_len[APP_COUNT];
+#if LAUNCHER_LEGACY_STYLE
+    const char *label[APP_COUNT];   // name under the icon
+    const char *hint[APP_COUNT];    // blurb in the bottom bar
+#endif
     uint32_t fallback_col[APP_COUNT];
     // Carousel order: vis[0..vis_n-1] maps a STRIP POSITION to the app enum that
     // sits there, skipping whatever the user hid (g_hidden_apps). Everything the
@@ -6505,6 +6541,24 @@ static void launcher_cf_layout(int sel, int vis_n, lv_obj_t **slot, int32_t pos)
     }
 }
 
+// Selection changed: point the strip at app `sel`. In the legacy build this
+// also refreshes the name + blurb that build puts on screen (and re-mirrors
+// their shadows in the same pass, so the next render never shows the old text
+// ghosting behind the new one). Content only -- the glide is advanced by the
+// input loop, so buttons stay live throughout.
+static void launcher_select(launcher_state_t *st, int sel, lv_obj_t **slot,
+                            lv_obj_t *name_lbl, lv_obj_t *hint_lbl) {
+    launcher_cf_assign(st, sel, slot);
+#if LAUNCHER_LEGACY_STYLE
+    int app = st->vis[sel];
+    lv_label_set_text(name_lbl, st->label[app]);
+    lv_label_set_text(hint_lbl, st->hint[app]);
+    launcher_shadows_sync();
+#else
+    (void)name_lbl; (void)hint_lbl;
+#endif
+}
+
 // Returns the chosen launcher_app_t. Blocks until the user picks an app.
 launcher_app_t run_launcher(void) {
     // Latch power + arm the watchdog for the WHOLE launcher session (like
@@ -6553,8 +6607,10 @@ launcher_app_t run_launcher(void) {
     // geometry the top bar's -15 alignment is measured against (see the
     // create_top_bar/create_bottom_bar note in step_app.h), so zeroing the
     // width would shove the bar off the top edge. Hiding it costs nothing.
+#if !LAUNCHER_LEGACY_STYLE
     lv_obj_set_style_radius(cont, 0, 0);
     lv_obj_set_style_border_opa(cont, LV_OPA_TRANSP, 0);
+#endif
 
     // The homescreen picture (/homescreen/bg.png) is loaded *after* the first
     // flush below so the backlight fade reveals the white theme immediately
@@ -6566,7 +6622,8 @@ launcher_app_t run_launcher(void) {
     // Heap-allocated launcher state (moved off static .bss to ease RAM pressure).
     launcher_state_t *st = (launcher_state_t *)calloc(1, sizeof(launcher_state_t));
 
-    // Per-app icon and no-icon fallback colour, keyed by the app's
+    // Per-app icon and no-icon fallback colour (plus, in the legacy build, the
+    // name and blurb), keyed by the app's
     // enum value — so the carousel order is the launcher_app_t order and
     // nothing else, and reordering the apps means editing only that enum.
 #ifdef HAVE_launcher_icon_games_png
@@ -6600,6 +6657,20 @@ launcher_app_t run_launcher(void) {
 #ifdef HAVE_launcher_icon_settings_png
     st->icon_data[APP_SETTINGS]  = launcher_icon_settings_png;
     st->icon_data_len[APP_SETTINGS] = launcher_icon_settings_png_len;
+#endif
+
+#if LAUNCHER_LEGACY_STYLE
+    // Names come from the shared table so the Settings app's "Hide Apps" rows
+    // and this carousel always show the same word for an app.
+    for (int i = 0; i < APP_COUNT; i++) st->label[i] = launcher_app_names[i];
+    st->hint[APP_GAMES]    = "Play a game";
+    st->hint[APP_MUSIC]    = "Listen to music";
+    st->hint[APP_ALARM]    = "Go to bed";
+    st->hint[APP_PHOTOS]   = "View your pics";
+    st->hint[APP_STEPS]    = "Take a walk";
+    st->hint[APP_GMETER]   = "Drive your car";
+    st->hint[APP_TRANSFER] = "Move your files";
+    st->hint[APP_SETTINGS] = "Perfect your Pal";
 #endif
 
     // Build the carousel order: every app the user hasn't hidden, in enum order.
@@ -6658,6 +6729,19 @@ launcher_app_t run_launcher(void) {
     lv_obj_t *status_label;
     lv_obj_t *top_bar = create_top_bar(cont, &status_label);
     update_status_label(status_label);
+    // NULL in the current build and stays that way; the legacy build fills them
+    // in below. Declared unconditionally so the handful of sites that touch
+    // them don't each need their own #if.
+    lv_obj_t *bot_bar = NULL, *hint_left = NULL, *name_lbl = NULL;
+#if LAUNCHER_LEGACY_STYLE
+    lv_obj_t *hint_right = NULL;
+    bot_bar = create_bottom_bar(cont, &hint_left, &hint_right);
+    lv_label_set_text(hint_right, "");
+    lv_obj_set_style_bg_opa(top_bar, LV_OPA_10/2, 0);
+    lv_obj_set_style_bg_opa(bot_bar, LV_OPA_10/2, 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
+        lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), lv_color_white(), 0);
+#else
     lv_obj_set_style_border_width(top_bar, 0, 0);
     // Fully transparent, not merely translucent: the old LV_OPA_10/2 wash was
     // too faint to read as a bar and too visible to ignore -- it just greyed a
@@ -6665,6 +6749,7 @@ launcher_app_t run_launcher(void) {
     // the per-label colour pick + 1px shadow set up below, so it needs no plate
     // under it. (Fallback below restyles this if no picture loads.)
     lv_obj_set_style_bg_opa(top_bar, LV_OPA_TRANSP, 0);
+#endif
     for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
         lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), lv_color_white(), 0);
 
@@ -6698,6 +6783,14 @@ launcher_app_t run_launcher(void) {
         lv_obj_add_flag(slot[k], LV_OBJ_FLAG_HIDDEN);    // laid out below
     }
 
+#if LAUNCHER_LEGACY_STYLE
+    // Sits LAUNCHER_CF_NAME_Y below centre, i.e. just under the 64px icon.
+    name_lbl = lv_label_create(cont);
+    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(name_lbl, lv_color_white(), 0);
+    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, LAUNCHER_CF_NAME_Y);
+#endif
+
     // Overlay that fades in over the pre-selected icon during the 1s before
     // auto-launch to telegraph that something is about to happen. Only created
     // when Music or Games is pre-selected — otherwise auto-launch can't fire.
@@ -6728,7 +6821,7 @@ launcher_app_t run_launcher(void) {
         if (st->vis[i] == last_used_app) { sel = i; break; }
         if (st->vis[i] == APP_GAMES)     { sel = i; }   // fallback, keep looking
     }
-    launcher_cf_assign(st, sel, slot);
+    launcher_select(st, sel, slot, name_lbl, hint_left);
     launcher_cf_layout(sel, st->vis_n, slot, (int32_t)sel << 8);   // strip at rest, centred
 
     // Reveal the white theme immediately: flush it once before touching the SD
@@ -6816,6 +6909,12 @@ launcher_app_t run_launcher(void) {
         lv_obj_set_style_bg_opa(top_bar, LV_OPA_COVER, 0);
         for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
             lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), dark, 0);
+#if LAUNCHER_LEGACY_STYLE
+        lv_obj_set_style_text_color(name_lbl, dark, 0);
+        lv_obj_set_style_bg_opa(bot_bar, LV_OPA_COVER, 0);
+        for (uint32_t i = 0; i < lv_obj_get_child_cnt(bot_bar); i++)
+            lv_obj_set_style_text_color(lv_obj_get_child(bot_bar, i), dark, 0);
+#endif
         lv_tick_inc(1);
         lv_timer_handler();
     } else {
@@ -6823,11 +6922,14 @@ launcher_app_t run_launcher(void) {
         // the same parent, so the child list grows while we walk it.
         lv_obj_t *bar_txt[LAUNCHER_SHADOW_MAX];
         uint8_t   bar_n = 0;
-        for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar) && bar_n < LAUNCHER_SHADOW_MAX; i++) {
-            lv_obj_t *ch = lv_obj_get_child(top_bar, i);
-            if (lv_obj_check_type(ch, &lv_label_class)) bar_txt[bar_n++] = ch;
-        }
+        lv_obj_t *bars[2] = { top_bar, bot_bar };   // bot_bar NULL unless legacy
+        for (int b = 0; b < 2 && bars[b]; b++)
+            for (uint32_t i = 0; i < lv_obj_get_child_cnt(bars[b]) && bar_n < LAUNCHER_SHADOW_MAX; i++) {
+                lv_obj_t *ch = lv_obj_get_child(bars[b], i);
+                if (lv_obj_check_type(ch, &lv_label_class)) bar_txt[bar_n++] = ch;
+            }
         for (uint8_t i = 0; i < bar_n; i++) launcher_shadow_add(bar_txt[i]);
+        launcher_shadow_add(name_lbl);   // no-ops on NULL (current build)
         if (auto_launch_overlay && g_launcher_bg_light) {
             // The pre-launch flash has to darken a light picture, not brighten it.
             lv_obj_set_style_bg_color(auto_launch_overlay, lv_color_black(), 0);
@@ -7004,8 +7106,14 @@ launcher_app_t run_launcher(void) {
         // Up/Down are INVERTED relative to Left/Right on purpose: the strip
         // scrolls like a wheel under the thumb, so pushing Up rolls the next
         // app toward you (the way Left/Right's Right does), not the previous.
+        // The legacy build kept Up == Left.
+#if LAUNCHER_LEGACY_STYLE
+        if      (!left  || !up)   held = -1;
+        else if (!right || !down) held = +1;
+#else
         if      (!left  || !down) held = -1;
         else if (!right || !up)   held = +1;
+#endif
 
         if (held != nav_held) {              // press or release edge
             nav_held = held;
@@ -7034,7 +7142,7 @@ launcher_app_t run_launcher(void) {
             // The slot contents update NOW: the strip is what animates, and
             // it glides from wherever it currently is toward the new selection,
             // so input mid-glide retargets instead of queueing.
-            launcher_cf_assign(st, sel, slot);
+            launcher_select(st, sel, slot, name_lbl, hint_left);
             cf_from     = cf_pos;
             cf_start_us = now_nav;
             cf_dur_ms   = holding  ? LAUNCHER_CF_GLIDE_HOLD_MS :
