@@ -4863,6 +4863,10 @@ void rom_file_selector() {
     lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);   // IMPORTANT: make container transparent so bg shows through
 #endif
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
+    // The theme's rounded card frame stays HERE, unlike the homescreen. This
+    // screen is a bordered list, not a full-bleed picture, so the frame reads
+    // as the list's edge rather than as a stray arc over a wallpaper -- taking
+    // it out was tried and looked wrong.
 
 #if SHOW_PICS_IN_MENU
     lvgl_set_random_gbc_screenshot_background_from_sd(cont, 0, "GBC/Saves", LV_OPA_TRANSP, false);
@@ -4877,10 +4881,6 @@ void rom_file_selector() {
     g_rom_selector_has_bg = lvgl_set_last_exit_bg_from_sd(cont);
     if (g_rom_selector_has_bg) {
         lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);
-        // Hide the default theme's grey rounded frame without changing the
-        // content area (border_opa instead of border_width keeps layout
-        // math identical to the no-bg path).
-        // lv_obj_set_style_border_opa(cont, LV_OPA_TRANSP, 0);
     }
 #endif
 
@@ -5919,9 +5919,6 @@ typedef struct {
 #ifndef LAUNCHER_CF_Y
 #define LAUNCHER_CF_Y          -2          // strip's vertical offset from centre
 #endif
-#ifndef LAUNCHER_CF_NAME_Y
-#define LAUNCHER_CF_NAME_Y     42          // app-name label's offset from centre
-#endif
 // At SPACING 52 / SIDE_ZOOM 160 the icons touch but never overlap (centre spans
 // +/-32, the neighbour 32..72), so the draw order never has to be reshuffled.
 // Raising SPACING opens gaps; lowering it (or raising SIDE_ZOOM) makes them
@@ -6011,7 +6008,6 @@ typedef struct {
     uint16_t     *icon_pix[APP_COUNT];
     const unsigned char *icon_data[APP_COUNT];
     unsigned icon_data_len[APP_COUNT];
-    const char *label[APP_COUNT];
     uint32_t fallback_col[APP_COUNT];
     // Carousel order: vis[0..vis_n-1] maps a STRIP POSITION to the app enum that
     // sits there, skipping whatever the user hid (g_hidden_apps). Everything the
@@ -6441,8 +6437,8 @@ static void launcher_shadow_add(lv_obj_t *lbl) {
     launcher_shadow_refresh(p, true);
 }
 
-// Called from the launcher's input loop and from launcher_show(), so a swapped
-// app name never renders a frame ahead of its shadow.
+// Called from the launcher's input loop, so the clock/battery text never
+// renders a frame ahead of its shadow.
 static void launcher_shadows_sync(void) {
     if (!g_lsh) return;
     for (uint8_t i = 0; i < g_lsh_n; i++) launcher_shadow_refresh(&g_lsh[i], false);
@@ -6509,20 +6505,6 @@ static void launcher_cf_layout(int sel, int vis_n, lv_obj_t **slot, int32_t pos)
     }
 }
 
-// Apply app `sel`: strip contents and the name under the icon. Content only —
-// the glide is advanced by the input loop, so buttons stay live throughout
-// instead of being ignored for the transition's duration.
-static void launcher_show(launcher_state_t *st, int sel, lv_obj_t **slot,
-                          lv_obj_t *name_lbl) {
-    launcher_cf_assign(st, sel, slot);
-    int app = st->vis[sel];
-    lv_label_set_text(name_lbl, st->label[app]);
-
-    // New name state -> re-mirror the shadow in the same pass, so the next
-    // render never shows the old text ghosting behind the new one.
-    launcher_shadows_sync();
-}
-
 // Returns the chosen launcher_app_t. Blocks until the user picks an app.
 launcher_app_t run_launcher(void) {
     // Latch power + arm the watchdog for the WHOLE launcher session (like
@@ -6580,12 +6562,11 @@ launcher_app_t run_launcher(void) {
     // (translucent bars + white text over an opaque white cont); the picture
     // then fades up over that white. If no picture loads we fall back to the
     // readable dark-on-white theme so the white text isn't invisible on white.
-    lv_color_t ui_text = lv_color_white();
 
     // Heap-allocated launcher state (moved off static .bss to ease RAM pressure).
     launcher_state_t *st = (launcher_state_t *)calloc(1, sizeof(launcher_state_t));
 
-    // Per-app icon, name and no-icon fallback colour, keyed by the app's
+    // Per-app icon and no-icon fallback colour, keyed by the app's
     // enum value — so the carousel order is the launcher_app_t order and
     // nothing else, and reordering the apps means editing only that enum.
 #ifdef HAVE_launcher_icon_games_png
@@ -6620,10 +6601,6 @@ launcher_app_t run_launcher(void) {
     st->icon_data[APP_SETTINGS]  = launcher_icon_settings_png;
     st->icon_data_len[APP_SETTINGS] = launcher_icon_settings_png_len;
 #endif
-
-    // Names come from the shared table so the Settings app's "Hide Apps" rows
-    // and this carousel always show the same word for an app.
-    for (int i = 0; i < APP_COUNT; i++) st->label[i] = launcher_app_names[i];
 
     // Build the carousel order: every app the user hasn't hidden, in enum order.
     // Settings is forced in regardless — it owns the editor that un-hides the
@@ -6721,14 +6698,6 @@ launcher_app_t run_launcher(void) {
         lv_obj_add_flag(slot[k], LV_OBJ_FLAG_HIDDEN);    // laid out below
     }
 
-    // Sits LAUNCHER_CF_NAME_Y below centre, i.e. just under the 64px icon. Both
-    // it and LAUNCHER_CF_Y were nudged down 6px when the bottom bar went away,
-    // so the icon + name block stays optically centred in the taller free area.
-    lv_obj_t *name_lbl = lv_label_create(cont);
-    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_10, 0);
-    lv_obj_set_style_text_color(name_lbl, ui_text, 0);
-    lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, LAUNCHER_CF_NAME_Y);
-
     // Overlay that fades in over the pre-selected icon during the 1s before
     // auto-launch to telegraph that something is about to happen. Only created
     // when Music or Games is pre-selected — otherwise auto-launch can't fire.
@@ -6759,7 +6728,7 @@ launcher_app_t run_launcher(void) {
         if (st->vis[i] == last_used_app) { sel = i; break; }
         if (st->vis[i] == APP_GAMES)     { sel = i; }   // fallback, keep looking
     }
-    launcher_show(st, sel, slot, name_lbl);
+    launcher_cf_assign(st, sel, slot);
     launcher_cf_layout(sel, st->vis_n, slot, (int32_t)sel << 8);   // strip at rest, centred
 
     // Reveal the white theme immediately: flush it once before touching the SD
@@ -6844,7 +6813,6 @@ launcher_app_t run_launcher(void) {
     //                   itself stays fully transparent.
     if (!have_bg) {
         lv_color_t dark = lv_color_hex(LAUNCHER_FG_DARK_HEX);
-        lv_obj_set_style_text_color(name_lbl, dark, 0);
         lv_obj_set_style_bg_opa(top_bar, LV_OPA_COVER, 0);
         for (uint32_t i = 0; i < lv_obj_get_child_cnt(top_bar); i++)
             lv_obj_set_style_text_color(lv_obj_get_child(top_bar, i), dark, 0);
@@ -6860,7 +6828,6 @@ launcher_app_t run_launcher(void) {
             if (lv_obj_check_type(ch, &lv_label_class)) bar_txt[bar_n++] = ch;
         }
         for (uint8_t i = 0; i < bar_n; i++) launcher_shadow_add(bar_txt[i]);
-        launcher_shadow_add(name_lbl);
         if (auto_launch_overlay && g_launcher_bg_light) {
             // The pre-launch flash has to darken a light picture, not brighten it.
             lv_obj_set_style_bg_color(auto_launch_overlay, lv_color_black(), 0);
@@ -7034,8 +7001,11 @@ launcher_app_t run_launcher(void) {
         uint64_t now_nav = time_us_64();
         int nav = 0;
         int held = 0;
-        if      (!left  || !up)   held = -1;
-        else if (!right || !down) held = +1;
+        // Up/Down are INVERTED relative to Left/Right on purpose: the strip
+        // scrolls like a wheel under the thumb, so pushing Up rolls the next
+        // app toward you (the way Left/Right's Right does), not the previous.
+        if      (!left  || !down) held = -1;
+        else if (!right || !up)   held = +1;
 
         if (held != nav_held) {              // press or release edge
             nav_held = held;
@@ -7061,10 +7031,10 @@ launcher_app_t run_launcher(void) {
                             (now_nav - last_nav_us) < (LAUNCHER_NAV_SNAP_MS * 1000ULL);
             last_nav_us = now_nav;
 
-            // The name and the slot contents update NOW: the strip is what
-            // animates, and it glides from wherever it currently is toward the
-            // new selection, so input mid-glide retargets instead of queueing.
-            launcher_show(st, sel, slot, name_lbl);
+            // The slot contents update NOW: the strip is what animates, and
+            // it glides from wherever it currently is toward the new selection,
+            // so input mid-glide retargets instead of queueing.
+            launcher_cf_assign(st, sel, slot);
             cf_from     = cf_pos;
             cf_start_us = now_nav;
             cf_dur_ms   = holding  ? LAUNCHER_CF_GLIDE_HOLD_MS :
