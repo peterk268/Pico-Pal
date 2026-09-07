@@ -2684,14 +2684,44 @@ void draw_settings(lv_obj_t *list, uint32_t accent) {
     lv_obj_set_style_text_color(bat_line2, normal_color, 0);
 
     char line2_text[48];
-#if SHOW_BAT_RATE_AS_PERCENT_PER_HOUR
-    float rate_percent_per_hour = 0.0f;
-    if (full_cap > 0) {
-        rate_percent_per_hour = ((float)current_mA * 100.0f) / (float)full_cap;
+#if SHOW_BAT_RATE_AS_TIME_REMAINING
+    // Estimated time, from the capacity the gauge reports and the current it is
+    // moving -- a rate in %/h meant doing that division in your head. Discharge
+    // rides the rolling average (see get_smoothed_current_mA), so the estimate
+    // reflects the last ~100s of real use rather than whatever one sample caught.
+    // Charging stays on the live reading by design, so the charge ETA moves with
+    // it instead of lagging a minute behind a plug-in.
+    char eta[20];
+    int32_t mA_abs = current_mA < 0 ? -(int32_t)current_mA : (int32_t)current_mA;
+    if (mA_abs < BAT_ETA_MIN_mA || full_cap == 0) {
+        // Idle-ish current: remaining/current blows up to a meaningless number.
+        snprintf(eta, sizeof(eta), "--:--");
+    } else if (current_mA >= 0) {          // charging (is_charging(), which battery.h
+                                           // defines after this header is included)
+        // Below 80% the pack is in the constant-current phase, where a linear
+        // estimate actually holds; past it only the tapering CV tail is left and
+        // a time-to-80% would read as 0, so switch the target to full there.
+        uint32_t target80 = (uint32_t)full_cap * 4u / 5u;
+        bool     to_full  = (remaining_cap >= target80);
+        uint32_t target   = to_full ? full_cap : target80;
+        if (remaining_cap >= target) {
+            snprintf(eta, sizeof(eta), "charged");
+        } else {
+            uint32_t mins = ((uint32_t)(target - remaining_cap) * 60u) / (uint32_t)mA_abs;
+            if (mins > 99 * 60 + 59) mins = 99 * 60 + 59;
+            snprintf(eta, sizeof(eta), "%lu:%02lu to %s",
+                     (unsigned long)(mins / 60), (unsigned long)(mins % 60),
+                     to_full ? "full" : "80%");
+        }
+    } else {
+        uint32_t mins = ((uint32_t)remaining_cap * 60u) / (uint32_t)mA_abs;
+        if (mins > 99 * 60 + 59) mins = 99 * 60 + 59;
+        snprintf(eta, sizeof(eta), "%lu:%02lu left",
+                 (unsigned long)(mins / 60), (unsigned long)(mins % 60));
     }
     snprintf(line2_text, sizeof(line2_text),
-            "%+.1f%%/h  %d/%dmAh",
-            rate_percent_per_hour, remaining_cap, full_cap);
+            "%s  %d/%dmAh",
+            eta, remaining_cap, full_cap);
 #else
     snprintf(line2_text, sizeof(line2_text),
             "%+dmA  %d/%dmAh",
