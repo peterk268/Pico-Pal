@@ -5885,6 +5885,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
     uint64_t frames_play = DECODE_FRAMES(buf_play);
     if (frames_play > 0) played_frames += frames_play;
     mp3_zero_pcm_tail(buf_play, frames_play, PCM_FRAME_COUNT, channels);
+    // Last chance to get routing/volume right before audio actually starts: the
+    // playback loop's read_volume() lives behind the controls gate, so it runs
+    // only AFTER this first buffer is already on its way out. Everything in here
+    // is self-paced (100ms poll gates), so on the per-track path this is a couple
+    // of I2C reads at worst and a no-op when nothing moved.
+    read_volume();
     if (paused) i2s_dma_write_silence(&i2s_config);
 #if USE_I2S_32BIT
     else        i2s_dma_write_direct(&i2s_config, buf_play); // zero-copy: DMA reads PSRAM buf directly
@@ -8420,12 +8426,42 @@ void play_mp3_stream(const char *start_filename) {
         f_close(&rf);
     }
 
+    // Refresh the jack state BEFORE the settings load, because that load ends in
+    // apply_audio_mode() and nothing between boot and here has polled the jack:
+    // run_launcher() never calls read_volume(), so headphones_present is still
+    // whatever setup_dac() saw at power-on. Plug headphones in at the home screen
+    // and apply_audio_mode() used to read a stale "not present", leave the class-D
+    // amp powered, and the FIRST PCM buffer -- PCM_FRAME_COUNT frames, ~139ms at
+    // 44.1k -- went out the SPEAKER at full pot volume until the playback loop's
+    // first read_volume() finally caught up.
+    //
+    // detect_headphones() rather than read_volume() here on purpose: read_volume's
+    // detect is a side effect behind a 100ms static gate (next_hp_us), and this is
+    // a precondition for the apply_audio_mode() two lines down -- not something to
+    // leave to a timer. read_volume() also wants the OTHER side of the load: its
+    // routing block is gated on audio_mode == AUDIO_AUTO, and audio_mode only
+    // becomes the SAVED value inside load_mp3_audio_settings(). Hence detect here,
+    // read_volume below.
+    //
+    // The prev inversion is belt-and-braces, NOT the fix: on this path the jack
+    // change supplies the AUTO edge by itself (prev is still the boot value). It
+    // only matters if something re-runs setup_dac(), which repowers the class-D amp
+    // unconditionally -- the case in_game_menu.h / battery.h / bt_stream_dropped()
+    // each invert prev for. Nothing here does yet; keep it so that stays true.
+    detect_headphones();
+    prev_headphones_present = !headphones_present;
+
     // Load saved MP3 audio settings (gain, speaker gain, EQ, 3D, output mode)
     // EQ is applied later after I2S is set up; all others take effect immediately
     if (!load_mp3_audio_settings(true)) { // SD already mounted
         // If load failed, initialize baseline with current defaults
         mp3_init_saved_settings();
     }
+
+    // Now that audio_mode is the SAVED one, settle routing and map the pot onto
+    // the DAC's digital volume through the correct (headphone vs speaker) LUT --
+    // all of it before a single sample is queued.
+    read_volume();
 
     // Build playlist from /music, then root fallback — unless the launcher
     // already prefetched it in the background (instant playback path).

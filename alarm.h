@@ -2609,9 +2609,37 @@ void alarm_resume_if_pending(void) {
         wakeup_and_start_peripherals(false);
         set_volume(0, 0);
         __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+    } else {
+        // decision == 1 (inside the window): peripherals are up from boot and we
+        // fall straight through to the sunrise -- so, unlike the sleep path above,
+        // wakeup_and_start_peripherals() never runs and NOTHING on this path has
+        // ever called read_volume(). alarm_resume_if_pending() is invoked from
+        // main.c BEFORE the launcher, and the launcher's play_startup_chime() is
+        // the only volume poll on a normal boot; setup_dac() meanwhile powers the
+        // class-D amp on unconditionally. The AUTO routing edge has therefore never
+        // fired even once, and with headphones plugged in the alarm would ring out
+        // of the SPEAKER as well as the jack, at the deliberate DAC_MAX_VOL_SPK
+        // ramp. Settle the routing by hand.
+        //
+        // ROUTING ONLY -- read_volume() must NEVER be called anywhere on the
+        // sunrise path. The sound ramp deliberately ignores the volume knob (it
+        // only plays because the light didn't wake you, so it has to be able to),
+        // and read_volume() would both overwrite that fade with the pot value every
+        // 100ms and, with the pot turned down, mute_dac() + power_off_drivers()
+        // into a SILENT alarm. Ringing when it shouldn't is recoverable; not
+        // ringing is not.
+        //
+        // spk_on/spk_off rather than apply_audio_mode(): audio_mode is a MUSIC
+        // setting read out of mp3.bin by the music app, which never ran on this
+        // boot, so it is still the AUDIO_AUTO default -- and auto is what an alarm
+        // wants regardless. prev is set to MATCH (not inverted): the routing is
+        // correct as of now, so there is no stale edge to leave behind.
+        detect_headphones();
+        prev_headphones_present = headphones_present;
+        if (headphones_present) spk_off();
+        else                    spk_on();
     }
-    // decision == 1 (inside the window): peripherals are up from boot; fall straight
-    // through. alarm_sunrise_run arms its own watchdog + holds power.
+    // alarm_sunrise_run arms its own watchdog + holds power.
 
     // NOTE: the flag stays SET through the sunrise on purpose — a crash mid-sunrise
     // should reset → resume → re-fire. It's cleared only by a switch-off (sunrise
