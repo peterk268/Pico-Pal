@@ -459,8 +459,14 @@
 #define BATTERY_TIMER_INTERVAL_MS 10000
 #define BAT_MONITOR_DEBUG 0
 #define BAT_HAS_PERCENT_ISSUES 0
-// 1: show battery rate as percent per hour in settings screen, 0: show signed current in mA.
-#define SHOW_BAT_RATE_AS_PERCENT_PER_HOUR 1
+// 1: Time & Battery shows an estimated time -- "2:41 left" while discharging, and
+// while charging "1:12 to 80%" until the pack passes 80% then "0:35 to full".
+// 0: show the signed current in mA instead. Either way the second figure is the
+// remaining/full capacity pair the estimate is derived from.
+#define SHOW_BAT_RATE_AS_TIME_REMAINING 1
+// Below this much current (either direction) the capacity/current division runs
+// away to hours that mean nothing, so the page shows "--:--" instead.
+#define BAT_ETA_MIN_mA 5
 // 1: Time & Battery page shows a rolling average of the last CURRENT_HIST_LEN
 // DISCHARGE readings, i.e. what the board has actually been drawing over the last
 // ~100s rather than whatever the gauge caught on one read. Falls back to the live
