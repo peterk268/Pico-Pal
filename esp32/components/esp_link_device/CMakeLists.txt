@@ -1,7 +1,21 @@
 idf_component_register(
-    SRCS "esp_link_device.c" "esp_link_spi.c" "esp_link_bt.c" "bt_app_core.c" "esp_link_ir.c" "esp_link_sd.c" "esp_link_sd_fat.c" "esp_link_wifi.c" "esp_link_http.c"
+    SRCS "esp_link_device.c" "esp_link_spi.c" "esp_link_bt.c" "bt_app_core.c" "esp_link_ir.c" "esp_link_sd.c" "esp_link_sd_fat.c" "esp_link_wifi.c" "esp_link_http.c" "esp_link_cart.c"
     INCLUDE_DIRS "include"
     REQUIRES esp_link_proto driver esp_hw_support soc esp_rom bt nvs_flash
              fatfs vfs esp_wifi esp_netif esp_event esp_http_server
     EMBED_FILES "web/index.html"
 )
+
+# Retired IR path (see esp_link_ir.h). The build FAILS on purpose if its pins
+# still collide with the cart port:
+#   idf.py -DESP_LINK_IR_ENABLE=1 build
+if(DEFINED ESP_LINK_IR_ENABLE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_IR_ENABLE=${ESP_LINK_IR_ENABLE})
+endif()
+
+# Cart data-line topology (docs/cart-dumping.md F1). 1 = split MISO on GPIO39
+# (default), 0 = the shared-wire board, which needs the series resistor:
+#   idf.py -DCART_SPLIT_MISO=0 build
+if(DEFINED CART_SPLIT_MISO)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE CART_SPLIT_MISO=${CART_SPLIT_MISO})
+endif()

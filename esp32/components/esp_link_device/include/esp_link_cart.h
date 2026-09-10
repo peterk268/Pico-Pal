@@ -1,0 +1,148 @@
+/*
+ * esp_link_cart.h - Game Boy cartridge dumper / accessory port, ESP32 side.
+ *
+ * Full design, electrical review and bring-up ladder: docs/cart-dumping.md.
+ * Third-party accessory contract: docs/accessory-port.md.
+ *
+ * The ESP owns the cartridge bus outright. Sixteen address bits and eight data
+ * bits are driven through four shift registers hanging off ONE SPI clock and
+ * ONE data wire (SPI3/VSPI, separate from the SPI2 fat pipe to the RP2350), and
+ * the dump is written to the SD card by this chip, inside the lease from
+ * docs/esp-sd-handover.md. The RP2350 orchestrates and draws progress; it never
+ * sees the ROM bytes.
+ *
+ * NOTHING HERE HAS RUN ON HARDWARE. The expansion board that bodges this onto
+ * the current prototype has not arrived. Treat every timing constant as a first
+ * guess and see docs/cart-dumping.md §9.2 for the order to bring it up in.
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "esp_link_proto.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------------ pins --
+ *
+ * GPIO32 and GPIO35 were the on-board IR emitter and TSOP receiver. That
+ * hardware has been REMOVED from the board -- IR becomes an accessory instead
+ * -- so both pads are free and the cart port takes them.
+ *
+ * esp_link_ir.c still hard-codes 32 and 35 and will happily route a UART to
+ * GPIO32 if anything ever sends IR_ENABLE. Nothing does today, but that file
+ * now describes hardware that does not exist; repoint or retire it before the
+ * IR accessory lands. (docs/cart-dumping.md F1.)
+ */
+#define CART_PIN_SHF_CLK    18   /* SPI3 native IOMUX SCLK -> all 4 registers */
+#define CART_PIN_SHF_MOSI   23   /* SPI3 native IOMUX MOSI -> the '595 SERs   */
+#define CART_PIN_SHF_MISO   39   /* U5 '165 QH. Input-ONLY pad, which is the  */
+                                 /* point: it can never drive, so this line   */
+                                 /* cannot be contended by a firmware bug     */
+#define CART_PIN_LATCH_IN   19   /* U5 '165 PL, active low (10k pull-up R3)   */
+#define CART_PIN_LATCH_ADD  21   /* U7+U8 RCLK, rising edge latches           */
+#define CART_PIN_LATCH_OUT  22   /* U6 RCLK, rising edge latches              */
+#define CART_PIN_nRD         4   /* -> U4A -> cart pin 4                      */
+#define CART_PIN_nWR         9   /* -> U4B -> cart pin 3, AND U6's OE         */
+#define CART_PIN_CS_SRAM    10   /* -> U4C -> cart pin 5                      */
+#define CART_PIN_CART_EN    32   /* TPS2116 MODE + (inverted) mux EN          */
+#define CART_PIN_MODE_SEL   33   /* TPS2116 PR1 + mux SEL                     */
+#define CART_PIN_ACC_EN     13   /* accessory mode only, via mux -> CART_D0.  */
+                                 /* ACTIVE HIGH: low = accessory not enabled, */
+                                 /* which is where the 100k pull-down parks   */
+                                 /* it before firmware runs                   */
+#define CART_PIN_ACC_nINT   34   /* accessory mode only, via mux <- CART_D1.  */
+                                 /* ACTIVE LOW, 100k pull-up on the ESP side  */
+#define CART_PIN_ACC_IN0    36   /* cart pin 2 (PHI), input-only pad          */
+#define CART_PIN_ACC_IN1    35   /* cart pin 31 (VIN/audio), input-only pad   */
+
+/* GPIO32 and 33 are RTC pads with no internal pull at reset, so CART_EN floats
+ * until firmware runs. That is safe ONLY because the TPS2116's MODE pin carries
+ * a 10k pull-down: without it a floating MODE is an undefined rail. Same for
+ * PR1's pull-up. Both are listed in the doc's bias-resistor table and neither
+ * is optional. */
+
+/* Data-line topology. See docs/cart-dumping.md F2.
+ *
+ *   1 (default) = U5's QH runs to CART_PIN_SHF_MISO on its own wire. Ordinary
+ *       full duplex, no contention, and it unlocks the PIPELINED read: one
+ *       24-bit transaction per byte carries the next address out on the same
+ *       clocks that bring the current byte in. Halves the transaction count.
+ *
+ *   0 = the first-draft topology, U5's QH sharing the MOSI net. A '165 has no
+ *       output enable -- CE/pin 15 inhibits the CLOCK, not the output -- so it
+ *       drives that wire continuously and fights the ESP on every address
+ *       write, at roughly 45 mA. Three-wire SPI does not help: it only controls
+ *       when the ESP releases the pad, and the contention happens while the ESP
+ *       is legitimately driving. This path exists for bring-up on an unmodified
+ *       board and REQUIRES a 330-470R series resistor at U5 pin 9. */
+#ifndef CART_SPLIT_MISO
+#define CART_SPLIT_MISO 1
+#endif
+
+/* Default shift-register clock. Deliberately slow: the first life of this bus
+ * is bodge wires. Overridable per session by esp_link_cart_power()'s clock_hz
+ * so the ceiling can be found without a lockstep firmware bump on both chips. */
+#define CART_DEFAULT_CLOCK_HZ (8u * 1000u * 1000u)
+
+/* Default bus cycle shaping, microseconds. These are paid once per byte and so
+ * ARE the dump time: at 1+1 a 2 MB ROM spends ~4 s in delays, at 4+4 it spends
+ * ~17 s. A mask ROM's address-to-data is a few hundred ns and the '595s settle
+ * in tens of ns, so 1 us each is already ~3x margin -- but it is margin over a
+ * DATASHEET, not over a bodge-wired board, so start here and walk them down
+ * with the global checksum as the pass/fail. */
+#define CART_DEFAULT_SETTLE_US 2u
+#define CART_DEFAULT_ACCESS_US 2u
+
+/* --------------------------------------------------------------- session --*/
+
+/* Set the rail + mux state. mode is ESP_LINK_CART_PWR_*.
+ *
+ * This is the ONLY way the rail moves, and it always transits through OFF:
+ * MODE_SELECT drives the TPS2116's PR1, and changing PR1 while the rail is live
+ * does a break-before-make switchover that browns out whatever is plugged in.
+ * Going to OFF also disables cartridge SRAM first if this driver ever enabled
+ * it -- a rail collapsing under a write-enabled SRAM is how real save files die
+ * (docs/cart-dumping.md §5.2).
+ *
+ * Returns 0 on success, else esp_err_t or ESP_LINK_CART_ERR_*. */
+int32_t esp_link_cart_power(const esp_link_cart_power_t *req);
+
+/* Loopback the data path with NO CARTRIDGE and nothing reaching the connector:
+ * drive patterns out through U6, read them back through U5. Must be run in
+ * ACCESSORY mode, where the mux routes the cart's data pins to the RP2350 side
+ * so U6's outputs never leave the board. Proves SPI, the shared clock, both
+ * latch strobes and both data registers in one command. */
+int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out);
+
+/* Read + decode the cartridge header. Requires CART mode. Fills `out`
+ * regardless of outcome (so a failure still reports what was seen); returns 0
+ * only if the Nintendo logo matched. */
+int32_t esp_link_cart_probe(esp_link_cart_info_t *out);
+
+/* Start a background dump to the SD card. Requires CART mode AND a mounted SD
+ * lease. Returns immediately; poll esp_link_cart_status(). */
+int32_t esp_link_cart_dump_start(const esp_link_cart_dump_t *req);
+
+/* Write a .sav from the SD card back onto the cartridge, then verify it by
+ * reading it back. Same async contract as dump_start. */
+int32_t esp_link_cart_restore_start(const esp_link_cart_dump_t *req);
+
+/* Ask a running job to stop at its next block boundary. */
+int32_t esp_link_cart_abort(void);
+
+void esp_link_cart_status(esp_link_cart_status_t *out);
+
+/* Debug window: read/write up to ESP_LINK_CART_PEEK_MAX bytes at an arbitrary
+ * address. The only way to interrogate an MBC by hand on a chip with no
+ * console. `poke` is not a flasher and must never become one. */
+int32_t esp_link_cart_peek(const esp_link_cart_peek_t *req, uint8_t *out);
+int32_t esp_link_cart_poke(const esp_link_cart_poke_t *req, const uint8_t *data);
+
+#ifdef __cplusplus
+}
+#endif

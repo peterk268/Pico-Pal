@@ -1,0 +1,945 @@
+# Game Boy cartridge dumping + the accessory port
+
+The cart slot on the next board revision is **two features sharing one
+connector**:
+
+1. **Cart dumper/writer** — the ESP32 drives a real DMG/CGB cartridge through
+   shift registers: dump the ROM, read the battery SRAM into a `.sav` the
+   emulator can use, and write a `.sav` back to the cart.
+2. **Accessory port** — the same connector, re-muxed, becomes a 3.3 V expansion
+   header carrying the RP2350's SPI and I²C plus a handful of GPIO.
+
+A **single pin (`MODE_SELECT`) chooses between them**, because it drives both
+the power mux's rail select *and* the data-bus mux's channel select. That
+coupling is the most important thing to understand about this design and it is
+spelled out in §3.
+
+Companion docs:
+[`cart-schematic-notes.txt`](cart-schematic-notes.txt) (**the same interconnect
+as a plain-ASCII block to paste into the KiCad sheet** — net-to-pin map for both
+chips, the mandatory static ties and the bias resistors, all ≤80 columns),
+[`accessory-port.md`](accessory-port.md) (the third-party-facing subset),
+[`esp-sd-handover.md`](esp-sd-handover.md) (how the dump reaches the SD card —
+this feature is the reason that lease exists),
+[`esp-spi-link.md`](esp-spi-link.md) (the fat pipe this has to coexist with).
+
+**Status: DESIGN / PRE-SILICON.** Nothing here has touched hardware. The
+expansion board that bodges this onto the current prototype is on order. Every
+"validated" claim in this doc is a claim about a *datasheet*, not about a board.
+
+---
+
+## 0. TL;DR for the impatient
+
+- The circuit is **sound**. The thing that looks most wrong — a 3.3 V-powered
+  mux passing 5 V — is fine by design (§6 N1), and the one real electrical
+  problem was bus contention on the shared data wire (§6 F1), fixed by splitting
+  onto its own pin.
+- **Dumping is 5 V only**, deliberately: that is the rail a Game Boy uses, repro
+  carts are built to take it, and `MODE_SELECT` welds the rail to the data-bus
+  routing anyway (§3).
+- **Still to fix on the board**: the split-MISO wire (§6 F1), the pins that look
+  like no-connects (§6 F2), and the bias resistors in §6.1 — of which the
+  TPS2116 `MODE` pull-down is the one that decides whether an unpowered ESP can
+  energise the connector.
+- The dump path is **ESP → SD directly** over the existing SD lease. Files land
+  where the emulator already looks, so a finished dump is a playable game with
+  its real save (§8.2).
+- **The accessory port does not include the address bus** (§6 F3). Accessories
+  get power, SPI, I²C, three buffered outputs, reset/interrupt and two inputs.
+
+---
+
+## 1. What the hardware is
+
+```
+                    ESP32-MINI-1
+                         |
+   +---------------------+------------------------+
+   |            |                |                |
+ SPI3 bus    3 latches      3 ctrl lines     2 rail pins
+ CLK/DATA    ADD/OUT/IN     nRD/nWR/CS       CART_EN/MODE_SELECT
+   |            |                |                |
+   |            |                |          +-----+------+
+   |            |                |          | TPS2116    |  5V or 3V3
+   |            |                |          | power mux  |----> CART_VCC
+   |            |                |          +------------+       |
+   |            |          +-----v------+                        |
+   |            |          | 74AHCT125  |  3.3V in, CART_VCC out |
+   |            |          | x3 buffers |------------------------+--> cart
+   |            |          +------------+                            nRD/nWR/CS
+   |            |
+   +--> SHF_MOSI / SHF_MISO / SHF_CLK
+            |
+            +--> 74AHCT595 U7 --QH'--> 74AHCT595 U8  ==> CART_A0..A15 (16 bit)
+            |
+            +--> 74AHCT595 U6  --(OE tied to nWR)--+
+            |                                      |
+            +<-- 74LVC165  U5  <-------------------+== SHIFT_D0..D7
+                                                          |
+                                                   +------v------+
+                                                   | TMUX1574 x2 |  SEL =
+                                                   | 4ch 2:1 mux |  MODE_SELECT
+                                                   +------+------+
+                                                          |
+                                        A side <----------+----------> B side
+                                  RP2350 SPI + I2C                 SHIFT_D0..7
+                                  + ACC_EN/ACC_nINT               (cart mode)
+                                  (accessory mode)
+                                                          |
+                                                   CART_D0..D7
+```
+
+| Ref | Part | Role | VCC |
+|-----|------|------|-----|
+| U1 | TMUX1574 | muxes `CART_D0..D3` ↔ {ACC_EN, ACC_nINT, I2C_SCL, I2C_SDA} / `SHIFT_D0..D3` | 3V3 |
+| U2 | TMUX1574 | muxes `CART_D4..D7` ↔ {SPI_nCS, SPI_CLK, SPI_MOSI, SPI_MISO} / `SHIFT_D4..D7` | 3V3 |
+| U3 | TPS2116 | 2:1 power mux, VIN1=5 V VIN2=3V3 → `CART_VCC` | — |
+| U4 | 74AHCT125 | 3 buffers: `nRD`, `nWR`, `CS_SRAM` → cart (3.3 V in → CART_VCC out) | CART_VCC |
+| U5 | 74LVC165 | parallel-in/serial-out: reads `SHIFT_D0..D7` | **3V3** |
+| U6 | 74AHCT595 | serial-in/parallel-out: drives `SHIFT_D0..D7`, `OE` tied to `nWR` | CART_VCC |
+| U7 | 74AHCT595 | address low, `CART_A0..A7` | CART_VCC |
+| U8 | 74AHCT595 | address high, `CART_A8..A15`, fed from U7's `QH'` | CART_VCC |
+| Q1 | Si2302 | inverter: `CART_EN` → mux `EN` (active low), R1 100 k pull-up, R4 100 k gate pull-down | — |
+
+Three details in that table are load-bearing and easy to miss:
+
+- **U6's `OE` is wired to `nWR`, not to a GPIO.** The data-out register drives
+  the bus *only* while a write is in progress, so the cart owns the data bus at
+  every other instant. This is what makes an 8-bit bidirectional bus work with
+  no direction pin. Cost: data appears and disappears with the write strobe (see
+  §5.3 for why the hold time is still fine).
+- **U5 is on 3V3, everything else cart-facing is on `CART_VCC`.** LVC inputs are
+  5 V-tolerant, so U5 can watch a 5 V bus from a 3.3 V rail. That is why it is
+  LVC and not AHCT.
+- **The mux is powered from 3V3 but passes 5 V.** In spec — see §6 N1.
+
+---
+
+## 2. Pin map
+
+### 2.1 ESP32 (ESP32-MINI-1 / ESP32-U4WDH)
+
+| ESP pin | Signal | Dir | Notes |
+|---------|--------|-----|-------|
+| 18 | `SHF_CLK` | out | SPI3 (VSPI) native IOMUX SCLK — fast pad |
+| 23 | `SHF_MOSI` | out | SPI3 native IOMUX MOSI → the '595 `SER` inputs (U6, U7) |
+| 39 | `SHF_MISO` | in | U5's `QH`. **Input-only pad** — see below |
+| 19 | `LATCH_IN` | out | U5 `PL` (active low, 10 k pull-up R3) |
+| 21 | `LATCH_ADD` | out | U7+U8 `RCLK` |
+| 22 | `LATCH_OUT` | out | U6 `RCLK` |
+| 4 | `nRD` | out | → U4A → cart pin 4 |
+| 9 | `nWR` | out | → U4B → cart pin 3, **and directly to U6 `OE`** |
+| 10 | `CS_SRAM` | out | → U4C → cart pin 5 |
+| 32 | `CART_EN` | out | TPS2116 `MODE` + (inverted) mux `EN` |
+| 33 | `MODE_SELECT` | out | TPS2116 `PR1` + mux `SEL` |
+| 13 | `ACC_EN` | out | **active high** → mux U1 S1A → `CART_D0` (accessory mode only) |
+| 34 | `ACC_nINT` | in | **active low** ← mux U1 S2A ← `CART_D1` (accessory mode only) |
+| 36 | `ACC_IN0` | in | cart pin 2 (PHI). Input-only pad |
+| 35 | `ACC_IN1` | in | cart pin 31 (VIN/audio). Input-only pad |
+
+**GPIO39 for MISO is the good kind of accident.** It is input-only, which is
+exactly what a master's MISO is, and it means no firmware bug, no strap and no
+reset state can ever make this board drive that wire — the pad physically
+cannot. It is also the last input-only pad, and nothing else wanted it.
+
+Already spoken for and **not** available: 0 (ESP boot strap / event doorbell),
+1+3 (UART0 protocol link), 14/25/26/27 (fat-pipe SPI slave), 6/7/8/11/16/17
+(in-package flash). GPIO9 and GPIO10 **are** free on ESP32-MINI-1 — the U4WDH's
+embedded flash is wired DIO, so only 6/7/8/11/16/17 are consumed.
+
+That leaves **2, 5, 15** free as outputs (GPIO12 is MTDI and selects
+`VDD_SDIO` — on a module with in-package flash, getting it wrong at boot is a
+brick-until-repower, so count it unusable), plus **GPIO37 and GPIO38** free as
+inputs. ESP32-MINI-1 does break 37/38 out, unlike WROOM-32; they are input-only
+ADC1 pads with no internal pulls, same as 34–36 and 39.
+
+Nothing on the cart port needs them, and they are not routed to the connector —
+the only signals that reach a cartridge are the eight muxed data lines, the
+address bus, the three buffered strobes and the two dedicated inputs. The
+obvious future uses are a **cartridge/accessory detect** (a leaf switch in the
+connector, if a later revision fits one) or a **second accessory interrupt** for
+something that needs its own line rather than sharing `ACC_nINT`.
+
+**GPIO32 and GPIO33 have no internal pull at reset** (they are RTC pads, not
+strapping pins), so `CART_EN` floats from power-on until firmware runs. That is
+safe only because of the `MODE` pull-down in §6.1. Without it, the rail state
+during ESP reset, flashing or power-down is undefined.
+
+### 2.2 Cart slot (32-pin DMG/CGB)
+
+| Cart pin | Name | Cart mode | Accessory mode |
+|----------|------|-----------|----------------|
+| 1 | VCC | 5 V from TPS2116 | 3.3 V from TPS2116 |
+| 2 | PHI (clock) | **not driven** — no MBC7 (§8.4) | ESP GPIO36 input |
+| 3 | /WR | write strobe | ESP GPIO9 out, buffered |
+| 4 | /RD | read strobe | ESP GPIO4 out, buffered |
+| 5 | /CS | SRAM chip select | ESP GPIO10 out, buffered |
+| 6–21 | A0–A15 | address bus | 16 static outputs (see accessory-port.md) |
+| 22–29 | D0–D7 | data bus | ACC_EN, ACC_nINT, I2C_SCL, I2C_SDA, SPI_nCS, SPI_CLK, SPI_MOSI, SPI_MISO |
+| 30 | /RES | tied high through R2 10 k to `CART_VCC` | same |
+| 31 | VIN (audio) | unused | ESP GPIO39 input |
+| 32 | GND | GND | GND |
+
+---
+
+## 3. The two modes, and why they are welded together
+
+`MODE_SELECT` goes to **two** places: the TPS2116 `PR1` pin (which rail) and
+both TMUX1574 `SEL` pins (which data-bus source). One pin, two jobs, and they
+cannot be separated in firmware:
+
+| `CART_EN` | `MODE_SELECT` | `CART_VCC` | `CART_D0..D7` connect to | Mode |
+|-----------|---------------|-----------|--------------------------|------|
+| 0 | X | **Hi-Z (off)** | nothing (mux disabled) | **OFF** |
+| 1 | 0 | 3.3 V | RP2350 I²C + SPI, ACC_EN/nINT | **ACCESSORY** |
+| 1 | 1 | 5.0 V | shift registers U5/U6 | **CART** |
+
+Consequences worth internalising:
+
+- **There is no "cart at 3.3 V" state, and that is the decision, not a
+  limitation.** A Game Boy runs its cartridge bus at 5 V, the target here is
+  original cartridges, and 5 V is what they were designed and tested at.
+  Dumping at 3.3 V is a hedge for clone hardware that is already out of spec on
+  a real console — not a target. Splitting `PR1` onto its own GPIO to allow it
+  was considered and dropped.
+- **There is no "powered but isolated" state.** `CART_EN` enables the rail and
+  the mux together, so the moment a cart has power its data pins are on
+  *something*. That is safe (§5.1 parks everything first) but it removes the
+  option of powering a cart with the bus floating.
+- **Never insert or remove a cart outside OFF.** Hot-swapping with the rail up
+  puts a cart's D0–D7 straight onto the live system I²C bus in accessory mode.
+
+### 3.1 The power mux, verified
+
+From the TPS2116 datasheet (SLVSFG1A) Table 7-1 and §7.6.1, quoting the part
+that matters: *"When MODE is pulled low and PR1 is pulled high, the device
+enters shutdown. Both channels are turned off and the output is high
+impedance."*
+
+| `MODE` (=`CART_EN`) | `PR1` (=`MODE_SELECT`) | Result |
+|---------------------|------------------------|--------|
+| ≥ 1 V | high | VIN1 → 5 V |
+| ≥ 1 V | low | VIN2 → 3.3 V |
+| ≤ 0.35 V | high | **shutdown, VOUT Hi-Z** |
+| ≤ 0.35 V | low | auto: *higher* input wins → **5 V** ⚠ |
+
+So the safe idle state is `CART_EN=0, MODE_SELECT=1`, and the dangerous corner
+is `MODE_SELECT` floating low while `CART_EN` is low — that silently selects
+auto mode and puts **5 V on the connector**. Which leads to:
+
+> **Both bias resistors are load-bearing.** `MODE` needs a **pull-down** and
+> `PR1` needs a **pull-up** (10–100 k either way, see §6.1), so that an ESP held
+> in reset or mid-flash cannot energise the connector. Neither was visible on
+> the first sheet; both are going in on the respin. Pull `PR1` up to
+> **3V3, not 5 V**: a 5 V pull-up would sit 5 V on GPIO33 any time the ESP is not
+> actively pulling it low, and no ESP32 pad is 5 V tolerant — absolute max is
+> VDD + 0.3 V, in reset or not.
+
+Switchover is **break-before-make** with a ~1.3 ms soft start, so changing
+`MODE_SELECT` while the rail is live browns out the cart. Firmware never does
+this: rail changes always go through OFF (§5.1).
+
+---
+
+## 4. How the bus is clocked
+
+All four shift registers hang off **one SPI clock** and **one data wire**. That
+is the whole trick and it is also the source of every subtlety below.
+
+```
+SHF_CLK  ->  U7.SRCLK  U8.SRCLK  U6.SRCLK  U5.CP        (all four, always)
+SHF_MOSI ->  U7.SER    U6.SER                           (ESP drives)
+SHF_MISO <-  U5.QH                                      (its own net now)
+U7.QH'   ->  U8.SER                                     (address daisy chain)
+```
+
+### 4.1 Bit order falls out correctly — do not "fix" it
+
+A 595 shifts `SER → QA → … → QH → QH'`. After 16 clocks into the U7→U8 chain,
+the **first** bit sent has walked 16 stages and sits in U8's `QH` = `A15`; the
+last bit sent sits in U7's `QA` = `A0`. So an ordinary **MSB-first 16-bit SPI
+write of the address value** lands every bit where its name says. Same for the
+data-out byte into U6 (first bit → `QH` → `SHIFT_D7`).
+
+The '165 reads back the same way: its `H` input (`SHIFT_D7`) is the first bit
+out of `QH`, so an ordinary MSB-first 8-bit read returns the byte upright. Note
+`QH` presents the `H` bit *asynchronously* the instant `PL` goes low, before any
+clock — which is exactly what SPI mode 0 expects to sample on its first rising
+edge. No dummy bit, no rotation.
+
+### 4.2 Every read clock corrupts the address chain
+
+The '165 shares `SHF_CLK` with the '595s, so the 8 clocks that pull a data byte
+out also push 8 junk bits into the address chain. The **storage** registers are
+unaffected (`RCLK` isn't pulsed), so `CART_A0..A15` hold steady — but the
+*shift* register is now garbage, which means:
+
+> **Every byte read costs a fresh full 16-bit address write.** There is no
+> "increment the address" shortcut. 24 clocks per byte, minimum.
+
+### 4.3 The three primitives
+
+**Set address** — 16-bit MSB-first write, then pulse `LATCH_ADD` low→high→low.
+
+**Read a byte** at an address:
+```
+1. set address (above)
+2. CS_SRAM low if this is a RAM access, else leave high
+3. nRD low                     ; cart drives D0..D7
+4. wait tACC                   ; see 4.4
+5. pulse LATCH_IN high->low->high   ; snapshot the bus into U5
+6. nRD high, CS_SRAM high
+7. clock 8 bits in             ; byte arrives MSB first
+```
+Note step 5 happens **while `nRD` is still low**. The bus is only valid during
+the read strobe; latching after `nRD` rises captures a floating bus.
+
+**Write a byte**:
+```
+1. set address
+2. clock the byte out (8 bits MSB first)
+3. pulse LATCH_OUT low->high->low   ; byte now on U6's pins, still Hi-Z
+4. CS_SRAM low if RAM
+5. nWR low                     ; U6's OE follows -> data appears; cart latches
+6. wait tWR
+7. nWR high                    ; U6 goes Hi-Z again
+8. CS_SRAM high
+```
+
+### 4.4 Timing
+
+A real Game Boy runs this bus at ~1 MHz with ~120 ns of address setup. Every
+number we can produce in software is orders of magnitude slower, so **no
+minimum timing is at risk** — mask ROMs and MBCs have no minimum cycle time.
+Only two edges deserve thought:
+
+- **Data setup on a write.** `nWR` reaches U6's `OE` directly but reaches the
+  cart through U4B (~5 ns), so data goes valid ~6 ns *after* the cart sees `WR`
+  fall. Irrelevant against a strobe hundreds of ns wide — SRAM latches on the
+  rising edge.
+- **Data hold on a write.** Same asymmetry, now working for us: U6's
+  `OE`-to-Hi-Z (~12 ns at 5 V) starts *before* the cart sees `WR` rise (~5 ns of
+  buffer delay), leaving roughly +7 ns of hold. Thin, but SRAMs of this era
+  specify 0 ns. If SRAM writes ever come back corrupted, this is suspect #2
+  (after "did you enable the SRAM").
+
+Start the SPI clock at **4 MHz** on bodge wiring; it is a runtime field
+(`clock_hz`) in the link command precisely so it can be tuned without a
+firmware version bump on both chips.
+
+### 4.5 Expected throughput
+
+With split MISO (§6 F1) a sequential read is **one full-duplex 24-bit
+transaction per byte**. The eight bits coming back are the byte U5 captured for
+the current address; the twenty-four going out leave the *next* address in the
+'595 chain. Since the chain is 16 stages deep, after 24 clocks it holds the last
+16 bits sent — which is why the junk byte goes **first** and the address last.
+
+Per byte, then: one SPI transaction, one `RCLK` pulse, one read strobe, and the
+two software delays. Those delays dominate and are the only real knob:
+
+| `settle_us` + `access_us` | delay cost, 2 MB ROM |
+|---------------------------|----------------------|
+| 4 + 4 | ~17 s |
+| 2 + 2 (default) | ~8 s |
+| 1 + 1 | ~4 s |
+
+Add roughly 2–4 µs/byte of SPI driver and GPIO overhead and a 2 MB dump should
+land around **20–25 s at the defaults**, under 15 s once the delays are walked
+down. Both are runtime fields in `CART_POWER` so they can be tuned on the bench
+without a firmware version bump on either chip — with the header's global
+checksum as the pass/fail.
+
+If that is still not enough, in order of payoff: drop the IDF transaction
+machinery and drive the SPI registers directly in the block loop (~1–2 µs/byte),
+then shorten the delays below 1 µs, which needs cycle counting rather than
+`esp_rom_delay_us()`. Neither is worth doing before the first real measurement.
+
+---
+
+## 5. Rules the firmware must never break
+
+### 5.1 Power sequencing
+
+```
+power-up:   park every bus pin  ->  set MODE_SELECT  ->  raise CART_EN
+                                                          -> wait 5 ms (soft start)
+power-down: [if SRAM was enabled: write 0x00 to 0x0000]  ->  park every bus pin
+                                                          ->  drop CART_EN
+```
+
+"Park" = `nRD`, `nWR`, `CS_SRAM` **high** (deasserted), all three latches
+**low**, `SHF_CLK` low. Two reasons, both real:
+
+- `nRD` (GPIO4) has an **internal pull-down at reset**, i.e. the ESP wakes up
+  with the read strobe *asserted*. Harmless only because the rail is off. Never
+  let the rail come up before the pins are set.
+- The '595s and '125 are powered from `CART_VCC`. Driving their inputs while
+  their VCC is off is the classic back-powering path. AHCT tolerates it, but
+  parking costs nothing and removes the question. (With the split wiring the
+  ESP's MOSI is parked like everything else; `SHF_MISO` is an input, so U5
+  driving it while `CART_VCC` is off is U5's business and it is on the always-on
+  3V3 rail anyway.)
+
+### 5.2 Always disable cart SRAM before dropping power
+
+An MBC leaves its SRAM write-enabled until told otherwise, and a rail collapsing
+under a write-enabled SRAM is exactly how real saves get corrupted. Any code
+path that touched `0x0000–0x1FFF` with `0x0A` **must** write `0x00` back before
+`CART_EN` goes low — including the abort and error paths. This is the single
+easiest way to destroy a user's save file with this feature.
+
+### 5.3 One FatFs owner
+
+Dumps are written by the ESP through the SD lease
+([`esp-sd-handover.md`](esp-sd-handover.md)). The RP2350 unmounts before
+`SD_TAKE` and the ESP unmounts before ACKing `SD_GIVE`. Both mounted at once is
+silent corruption.
+
+---
+
+## 6. Electrical review of the sheet
+
+**F** = fix on the board, **N** = note, no action.
+
+### F1 — the data line was shared, and the '165 fights the ESP on it — **FIXED**
+
+`U5.QH` (pin 9) is tied to the same net the ESP drives as MOSI. **A '165 has no
+output enable** — `CE`/`CLK INH` (pin 15, tied low here) inhibits the *clock*,
+not the output. `QH` drives that net continuously, forever.
+
+So every time the ESP shifts out an address, two push-pull CMOS drivers are
+wired together, disagreeing about half the bits: roughly
+3.3 V / (≈30 Ω + ≈40 Ω) ≈ **45 mA of shoot-through**, sustained for the whole
+transaction, millions of times per dump. 74LVC's absolute maximum output current
+is ±50 mA and the ESP32's pad limit is 40 mA. It is *over* spec, not near it.
+
+**Three-wire SPI does not fix this**, which is the part worth being clear about.
+The ESP's 3-wire (sio) mode controls when the ESP *releases* its pad for the
+read phase — it works, and it is the right mode for a one-wire bus. But the
+contention happens during the **write** phase, while the ESP is legitimately
+driving and the '165 is also driving because it has no way not to. No SPI mode
+on either side can change that; only the wiring or a series resistor can. The
+latch does not help either: `PL` decides when the '165 *captures*, not when it
+*drives*.
+
+**Fix taken: split the line**, and it is on the sheet — `SHF_MOSI` goes only to
+U6 and U7's `SER`, `SHF_MISO` goes only from `U5.QH` to **ESP GPIO39**. That
+gives:
+
+- no contention at all, and no series resistor in the data path;
+- ordinary full duplex, no 3-wire mode;
+- the pipelined read in §4.5 — one transaction per byte instead of two;
+- a MISO on an **input-only pad**, so no firmware bug can ever drive it.
+
+The alternative (330–470 Ω in series with `U5.QH`, keeping the shared wire and
+running 3-wire) is still supported by the firmware via `CART_SPLIT_MISO 0`, for
+bring-up on an unmodified board. It is slower and it still burns ~8 mA of
+shoot-through. The split is what the next revision should route.
+
+### F2 — pins that looked unconnected — **FIXED**
+
+All now tied on the sheet. Kept with the reasoning because the *why* is the part
+worth not relearning.
+
+| Pin | Must be | If left floating | Status |
+|-----|---------|------------------|--------|
+| `U4A` pin 1, `U4B` pin 4, `U4C` pin 10 (`OE`) | **low** (GND) | the buffers never reliably enable — `nRD`/`nWR`/`CS` never reach the cart | tied |
+| `U6/U7/U8` pin 10 `SRCLR` | **high** (`CART_VCC`) | shift registers clear at random; address glitches that read like flaky ROM | tied |
+| `U5` pin 10 `DS` | either rail | floating CMOS input: excess supply current, occasional oscillation | tied |
+| `U4D` pin 12 (`A`) | GND | unused gate, floating input, same | tied |
+| `U4D` pin 13 (`OE`) | `CART_VCC` | keeps the unused output off | tied |
+
+The reason this was worth raising despite the '125 enables being drawn as
+active-low `nOE`: active-low means the
+buffer enables when the pin is **driven low**, not that the pin *defaults* to
+low. A floating CMOS input sits wherever leakage and coupling put it, usually
+near mid-rail, where the input stage is neither a one nor a zero — it can drift,
+oscillate, and burn supply current doing it. An unconnected active-low enable is
+an *undefined* enable, not an asserted one.
+
+`SRCLR` is the same argument mirrored: it clears the shift register when **low**,
+so it has to be tied **high**. That one is still open.
+
+**Why those ties go to `CART_VCC` and not to 3V3:** the rule for a static tie is
+the rail that powers *that chip*. U4 and the '595s all run from `CART_VCC`, so
+tying one of their inputs to the always-on 3V3 rail would leave it biased at
+3.3 V while its own VCC sat at 0 V every time the port is off — exactly the
+condition §5.1 parks every other input to avoid, except permanent and beyond
+firmware's reach. It would also give less noise margin at 5 V (3.3 V over a
+2.0 V threshold, versus the full rail). It works; it just buys nothing.
+
+That is a different case from `SER`/`SRCLK`/`RCLK`/`nRD`/`nWR`, which *must*
+cross rails — they arrive at 3.3 V from the ESP into a part running at 5 V, and
+handling that is the entire reason these are AHCT (TTL thresholds) rather than
+AHC. Unavoidable cross-rail signals are why the part was chosen; avoidable ones
+are worth not creating.
+
+### F3 — the address bus should not be part of the accessory contract
+
+`U4`, `U6`, `U7` and `U8` are all **AHCT, a 4.5 V–5.5 V family** (its 2 V–5.5 V
+sibling is AHC, which has CMOS input thresholds and so could not accept 3.3 V
+drive at 5 V VCC — AHCT is the correct choice here, this is a real trade-off,
+not a mistake). Running them from `CART_VCC` means that in accessory mode they
+sit at 3.3 V, about 1.2 V below their spec floor.
+
+They will very probably work: the die is CMOS and functions down to ~2 V, our
+inputs are 3.3 V CMOS against a 1.6 V TTL threshold, and a CMOS output at
+VCC = 3.3 V still swings to ~3.1 V. But it is **unguaranteed silicon behaviour**,
+and the answer is to not build anything load-bearing on top of it:
+
+- **Drop A0–A15 from the accessory port.** Sixteen static, block-updating,
+  below-spec outputs were never much of a feature, and removing them removes the
+  question. `accessory-port.md` no longer lists them, and their state in
+  accessory mode is **unspecified** — whatever the last cart operation left
+  latched. An accessory must not read anything into A0–A15.
+- The three '125 buffers (`nRD`/`nWR`/`CS_SRAM` as accessory GPIO) stay, because
+  an accessory genuinely needs a couple of clean individually-timed outputs.
+  Buffering a GPIO is the least demanding thing an AHCT part can be asked to do
+  and it will be fine at 3.3 V.
+
+If those three ever prove marginal, the real fix is a dual-rail translator
+(74LVC8T245, VCCA = 3V3, VCCB = `CART_VCC`) in a later revision — not a firmware
+workaround.
+
+#### Which rail the address drivers sit on: keep them on `CART_VCC`
+
+The alternative — a fixed 5 V supply for U6/U7/U8 so they are always in spec —
+is worse, for exactly the reason that they could then never be turned off:
+
+- **In accessory mode they would drive 5 V into a 3.3 V accessory's pins.** The
+  only way out is gating their `OE`, which means inverting `MODE_SELECT` into
+  another signal (a second Q1) and adding a part to solve a problem that does
+  not otherwise exist.
+- **With the cart rail off they would drive 5 V into an unpowered cartridge**,
+  back-powering it through its input protection diodes. `CART_EN` would stop
+  meaning "the connector is dead".
+
+On `CART_VCC` all three states are clean: 5 V and in spec while dumping, 3.3 V
+and unused in accessory mode, and genuinely unpowered when the port is off.
+The one thing it costs is the below-spec corner, and that corner is now
+*unobservable* because nothing reads those pins in accessory mode.
+
+Firmware latches `0x0000` immediately after the rail comes up, so the sixteen
+pins sit at a defined 0 V rather than at whatever the '595s' storage registers
+happened to power up holding. They are still not part of the accessory contract
+— this just makes "not part of the contract" mean a defined level.
+
+### 6.1 Bias resistors — the ones that are load-bearing
+
+Some of these already exist; the table is the complete set so the next revision
+can be checked against one list.
+
+**On values.** `IOX_ESP_EN` drives the ESP's `EN`/`CHIP_PU`, not a power rail, so
+the ESP's pads are always powered and these pull-ups always land on live silicon.
+That makes the resistors a leakage-and-noise question, not a back-powering one,
+and **100 k works everywhere except where it has to beat an internal pull**:
+
+- The TPS2116's `MODE` and `PR1` leakages are 0.1 µA max, so 100 k develops
+  10 mV against thresholds of 0.35 V and 1 V. Either value is fine, and 100 k on
+  `PR1` saves ~300 µA whenever the ESP holds it low for accessory mode.
+- **`nRD` is the exception: keep it at 10 k.** GPIO4 resets with an internal
+  weak pull-*down* of about 45 k, so the external pull-up fights a divider —
+  10 k gives 2.7 V (a valid AHCT high), 100 k gives 1.0 V, which is *below* the
+  1.6 V threshold and would leave the read strobe asserted.
+- `nWR` (GPIO9) and `CS_SRAM` (GPIO10) reset with internal pull-*ups*, which
+  agree with the external ones, so 100 k is fine there.
+- The two 100 k accessory pulls want to stay weak so an accessory can override
+  them through the mux.
+
+| Net | Resistor | Why |
+|-----|----------|-----|
+| TPS2116 `MODE` (`CART_EN`) | **10–100 k to GND** (R4's 100 k is already on this net) | **The critical one.** GPIO32 has no reset pull, so without this the rail state is undefined whenever the ESP is unpowered, in reset, or being flashed. `MODE` low is shutdown |
+| TPS2116 `PR1` (`MODE_SELECT`) | **10–100 k to 3V3** | `MODE` low + `PR1` low is *auto* mode = **whichever input is higher = 5 V**. The pull-up keeps the shutdown corner. **To 3V3, not 5 V**: a 5 V pull-up sits 5 V on GPIO33 whenever the ESP is not driving it low, and no ESP32 pad is 5 V tolerant — its absolute max is VDD+0.3 |
+| `LATCH_ADD`, `LATCH_OUT` | 10 k to GND | idle low = no spurious `RCLK` edge latching garbage onto the address bus before firmware runs |
+| `LATCH_IN` | 10 k to 3V3 (**R3, exists**) | `PL` is active low; high = "not loading" |
+| `SHF_CLK` | 10 k to GND | matches SPI mode 0's idle level |
+| `nRD`, `nWR`, `CS_SRAM` | **10 k** (`nRD`) / 10–100 k to 3V3 | deasserted by default. `nRD` (GPIO4) resets with an internal *pull-down*, i.e. the read strobe asserted; the external 10 k beats the ~45 k internal comfortably. `nWR`'s pull-up also holds U6's `OE` high, keeping the data-out register off the bus |
+| mux `EN` | 100 k to 3V3 (**R1, exists**) | muxes disabled until `CART_EN` says otherwise |
+| `ACC_nINT` (ESP side, GPIO34) | 100 k to 3V3 (**R14/R15 — confirm polarity**) | GPIO34 has **no internal pull available at all**. Put it on the ESP side of the mux, not the connector side: then the pin is defined even with the port disabled, the accessory still gets its pull-up through the mux's 2 Ω, and the cart data bus is unloaded in cart mode. **Active low** |
+| `ACC_EN` (ESP side, GPIO13) | 100 k to GND (**R14/R15 — confirm polarity**) | GPIO13 floats until firmware drives it. **Active high**, so low = not enabled, which is where it must sit before firmware runs |
+| `ACC_IN0`/`ACC_IN1` (GPIO36/39... ) | 100 k to GND | see below |
+
+One caveat on that last row: **GPIO39 is now MISO**, so only GPIO36 (cart pin 2)
+and GPIO35 (cart pin 31) are accessory inputs, and both are input-only pads with
+no internal pulls. Give each a 100 k pull-down so an absent or half-inserted
+accessory reads as a stable zero rather than as noise.
+
+### N1 — the 3.3 V mux passing 5 V is fine (do not "fix" this)
+
+TMUX1574 explicitly supports **beyond-supply operation**: powered at 1.5–5.5 V,
+the valid signal range is **0 V to VDD × 2, capped at 5.5 V** (datasheet
+SCDS391C §8.3.2). At VDD = 3.3 V that is 0–5.5 V, and `RON` (2 Ω typ / 4.5 Ω
+max) is specified across the whole of it. The part also has fail-safe logic
+(`SEL`/`EN` drivable regardless of VDD) and powered-off protection to 3.6 V,
+which covers the only signals live while the board is off — the 3.3 V I²C bus on
+the A side.
+
+It looks wrong. It is right, and it is why this specific part was chosen. Noted
+here so nobody "corrects" it in the next revision.
+
+### N2 — mux truth table, for the record
+
+`EN` is active-low (driven by Q1 inverting `CART_EN`), and **`SEL` low = A
+side**, `SEL` high = B side. So `MODE_SELECT` high → B → `SHIFT_D*` → cart mode,
+which matches §3. `EN` high → all four channels Hi-Z. R4's 100 k gate pull-down
+means the muxes are disabled by default at power-on.
+
+### N3 — there is no cart-detect pin, and none is needed
+
+Nothing to add to the board. "Is a cartridge present" is answered by powering up
+and **comparing bytes `0x0104–0x0133` against the Nintendo logo**. That is not a
+workaround, it is the better test: a detect switch would only tell you something
+is mechanically in the slot, whereas the logo check simultaneously proves the
+address bus, `nRD`, the mux B path and the 5 V translation. It is bring-up step
+C in §9.2 for exactly that reason.
+
+The only thing it cannot distinguish is "no cartridge" from "cartridge that
+reads as garbage", and the UI answer to both is the same sentence: *"No
+cartridge detected — reseat it and try again."*
+
+### N4 — GPIO32 and GPIO35 are free because the IR hardware came off the board
+
+They were the IR emitter (FET-driven LED, pin high = lit) and the TSOP77438
+receiver. With IR moving to a future accessory, both pads are free and the cart
+port takes them: `CART_EN` on 32, cart pin 31 on 35.
+
+`esp_link_ir.c` is now **retired but kept** (`ESP_LINK_IR_ENABLE`, default 0):
+it compiles to stubs that touch no pins, and re-enabling it fails the build
+while its pins still collide with the cart port. The implementation stays in the
+tree because everything it learned — the SIR polarity unknown, the parked-low
+invariant, the GPIO-matrix reroute — is still true of any UART-driven emitter.
+
+**Correcting something I said earlier: an IR accessory *can* use the ESP's
+hardware SIR encoder.** The port's three buffered outputs are plain ESP GPIOs
+sitting behind a '125 — the buffer only level-shifts, it does not change where
+the signal comes from. So `UART_MODE_IRDA` routed through the GPIO matrix onto
+GPIO4/9/10 arrives at cart pins 4/3/5 as a proper SIR waveform, and cart pin 2
+(GPIO36) can be that UART's RX. The '125's ~5 ns propagation is nothing against
+115200 SIR's ~1.6 µs pulses. One buffered output and one input is exactly the
+shape you described, and no bridge chip is needed.
+
+A UART bridge (NXP `SC16IS740/750`, which has an IrDA SIR encoder built in) is
+still worth knowing about, but for a different reason: it hangs off the RP2350's
+SPI or I²C on the accessory port, so an accessory using one needs **no ESP at
+all** and therefore does not hold the co-processor awake. That is a battery
+argument, not a capability one.
+
+---
+
+## 7. Talking to a cartridge
+
+### 7.1 Identifying it
+
+Everything comes from the 80-byte header at `0x0100`, read straight out of bank
+0 with `CS_SRAM` high:
+
+| Offset | Meaning |
+|--------|---------|
+| `0x0104–0x0133` | Nintendo logo — 48 fixed bytes. **The presence/sanity test** |
+| `0x0134–0x0143` | title (later carts steal `0x013F–0x0142` for a manufacturer code and `0x0143` for the CGB flag) |
+| `0x0143` | CGB flag: `0x80` CGB-enhanced, `0xC0` CGB-only → dump as `.gbc` |
+| `0x0147` | cartridge type → which MBC |
+| `0x0148` | ROM size: `32 KB << n` |
+| `0x0149` | RAM size: 0 none, 2 = 8 KB, 3 = 32 KB, 4 = 128 KB, 5 = 64 KB (1 is unused) |
+| `0x014D` | header checksum: `x = 0; for b in 0x134..0x14C: x = x - b - 1` |
+| `0x014E–0x014F` | global checksum, big-endian, sum of every ROM byte except these two |
+
+The global checksum is what turns "I dumped 2 MB" into "I dumped 2 MB
+**correctly**" without a PC in the loop. Compute it while dumping and report it
+in `CART_STATUS`; a mismatch means retry, not "your cart is dying".
+
+MBC2 is the annoying exception: its RAM size byte reads 0 but it has 512×4 bits
+of internal RAM at `0xA000–0xA1FF`. Special-case it.
+
+### 7.2 Reading the ROM
+
+Bank 0 is `0x0000–0x3FFF` with no setup at all. Every other bank is "write the
+bank number to the MBC, then read `0x4000–0x7FFF`". The write differs per MBC
+and getting it wrong produces a dump that is *plausible but wrong*, so:
+
+| MBC | Select bank *n* | Notes |
+|-----|------------------|-------|
+| none | — | 32 KB flat |
+| MBC1 | `n & 0x1F` → `0x2000`; `(n >> 5) & 3` → `0x4000`; `0` → `0x6000` | see the hole below |
+| MBC2 | `n & 0x0F` → any address in `0x2000–0x3FFF` **with A8 = 1** (use `0x2100`) | A8 low means "RAM enable" instead |
+| MBC3 | `n & 0x7F` → `0x2000` | `n = 0` reads as bank 1 |
+| MBC5 | `n & 0xFF` → `0x2000`; `(n >> 8) & 1` → `0x3000` | only MBC where bank 0 is selectable at `0x4000` |
+
+**The MBC1 hole.** Writing 0 to the low bank register gives you bank 1, so banks
+`0x00/0x20/0x40/0x60` can never appear at `0x4000`. Naively dumping large MBC1
+carts silently duplicates bank 0x21 into 0x20's slot and so on. The fix is to
+read those four banks from the **`0x0000–0x3FFF`** window in **mode 1**, where
+`BANK2` banks the low region: write `1` → `0x6000`, `(n >> 5) & 3` → `0x4000`,
+read `0x0000–0x3FFF`, then put mode back to 0.
+
+### 7.3 Reading and writing the save
+
+```
+enable :  write 0x0A to 0x0000        (MBC2: A8 must be 0)
+bank   :  write bank to 0x4000        (MBC1: mode 1 first, or you only see bank 0)
+access :  address 0xA000+offset, CS_SRAM LOW, then the read/write primitive
+disable:  write 0x00 to 0x0000        <-- NOT optional, see 5.2
+```
+
+`CS_SRAM` low **and** an address in `0xA000–0xBFFF` are both required — the MBC
+decodes the address lines too.
+
+### 7.3.1 The MBC3 clock — in v1
+
+Pokémon Gold/Silver/Crystal and friends carry a real-time clock, and a dump
+without it plays fine but restarts the in-game clock. That is a subtle enough
+failure that people ship it by accident, so it is in v1.
+
+The five registers (seconds, minutes, hours, days-low, days-high) sit behind
+**bank selects `0x08–0x0C`**, i.e. they are read and written exactly like SRAM
+once selected, behind the same `0x0A` unlock. Two rules:
+
+- **Latch before reading.** The counter free-runs; writing `0x00` then `0x01` to
+  `0x6000` copies it into the readable set, so a read cannot catch the seconds
+  rolling over halfway through.
+- **Halt before writing.** Set bit 6 of the days-high register, write all five,
+  then clear it. An un-halted counter can tick between the seconds write and the
+  minutes write, which is how a restore lands a minute — or at a rollover, an
+  hour — off.
+
+On the card it becomes a **48-byte tail after the RAM**, in the layout every
+desktop emulator agrees on: ten 32-bit little-endian registers (the current
+five, then the latched five, each value in the word's low byte) followed by a
+64-bit unix timestamp. Cartridge type `0x0F` is MBC3+TIMER+BATTERY with **no RAM
+at all** — its save is nothing but the clock, which the code handles as a
+zero-bank case rather than as "no save".
+
+The timestamp comes down from the RP2350 in the `CART_DUMP_START` payload: the
+ESP has no clock of its own and no network in this mode, while the RP2350 owns
+the MCP7940N.
+
+**Two consequences on the console side, both dealt with:**
+
+1. `read_cart_ram_file()` in `sd.h` read `f_size(&fil)` bytes into `ram`, which
+   is one fixed 32 KB block. A 32 KB save with a 48-byte RTC tail would have
+   written 48 bytes past it — a heap smash. It now clamps to the cart's save
+   size and to the buffer. (This also protects against any oversized `.sav` from
+   any other tool, so it was worth doing regardless.)
+2. The emulator **does** model the MBC3 clock (`rtc_real`/`rtc_latched` in
+   `walnut_cgb.h`) but never persists it: `gb_get_save_size_s()` returns the RAM
+   size only, and a save written by the console truncates the file to that. So a
+   dumped RTC survives being *read* by the console but is dropped the first time
+   the console *writes* the save. Making the emulator round-trip it is a
+   separate change, tracked in §9.3 — until then, treat the RTC as preserved for
+   PC emulators and for restoring back to the cartridge.
+
+### 7.4 What this hardware cannot do
+
+- **MBC7** (Kirby Tilt 'n' Tumble) — needs cart pin 2 (PHI), which the design
+  reassigns to the accessory port. Accepted trade-off, stated up front.
+- **Cameras / TAMA5 / HuC3 exotica** — possible in principle, not planned.
+Flashing is **not in this version** but is wanted later — see §7.5 for what it
+needs and what already exists.
+
+### 7.5 Flashing cartridges (planned, not v1)
+
+The hardware needs nothing added. A flash cart is programmed through the same
+three primitives already implemented — set address, write byte, read byte — plus
+the flash chip's own command sequences, which are just writes to ROM space:
+
+- **Unlock/command cycles.** The usual AMD/Fujitsu-style set (`0xAA` → `0xAAA`,
+  `0x55` → `0x555`, then the command) reaching the flash through whatever MBC
+  the cart uses, so bank switching and flash commands interleave.
+- **A target to test against.** Scope note: the priority everywhere else in this
+  document is *original* cartridges, and flashing by definition is not — the
+  work is only as well-defined as the specific flash cart you pick, since the
+  command set, the MBC in front of it and the write-enable routing all vary.
+- **Erase, then program.** Sector or chip erase takes hundreds of milliseconds
+  to tens of seconds, so the job task needs a poll loop on DQ7/DQ6 toggle rather
+  than a fixed delay, and the RP2350 needs a progress state that says "erasing"
+  rather than sitting at 0%.
+- **Verify.** Non-negotiable: read back and compare, the same way
+  `CART_RESTORE` already does for saves.
+
+Two things to watch, both already visible in this design:
+
+- **Data hold on the `WR` rising edge is thin (~7 ns, §4.4)**, because U6's `OE`
+  is `nWR`. Save SRAMs specify 0 ns hold and will not care; flash devices are
+  the more demanding case, and this is the first thing to suspect if programming
+  is flaky when reads are perfect.
+- **Some flash carts route write-enable to cart pin 31** (the audio pin) rather
+  than pin 3. That pin is an ESP **input** here, so those specific carts cannot
+  be programmed without a wiring change. Worth checking against whichever cart
+  you intend to support before committing.
+
+Deliberately out of scope even then: anything that writes a cartridge the user
+did not ask to be written. `CART_POKE` is a debug tool and must not grow into a
+flasher.
+
+---
+
+## 8. Firmware
+
+### 8.1 Where the bytes go
+
+The ESP writes the dump to the SD card **itself**, over the lease from
+[`esp-sd-handover.md`](esp-sd-handover.md) — this feature is the reason that
+lease was built. The RP2350 never sees the ROM data; it orchestrates and shows
+progress.
+
+```
+RP2350                                        ESP32
+  |  unmount FatFs, Hi-Z SPI pads, assert SD CS
+  |------------- SD_TAKE (mode=MOUNT) ---------->|  SPI2 -> master, mount FatFs
+  |------------- CART_POWER (mode=CART) -------->|  park pins, 5 V rail up
+  |------------- CART_PROBE -------------------->|  read header, check logo
+  |<------------ info: title/type/sizes ---------|
+  |  show "Pokemon Yellow, MBC5, 1 MB, 32 KB save. Dump?"
+  |------------- CART_DUMP_START (ROM|SAV) ----->|  spawn dump task
+  |------------- CART_STATUS (every 250 ms) ---->|  done/total/checksum
+  |------------- CART_POWER (mode=OFF) --------->|  SRAM disabled, rail down
+  |------------- SD_GIVE ----------------------->|  unmount, release bus
+  |------------- SPI_RESUME -------------------->|  slave back up
+  |  remount FatFs, refresh the ROM list
+```
+
+The dump runs in **its own task**, not in the UART handler, so `CART_STATUS`
+stays answerable throughout. Same shape as the WiFi transfer session.
+
+Cart I/O is on **SPI3**; the leased SD is on SPI2-as-master. Different
+peripherals, no interaction.
+
+### 8.2 Where it lands on the card
+
+Chosen so a dump is immediately *playable*, with no file management:
+
+| What | Path |
+|------|------|
+| ROM | `/GBC/<TITLE>.gb` or `.gbc` (CGB flag decides) |
+| Save | `/GBC/Saves/<TITLE>/save.sav` |
+
+`<TITLE>` is the header title, trailing NULs/spaces trimmed, then run through
+**exactly** the sanitiser in `sd.h` (`sd_build_save_path`): `A–Z a–z 0–9 _ -`
+survive, everything else becomes `_`. It has to be exactly that function's rule,
+because the emulator derives the save folder from the ROM *filename* — if the
+two sanitisers ever disagree, dumped saves land in a folder the emulator never
+looks in. If the name is empty or collides, append `_2`, `_3`, …
+
+### 8.3 Link commands (`esp_link_proto.h`, 0x1B–0x23)
+
+| Cmd | Name | Payload → response |
+|-----|------|--------------------|
+| `0x1B` | `CART_POWER` | `esp_link_cart_power_t` → `int32` |
+| `0x1C` | `CART_SELFTEST` | — → `esp_link_cart_selftest_t` |
+| `0x1D` | `CART_PROBE` | — → `esp_link_cart_info_t` |
+| `0x1E` | `CART_DUMP_START` | `esp_link_cart_dump_t` → `int32` (carries the unix time for an RTC block) |
+| `0x1F` | `CART_STATUS` | — → `esp_link_cart_status_t` |
+| `0x20` | `CART_ABORT` | — → `int32` |
+| `0x21` | `CART_RESTORE` | `esp_link_cart_dump_t` → `int32` (writes `.sav` back) |
+| `0x22` | `CART_PEEK` | `esp_link_cart_peek_t` → up to 128 raw bytes |
+| `0x23` | `CART_POKE` | `esp_link_cart_poke_t` → `int32` |
+
+`CART_PEEK`/`CART_POKE` are the debug window. On a chip with no console they are
+the only way to interrogate an MBC interactively, and they are how every "why is
+bank 0x20 wrong" question gets answered. Same reasoning as the SPI/SD stage
+flags: assume you are debugging blind, because you are.
+
+### 8.4 Files
+
+| File | Side | Role |
+|------|------|------|
+| `esp32/components/esp_link_device/esp_link_cart.c/.h` | ESP | pin map, power mux, bus primitives, MBC logic, dump task |
+| `esp_link_proto.h` | shared | commands + payload structs above |
+| `esp_link.c/.h` | RP2350 | client wrappers — **not yet written**, §9.3 |
+| `cart_app.h` | RP2350 | the UI — **not yet written**, §9.3 |
+
+---
+
+## 9. Plan
+
+### 9.1 Before the boards arrive — done
+
+- [x] This document and `accessory-port.md`
+- [x] Link commands + payload structs (`esp_link_proto.h`, 0x1B–0x23)
+- [x] ESP-side driver: power mux, bus primitives, pipelined block read,
+      self-test, header probe, MBC1/2/3/5 banking, MBC3 clock, dump task,
+      save restore with verify, peek/poke
+- [x] Console-side: clamp `read_cart_ram_file()` so an RTC tail cannot overrun
+      the 32 KB cart-RAM block
+- [ ] Board changes: split-MISO wire (F1), the no-connects (F2), the bias
+      resistors (§6.1)
+
+### 9.1.1 The board arriving this week is the PRE-respin one
+
+Worth being explicit about, because the schematic and the fabricated board are
+now two different revisions. **The respun sheet has every item in §6 and §6.1
+built in** — split MISO, all the static ties, and the full bias set. The boards
+already in fab were made from the sheet before that, so bring-up on *those*
+still needs the bodges below. None are hard; the first two are the ones that
+stop it working at all. (If you re-order from the respun sheet, skip this whole
+table.)
+
+| # | Bodge | Why |
+|---|-------|-----|
+| 1 | **`MODE`→GND and `PR1`→3V3, 10–100 k** | §6.1. Without them the rail is undefined whenever the ESP is not driving, and the `PR1`-low corner is *5 V* |
+| 2 | **Split MISO**: cut `U5` pin 9 out of the MOSI net, wire it to ESP GPIO39 | F1. *Or* leave the net alone, drop **330–470 Ω** into the same cut, and build with `idf.py -DCART_SPLIT_MISO=0` — slower and still ~8 mA of shoot-through, but no new wire |
+| 3 | `SRCLR` (pin 10) on U6/U7/U8 → `CART_VCC`, if not already | F2 — meter first |
+| 4 | `U5` pin 10 `DS` → GND; `U4D` pin 12 → GND, pin 13 → `CART_VCC` | F2 — floating inputs, meter first |
+| 5 | 10 k pull-downs on `LATCH_ADD`/`LATCH_OUT`/`SHF_CLK`, 10 k pull-ups on `nRD`/`nWR`/`CS_SRAM` | §6.1. Nice-to-have on a bodge board: firmware parks all of these before the rail comes up, so they matter for the window before firmware runs |
+| 6 | 100 k on `ACC_nINT` (→3V3) and `ACC_EN` (→GND), ESP side | §6.1. Only needed when there is an accessory to test |
+
+So: yes, bring-up can start the day the boards land, and steps A–E of the ladder
+below only need bodges 1–4. The respin is what makes it a product rather than a
+prototype.
+
+### 9.2 Bring-up ladder, in order
+
+Each step proves one thing and only needs the previous to have passed. Steps A
+and B need **no cartridge**; do them with the slot empty.
+
+| # | Test | Proves | How you know |
+|---|------|--------|--------------|
+| A | `CART_POWER` OFF/ACCESSORY/CART, meter on `TP3V3`/`TP5V1`/`TPGND1` | TPS2116 wiring and the bias resistors | `CART_VCC` reads 0 V / 3.3 V / 5.0 V — **and 0 V with the ESP held in reset**, which is the `MODE` pull-down doing its job |
+| B | `CART_SELFTEST` in **accessory** mode | the whole serial path, with nothing plugged in | U6 drives `SHIFT_D*`, U5 reads it back — SPI, clock, both latches, both data registers. Works because the mux is on the A side, so U6's outputs never reach the connector |
+| C | `CART_PROBE` with a cart in | address bus, `nRD`, mux B path, 5 V translation | Nintendo logo matches and the header checksum recomputes |
+| D | `CART_DUMP_START` ROM | banking (and the MBC1 hole, on a large MBC1 cart) | global checksum equals the header's |
+| E | `CART_DUMP_START` SAV | `CS_SRAM`, the SRAM unlock, and the clock | the `.sav` opens in the emulator with your real save; on an MBC3 cart the file is 48 bytes longer than the RAM |
+| F | `CART_RESTORE` to a **junk cart** | write path, hold timing (§4.4) | verify pass, byte-identical read-back |
+| G | `CART_RESTORE` of an emulator-written `.sav` | the round trip | a real Game Boy sees the save |
+
+Step B is the one worth appreciating: because `MODE_SELECT` routes the data bus
+away from the connector in accessory mode, the entire shift-register path can be
+loopback-tested **while the cart pins are electrically elsewhere**. The address
+is parked at `0x2000` — a bank register — while it runs, so that even with a
+cartridge accidentally left in the slot the worst case is a harmless bank
+select.
+
+Tuning belongs after D: walk `settle_us`/`access_us` down (§4.5) and re-run D
+each time, using the global checksum as pass/fail. Raise `clock_hz` the same way.
+
+### 9.3 After bring-up
+
+1. RP2350 client wrappers in `esp_link.c` + the `CART_STATUS` poll.
+2. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
+   → "dumped, added to your library". Needs the SD-busy affordance the WiFi
+   transfer app already has.
+3. **Make the emulator round-trip the MBC3 clock** (§7.3.1): today the console
+   drops the RTC tail the first time it writes a save. Needs `walnut_cgb.h` to
+   expose `rtc_real`/`rtc_latched` for save/restore and `sd.h` to write the tail.
+4. **Flashing** (§7.5).
+5. Accessory-side support: nothing exists yet and there is no accessory to test
+   against; `accessory-port.md` is the contract we would implement to. The first
+   one is likely the IR accessory — see N4 for how it gets a hardware SIR
+   encoder over one buffered output and one input.
+
+### 9.4 Settled
+
+Recorded so they are not relitigated:
+
+- **5 V only for dumping.** That is what a real console does and what repro
+  carts are built for; `PR1` keeps sharing `MODE_SELECT`.
+- **MBC7 is not supported.** It needs cart pin 2 (PHI), which the accessory port
+  takes. Accepted up front.
+- **Original cartridges are the target.** Repro/clone tolerance is not a design
+  input; flashing (§7.5) is explicitly a later, separate exercise.
+- **The address bus is not part of the accessory port** (F3).
+- **`ACC_nINT` is active low, `ACC_EN` is active high**, both biased on the ESP
+  side so they park inactive before firmware runs (§6.1).
+- **RTC in the `.sav` ships in v1** (§7.3.1).

@@ -1,7 +1,14 @@
 /*
  * esp_link_ir.c - infrared TRANSMIT path (IrDA SIR) on the ESP32.
  *
- * Hardware on this board (docs/ir-and-pokewalker.md §0):
+ * RETIRED (ESP_LINK_IR_ENABLE, default 0). The hardware described below has
+ * been removed from the board and IR returns as a cartridge-slot accessory;
+ * these pads are cart-port pins now. Everything from here down is kept because
+ * it is all still true of an IR emitter driven by a UART -- the polarity
+ * unknown, the parked-low invariant, the GPIO-matrix reroute -- and the
+ * accessory version will want it. See esp_link_ir.h before re-enabling.
+ *
+ * Hardware this file was written for (docs/ir-and-pokewalker.md §0):
  *   IR_TX  = ESP GPIO32 -> R41 120R -> gate of Q4 (DMN2310UW-7), R58 100k gate
  *            pulldown, D1 IR12-21C LED through 2x120R || = 60R to 3V3 (~35 mA).
  *            Pin HIGH  =  FET on  =  LED lit.
@@ -42,9 +49,23 @@
 
 #include "esp_link_ir.h"
 
+#if ESP_LINK_IR_ENABLE
+
+#include "esp_link_cart.h"   /* pin-collision guard, below */
+
 #define IR_UART        UART_NUM_2
 #define IR_TX_GPIO     32
 #define IR_RX_GPIO     35     /* TSOP today; PD12-21B front end tomorrow */
+
+/* The board this file describes no longer exists: the emitter and the TSOP came
+ * off, and their pads are the cart port's now. Repoint these before enabling.
+ * GPIO32 is CART_EN -- an IrDA transmit on it cuts cartridge power mid-dump. */
+#if IR_TX_GPIO == CART_PIN_CART_EN || IR_TX_GPIO == CART_PIN_MODE_SEL || \
+    IR_RX_GPIO == CART_PIN_ACC_IN1 || IR_RX_GPIO == CART_PIN_ACC_IN0
+#error "esp_link_ir.c still points at the removed on-board IR hardware, whose \
+pads are now cart-port pins. Repoint IR_TX_GPIO/IR_RX_GPIO at the accessory \
+port before setting ESP_LINK_IR_ENABLE."
+#endif
 #define IR_TX_BUFSZ    512
 #define IR_RX_BUFSZ    256    /* unused, but the driver requires > FIFO len */
 
@@ -199,3 +220,29 @@ void esp_link_ir_get_stats(esp_link_ir_stats_t *out)
     out->invert     = s_invert;
     out->tx_gpio    = IR_TX_GPIO;
 }
+
+#else  /* !ESP_LINK_IR_ENABLE -- retired; touch no pins */
+
+#include <string.h>
+
+int32_t esp_link_ir_configure(uint8_t on, uint8_t invert, uint32_t baud)
+{
+    (void)on; (void)invert; (void)baud;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+int32_t esp_link_ir_tx(const uint8_t *data, uint32_t len)
+{
+    (void)data; (void)len;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+void esp_link_ir_get_stats(esp_link_ir_stats_t *out)
+{
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->last_err = ESP_ERR_NOT_SUPPORTED;
+    }
+}
+
+#endif /* ESP_LINK_IR_ENABLE */
