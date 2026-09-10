@@ -31,6 +31,7 @@
 #include "esp_link_sd_fat.h"  /* Phase 1: FatFs on the leased card */
 #include "esp_link_wifi.h"    /* Phase 2: SoftAP for file transfer */
 #include "esp_link_http.h"    /* Phase 2: the web file manager     */
+#include "esp_link_cart.h"    /* Game Boy cartridge bus            */
 
 #define LINK_UART       UART_NUM_0
 #define LINK_RX_BUFSZ   512
@@ -429,6 +430,115 @@ static void handle_test_event(void)
     send_frame(ESP_LINK_RESP_TEST_EVENT, NULL, 0);
 }
 
+/* ---------------------------------------------------------------- cart -- *
+ * docs/cart-dumping.md.  Every one of these is cheap and non-blocking: the
+ * multi-minute work happens in the driver's own task so this loop keeps
+ * answering CART_STATUS while a dump runs. */
+
+static void handle_cart_power(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_cart_power_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_cart_power_t req;
+    memcpy(&req, payload, sizeof(req));   /* payload[] alignment is not ours */
+    int32_t err = esp_link_cart_power(&req);
+    send_frame(ESP_LINK_RESP_CART_POWER, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_cart_selftest(void)
+{
+    esp_link_cart_selftest_t st;
+    esp_link_cart_selftest(&st);
+    send_frame(ESP_LINK_RESP_CART_SELFTEST, (const uint8_t *)&st, sizeof(st));
+}
+
+static void handle_cart_probe(void)
+{
+    esp_link_cart_info_t info;
+    /* Send the block even on failure: logo_ok == 0 with a plausible-looking
+     * header is a very different bug report from all-0xFF. */
+    esp_link_cart_probe(&info);
+    send_frame(ESP_LINK_RESP_CART_PROBE, (const uint8_t *)&info, sizeof(info));
+}
+
+static void handle_cart_dump_start(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_cart_dump_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_cart_dump_t req;
+    memcpy(&req, payload, sizeof(req));
+    int32_t err = esp_link_cart_dump_start(&req);
+    send_frame(ESP_LINK_RESP_CART_DUMP, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_cart_restore(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_cart_dump_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_cart_dump_t req;
+    memcpy(&req, payload, sizeof(req));
+    int32_t err = esp_link_cart_restore_start(&req);
+    send_frame(ESP_LINK_RESP_CART_RESTORE, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_cart_status(void)
+{
+    esp_link_cart_status_t st;
+    esp_link_cart_status(&st);
+    send_frame(ESP_LINK_RESP_CART_STATUS, (const uint8_t *)&st, sizeof(st));
+}
+
+static void handle_cart_abort(void)
+{
+    int32_t err = esp_link_cart_abort();
+    send_frame(ESP_LINK_RESP_CART_ABORT, (const uint8_t *)&err, sizeof(err));
+}
+
+static void handle_cart_peek(const uint8_t *payload, uint8_t len)
+{
+    uint8_t out[ESP_LINK_CART_PEEK_MAX];
+    esp_link_cart_peek_t req;
+
+    if (len < sizeof(req)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    memcpy(&req, payload, sizeof(req));
+    if (req.len > ESP_LINK_CART_PEEK_MAX) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    if (esp_link_cart_peek(&req, out) != 0) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    send_frame(ESP_LINK_RESP_CART_PEEK, out, req.len);
+}
+
+static void handle_cart_poke(const uint8_t *payload, uint8_t len)
+{
+    esp_link_cart_poke_t req;
+
+    if (len < sizeof(req)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    memcpy(&req, payload, sizeof(req));
+    if (req.len > ESP_LINK_CART_PEEK_MAX ||
+        (uint32_t)sizeof(req) + req.len > len) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    int32_t err = esp_link_cart_poke(&req, payload + sizeof(req));
+    send_frame(ESP_LINK_RESP_CART_POKE, (const uint8_t *)&err, sizeof(err));
+}
+
 static void handle_ping(void)
 {
     const uint8_t pong[5] = {
@@ -569,6 +679,33 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_XFER_STATUS:
             handle_xfer_status();
+            break;
+        case ESP_LINK_CMD_CART_POWER:
+            handle_cart_power(payload, len);
+            break;
+        case ESP_LINK_CMD_CART_SELFTEST:
+            handle_cart_selftest();
+            break;
+        case ESP_LINK_CMD_CART_PROBE:
+            handle_cart_probe();
+            break;
+        case ESP_LINK_CMD_CART_DUMP_START:
+            handle_cart_dump_start(payload, len);
+            break;
+        case ESP_LINK_CMD_CART_STATUS:
+            handle_cart_status();
+            break;
+        case ESP_LINK_CMD_CART_ABORT:
+            handle_cart_abort();
+            break;
+        case ESP_LINK_CMD_CART_RESTORE:
+            handle_cart_restore(payload, len);
+            break;
+        case ESP_LINK_CMD_CART_PEEK:
+            handle_cart_peek(payload, len);
+            break;
+        case ESP_LINK_CMD_CART_POKE:
+            handle_cart_poke(payload, len);
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

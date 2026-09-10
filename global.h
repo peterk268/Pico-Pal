@@ -25,15 +25,22 @@ const uint8_t *rom = (const uint8_t *) (XIP_BASE + FLASH_TARGET_OFFSET);
 enum gb_init_error_e ret;
 
 uint8_t *ram = NULL;
+
+/* One fixed block for cartridge RAM, sized for the largest save this device
+ * actually plays. Named because sd.h has to clamp reads against it -- a .sav
+ * may legitimately be LARGER than this (an MBC3 RTC tail, or a 64/128 KB-SRAM
+ * title we do not fit), and reading a whole file into it is a heap smash. */
+#define GB_CART_RAM_ALLOC 32768u
+
 bool gb_alloc_ram(void)
 {
-    ram = malloc(32768);
+    ram = malloc(GB_CART_RAM_ALLOC);
     if (!ram) {
         printf("ERROR: Failed to alloc GB 32KB RAM block\n");
         return false;
     }
 
-    memset(ram, 0, 32768);
+    memset(ram, 0, GB_CART_RAM_ALLOC);
     return true;
 }
 

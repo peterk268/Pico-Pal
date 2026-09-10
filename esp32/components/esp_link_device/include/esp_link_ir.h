@@ -14,6 +14,27 @@
 #pragma once
 
 #include <stdint.h>
+
+/* RETIRED, kept for the accessory that replaces it.
+ *
+ * The on-board IR emitter and TSOP receiver have been REMOVED from the board;
+ * IR comes back as a cartridge-slot accessory. Their pads (GPIO32/35) now
+ * belong to the cart port -- GPIO32 is CART_EN, so a stray IrDA transmit would
+ * cut cartridge power mid-dump. Default 0 compiles this to stubs that touch no
+ * pins; the implementation stays in the tree because the protocol, the SIR
+ * polarity lesson and the parked-low invariant are all still correct and will
+ * be wanted again.
+ *
+ * Turning it back on requires repointing IR_TX_GPIO/IR_RX_GPIO first: the build
+ * fails on purpose if they still collide with a cart pin.
+ *
+ * NOTE for the accessory version: the port's three buffered outputs are plain
+ * ESP GPIOs behind a '125, so a UART CAN still be routed to one through the
+ * GPIO matrix. The hardware SIR encoder is not lost with the on-board LED --
+ * see docs/accessory-port.md. */
+#ifndef ESP_LINK_IR_ENABLE
+#define ESP_LINK_IR_ENABLE 0
+#endif
 #include "esp_link_proto.h"   /* esp_link_ir_stats_t */
 
 #ifdef __cplusplus

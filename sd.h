@@ -583,7 +583,17 @@ void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 		FIL fil;
 		fr=f_open(&fil,save_path,FA_READ);
 		if (fr==FR_OK) {
-			f_read(&fil,ram,f_size(&fil),&br);
+			/* Read the FILE size, not the CART size, and a .sav is allowed to be
+			 * bigger than the cart RAM: an MBC3 save carries a 48-byte RTC block
+			 * after the RAM (docs/cart-dumping.md 7.3), and other tools append
+			 * their own tails. Unclamped this wrote past `ram`, which is one
+			 * fixed 32 KB block (gb_alloc_ram) -- a heap smash 48 bytes long on
+			 * any 32 KB-SRAM game with an RTC. Clamp to both the cart's save
+			 * size and the buffer we actually own. */
+			FSIZE_t fsz = f_size(&fil);
+			UINT to_read = (fsz > (FSIZE_t)save_size) ? (UINT)save_size : (UINT)fsz;
+			if (to_read > GB_CART_RAM_ALLOC) to_read = GB_CART_RAM_ALLOC;
+			f_read(&fil,ram,to_read,&br);
 		} else {
 			printf("E f_open(%s) error: %s (%d)\n",save_path,FRESULT_str(fr),fr);
 		}

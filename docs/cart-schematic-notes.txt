@@ -1,0 +1,146 @@
+================================================================================
+CART / ACCESSORY PORT -- INTERCONNECT AND MANDATORY TIES
+Sheet: Starlight-Cart          Full detail: docs/cart-dumping.md
+All signals are 3V3 CMOS unless stated. J1 = cartridge edge connector.
+================================================================================
+
+--- TO ESP32-MINI-1 (ESP32-U4WDH) ----------------------------------------------
+NET           ESP PIN  DIR  CONNECTS TO
+SHF_CLK       IO18     O    SRCLK of U6/U7/U8 + CP of U5 (all four)
+SHF_MOSI      IO23     O    SER of U6 and U7 ONLY
+SHF_MISO      I39      I    U5 pin 9 (QH)
+LATCH_IN      IO19     O    U5 pin 1  (PL, active low)
+LATCH_ADD     IO21     O    U7 + U8 pin 12 (RCLK)
+LATCH_OUT     IO22     O    U6 pin 12 (RCLK)
+nRD           IO4      O    U4A in -> J1.4
+nWR           IO9      O    U4B in -> J1.3  AND U6 pin 13 (OE)
+CS_SRAM       IO10     O    U4C in -> J1.5
+CART_EN       IO32     O    U3 pin 5 (MODE) + Q1 gate
+MODE_SELECT   IO33     O    U3 pin 4 (PR1) + U1/U2 pin 1 (SEL)
+ACC_EN        IO13     O    U1 S1A. ACTIVE HIGH
+ACC_nINT      I34      I    U1 S2A. ACTIVE LOW
+CART_CLK      I36      I    J1.2   (PHI, accessory input only)
+CART_AUDIO    I35      I    J1.31  (VIN, accessory input only)
+
+Do NOT use for this sheet:
+  IO0, IO1, IO3, IO14, IO25, IO26, IO27   link, SPI slave, boot strap
+  IO6, IO7, IO8, IO11, IO16, IO17         in-package flash
+  IO12                                    MTDI / VDD_SDIO select
+Spare after this sheet: IO2, IO5, IO15 (out), I37, I38 (in only).
+
+--- TO RP2350 / SYSTEM BUSES ---------------------------------------------------
+NET           GOES TO                              NOTE
+I2C_SCL       RP2350 GPIO7   (i2c1 SCL)            shared bus, 400 kHz
+I2C_SDA       RP2350 GPIO6   (i2c1 SDA)            shared bus, 400 kHz
+SPI_CLK       RP2350 GPIO2   (spi0 SCK)            shared with SD + LCD + ESP
+SPI_MOSI      RP2350 GPIO3   (spi0 TX)             shared
+SPI_MISO      RP2350 GPIO4   (spi0 RX)             shared
+SPI_nCS       IO expander P17 (IOX_ACCESSORY_nCS)  active low. NOT an RP2350
+                                                   GPIO -- it is on the I2C
+                                                   expander at addr 0x20
+
+--- POWER ----------------------------------------------------------------------
+5V        -> U3 pin 3 (VIN1)
+3V3       -> U3 pin 1 (VIN2), U1 + U2 pin 16 (VDD), U5 pin 16 (VCC)
+CART_VCC  <- U3 pin 2 (VOUT)  -> J1.1, U4 pin 14, U6/U7/U8 pin 16, R2
+
+U1/U2 VDD is 3V3 ON PURPOSE even though they pass 5V: TMUX1574 is specified
+for beyond-supply operation, 0 V to VDD x 2 capped at 5.5 V, with RON spec'd
+across all of it. Do not "fix" this to 5 V.
+
+================================================================================
+NOTE 1 -- THE DATA LINE IS SPLIT (done on rev with R5-R15)
+================================================================================
+U5 (74LVC165) has NO output enable: pin 15 (CE) inhibits the clock, not the
+output, so QH drives its net continuously. It therefore gets its OWN net and
+must never share the ESP's MOSI:
+
+  U5 pin 9 (QH)  ->  SHF_MISO  ->  ESP I39     (and nothing else)
+  SHF_MOSI       ->  U6 pin 14 SER, U7 pin 14 SER   (and nothing else)
+
+Firmware default is CART_SPLIT_MISO=1 to match. The shared-wire fallback
+(-DCART_SPLIT_MISO=0) needs 330-470R in series with U5.9 and is slower.
+
+================================================================================
+NOTE 2 -- U5 MUST BE A 74LVC165, NOT A 74HC165
+================================================================================
+The symbol says 74HC165. Fitting an actual HC part would damage it: U5 runs
+from 3V3 while its D0-D7 inputs watch a bus a 5 V cartridge is driving, and
+HC inputs clamp to VCC. LVC inputs are 5 V tolerant with no diode to VCC,
+which is the only reason a 3V3 part can sit on that bus at all. This is an
+electrical requirement, not a substitution -- update the symbol and the BOM
+so a later build cannot get it wrong.
+
+================================================================================
+MANDATORY STATIC TIES  (an unconnected active-low enable is an UNDEFINED
+enable, not an asserted one -- these are not optional)
+================================================================================
+U6, U7, U8  pin 10  SRCLR  -> CART_VCC     (done) floating = random clears
+U4A pin 1, U4B pin 4, U4C pin 10  (OE) -> GND      (already done)
+U4D pin 13  (OE)           -> CART_VCC     (done) unused gate, output off
+U4D pin 12  (A)            -> GND          (done) no floating input
+U5  pin 10  DS             -> tied         unused serial input, either rail
+U5  pin 15  CE             -> GND          (already done)
+U7, U8      pin 13  OE     -> GND          address outputs always enabled
+
+Tie to the rail that powers THAT chip. U4/U6/U7/U8 run from CART_VCC, so their
+static ties go to CART_VCC, not to 3V3 -- a tie to the always-on rail would
+bias an input of an unpowered chip every time the port is off, and gives less
+noise margin at 5 V.
+
+================================================================================
+BIAS RESISTORS
+================================================================================
+NET               R              WHY
+U3 MODE           10k-100k GND   CRITICAL. IO32 has no reset pull. Without it
+  (= CART_EN)                    the rail is undefined whenever the ESP is in
+                                 reset or being flashed. MODE low = shutdown.
+                                 R4 (100k on Q1's gate) is already on this net.
+U3 PR1            10k-100k 3V3   MODE low + PR1 LOW = auto mode = whichever
+  (= MODE_SELECT)                input is higher = 5 V ON THE CONNECTOR.
+                                 The pull-up holds the shutdown corner.
+                                 To 3V3, NOT 5 V: no ESP32 pad is 5 V tolerant.
+nRD               10k 3V3        10k, NOT 100k: IO4 resets with an internal
+                                 ~45k pull-DOWN. 10k divides to 2.7 V (valid
+                                 AHCT high); 100k gives 1.0 V, below the 1.6 V
+                                 threshold, leaving the read strobe asserted.
+nWR, CS_SRAM      10k-100k 3V3   IO9/IO10 reset with internal pull-ups already
+LATCH_ADD         10k-100k GND   no spurious RCLK before firmware runs
+LATCH_OUT         10k-100k GND   same
+SHF_CLK           10k-100k GND   matches SPI mode 0 idle
+LATCH_IN          10k 3V3        R3, already fitted. PL idles high
+ACC_nINT  (I34)   100k 3V3       ACTIVE LOW. I34 has NO internal pull available.
+                                 On the ESP side of the mux, not the connector
+                                 side, so the pin is defined with the port off.
+ACC_EN    (IO13)  100k GND       ACTIVE HIGH. Low = accessory not enabled,
+                                 which is where it must sit before firmware
+                                 runs. CHECK THE POLARITY OF R14/R15.
+CART_CLK  (I36)   100k GND       input-only pad, no internal pull
+CART_AUDIO (I35)  100k GND       input-only pad, no internal pull
+
+================================================================================
+J1 PIN USE
+================================================================================
+                CART MODE                    ACCESSORY MODE
+ 1  VCC         5 V                          3.3 V
+ 2  PHI         not driven (no MBC7)         ESP I36 input
+ 3  /WR         write strobe                 buffered output
+ 4  /RD         read strobe                  buffered output
+ 5  /CS         SRAM chip select             buffered output
+ 6-21 A0-A15    address bus                  NOT part of the accessory port
+ 22 D0          data                         ACC_EN   (active high)
+ 23 D1          data                         ACC_nINT (active low)
+ 24 D2          data                         I2C_SCL
+ 25 D3          data                         I2C_SDA
+ 26 D4          data                         SPI_nCS
+ 27 D5          data                         SPI_CLK
+ 28 D6          data                         SPI_MOSI
+ 29 D7          data                         SPI_MISO
+ 30 /RES        held high via R2 10k to CART_VCC
+ 31 VIN         unused                       ESP I35 input
+ 32 GND         GND
+
+MODE_SELECT high = 5 V + shift registers (cart).  Low = 3.3 V + RP2350 buses
+(accessory).  One pin does both: it is U3's PR1 and the muxes' SEL. There is
+no "cart at 3.3 V" and no "powered but isolated" state.
+================================================================================

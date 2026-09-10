@@ -94,6 +94,25 @@
 #define ESP_LINK_CMD_XFER_WIFI_STOP     0x18u  /* -> int32 esp_err_t            */
 #define ESP_LINK_CMD_XFER_STATUS        0x19u  /* -> esp_link_xfer_status_t     */
 
+/* ---- Cartridge dumper / accessory port (docs/cart-dumping.md) -------------
+ * The ESP drives a real DMG/CGB cartridge through shift registers and writes
+ * the dump to the SD card ITSELF, over the lease above -- cart dumping is the
+ * reason that lease exists. The RP2350 orchestrates and renders progress; it
+ * never sees the ROM bytes.
+ *
+ * On this low-rate link and not the fat pipe, for the same reason IR is: the
+ * payloads are all tiny (a header, a status block), the bulk never crosses the
+ * link at all, and keeping it here leaves the fat pipe free. */
+#define ESP_LINK_CMD_CART_POWER         0x1Bu  /* payload: esp_link_cart_power_t   */
+#define ESP_LINK_CMD_CART_SELFTEST      0x1Cu  /* -> esp_link_cart_selftest_t      */
+#define ESP_LINK_CMD_CART_PROBE         0x1Du  /* -> esp_link_cart_info_t          */
+#define ESP_LINK_CMD_CART_DUMP_START    0x1Eu  /* payload: esp_link_cart_dump_t    */
+#define ESP_LINK_CMD_CART_STATUS        0x1Fu  /* -> esp_link_cart_status_t        */
+#define ESP_LINK_CMD_CART_ABORT         0x20u  /* -> int32 esp_err_t               */
+#define ESP_LINK_CMD_CART_RESTORE       0x21u  /* payload: esp_link_cart_dump_t    */
+#define ESP_LINK_CMD_CART_PEEK          0x22u  /* payload: esp_link_cart_peek_t    */
+#define ESP_LINK_CMD_CART_POKE          0x23u  /* payload: esp_link_cart_poke_t    */
+
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
 #define ESP_LINK_RESP_PONG   (ESP_LINK_CMD_PING               | ESP_LINK_RESP_FLAG) /* 0x81 */
@@ -120,6 +139,15 @@
 #define ESP_LINK_RESP_XFER_WIFI_STOP  (ESP_LINK_CMD_XFER_WIFI_STOP  | ESP_LINK_RESP_FLAG) /* 0x98 */
 #define ESP_LINK_RESP_XFER_STATUS     (ESP_LINK_CMD_XFER_STATUS     | ESP_LINK_RESP_FLAG) /* 0x99 */
 #define ESP_LINK_RESP_SPI_RESUME    (ESP_LINK_CMD_SPI_RESUME    | ESP_LINK_RESP_FLAG) /* 0x9A */
+#define ESP_LINK_RESP_CART_POWER    (ESP_LINK_CMD_CART_POWER    | ESP_LINK_RESP_FLAG) /* 0x9B */
+#define ESP_LINK_RESP_CART_SELFTEST (ESP_LINK_CMD_CART_SELFTEST | ESP_LINK_RESP_FLAG) /* 0x9C */
+#define ESP_LINK_RESP_CART_PROBE    (ESP_LINK_CMD_CART_PROBE    | ESP_LINK_RESP_FLAG) /* 0x9D */
+#define ESP_LINK_RESP_CART_DUMP     (ESP_LINK_CMD_CART_DUMP_START | ESP_LINK_RESP_FLAG) /* 0x9E */
+#define ESP_LINK_RESP_CART_STATUS   (ESP_LINK_CMD_CART_STATUS   | ESP_LINK_RESP_FLAG) /* 0x9F */
+#define ESP_LINK_RESP_CART_ABORT    (ESP_LINK_CMD_CART_ABORT    | ESP_LINK_RESP_FLAG) /* 0xA0 */
+#define ESP_LINK_RESP_CART_RESTORE  (ESP_LINK_CMD_CART_RESTORE  | ESP_LINK_RESP_FLAG) /* 0xA1 */
+#define ESP_LINK_RESP_CART_PEEK     (ESP_LINK_CMD_CART_PEEK     | ESP_LINK_RESP_FLAG) /* 0xA2 */
+#define ESP_LINK_RESP_CART_POKE     (ESP_LINK_CMD_CART_POKE     | ESP_LINK_RESP_FLAG) /* 0xA3 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -439,6 +467,182 @@ typedef struct {
     uint8_t reset_reason;
     uint8_t mac[6];        /* base MAC */
 } esp_link_info_payload_t;
+
+/* ---- Cartridge dumper types (docs/cart-dumping.md) -------------------------
+ * Rail/mux state. There are only three reachable states, because MODE_SELECT
+ * drives BOTH the TPS2116 rail select and the data-bus mux select -- one pin,
+ * two jobs, welded together in hardware (cart-dumping.md §3). So there is no
+ * "cart at 3.3 V" and no "powered but isolated"; asking for one is a bug, not a
+ * configuration. */
+#define ESP_LINK_CART_PWR_OFF       0u  /* TPS2116 shutdown, mux disabled      */
+#define ESP_LINK_CART_PWR_ACCESSORY 1u  /* 3.3 V, D0-D7 -> RP2350 SPI + I2C    */
+#define ESP_LINK_CART_PWR_CART      2u  /* 5.0 V, D0-D7 -> shift registers     */
+
+/* CART_POWER payload (8 bytes, little-endian). `clock_hz` tunes the shift
+ * register SPI clock at RUNTIME on purpose: this bus is bodge-wired for its
+ * first life, and finding its ceiling must not cost a lockstep firmware version
+ * bump on both chips (same reasoning as esp_link_sd_take_t.clock_hz). 0 => the
+ * ESP default. Ignored for PWR_OFF. */
+typedef struct {
+    uint8_t  mode;       /* ESP_LINK_CART_PWR_*                               */
+    uint8_t  flags;      /* reserved                                          */
+    /* Bus cycle shaping, microseconds, 0 => the ESP default. Runtime for the
+     * same reason clock_hz is: these two numbers are most of the dump time
+     * (they are paid once per BYTE), and finding how low a given cartridge
+     * tolerates them is a bench exercise, not a firmware release. */
+    uint8_t  settle_us;  /* address latched -> strobe asserted                */
+    uint8_t  access_us;  /* strobe asserted -> data latched                   */
+    uint32_t clock_hz;
+} esp_link_cart_power_t;
+
+/* Decoded memory-bank controller, from header byte 0x0147. Kept as our own
+ * small enum rather than the raw byte so the dump logic switches on the FAMILY
+ * (which decides the banking sequence) and not on 30-odd type codes. */
+#define ESP_LINK_CART_MBC_NONE    0u
+#define ESP_LINK_CART_MBC_MBC1    1u
+#define ESP_LINK_CART_MBC_MBC2    2u
+#define ESP_LINK_CART_MBC_MBC3    3u
+#define ESP_LINK_CART_MBC_MBC5    5u
+#define ESP_LINK_CART_MBC_UNKNOWN 0xFFu  /* MBC6/7, TAMA5, HuC*, cameras...    */
+
+/* CART_PROBE response (36 bytes). Everything the UI needs to draw a confirm
+ * screen, plus both checksums so "did this read correctly" is answerable
+ * before committing to a multi-minute dump.
+ *
+ * `logo_ok` IS the cart-detect: there is no detect pin on this connector, so
+ * presence is "the 48 bytes at 0x0104 are the Nintendo logo". That one test
+ * also proves the address bus, nRD, the mux B path and the 5 V translation --
+ * see cart-dumping.md §9.2 step C. */
+typedef struct {
+    uint8_t  logo_ok;          /* 1 = Nintendo logo matched at 0x0104         */
+    uint8_t  cgb_flag;         /* header 0x0143 (0x80/0xC0 => write .gbc)     */
+    uint8_t  cart_type;        /* header 0x0147, raw                          */
+    uint8_t  mbc;              /* ESP_LINK_CART_MBC_*                         */
+    uint8_t  rom_size_code;    /* header 0x0148                               */
+    uint8_t  ram_size_code;    /* header 0x0149                               */
+    uint8_t  hdr_checksum;     /* header 0x014D as read                       */
+    uint8_t  hdr_checksum_calc;/* recomputed; equal => the header read clean   */
+    uint32_t rom_bytes;        /* decoded from rom_size_code                  */
+    uint32_t ram_bytes;        /* decoded; MBC2's 512 nibbles special-cased   */
+    uint16_t global_checksum;  /* header 0x014E-0x014F, byte-swapped to LE    */
+    uint8_t  title_len;
+    uint8_t  has_rtc;          /* MBC3+TIMER: the save carries an RTC block    */
+    char     title[16];        /* NOT null-terminated; use title_len          */
+} esp_link_cart_info_t;
+
+/* What a DUMP_START / RESTORE acts on. Bitmask so "dump both" is one command
+ * and one progress bar. */
+#define ESP_LINK_CART_WHAT_ROM 0x01u
+#define ESP_LINK_CART_WHAT_SAV 0x02u
+
+/* An MBC3+TIMER cartridge's save is the cart RAM followed by a 48-byte real
+ * time clock block, in the layout every desktop emulator agrees on: ten 32-bit
+ * little-endian registers (sec/min/hour/days-low/days-high, then the same five
+ * as latched) and a 64-bit unix timestamp. Dumping without it produces a save
+ * that plays but whose in-game clock restarts. */
+#define ESP_LINK_CART_RTC_BYTES 48u
+
+typedef struct {
+    uint8_t  what;       /* ESP_LINK_CART_WHAT_* bitmask                      */
+    uint8_t  flags;      /* reserved                                          */
+    uint16_t reserved;
+    /* Unix time, for the timestamp field of an MBC3 RTC block. The ESP has no
+     * clock of its own and no network in this mode; the RP2350 owns the
+     * MCP7940N, so the time comes down with the request. 0 => write zero,
+     * which emulators read as "no elapsed-time correction". */
+    uint32_t unix_time;
+} esp_link_cart_dump_t;
+
+/* Dump-task state, reported by CART_STATUS. */
+enum {
+    ESP_LINK_CART_ST_IDLE    = 0,
+    ESP_LINK_CART_ST_RUNNING = 1,
+    ESP_LINK_CART_ST_DONE    = 2,
+    ESP_LINK_CART_ST_ERROR   = 3,
+    ESP_LINK_CART_ST_ABORTED = 4,
+};
+
+/* How far a session got, in the same spirit as the SPI and SD stage flags: on a
+ * chip with no console, a failure has to say WHERE it stopped or it says
+ * nothing at all. */
+#define ESP_LINK_CART_F_POWERED   0x01u  /* rail up, mux enabled              */
+#define ESP_LINK_CART_F_PROBED    0x02u  /* header read, logo matched         */
+#define ESP_LINK_CART_F_FILE_OPEN 0x04u  /* destination opened on the SD      */
+#define ESP_LINK_CART_F_ROM_DONE  0x08u  /* ROM written and closed            */
+#define ESP_LINK_CART_F_SAV_DONE  0x10u  /* save written and closed           */
+#define ESP_LINK_CART_F_SRAM_OFF  0x20u  /* SRAM re-disabled (see §5.2!)      */
+
+/* CART_STATUS response (20 bytes). Polled ~4x/second during a dump. */
+typedef struct {
+    uint8_t  state;            /* ESP_LINK_CART_ST_*                          */
+    uint8_t  what;             /* what the running/last job covered           */
+    uint8_t  stage_flags;      /* ESP_LINK_CART_F_*                           */
+    uint8_t  power_mode;       /* ESP_LINK_CART_PWR_* currently in force      */
+    uint32_t done;             /* bytes written so far                        */
+    uint32_t total;            /* bytes expected, 0 if not yet known          */
+    int32_t  last_err;         /* 0 = OK, else esp_err_t or ESP_LINK_CART_ERR_*/
+    uint16_t checksum_calc;    /* running global checksum of the ROM read     */
+    uint16_t reserved;
+} esp_link_cart_status_t;
+
+/* CART_SELFTEST response (16 bytes).
+ *
+ * The self-test writes patterns through the data-OUT register (U6) and reads
+ * them back through the data-IN register (U5) -- they share the SHIFT_D0..D7
+ * net, so this closes the loop with NO CARTRIDGE INSERTED. Run it in ACCESSORY
+ * mode: the mux then routes the connector's data pins to the RP2350 side, so
+ * U6's outputs never reach the cart edge at all (cart-dumping.md §9.2 step B).
+ * A pass proves SPI, the shared clock, both latch strobes and both data
+ * registers in one command. */
+typedef struct {
+    uint32_t patterns;         /* patterns attempted                          */
+    uint32_t mismatches;       /* patterns that read back wrong               */
+    uint8_t  first_bad_wrote;  /* first failing pattern: what we drove         */
+    uint8_t  first_bad_read;   /* ...and what came back. XOR = stuck bits      */
+    uint8_t  power_mode;       /* mode it actually ran in (must be ACCESSORY)  */
+    uint8_t  reserved;
+    int32_t  last_err;
+} esp_link_cart_selftest_t;
+
+/* CART_PEEK request. `len` is capped at ESP_LINK_CART_PEEK_MAX. flags bit0
+ * asserts CS_SRAM for the access (i.e. read cartridge SRAM at 0xA000 rather
+ * than ROM), which is the only bit of cycle shaping the debug window needs. */
+#define ESP_LINK_CART_PEEK_MAX  64u
+#define ESP_LINK_CART_ACC_SRAM  0x01u  /* assert CS_SRAM during the access    */
+
+typedef struct {
+    uint16_t addr;
+    uint8_t  len;
+    uint8_t  flags;      /* ESP_LINK_CART_ACC_*                               */
+} esp_link_cart_peek_t;
+
+/* CART_POKE request: same header, then `len` bytes.
+ *
+ * This is a DEBUG tool for interrogating memory bank controllers by hand, not a
+ * flasher -- there is no command here that writes ROM. It is also the sharpest
+ * edge in the command set: a poke into 0x0000-0x1FFF enables cartridge SRAM,
+ * and a rail that drops while SRAM is enabled is how real save files die
+ * (cart-dumping.md §5.2). */
+typedef struct {
+    uint16_t addr;
+    uint8_t  len;
+    uint8_t  flags;      /* ESP_LINK_CART_ACC_*                               */
+    /* uint8_t data[len] follows */
+} esp_link_cart_poke_t;
+
+/* Cart-layer failures, in .last_err. Negative so they share the field with a
+ * positive esp_err_t, matching the SD layer's convention. */
+#define ESP_LINK_CART_ERR_NOT_POWERED  (-1)  /* command needs the rail up      */
+#define ESP_LINK_CART_ERR_WRONG_MODE   (-2)  /* e.g. cart op in accessory mode */
+#define ESP_LINK_CART_ERR_NO_CART      (-3)  /* Nintendo logo did not match    */
+#define ESP_LINK_CART_ERR_BAD_HEADER   (-4)  /* header checksum mismatch       */
+#define ESP_LINK_CART_ERR_UNSUP_MBC    (-5)  /* MBC6/7, TAMA5, camera...       */
+#define ESP_LINK_CART_ERR_NO_SD        (-6)  /* not inside a MOUNTed SD lease  */
+#define ESP_LINK_CART_ERR_FILE         (-7)  /* open/write/close failed        */
+#define ESP_LINK_CART_ERR_BUSY         (-8)  /* a dump is already running      */
+#define ESP_LINK_CART_ERR_NO_SAVE      (-9)  /* restore: no .sav on the card   */
+#define ESP_LINK_CART_ERR_VERIFY      (-10)  /* write-back read-back mismatch  */
+#define ESP_LINK_CART_ERR_ABORTED     (-11)
 
 /* CRC-8, poly 0x07, init 0x00 (a.k.a. CRC-8/SMBus minus the final XOR). */
 static inline uint8_t esp_link_crc8(const uint8_t *data, size_t len)

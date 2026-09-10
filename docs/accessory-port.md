@@ -1,0 +1,219 @@
+# Accessory port — hardware interface for third-party add-ons
+
+The cartridge slot doubles as a **3.3 V expansion port**. When the console is in
+*accessory mode*, the eight data pins are re-muxed away from the cartridge
+circuitry and onto the system's SPI and I²C buses, so an accessory plugged into
+the game slot can be a real peripheral rather than a fake cartridge.
+
+This document is the contract. If you are building something to plug in here,
+everything you are allowed to rely on is below.
+
+> **Status: not yet built or tested.** The port is designed and the firmware
+> hooks are being written, but no accessory exists and nothing here has been
+> validated on hardware. Numbers marked ⚠ are design intent, not measurements.
+> Internal detail lives in [`cart-dumping.md`](cart-dumping.md).
+
+---
+
+## 1. The one-paragraph version
+
+You get a **3.3 V rail**, the console's **SPI bus** (with a dedicated chip
+select), its **I²C bus**, **3 buffered outputs**, **2 dedicated inputs**, and an
+**enable out / active-low interrupt in** pair. You do not get a clock, 5 V,
+hot-plug, or anything analog. The connector is a standard 32-pin
+Game Boy cartridge edge connector, and the console decides — in software —
+whether the slot is a cartridge port or an accessory port.
+
+---
+
+## 2. Pinout in accessory mode
+
+| Pin | Cart name | Accessory function | Direction (console's view) | Notes |
+|-----|-----------|--------------------|----------------------------|-------|
+| 1 | VCC | **+3.3 V** | supply out | switched; off until the console enables the port |
+| 2 | PHI | `ACC_IN0` | **in** | general input, weak console-side pull-down |
+| 3 | /WR | `ACC_OUT1` | out | buffered push-pull |
+| 4 | /RD | `ACC_OUT0` | out | buffered push-pull |
+| 5 | /CS | `ACC_OUT2` | out | buffered push-pull |
+| 6–21 | A0–A15 | — | — | **not part of this interface.** Driven to 0 V; do not connect |
+| 22 | D0 | `ACC_EN` | out | **active high**, held low (not enabled) until firmware raises it |
+| 23 | D1 | `ACC_nINT` | **in** | **active low**, pulled up console-side |
+| 24 | D2 | `I2C_SCL` | bidir | system I²C, 400 kHz, **shared** |
+| 25 | D3 | `I2C_SDA` | bidir | system I²C, 400 kHz, **shared** |
+| 26 | D4 | `SPI_nCS` | out | your chip select, active low |
+| 27 | D5 | `SPI_SCK` | out | system SPI, **shared** |
+| 28 | D6 | `SPI_MOSI` | out | system SPI, **shared** |
+| 29 | D7 | `SPI_MISO` | **in** | system SPI, **shared** — you must Hi-Z it when deselected |
+| 30 | /RES | — | — | pulled to VCC through 10 kΩ; do not drive |
+| 31 | VIN | `ACC_IN1` | **in** | general input, weak console-side pull-down |
+| 32 | GND | GND | — | |
+
+Everything is **3.3 V CMOS**. Nothing on this connector is 5 V tolerant in
+accessory mode.
+
+---
+
+## 3. Electrical rules
+
+### 3.1 Power
+
+- Pin 1 is **switched**. It is 0 V (high-impedance, not grounded) until the user
+  opens something that enables the port, and it goes back to 0 V afterwards.
+  Your accessory must come up cleanly from cold every time and must not latch up
+  or back-power the console through any signal pin while pin 1 is at 0 V.
+- Rise time is soft-started at roughly 1.3 ms. Do not present more than ~10 µF
+  of bulk capacitance or the soft start will look like a fault.
+- ⚠ **Current budget: assume 100 mA until we publish a measured figure.** The
+  rail is shared with the console's own 3.3 V logic.
+- The same pin can be switched to **5 V** — that is what it does for actual
+  cartridges. An accessory must be safe if that happens by mistake, or at
+  minimum must fail safe rather than fail dangerous. Do not build anything whose
+  failure at 5 V is a fire.
+
+### 3.2 Inputs, reset and interrupt
+
+`ACC_IN0` (pin 2) and `ACC_IN1` (pin 31) land on input-only pads that have **no
+internal pull of any kind**, so the console carries weak (100 kΩ) pull-downs for
+them. They are weak on purpose — enough that an empty or half-inserted slot
+reads as a stable zero, not enough to fight you. Drive them push-pull.
+
+**`ACC_nINT` (pin 23) is active low** and weakly pulled up console-side. Pull it
+low to get attention and **hold it until you are acknowledged** — see §5 for why
+it is not a fast interrupt. Open-drain is the natural fit.
+
+**`ACC_EN` (pin 22) is active high and starts low.** The console holds it low
+from power-on until firmware deliberately raises it, so you are *not* enabled by
+default rather than running before the console knows you exist. Treat it as your
+enable, your reset-release, or ignore it — but do not repurpose the pin, and do
+not come up doing anything irreversible before it goes high.
+
+If your accessory can leave any input floating — including while it is still in
+its own reset — put a pull resistor on your board too. The console's are sized
+to be overridden, not to be relied on.
+
+### 3.3 Hot-plug: don't
+
+There is no detect pin and no insertion sequencing. Insert and remove only with
+the console powered down or the port disabled. In accessory mode the data pins
+are wired to the console's **live I²C bus**; shorting those pins during
+insertion can wedge every I²C device on the system, including the IO expander
+that reads the buttons.
+
+---
+
+## 4. The shared buses
+
+`SPI_SCK` / `SPI_MOSI` / `SPI_MISO` and `I2C_SCL` / `I2C_SDA` are the console's
+own buses, not private links. This is the main constraint on what you can build.
+
+### 4.1 SPI
+
+Shared with the SD card, the display and the ESP32 co-processor.
+
+- Your chip select (pin 26) is asserted only while the console is actually
+  talking to you. **Tri-state `SPI_MISO` (pin 29) whenever it is high.** An
+  accessory that drives MISO while deselected takes down the SD card, which
+  takes down everything.
+- You get no say in bus timing. Transfers happen when the console is not busy
+  with the display or the card.
+- ⚠ Assume ≤ 8 MHz, mode 0, MSB first, until a faster figure is published.
+
+### 4.2 I²C
+
+Shared 400 kHz bus. **These addresses are taken — do not use them:**
+
+| Address | Device |
+|---------|--------|
+| `0x18` | audio DAC |
+| `0x20` | IO expander (buttons, chip selects, power gates) |
+| `0x55` | battery monitor |
+| `0x6B` | IMU |
+| `0x6F` | real-time clock |
+
+Anything else in the 7-bit space is fair game. Prefer a device with selectable
+addresses so two accessories can coexist. Do not stretch the clock for long
+periods — the console polls its buttons over this bus and a stalled I²C bus is a
+frozen console.
+
+### 4.3 Getting a UART (or IR, or anything a peripheral can generate)
+
+`ACC_OUT0/1/2` are not GPIO in the "software toggles a bit" sense. They are
+**co-processor pins behind a level-shifting buffer**, which means any peripheral
+inside that chip can be routed onto them — a UART, a hardware IrDA SIR encoder,
+PWM, a pulse generator — with about 5 ns of buffer delay and no software in the
+loop. `ACC_IN0` (pin 2) can be that peripheral's input the same way.
+
+So an accessory needing a serial link, or an IR emitter, does not need to
+bit-bang it and does not need a bridge chip: one buffered output plus one input
+is a full-duplex UART, IrDA included. It does need firmware support on our side,
+so talk to us before designing around a specific peripheral.
+
+The alternative worth knowing about is a **SPI/I²C-to-UART bridge** on your own
+board (NXP `SC16IS740`/`750` have an IrDA SIR encoder built in). That runs off
+the SPI or I²C bus instead, which means it talks to the **main CPU** rather than
+the co-processor — so it works without keeping the co-processor awake (§5). For
+anything battery-sensitive that is the better trade.
+
+### 4.4 The three general-purpose outputs
+
+`ACC_OUT0/1/2` (pins 4, 3, 5) are ordinary buffered push-pull outputs with
+individually-timed edges — chip selects, mode straps, an LED, a strobe. They are
+driven by the co-processor, so see §5 on latency before designing a protocol
+around toggling them.
+
+**The address lines (pins 6–21) are not offered.** The console drives them to
+0 V when it enables the port, so they are a defined level rather than a floating
+one — but they come from parts running below their rated supply voltage in this
+mode (`cart-dumping.md` §6 F3), the console reserves the right to drive them,
+and a future revision may change what they do. Do not connect to them, and do
+not treat sixteen pins at 0 V as sixteen extra grounds.
+
+---
+
+## 5. Who is on the other end
+
+Not everything on this connector goes to the same chip, and that changes
+latency:
+
+| Signal | Terminates at | Latency |
+|--------|---------------|---------|
+| `I2C_*`, `SPI_*` | **RP2350** (the main CPU) | direct, microseconds |
+| `ACC_OUT0/1/2`, `ACC_EN`, `ACC_nINT`, `ACC_IN0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
+
+The ESP32 is **normally powered down** to save battery and is woken only when
+something needs it. So:
+
+- An accessory that only speaks SPI or I²C works with the ESP asleep.
+- An accessory that needs `ACC_nINT` or the buffered outputs keeps the ESP awake,
+  which costs battery life. Design accordingly.
+- `ACC_nINT` is **not** a fast interrupt. It is polled/edge-detected on the ESP
+  and forwarded over a serial link. Assume milliseconds, not microseconds, and
+  hold the line asserted until acknowledged.
+
+---
+
+## 6. What you cannot do
+
+| Not available | Why |
+|---------------|-----|
+| Cartridge clock (pin 2 as PHI) | reassigned to `ACC_IN0`. This is also why MBC7 cartridges cannot be dumped |
+| The address lines (pins 6–21) | §4.4 |
+| 5 V | accessory mode selects the 3.3 V rail |
+| Analog in/out | no ADC or DAC is routed to this connector |
+| Hot-plug | §3.3 |
+| Bus mastering | the console is always the SPI and I²C master |
+| Being a cartridge *and* an accessory | the mode is chosen in software; a device can only be one at a time |
+
+---
+
+## 7. Checklist before you build
+
+- [ ] Pull resistors on every line you may leave floating (§3.2)
+- [ ] `ACC_nINT` treated as **active low**, `ACC_EN` as **active high** (§3.2)
+- [ ] Nothing connected to pins 6–21 (§4.3)
+- [ ] `SPI_MISO` tri-states when `SPI_nCS` is high (§4.1)
+- [ ] I²C address does not collide (§4.2) and preferably is selectable
+- [ ] Cold-start clean, no back-powering while pin 1 is at 0 V (§3.1)
+- [ ] Under the current budget (§3.1)
+- [ ] Survives 5 V on pin 1 without becoming dangerous (§3.1)
+- [ ] Does not need the ESP awake unless it truly does (§5)
