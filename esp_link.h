@@ -1,7 +1,7 @@
 /*
  * esp_link.h - RP2350 side of the ESP32 co-processor link.
  *
- * Step 1 scope (see /Users/peter/.claude/plans/i-have-an-esp32-glimmering-pretzel.md):
+ * Step 1 scope:
  *   - bring up the uart1 link to the ESP32 (GPIO8 TX / GPIO9 RX -> ESP UART0)
  *   - runtime ping / info
  *   - software-triggered ROM download entry (no GPIO0 strap pin wired)
