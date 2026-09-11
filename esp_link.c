@@ -1185,11 +1185,41 @@ void esp_link_dump_cart_status(void)
  * write-enabled SRAM is how a real save file dies (cart-dumping.md 5.2).
  */
 
-static void cart_bringup_rail(uint8_t mode, const char *name, const char *expect)
+/* Every CART_POWER in this test goes through here, for two reasons.
+ *
+ * One: the bench cycle-shaping knobs (ESP_CART_SETTLE_US / ACCESS_US /
+ * CLOCK_HZ) get applied in ONE place. CART_POWER carries them at runtime
+ * exactly so walking them costs no firmware bump (cart-dumping.md 4.5), and a
+ * caller that hardcodes 0/0/0 quietly throws that away.
+ *
+ * Two: a dead LINK must never be reported as a cart-layer REFUSAL. esp_link.h's
+ * contract keeps those apart -- false means the link failed, true with a
+ * negative *err means the ESP considered the request and said no -- and they
+ * point at completely different faults. The naive `!ok || err != 0` test
+ * collapses them and then prints the timeout as "REFUSED (err=0)", i.e.
+ * "refused, successfully", because cart_ack() zeroes *err on entry.
+ *
+ * clock_hz is ignored for PWR_OFF on the far side; passing it regardless keeps
+ * the call sites uniform. */
+static bool cart_power_step(uint8_t mode, const char *what)
 {
     int32_t err = 0;
-    if (!esp_link_cart_power(mode, 0, 0, 0, &err) || err != 0) {
-        printf("[esp_link]   %s: REFUSED (err=%ld)\n", name, (long)err);
+    if (!esp_link_cart_power(mode, ESP_CART_CLOCK_HZ,
+                             ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err)) {
+        printf("[esp_link]   %s: NO ANSWER -- the LINK is down, this is not a "
+               "cart fault\n", what);
+        return false;
+    }
+    if (err != 0) {
+        printf("[esp_link]   %s: REFUSED by the ESP (err=%ld)\n", what, (long)err);
+        return false;
+    }
+    return true;
+}
+
+static void cart_bringup_rail(uint8_t mode, const char *name, const char *expect)
+{
+    if (!cart_power_step(mode, name)) {
         return;
     }
 #if ESP_CART_RAIL_DWELL_MS
@@ -1227,10 +1257,8 @@ void esp_link_cart_bringup_test(void)
      * the address at 0x2000 (a bank register) while it runs for the same
      * reason -- worst case is a harmless bank select. */
     printf("[esp_link] Step B: shift-register loopback (NO CARTRIDGE NEEDED).\n");
-    int32_t err = 0;
-    if (!esp_link_cart_power(ESP_LINK_CART_PWR_ACCESSORY, 0, 0, 0, &err) || err != 0) {
-        printf("[esp_link] Step B SKIPPED: could not enter accessory mode "
-               "(err=%ld)\n", (long)err);
+    if (!cart_power_step(ESP_LINK_CART_PWR_ACCESSORY, "Step B accessory mode")) {
+        printf("[esp_link] Step B SKIPPED.\n");
         goto done;
     }
 
@@ -1242,6 +1270,7 @@ void esp_link_cart_bringup_test(void)
     printf("[esp_link]   patterns=%lu mismatches=%lu mode=%u err=%ld\n",
            (unsigned long)st.patterns, (unsigned long)st.mismatches,
            st.power_mode, (long)st.last_err);
+    bool step_b_ok = false;
     if (st.power_mode != ESP_LINK_CART_PWR_ACCESSORY) {
         /* Worth catching loudly: a pass in CART mode would have been driving
          * the connector, and would not have proven the same thing. */
@@ -1250,6 +1279,7 @@ void esp_link_cart_bringup_test(void)
     } else if (st.patterns && !st.mismatches) {
         printf("[esp_link] Step B PASS -- SPI, the shared clock, both latch "
                "strobes and both data registers all work.\n");
+        step_b_ok = true;
     } else {
         /* XOR of wrote/read is the stuck-bit map, which is the single most
          * useful number when a shift register is miswired. */
@@ -1259,16 +1289,30 @@ void esp_link_cart_bringup_test(void)
                st.first_bad_wrote, st.first_bad_read,
                (uint8_t)(st.first_bad_wrote ^ st.first_bad_read));
     }
+#if !ESP_CART_PROBE_TEST
+    (void)step_b_ok;   /* only step C gates on it, and step C is compiled out */
+#endif
 
 #if ESP_CART_PROBE_TEST
     /* ---- Step C: a real cartridge ---------------------------------------
      * 5 V on the slot from here. `logo_ok` IS the cart-detect -- there is no
      * detect pin -- and matching those 48 bytes simultaneously proves the
-     * address bus, nRD, the mux B path and the 5 V translation. */
+     * address bus, nRD, the mux B path and the 5 V translation.
+     *
+     * The ladder is in order for a reason (9.2): each step only means anything
+     * if the one below it passed. Step C reads the header over the very data
+     * registers step B just showed to be broken, so running it anyway would
+     * produce a second, derived failure and bury the real one -- and it would
+     * put 5 V on a cartridge to learn nothing. Stop here instead. */
+    if (!step_b_ok) {
+        printf("[esp_link] Step C SKIPPED: step B did not pass, so a cartridge "
+               "read cannot mean anything yet. Fix the shift-register path "
+               "first (the stuck-bit map above is where to start).\n");
+        goto done;
+    }
     printf("[esp_link] Step C: probing a cartridge (slot goes to 5 V).\n");
-    if (!esp_link_cart_power(ESP_LINK_CART_PWR_CART, 0, 0, 0, &err) || err != 0) {
-        printf("[esp_link] Step C SKIPPED: could not enter cart mode "
-               "(err=%ld)\n", (long)err);
+    if (!cart_power_step(ESP_LINK_CART_PWR_CART, "Step C cart mode")) {
+        printf("[esp_link] Step C SKIPPED.\n");
         goto done;
     }
 
@@ -1286,8 +1330,12 @@ void esp_link_cart_bringup_test(void)
                "empty, or the address/data path is wrong.\n");
     } else {
         printf("[esp_link] Step C MARGINAL: logo matched but the header "
-               "checksum did not -- reads are unreliable, raise settle_us/"
-               "access_us (cart-dumping.md 4.5) before trusting a dump.\n");
+               "checksum did not -- reads are unreliable. Raise "
+               "ESP_CART_SETTLE_US / ESP_CART_ACCESS_US (settings_esp_link.h, "
+               "currently %u / %u us, 0 = the ESP's own 2/2) and/or lower "
+               "ESP_CART_CLOCK_HZ before trusting a dump "
+               "(cart-dumping.md 4.5).\n",
+               (unsigned)ESP_CART_SETTLE_US, (unsigned)ESP_CART_ACCESS_US);
     }
 
     /* A raw peek over the logo, so the bytes themselves are visible rather
@@ -1306,12 +1354,14 @@ done:
     /* The important line in this whole function. OFF disables cartridge SRAM
      * before it drops the rail; skipping it on an error path is exactly how a
      * save gets corrupted. */
-    err = 0;
-    if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &err) || err != 0) {
-        printf("[esp_link] *** WARNING: could not power the slot down "
-               "(err=%ld). Do NOT remove the cartridge until it is off.\n",
-               (long)err);
+    if (!cart_power_step(ESP_LINK_CART_PWR_OFF, "power down")) {
+        printf("[esp_link] *** WARNING: the slot may still be POWERED. Do NOT "
+               "remove the cartridge, and do not plug in an accessory, until "
+               "the status line below reads power=off.\n");
     }
+    /* Read it back rather than trusting the ack: this is the line a human
+     * scans to know the slot is safe to touch. power=off and SRAM_OFF=1 are
+     * the two fields that matter. */
     esp_link_dump_cart_status();
     printf("===== CART BRING-UP TEST DONE =====\n\n");
 }
@@ -1658,6 +1708,42 @@ void esp_link_bringup_test(void)
         const uint16_t have_ver = ESP_FW_VER(pre_major, pre_minor);
         const uint16_t want_ver = ESP_FW_VER(ESP_LINK_FW_EXPECTED_MAJOR,
                                              ESP_LINK_FW_EXPECTED_MINOR);
+        /* What the image in our hand actually IS, stamped in by CMake from the
+         * ESP build's own CMakeCache (0.0 = could not tell). */
+        const uint16_t img_ver = ESP_FW_VER(esp_link_testapp_fw_major,
+                                            esp_link_testapp_fw_minor);
+
+#if !ESP_LINK_ALLOW_DOWNGRADE
+        /* THE REFLASH LOOP, caught before it starts. If the embedded image is
+         * older than what this build demands, flashing it cannot possibly
+         * satisfy the gate: we would flash, reboot to verify (which reboots the
+         * CONSOLE), read the same old version back and flash again, forever --
+         * and never reach the rest of main(), which is where the bring-up tests
+         * live. The mismatch is not a firmware problem, it is a BUILD problem:
+         * the ESP was not rebuilt at the new version, or it was and cmake was
+         * not re-run so the stale array is still embedded.
+         *
+         * Skipped under ESP_LINK_ALLOW_DOWNGRADE, where flashing an older image
+         * on purpose is the entire point of the flag. */
+        if (img_ver != 0 && img_ver < want_ver) {
+            printf("[esp_link] *** STALE EMBEDDED IMAGE - NOT FLASHING ***\n"
+                   "  embedded esp-link.bin is %u.%u but this build requires "
+                   "%u.%u.\n"
+                   "  Flashing it would loop: flash -> reboot -> same old "
+                   "version -> flash.\n"
+                   "  Fix: cd esp32/esp-link && idf.py -DESP_LINK_FW_MAJOR=%u "
+                   "-DESP_LINK_FW_MINOR=%u build\n"
+                   "  then RE-RUN CMAKE on this project (ninja alone re-embeds "
+                   "the old array).\n",
+                   esp_link_testapp_fw_major, esp_link_testapp_fw_minor,
+                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR,
+                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
+            printf("[esp_link] continuing with the ESP as-is (running %u.%u) - "
+                   "expect cart/BT commands to fail.\n", pre_major, pre_minor);
+            printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+            return;
+        }
+#endif
 #if ESP_LINK_ALLOW_DOWNGRADE
         /* Exact-match: reflash whenever the ESP differs from the embedded image,
          * including a DOWNGRADE. Self-terminating - after the flash the versions
@@ -1669,11 +1755,15 @@ void esp_link_bringup_test(void)
          * never re-flash the same version. Prevents a reflash on every boot. */
         const bool up_to_date = have_pre && (have_ver >= want_ver);
 #endif
+        /* Report the image's OWN version, not the constant we are testing
+         * against -- when those two disagree the constant is the misleading one
+         * and the disagreement is the whole story. */
         if (up_to_date) {
-            printf("[esp_link] ESP firmware up to date (running %u.%u, embedded "
-                   "%u.%u) - no reflash needed.\n",
+            printf("[esp_link] ESP firmware up to date (running %u.%u, required "
+                   "%u.%u, embedded image %u.%u) - no reflash needed.\n",
                    pre_major, pre_minor,
-                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
+                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR,
+                   esp_link_testapp_fw_major, esp_link_testapp_fw_minor);
             printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
             return;
         }
@@ -1681,12 +1771,14 @@ void esp_link_bringup_test(void)
             printf("[esp_link] GET_INFO failed - version unknown, treating ESP as "
                    "needs-update.\n");
         } else {
-            printf("[esp_link] ESP firmware %s (running %u.%u -> embedded %u.%u) - "
-                   "updating.\n",
+            printf("[esp_link] ESP firmware %s (running %u.%u -> embedded image "
+                   "%u.%u, required %u.%u) - updating.\n",
                    (have_ver < want_ver) ? "OUTDATED" : "MISMATCH",
                    pre_major, pre_minor,
+                   esp_link_testapp_fw_major, esp_link_testapp_fw_minor,
                    ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
         }
+        (void)img_ver;
     }
 
     printf("[esp_link] flashing image (%lu bytes) to offset 0x%lx ...\n",

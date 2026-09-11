@@ -110,9 +110,16 @@ add_subdirectory(ext/esp-serial-flasher)
 
 # Embed the ESP-IDF images (bootloader + partition-table + app) as C arrays so
 # the RP2350 can BOTH first-install a blank ESP and update the app over the
-# GPIO0 strap. Regenerated at configure time: re-run cmake after building
-# esp32/esp-link. Any missing .bin emits a 0-size stub so the RP2350 still
-# builds (the bring-up test then skips whatever it can't flash).
+# GPIO0 strap. Generated at CONFIGURE time. Any missing .bin emits a 0-size stub
+# so the RP2350 still builds (the bring-up test then skips whatever it can't
+# flash).
+#
+# CMAKE_CONFIGURE_DEPENDS below is what makes "configure time" safe: without it
+# a plain `ninja` after rebuilding esp32/esp-link silently re-embeds the STALE
+# array, and the version gate in esp_link.c then flashes an image older than
+# ESP_LINK_FW_EXPECTED_MINOR, reboots to verify, reads the same old version back
+# and flashes again -- forever. Listing the .bin files as configure
+# dependencies makes ninja re-run cmake whenever one of them changes.
 set(ESP_IMG_DIR ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build)
 set(ESP_TESTAPP_HDR ${CMAKE_BINARY_DIR}/esp_link_testapp_image.h)
 file(WRITE ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
@@ -125,6 +132,7 @@ foreach(_pair IN LISTS _esp_imgs)
     string(REPLACE "=" ";" _kv ${_pair})
     list(GET _kv 0 _name)
     list(GET _kv 1 _file)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_file})
     if(EXISTS ${_file})
         file(READ ${_file} _hex HEX)
         string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _arr ${_hex})
@@ -137,6 +145,33 @@ foreach(_pair IN LISTS _esp_imgs)
         message(STATUS "esp_link: MISSING ${_file} (0-size stub; build esp32/esp-link)")
     endif()
 endforeach()
+
+# What VERSION the embedded app actually is, so the version gate can compare
+# against the image in its hand instead of against ESP_LINK_FW_EXPECTED_MINOR
+# alone. The ESP bakes its version in from -DESP_LINK_FW_MAJOR/MINOR, and those
+# land in its CMakeCache -- which is also where they PERSIST across builds, so
+# this is the same value the .bin was actually compiled with, stale or not.
+# 0.0 means "could not tell" and the gate treats it as "trust the constant",
+# i.e. exactly the old behaviour.
+set(ESP_IMG_FW_MAJOR 0)
+set(ESP_IMG_FW_MINOR 0)
+set(_esp_cache ${ESP_IMG_DIR}/CMakeCache.txt)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_esp_cache})
+if(EXISTS ${_esp_cache})
+    file(STRINGS ${_esp_cache} _mj REGEX "^ESP_LINK_FW_MAJOR:[^=]*=")
+    file(STRINGS ${_esp_cache} _mn REGEX "^ESP_LINK_FW_MINOR:[^=]*=")
+    if(_mj)
+        string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_FW_MAJOR "${_mj}")
+    endif()
+    if(_mn)
+        string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_FW_MINOR "${_mn}")
+    endif()
+endif()
+file(APPEND ${ESP_TESTAPP_HDR}
+     "const uint8_t  esp_link_testapp_fw_major = ${ESP_IMG_FW_MAJOR};\n")
+file(APPEND ${ESP_TESTAPP_HDR}
+     "const uint8_t  esp_link_testapp_fw_minor = ${ESP_IMG_FW_MINOR};\n")
+message(STATUS "esp_link: embedded app reports itself as fw ${ESP_IMG_FW_MAJOR}.${ESP_IMG_FW_MINOR}")
 
 pico_set_program_name(RP2350_GBC "RP2350_GBC")
 pico_set_program_version(RP2350_GBC "0.1")
