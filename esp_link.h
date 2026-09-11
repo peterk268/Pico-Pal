@@ -18,10 +18,14 @@
 #include "hardware/uart.h"
 #include "esp_loader.h"
 #include "esp_link_proto.h"
-/* ENABLE_CART_PORT (and ENABLE_ESP) -- this header is included from both the
- * main.c translation unit and esp_link.c, and the cart section below must be
- * present or absent identically in the two. */
-#include "board_rev.h"
+/* ENABLE_CART_PORT / ENABLE_ESP (via board_rev.h) and the ESP_CART_* bring-up
+ * switches. Pulled in HERE rather than relying on the includer: esp_link.c
+ * includes this header BEFORE settings_esp_link.h, so without it the guards
+ * below would test undefined macros -- which is not an error in C, just a
+ * silently missing declaration. This header is included from both the main.c
+ * translation unit and esp_link.c and the cart section must be present or
+ * absent identically in the two. */
+#include "settings_esp_link.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -300,6 +304,16 @@ bool esp_link_cart_poke(uint16_t addr, const uint8_t *data, uint8_t len,
  * during bring-up this side's serial console is the only console there is. */
 void esp_link_dump_cart_info(const esp_link_cart_info_t *info);
 void esp_link_dump_cart_status(void);
+
+#if ESP_CART_BRINGUP_TEST
+/* Ladder steps A/B/C from the serial console (cart-dumping.md 9.2), called from
+ * main() once the link is up. A walks the rail so it can be metered, B
+ * loopbacks the shift registers with an EMPTY SLOT, and C (behind
+ * ESP_CART_PROBE_TEST) probes a real cartridge. Blocking, feeds the watchdog,
+ * and always powers the slot back down on the way out -- including on every
+ * failure path, because that is what disables cartridge SRAM first. */
+void esp_link_cart_bringup_test(void);
+#endif
 #endif /* ENABLE_CART_PORT */
 
 /* The Phase-0 handover proof lives in sd_handover.h, not here: it has to mount

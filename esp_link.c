@@ -1162,6 +1162,152 @@ void esp_link_dump_cart_status(void)
            !!(st.stage_flags & ESP_LINK_CART_F_SAV_DONE),
            !!(st.stage_flags & ESP_LINK_CART_F_SRAM_OFF));
 }
+#if ESP_CART_BRINGUP_TEST
+/* ---- Bring-up: ladder steps A, B and C (cart-dumping.md 9.2) --------------
+ *
+ * Deliberately lives here and not in sd_handover.h: steps A-C are pure link
+ * commands and touch neither FatFs nor the display, so this translation unit
+ * can run them without pulling in anything main.c owns. The DUMP steps (D/E)
+ * do need the SD lease and will go next to the other sd_handover.h tests.
+ *
+ * EVERY path out of this function ends in cart_power(OFF), including the
+ * failure returns. That is not tidiness: OFF is the call that disables
+ * cartridge SRAM before the rail drops, and a rail collapsing under a
+ * write-enabled SRAM is how a real save file dies (cart-dumping.md 5.2).
+ */
+
+static void cart_bringup_rail(uint8_t mode, const char *name, const char *expect)
+{
+    int32_t err = 0;
+    if (!esp_link_cart_power(mode, 0, 0, 0, &err) || err != 0) {
+        printf("[esp_link]   %s: REFUSED (err=%ld)\n", name, (long)err);
+        return;
+    }
+#if ESP_CART_RAIL_DWELL_MS
+    printf("[esp_link]   %s: holding %u ms -- meter CART_VCC, expect %s\n",
+           name, (unsigned)ESP_CART_RAIL_DWELL_MS, expect);
+    fed_sleep_ms(ESP_CART_RAIL_DWELL_MS);
+#else
+    printf("[esp_link]   %s: accepted (expect %s; set ESP_CART_RAIL_DWELL_MS "
+           "to hold it long enough to meter)\n", name, expect);
+#endif
+}
+
+void esp_link_cart_bringup_test(void)
+{
+    printf("\n===== CART BRING-UP TEST (docs/cart-dumping.md 9.2) =====\n");
+
+    /* ---- Step A: the rail ------------------------------------------------
+     * The one test that firmware cannot actually judge -- a meter does. All
+     * this side can prove is that the ESP accepted each mode. Note there is no
+     * "cart at 3.3 V" and no powered-but-isolated state to try: MODE_SELECT
+     * drives the rail select AND the data-bus mux, so these three modes are
+     * the complete set (cart-dumping.md 3). */
+    printf("[esp_link] Step A: rail + mux. Meter TP3V3 / TP5V1 / TPGND1.\n");
+    cart_bringup_rail(ESP_LINK_CART_PWR_OFF,       "OFF      ", "0 V");
+    cart_bringup_rail(ESP_LINK_CART_PWR_ACCESSORY, "ACCESSORY", "3.3 V");
+    cart_bringup_rail(ESP_LINK_CART_PWR_CART,      "CART     ", "5.0 V");
+    printf("[esp_link]   (Step A also wants CART_VCC == 0 V with the ESP held "
+           "in reset -- that is the MODE pull-down, and firmware cannot test "
+           "it. Do that one by hand.)\n");
+
+    /* ---- Step B: the serial path, with an EMPTY SLOT ---------------------
+     * ACCESSORY mode is required, not incidental: it points the connector's
+     * data pins at the RP2350 side, so the data-out register's drivers never
+     * reach the cart edge even if someone left a cartridge in. The ESP parks
+     * the address at 0x2000 (a bank register) while it runs for the same
+     * reason -- worst case is a harmless bank select. */
+    printf("[esp_link] Step B: shift-register loopback (NO CARTRIDGE NEEDED).\n");
+    int32_t err = 0;
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_ACCESSORY, 0, 0, 0, &err) || err != 0) {
+        printf("[esp_link] Step B SKIPPED: could not enter accessory mode "
+               "(err=%ld)\n", (long)err);
+        goto done;
+    }
+
+    esp_link_cart_selftest_t st;
+    if (!esp_link_cart_selftest(&st)) {
+        printf("[esp_link] Step B FAIL: no answer from the ESP\n");
+        goto done;
+    }
+    printf("[esp_link]   patterns=%lu mismatches=%lu mode=%u err=%ld\n",
+           (unsigned long)st.patterns, (unsigned long)st.mismatches,
+           st.power_mode, (long)st.last_err);
+    if (st.power_mode != ESP_LINK_CART_PWR_ACCESSORY) {
+        /* Worth catching loudly: a pass in CART mode would have been driving
+         * the connector, and would not have proven the same thing. */
+        printf("[esp_link] Step B INVALID: ran in mode %u, not ACCESSORY\n",
+               st.power_mode);
+    } else if (st.patterns && !st.mismatches) {
+        printf("[esp_link] Step B PASS -- SPI, the shared clock, both latch "
+               "strobes and both data registers all work.\n");
+    } else {
+        /* XOR of wrote/read is the stuck-bit map, which is the single most
+         * useful number when a shift register is miswired. */
+        printf("[esp_link] Step B FAIL: %lu/%lu bad. first wrote=0x%02X "
+               "read=0x%02X stuck=0x%02X\n",
+               (unsigned long)st.mismatches, (unsigned long)st.patterns,
+               st.first_bad_wrote, st.first_bad_read,
+               (uint8_t)(st.first_bad_wrote ^ st.first_bad_read));
+    }
+
+#if ESP_CART_PROBE_TEST
+    /* ---- Step C: a real cartridge ---------------------------------------
+     * 5 V on the slot from here. `logo_ok` IS the cart-detect -- there is no
+     * detect pin -- and matching those 48 bytes simultaneously proves the
+     * address bus, nRD, the mux B path and the 5 V translation. */
+    printf("[esp_link] Step C: probing a cartridge (slot goes to 5 V).\n");
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_CART, 0, 0, 0, &err) || err != 0) {
+        printf("[esp_link] Step C SKIPPED: could not enter cart mode "
+               "(err=%ld)\n", (long)err);
+        goto done;
+    }
+
+    esp_link_cart_info_t info;
+    if (!esp_link_cart_probe(&info)) {
+        printf("[esp_link] Step C FAIL: no answer from the ESP\n");
+        goto done;
+    }
+    esp_link_dump_cart_info(&info);
+    if (info.logo_ok && info.hdr_checksum == info.hdr_checksum_calc) {
+        printf("[esp_link] Step C PASS -- address bus, nRD, mux B path and the "
+               "5 V translation all work.\n");
+    } else if (!info.logo_ok) {
+        printf("[esp_link] Step C FAIL: no Nintendo logo. Either the slot is "
+               "empty, or the address/data path is wrong.\n");
+    } else {
+        printf("[esp_link] Step C MARGINAL: logo matched but the header "
+               "checksum did not -- reads are unreliable, raise settle_us/"
+               "access_us (cart-dumping.md 4.5) before trusting a dump.\n");
+    }
+
+    /* A raw peek over the logo, so the bytes themselves are visible rather
+     * than only the ESP's verdict on them. This is the debug window that makes
+     * a failure legible instead of just red. */
+    uint8_t hdr[16];
+    if (esp_link_cart_peek(0x0104, sizeof(hdr), 0, hdr)) {
+        printf("[esp_link]   peek 0x0104:");
+        for (unsigned i = 0; i < sizeof(hdr); i++) printf(" %02X", hdr[i]);
+        printf("\n[esp_link]   (expect "
+               "the logo)\n");
+    }
+#endif /* ESP_CART_PROBE_TEST */
+
+done:
+    /* The important line in this whole function. OFF disables cartridge SRAM
+     * before it drops the rail; skipping it on an error path is exactly how a
+     * save gets corrupted. */
+    err = 0;
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &err) || err != 0) {
+        printf("[esp_link] *** WARNING: could not power the slot down "
+               "(err=%ld). Do NOT remove the cartridge until it is off.\n",
+               (long)err);
+    }
+    esp_link_dump_cart_status();
+    printf("===== CART BRING-UP TEST DONE =====\n\n");
+}
+#endif /* ESP_CART_BRINGUP_TEST */
+
 #endif /* ENABLE_CART_PORT */
 
 bool esp_link_request_download(void)
