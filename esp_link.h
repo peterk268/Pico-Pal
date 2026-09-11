@@ -277,10 +277,18 @@ bool esp_link_cart_probe(esp_link_cart_info_t *out);
  * has to come down with the request. 0 writes zero, which emulators read as
  * "no elapsed-time correction".
  *
+ * `name` is the destination base name -- no directory, no extension. NULL or ""
+ * lets the ESP derive one from the header title, which is the fallback for a
+ * cartridge nothing recognises. The CONSOLE owns this choice because the
+ * console derives a ROM's save folder from the ROM's filename, so the side that
+ * knows that rule must be the side that picks the name (esp_link_proto.h).
+ *
  * RESTORE WRITES TO THE CARTRIDGE. It is the one call here that can lose a real
  * save, so confirm it against the probed title before sending it. */
-bool esp_link_cart_dump_start(uint8_t what, uint32_t unix_time, int32_t *err);
-bool esp_link_cart_restore(uint8_t what, uint32_t unix_time, int32_t *err);
+bool esp_link_cart_dump_start(uint8_t what, uint32_t unix_time,
+                              const char *name, int32_t *err);
+bool esp_link_cart_restore(uint8_t what, uint32_t unix_time,
+                           const char *name, int32_t *err);
 bool esp_link_cart_abort(int32_t *err);
 
 /* Poll ~4x/second while a job runs. Short timeout: the dump is on its own ESP
