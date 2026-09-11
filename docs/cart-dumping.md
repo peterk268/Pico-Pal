@@ -919,14 +919,21 @@ each time, using the global checksum as pass/fail. Raise `clock_hz` the same way
 1. ~~RP2350 client wrappers in `esp_link.c` + the `CART_STATUS` poll.~~ **Done**
    — all nine commands wrapped, plus `esp_link_dump_cart_info/status()` for the
    serial console. Gated by `ENABLE_CART_PORT` (see §9.4).
-2. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
+2. ~~A serial bring-up path for ladder steps A/B/C.~~ **Done** —
+   `esp_link_cart_bringup_test()` behind `ESP_CART_BRINGUP_TEST`
+   (+ `ESP_CART_RAIL_DWELL_MS`, `ESP_CART_PROBE_TEST`). Deliberately ahead of
+   the UI: steps A and B happen with a multimeter and an empty slot, which is
+   not something a confirm screen can help with. Lives in `esp_link.c`, not
+   `sd_handover.h`, because A–C touch neither FatFs nor the display; the dump
+   steps D/E do need the SD lease and will join the other handover tests.
+3. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
    → "dumped, added to your library". Needs the SD-busy affordance the WiFi
    transfer app already has.
-3. **Make the emulator round-trip the MBC3 clock** (§7.3.1): today the console
+4. **Make the emulator round-trip the MBC3 clock** (§7.3.1): today the console
    drops the RTC tail the first time it writes a save. Needs `walnut_cgb.h` to
    expose `rtc_real`/`rtc_latched` for save/restore and `sd.h` to write the tail.
-4. **Flashing** (§7.5).
-5. Accessory-side support: nothing exists yet and there is no accessory to test
+5. **Flashing** (§7.5).
+6. Accessory-side support: nothing exists yet and there is no accessory to test
    against; `accessory-port.md` is the contract we would implement to. The first
    one is likely the IR accessory — see N4 for how it gets a hardware SIR
    encoder over one buffered output and one input.
@@ -955,6 +962,13 @@ That is deliberate and load-bearing: it keeps the **bodged v5 prototype** — ES
 fitted by hand, no cart port — buildable as `-DENABLE_ESP=1` with
 `BOARD_REV_6` left at 0, which is the board the ESP link was actually validated
 on.
+
+Every one of those `#error` guards lives in `settings_esp_link.h` next to the
+flag it constrains, **not** at the call site in `main.c`. The call sites sit
+inside `#if ESP_LINK_ENABLE`, so a guard placed there is skipped on exactly the
+build that needs it most — flipping `ESP_CART_BRINGUP_TEST` on while
+`ENABLE_ESP` is still 0 would produce silence rather than a diagnostic. A guard
+is only worth having where nothing can conditionally skip it.
 
 Three combinations `#error` out, because they describe no board that exists:
 cart without ESP (nothing drives the bus), cart without accessory (they are the

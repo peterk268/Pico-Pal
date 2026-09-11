@@ -112,9 +112,6 @@
 // deliberate -- silently compiling out a test someone just switched ON is worse
 // than refusing to build. The IR accessory (docs/cart-dumping.md N4) is how IR
 // comes back on v6, and it will not use this path.
-#if (PW_PROBE_TEST || PW_PROBE_TEST_B) && !BOARD_HAS_IR_LED
-#error "PW_PROBE_TEST needs the on-board IR emitter, which BOARD_REV_6 removed (docs/pokewalker-handoff.md)"
-#endif
 #if ENABLE_ESP && BOARD_HAS_IR_LED && (PW_PROBE_TEST || PW_PROBE_TEST_B)
 #include "pokewalker.h"
 #endif
@@ -445,9 +442,19 @@ int main(void)
 	watchdog_update();
 #endif
 
-#if ESP_IR_BRINGUP_TEST && !BOARD_HAS_IR_LED
-#error "ESP_IR_BRINGUP_TEST needs the on-board IR emitter, which BOARD_REV_6 removed (docs/cart-dumping.md N4)"
+#if ENABLE_CART_PORT && ESP_CART_BRINGUP_TEST
+	// Cart dumper ladder steps A/B/C (docs/cart-dumping.md §9.2): walk the rail
+	// so it can be metered, loopback the shift registers with an EMPTY SLOT,
+	// and — behind ESP_CART_PROBE_TEST — probe a real cartridge. Runs here for
+	// the same reason the SD lease tests do: the ESP link must be up and no app
+	// may be touching the bus yet. Unlike those, it needs no SD card at all.
+	//
+	// Blocking and human-driven when ESP_CART_RAIL_DWELL_MS is set (you are
+	// holding a multimeter), so it feeds the watchdog itself.
+	esp_link_cart_bringup_test();
+	watchdog_update();
 #endif
+
 #if ENABLE_ESP && BOARD_HAS_IR_LED && ESP_IR_BRINGUP_TEST
 	// IR (docs/ir-and-pokewalker.md §7 Phase 0): configure the ESP's hardware
 	// IrDA SIR encoder on the IR LED and push a known byte pattern through it.

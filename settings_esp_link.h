@@ -213,6 +213,12 @@
 #define ESP_IR_BRINGUP_TEST 0
 #endif
 
+/* Same reasoning as the cart guards further down: at the main.c call site this
+ * would sit inside `#if ESP_LINK_ENABLE` and be skipped when it matters most. */
+#if ESP_IR_BRINGUP_TEST && !BOARD_HAS_IR_LED
+#error "ESP_IR_BRINGUP_TEST needs the on-board IR emitter, which BOARD_REV_6 removed (docs/cart-dumping.md N4)"
+#endif
+
 /* ANSWERED 2026-08-26 on hardware: beacon 2 (invert=0) was dim and beacon 3
  * (invert=1) was bright, so the ESP's SIR encoder idles LOW and pulses HIGH for
  * a zero bit -- which is what this board wants. ESP_IR_INVERT below is 0 and
@@ -226,6 +232,52 @@
  * back to 0 once the answer is known. See esp_link_ir_bringup_test(). */
 #ifndef ESP_IR_BEACON_MS
 #define ESP_IR_BEACON_MS 0u
+#endif
+
+/* ---- Cartridge dumper bring-up (docs/cart-dumping.md 9.2) ----
+ * Ladder steps A, B and C from the serial console, before any UI exists. This
+ * is the ONLY way to run them: steps A and B happen with a meter and an empty
+ * slot, which is not a thing a confirm screen can help with.
+ *
+ * Step A walks the rail through OFF / ACCESSORY / CART so you can meter
+ * TP3V3 / TP5V1 / TPGND1 (expect 0 V / 3.3 V / 5.0 V). Step B loopbacks the
+ * shift-register path with NO CARTRIDGE INSERTED -- it runs in ACCESSORY mode,
+ * where the mux points the connector's data pins at the RP2350 side, so the
+ * data-out register never reaches the cart edge.
+ *
+ * Needs ENABLE_CART_PORT, i.e. a v6 board (board_rev.h). */
+#ifndef ESP_CART_BRINGUP_TEST
+#define ESP_CART_BRINGUP_TEST 0
+#endif
+
+/* How long to DWELL in each rail mode during step A, so there is time to get a
+ * probe onto a test point. 0 = walk the modes without stopping (still proves
+ * the ESP accepts them; proves nothing about the rail). 3000-5000 is a sane
+ * bench value. Costs 3x this in boot time -- set back to 0 once metered. */
+#ifndef ESP_CART_RAIL_DWELL_MS
+#define ESP_CART_RAIL_DWELL_MS 0u
+#endif
+
+/* Step C: additionally probe a REAL CARTRIDGE (header, Nintendo logo, both
+ * checksums) and peek the first header bytes. Separate flag because it is the
+ * first step that needs a cart in the slot -- leave it 0 while bringing up an
+ * empty board, or a missing cart reads as a failure of everything above it.
+ *
+ * This powers the slot at 5 V. Do not run it with an accessory plugged in. */
+#ifndef ESP_CART_PROBE_TEST
+#define ESP_CART_PROBE_TEST 0
+#endif
+
+/* The preconditions live HERE, next to the flags, and not at the call site in
+ * main.c: that call site sits inside `#if ESP_LINK_ENABLE`, so an #error there
+ * is skipped on exactly the build that needs it most -- someone flipping a cart
+ * test on while ENABLE_ESP is still 0 gets silence, not a diagnostic. A guard is
+ * only worth having where nothing can conditionally skip it. */
+#if ESP_CART_BRINGUP_TEST && !ENABLE_CART_PORT
+#error "ESP_CART_BRINGUP_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
+#endif
+#if ESP_CART_PROBE_TEST && !ESP_CART_BRINGUP_TEST
+#error "ESP_CART_PROBE_TEST is ladder step C and runs inside ESP_CART_BRINGUP_TEST - turn that on too"
 #endif
 
 /* ---- SD bus lease: Phase-0 handover proof (sd_handover.h) ----
@@ -295,6 +347,12 @@
  * Off while IR is shelved (2026-08-27). Flip back to 1 to resume Test B. */
 #ifndef PW_PROBE_TEST_B
 #define PW_PROBE_TEST_B 0
+#endif
+
+/* Same reasoning again. v6 removed the emitter and receiver outright, so these
+ * probes would drive an ESP pin that is wired to the cart port instead. */
+#if (PW_PROBE_TEST || PW_PROBE_TEST_B) && !BOARD_HAS_IR_LED
+#error "PW_PROBE_TEST needs the on-board IR emitter, which BOARD_REV_6 removed (docs/pokewalker-handoff.md)"
 #endif
 
 /* SIR line polarity, HW-VALIDATED 2026-08-26 as 0 (see ESP_IR_BEACON_MS above).
