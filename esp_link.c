@@ -1010,8 +1010,8 @@ bool esp_link_cart_probe(esp_link_cart_info_t *out)
 }
 
 /* DUMP_START and RESTORE share a payload and differ only in the command. */
-static bool cart_job_start(uint8_t cmd, uint8_t want_resp,
-                           uint8_t what, uint32_t unix_time, int32_t *err)
+static bool cart_job_start(uint8_t cmd, uint8_t want_resp, uint8_t what,
+                           uint32_t unix_time, const char *name, int32_t *err)
 {
     esp_link_cart_dump_t req = {
         .what      = what,
@@ -1019,6 +1019,13 @@ static bool cart_job_start(uint8_t cmd, uint8_t want_resp,
         .reserved  = 0,
         .unix_time = unix_time,
     };
+    /* NULL or "" leaves the field zeroed, which the ESP reads as "derive it
+     * from the header title yourself". Truncation is silent and safe: the name
+     * is only a destination, and unique_name() on the far side still guarantees
+     * it does not collide. */
+    if (name && *name) {
+        snprintf(req.name, sizeof(req.name), "%s", name);
+    }
     /* Returns as soon as the ESP has SPAWNED its job task -- the dump itself
      * runs for minutes and is watched through CART_STATUS. That split is the
      * whole reason the dump is a task over there and not inline in the UART
@@ -1028,16 +1035,18 @@ static bool cart_job_start(uint8_t cmd, uint8_t want_resp,
     return ok;
 }
 
-bool esp_link_cart_dump_start(uint8_t what, uint32_t unix_time, int32_t *err)
+bool esp_link_cart_dump_start(uint8_t what, uint32_t unix_time,
+                              const char *name, int32_t *err)
 {
     return cart_job_start(ESP_LINK_CMD_CART_DUMP_START, ESP_LINK_RESP_CART_DUMP,
-                          what, unix_time, err);
+                          what, unix_time, name, err);
 }
 
-bool esp_link_cart_restore(uint8_t what, uint32_t unix_time, int32_t *err)
+bool esp_link_cart_restore(uint8_t what, uint32_t unix_time,
+                           const char *name, int32_t *err)
 {
     return cart_job_start(ESP_LINK_CMD_CART_RESTORE, ESP_LINK_RESP_CART_RESTORE,
-                          what, unix_time, err);
+                          what, unix_time, name, err);
 }
 
 bool esp_link_cart_abort(int32_t *err)

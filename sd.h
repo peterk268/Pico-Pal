@@ -169,6 +169,30 @@ typedef enum {
  * @param out_path_size Size of out_path buffer
  * @return 0 on success, non-zero on error
  */
+/* THE save-folder naming rule, in one place.
+ *
+ * Keep [A-Za-z0-9_-], turn every other BYTE into '_'. Byte-wise is deliberate:
+ * a filename is UTF-8 here (FF_LFN_UNICODE 2), so an accented character is two
+ * bytes and becomes two underscores. Ugly, but the only property that actually
+ * matters is that it is DETERMINISTIC and that everyone agrees on it --
+ * the cartridge dumper builds a save folder with this same rule on the ESP side,
+ * and if the two ever disagree, dumped saves land in a folder the emulator never
+ * opens (docs/cart-dumping.md §8.2).
+ *
+ * Factored out of build_save_path() so there is exactly one copy on this chip.
+ */
+static void sd_sanitise_name(const char *in, char *out, size_t out_size) {
+    size_t o = 0;
+    if (!out || out_size == 0) return;
+    while (in && *in && o + 1 < out_size) {
+        const char c = *in++;
+        const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-';
+        out[o++] = keep ? c : '_';
+    }
+    out[o] = '\0';
+}
+
 int build_save_path(const char *rom_filename, save_type_t type, int slot, char *out_path, size_t out_path_size) {
     static char folder[256];
     static char folder_name[256];
@@ -190,18 +214,7 @@ int build_save_path(const char *rom_filename, save_type_t type, int slot, char *
     if(dot) *dot = 0;
 
 	static char safe_name[256];
-	const char *src = folder_name;  // folder_name has extension stripped
-	char *dst = safe_name;
-	while(*src && (dst - safe_name) < sizeof(safe_name)-1) {
-		char c = *src++;
-		if( (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') || c == '_' || c == '-' ) { // remove space
-			*dst++ = c;
-		} else {
-			*dst++ = '_';
-		}
-	}
-	*dst = '\0';
+	sd_sanitise_name(folder_name, safe_name, sizeof(safe_name));
 	printf("Creating folder: GBC/Saves/%s\n", safe_name);
 
 
@@ -696,6 +709,100 @@ static void sram_autosave_tick(struct gb_s *gb, bool allowed) {
 }
 #endif // ENABLE_SRAM_AUTOSAVE
 
+
+#if ENABLE_CART_PORT
+/* ---- Naming a dumped cartridge (docs/cart-dumping.md 8.2) -----------------
+ *
+ * The dumper writes under a name derived from the cartridge header, then the
+ * console renames to the canonical release name once the ROM's CRC32 is known.
+ *
+ * It has to be that way round. Measured against a 4350-entry header dump of the
+ * No-Intro set, 36% of releases cannot be told apart by their header at all --
+ * Rev 0 and Rev 1 of a game normally carry byte-identical headers, and
+ * "POKEMON RED" alone maps to two different releases. CRC32 over the whole ROM
+ * is the only thing that separates them, and it is not known until the ROM has
+ * been read. The compensation is that a match also proves the dump is
+ * byte-identical to the canonical release.
+ */
+#include "cart_name_db.h"
+
+/* Binary search the generated table. NULL = nothing matched, which is the
+ * normal answer for homebrew, a bad dump, or a repro cart -- the caller keeps
+ * the header-derived name and says nothing alarming. */
+static const char *cart_name_lookup(uint32_t crc) {
+    uint32_t lo = 0, hi = CART_NAME_DB_COUNT;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const uint32_t c = cart_name_index[mid].crc;
+        if (c == crc) return cart_name_blob + cart_name_index[mid].off;
+        if (c < crc)  lo = mid + 1u;
+        else          hi = mid;
+    }
+    return NULL;
+}
+
+/* Rename a finished dump to its canonical name: the ROM file AND its save
+ * folder, which must move together or the save is orphaned -- the console finds
+ * a save by sanitising the ROM's FILENAME (see sd_sanitise_name).
+ *
+ * Returns true if a rename happened. Call with the card mounted and the ESP's
+ * lease already given back. Best-effort throughout: a dump under the header
+ * name is a perfectly good outcome, so every failure here leaves the files
+ * exactly as the dumper wrote them rather than half-renamed.
+ */
+static bool cart_rename_to_canonical(uint32_t crc, const char *cur_name,
+                                     const char *ext) {
+    const char *pretty = cart_name_lookup(crc);
+    if (!pretty || !cur_name || !ext) return false;
+    if (strcmp(pretty, cur_name) == 0) return false;      /* already right */
+
+    /* Sized to what these paths can actually reach -- "GBC/Saves/" plus a name
+     * the generator caps at ~160 bytes -- rather than PATH_MAX_LEN (512). Two
+     * of those plus the sanitised pair would be 1.3 KB on an 8 KB stack for no
+     * reason. See [[feedback_big_buffers_heap]]. */
+    #define CART_RENAME_PATH_MAX 224
+    char from[CART_RENAME_PATH_MAX], to[CART_RENAME_PATH_MAX];
+    char safe_old[CART_RENAME_PATH_MAX], safe_new[CART_RENAME_PATH_MAX];
+
+    /* ROM first. If this fails there is nothing to undo; if it succeeds and the
+     * folder rename then fails, the save folder still matches the OLD name and
+     * the game loads with no save -- so the folder is moved FIRST instead. */
+    sd_sanitise_name(cur_name, safe_old, sizeof(safe_old));
+    sd_sanitise_name(pretty,   safe_new, sizeof(safe_new));
+
+    bool moved_dir = false;
+    if (strcmp(safe_old, safe_new) != 0) {
+        snprintf(from, sizeof(from), "GBC/Saves/%s", safe_old);
+        snprintf(to,   sizeof(to),   "GBC/Saves/%s", safe_new);
+        FRESULT fr = f_rename(from, to);
+        /* FR_NO_FILE just means this cart had no save to dump. */
+        moved_dir = (fr == FR_OK);
+        if (fr != FR_OK && fr != FR_NO_FILE && fr != FR_NO_PATH) {
+            printf("E cart rename saves %s -> %s: %s (%d)\n",
+                   from, to, FRESULT_str(fr), fr);
+            return false;
+        }
+    }
+
+    snprintf(from, sizeof(from), "GBC/%s.%s", cur_name, ext);
+    snprintf(to,   sizeof(to),   "GBC/%s.%s", pretty,   ext);
+    FRESULT fr = f_rename(from, to);
+    if (fr != FR_OK) {
+        printf("E cart rename rom %s -> %s: %s (%d)\n",
+               from, to, FRESULT_str(fr), fr);
+        /* Put the save folder back, or the ROM keeps its old name while its
+         * save sits under the new one -- worse than never having tried. */
+        if (moved_dir) {
+            snprintf(from, sizeof(from), "GBC/Saves/%s", safe_new);
+            snprintf(to,   sizeof(to),   "GBC/Saves/%s", safe_old);
+            f_rename(from, to);
+        }
+        return false;
+    }
+    printf("I cart identified by CRC32 %08lX: \"%s\"\n", (unsigned long)crc, pretty);
+    return true;
+}
+#endif /* ENABLE_CART_PORT */
 
 void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 

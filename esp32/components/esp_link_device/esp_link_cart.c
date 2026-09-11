@@ -784,6 +784,35 @@ static void title_to_name(const esp_link_cart_info_t *info, char *out, size_t n)
     out[o] = '\0';
 }
 
+/* CRC32, IEEE 802.3 / zlib -- the one No-Intro publishes, and so the one the
+ * console's name table is keyed on (docs/cart-dumping.md 8.2).
+ *
+ * Written out rather than calling esp_rom_crc32_le(): the ROM helper's
+ * init/final-XOR convention is easy to get subtly wrong, and a CRC that is
+ * wrong by a convention matches NOTHING in the table while looking perfectly
+ * plausible. This version is verifiable against zlib on a desktop, which is
+ * exactly what was done. The nibble table costs 64 bytes and the dump is
+ * bus-bound by orders of magnitude, so the speed difference is irrelevant.
+ */
+static const uint32_t k_crc32_nib[16] = {
+    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+};
+
+/* Running CRC is held INVERTED between calls (the usual trick), so the caller
+ * seeds with 0xFFFFFFFF and inverts once at the end. */
+static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len)
+{
+    while (len--) {
+        crc ^= *buf++;
+        crc = (crc >> 4) ^ k_crc32_nib[crc & 0x0Fu];
+        crc = (crc >> 4) ^ k_crc32_nib[crc & 0x0Fu];
+    }
+    return crc;
+}
+
 static bool path_exists(const char *p)
 {
     struct stat st;
@@ -814,8 +843,8 @@ static const char *cart_ext(const esp_link_cart_info_t *info)
  * save kept, say). */
 static void unique_name(char *name, size_t n, const char *ext)
 {
-    char rom[160], dir[160];
-    char base[40];
+    char rom[256], dir[256];
+    char base[ESP_LINK_CART_NAME_MAX + 4];
 
     snprintf(base, sizeof(base), "%s", name);
     for (int i = 1; i < 10; ++i) {
@@ -848,6 +877,7 @@ static void ensure_dirs(void)
 static uint8_t  s_job_kind;
 static uint8_t  s_job_what;
 static uint32_t s_job_unix;   /* wall clock, supplied by the RP2350          */
+static char     s_job_name[ESP_LINK_CART_NAME_MAX];  /* "" => derive it here */
 
 static void job_fail(int32_t err)
 {
@@ -858,7 +888,7 @@ static void job_fail(int32_t err)
 static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
                         uint8_t *buf)
 {
-    char path[160];
+    char path[256];
 
     /* `name` is already unique for BOTH this file and the save folder --
      * job_task settled that before any writing started.  Do NOT re-derive a
@@ -874,6 +904,7 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
 
     const uint32_t banks = info->rom_bytes / 0x4000u;
     uint16_t sum = 0;
+    uint32_t crc = 0xFFFFFFFFu;
 
     for (uint32_t bank = 0; bank < banks; ++bank) {
         const uint16_t base = rom_bank_window(bank);
@@ -898,8 +929,12 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
                 fclose(f);
                 return ESP_LINK_CART_ERR_FILE;
             }
+            crc = crc32_update(crc, buf, CART_JOB_BUF);
             s_st.done += CART_JOB_BUF;
             s_st.checksum_calc = sum;
+            /* Published every block so a progress screen can show it settling,
+             * but only MEANINGFUL once the state reaches DONE. */
+            s_st.crc32 = ~crc;
         }
         /* Once per 16 KB bank, sleep for a tick.  Not for the link task -- that
          * runs on the other core -- but for THIS core's idle task, which has to
@@ -936,7 +971,7 @@ static void sav_geometry(const esp_link_cart_info_t *info,
 static int32_t dump_sav(const esp_link_cart_info_t *info, const char *name,
                         uint8_t *buf)
 {
-    char dir[128], path[160];
+    char dir[256], path[320];
     uint32_t bank_bytes, banks;
 
     sav_geometry(info, &bank_bytes, &banks);
@@ -1011,7 +1046,7 @@ static int32_t dump_sav(const esp_link_cart_info_t *info, const char *name,
 static int32_t restore_sav(const esp_link_cart_info_t *info, const char *name,
                            uint8_t *buf)
 {
-    char path[160];
+    char path[256];
     uint32_t bank_bytes, banks;
 
     sav_geometry(info, &bank_bytes, &banks);
@@ -1089,7 +1124,8 @@ static void job_task(void *arg)
 {
     (void)arg;
     esp_link_cart_info_t info;
-    char name[40];
+    /* +4 leaves room for unique_name()'s "_N" suffix on a maximum-length name. */
+    char name[ESP_LINK_CART_NAME_MAX + 4];
     uint8_t *buf = NULL;
     int32_t err;
 
@@ -1102,7 +1138,16 @@ static void job_task(void *arg)
         job_fail(ESP_LINK_CART_ERR_UNSUP_MBC);
         goto out;
     }
-    title_to_name(&info, name, sizeof(name));
+    /* The console names the destination; title_to_name() is only the fallback
+     * for a request that supplied none (a bring-up test, say). The console is
+     * the right owner: it derives a ROM's save folder from the ROM's FILENAME,
+     * so the side that knows that rule has to be the side that picks the name.
+     * See esp_link_cart_dump_t.name. */
+    if (s_job_name[0] != '\0') {
+        snprintf(name, sizeof(name), "%s", s_job_name);
+    } else {
+        title_to_name(&info, name, sizeof(name));
+    }
 
     /* Settle the name ONCE, here, so the ROM and its save folder cannot
      * disagree (see unique_name).  Only when a ROM is being written:
@@ -1185,6 +1230,11 @@ static int32_t job_start(uint8_t kind, const esp_link_cart_dump_t *req)
     s_job_what  = req->what;
     s_job_unix  = req->unix_time;
     s_job_abort = false;
+    /* Copy through a bounded snprintf, not memcpy: the field is a fixed-size
+     * array in the wire struct and a peer that filled all 48 bytes would leave
+     * it unterminated. */
+    snprintf(s_job_name, sizeof(s_job_name), "%.*s",
+             (int)sizeof(req->name), req->name);
 
     s_st.state    = ESP_LINK_CART_ST_RUNNING;
     s_st.what     = req->what;
@@ -1192,6 +1242,7 @@ static int32_t job_start(uint8_t kind, const esp_link_cart_dump_t *req)
     s_st.total    = 0;
     s_st.last_err = 0;
     s_st.checksum_calc = 0;
+    s_st.crc32    = 0;
     s_st.stage_flags &= (uint8_t)(ESP_LINK_CART_F_POWERED |
                                   ESP_LINK_CART_F_PROBED);
 

@@ -542,6 +542,10 @@ typedef struct {
  * that plays but whose in-game clock restarts. */
 #define ESP_LINK_CART_RTC_BYTES 48u
 
+/* Longest destination name the console may hand down. Header titles are 16
+ * bytes, but this also carries a looked-up release name, which is longer. */
+#define ESP_LINK_CART_NAME_MAX 48u
+
 typedef struct {
     uint8_t  what;       /* ESP_LINK_CART_WHAT_* bitmask                      */
     uint8_t  flags;      /* reserved                                          */
@@ -551,6 +555,21 @@ typedef struct {
      * MCP7940N, so the time comes down with the request. 0 => write zero,
      * which emulators read as "no elapsed-time correction". */
     uint32_t unix_time;
+    /* Destination base name, NUL-terminated, WITHOUT extension or directory.
+     * Empty => the ESP falls back to deriving one from the header title.
+     *
+     * The console sends this because the console is the side that OWNS the
+     * naming rule: it derives a ROM's save folder from the ROM's FILENAME, so
+     * whoever picks the name has to be the one that knows that rule. Having the
+     * ESP re-implement the sanitiser is what let the two drift apart once
+     * already (see the collision-suffix bug in docs/cart-dumping.md 8.2).
+     *
+     * UTF-8, and it may legitimately contain non-ASCII (a release name with an
+     * accent). Both FatFs ends are configured for UTF-8 filenames -- FF_LFN_
+     * UNICODE 2 on the RP2350, CONFIG_FATFS_API_ENCODING_UTF_8 on the ESP -- so
+     * the bytes survive the round trip. The SAVE FOLDER is still the sanitised
+     * ASCII form of this, because that is what the console will look for. */
+    char     name[ESP_LINK_CART_NAME_MAX];
 } esp_link_cart_dump_t;
 
 /* Dump-task state, reported by CART_STATUS. */
@@ -583,6 +602,13 @@ typedef struct {
     int32_t  last_err;         /* 0 = OK, else esp_err_t or ESP_LINK_CART_ERR_*/
     uint16_t checksum_calc;    /* running global checksum of the ROM read     */
     uint16_t reserved;
+    /* CRC32 (IEEE, the one No-Intro publishes) of the ROM bytes read so far.
+     * Final once state is DONE, and it is how the console puts a NAME to the
+     * cartridge: 36% of releases share a header with another release, so the
+     * header cannot tell Rev 0 from Rev 1 and this is the only thing that can.
+     * A match against the table also proves the dump is byte-identical to the
+     * canonical release -- much stronger than the header's own checksum. */
+    uint32_t crc32;
 } esp_link_cart_status_t;
 
 /* CART_SELFTEST response (16 bytes).

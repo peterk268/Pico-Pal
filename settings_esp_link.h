@@ -395,7 +395,7 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 30   /* 1.30: bus_up() clamps the session clock to IDF's full-duplex limit (16 MHz here); 20 MHz PANICKED the chip. SD_STATUS reports actual_hz */
+#define ESP_LINK_FW_EXPECTED_MINOR 31   /* 1.31: CART protocol grew -- esp_link_cart_dump_t carries the console-chosen name, esp_link_cart_status_t carries crc32. BOTH STRUCTS CHANGED SIZE, so a 1.30 ESP answers CART_STATUS with 20 bytes where this side now requires 24 and every status poll fails. Must be flashed with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=31 build`. Also: CGB 11-byte title fix, paired ROM/save-folder uniquifier, CRC32 */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image
