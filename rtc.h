@@ -296,6 +296,31 @@ void rtc_to_tm(const rtc_time_t *rtc, struct tm *out_tm) {
     mktime(out_tm);
 }
 
+/* Wall clock as seconds since the Unix epoch, or 0 if the RTC could not be
+ * read. Declared `extern` in sd.h and defined here because main.c includes
+ * sd.h BEFORE rtc.h -- the same external-linkage-helper pattern esp_link.c
+ * uses for gpio_write().
+ *
+ * It backs the timestamp in an MBC3 cartridge-clock save tail
+ * (docs/cart-dumping.md 7.3.1). Returning 0 on a failed read is meaningful, not
+ * a placeholder: every consumer of that field treats 0 as "no elapsed-time
+ * correction", which is exactly right when we do not know what time it is.
+ * Bounded read -- this can be called from the save path, which must not block.
+ */
+uint32_t sd_wall_clock_unix(void) {
+    rtc_time_t now;
+    if (!mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
+        return 0;
+    }
+    struct tm t;
+    rtc_to_tm(&now, &t);
+    time_t e = mktime(&t);
+    if (e <= 0) {
+        return 0;
+    }
+    return (uint32_t)e;
+}
+
 // Updated function
 bool mcp7940n_get_tm(i2c_inst_t *i2c, struct tm *out_tm) {
     rtc_time_t now;

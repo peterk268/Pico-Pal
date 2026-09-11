@@ -771,16 +771,60 @@ static void title_to_name(const esp_link_cart_info_t *info, char *out, size_t n)
     out[o] = '\0';
 }
 
-static void ensure_dirs(void)
-{
-    mkdir(ESP_LINK_SD_MOUNT "/GBC", 0777);
-    mkdir(ESP_LINK_SD_MOUNT "/GBC/Saves", 0777);
-}
-
 static bool path_exists(const char *p)
 {
     struct stat st;
     return stat(p, &st) == 0;
+}
+
+/* .gbc if the header says the game is CGB-aware, else .gb.  The console picks
+ * its save folder from the ROM's FILENAME, so this choice is part of the path
+ * contract, not cosmetic. */
+static const char *cart_ext(const esp_link_cart_info_t *info)
+{
+    return (info->cgb_flag == 0x80 || info->cgb_flag == 0xC0) ? "gbc" : "gb";
+}
+
+/* Find a name that is free for BOTH the ROM file and the save folder, and
+ * rewrite `name` in place.
+ *
+ * This has to happen ONCE, before anything is written, because the two paths
+ * must agree: the console derives a ROM's save folder from the ROM's filename
+ * (build_save_path() in sd.h strips the extension and sanitises), so
+ * `FOO_2.gbc` looks for `Saves/FOO_2`.  Uniquifying only the ROM -- which is
+ * what this code did before -- gave the second dump of a cartridge a ROM at
+ * `FOO_2.gbc` whose save went to `Saves/FOO`: the new ROM had no save at all,
+ * AND it silently overwrote the first dump's.
+ *
+ * Both are tested even though only one may be about to be written, so the pair
+ * stays consistent no matter which half already exists (a ROM deleted but its
+ * save kept, say). */
+static void unique_name(char *name, size_t n, const char *ext)
+{
+    char rom[160], dir[160];
+    char base[40];
+
+    snprintf(base, sizeof(base), "%s", name);
+    for (int i = 1; i < 10; ++i) {
+        if (i == 1) {
+            snprintf(name, n, "%s", base);
+        } else {
+            snprintf(name, n, "%s_%d", base, i);
+        }
+        snprintf(rom, sizeof(rom), ESP_LINK_SD_MOUNT "/GBC/%s.%s", name, ext);
+        snprintf(dir, sizeof(dir), ESP_LINK_SD_MOUNT "/GBC/Saves/%s", name);
+        if (!path_exists(rom) && !path_exists(dir)) {
+            return;
+        }
+    }
+    /* Ten taken: fall through on the last one and overwrite.  Better than
+     * failing the dump outright after the user has already sat through it. */
+}
+
+static void ensure_dirs(void)
+{
+    mkdir(ESP_LINK_SD_MOUNT "/GBC", 0777);
+    mkdir(ESP_LINK_SD_MOUNT "/GBC/Saves", 0777);
 }
 
 /* ----------------------------------------------------------- dump jobs -- */
@@ -801,15 +845,13 @@ static void job_fail(int32_t err)
 static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
                         uint8_t *buf)
 {
-    char path[128];
-    const char *ext = (info->cgb_flag == 0x80 || info->cgb_flag == 0xC0)
-                        ? "gbc" : "gb";
+    char path[160];
 
-    snprintf(path, sizeof(path), ESP_LINK_SD_MOUNT "/GBC/%s.%s", name, ext);
-    for (int n = 2; n < 10 && path_exists(path); ++n) {
-        snprintf(path, sizeof(path), ESP_LINK_SD_MOUNT "/GBC/%s_%d.%s",
-                 name, n, ext);
-    }
+    /* `name` is already unique for BOTH this file and the save folder --
+     * job_task settled that before any writing started.  Do NOT re-derive a
+     * suffix here: the save folder would not follow it (see unique_name). */
+    snprintf(path, sizeof(path), ESP_LINK_SD_MOUNT "/GBC/%s.%s",
+             name, cart_ext(info));
 
     FILE *f = fopen(path, "wb");
     if (!f) {
@@ -1048,6 +1090,17 @@ static void job_task(void *arg)
         goto out;
     }
     title_to_name(&info, name, sizeof(name));
+
+    /* Settle the name ONCE, here, so the ROM and its save folder cannot
+     * disagree (see unique_name).  Only when a ROM is being written:
+     *
+     *  - A SAV-ONLY dump must land in the EXISTING folder for this title --
+     *    that is the whole point of refreshing the save for a ROM already on
+     *    the card.  Uniquifying would strand it in a folder no ROM points at.
+     *  - A RESTORE reads an existing file; a suffix there would simply miss. */
+    if (s_job_kind == JOB_DUMP && (s_job_what & ESP_LINK_CART_WHAT_ROM)) {
+        unique_name(name, sizeof(name), cart_ext(&info));
+    }
 
     buf = heap_caps_malloc(CART_JOB_BUF, MALLOC_CAP_8BIT);
     if (!buf) {
