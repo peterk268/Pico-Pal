@@ -927,6 +927,243 @@ void esp_link_dump_sd_status(void)
            (st.cid[7] >= 32 && st.cid[7] < 127) ? st.cid[7] : '?');
 }
 
+#if ENABLE_CART_PORT
+/* ---------------------------------------------------- cartridge dumper
+ *
+ * Thin wrappers over the 0x1B-0x23 commands. Everything interesting happens on
+ * the ESP (esp32/.../esp_link_cart.c); this side orchestrates, polls and logs.
+ * See the contract at the top of esp_link.h -- in particular that a false
+ * return means the LINK failed, while a cart-layer failure returns true with a
+ * negative ESP_LINK_CART_ERR_* in *err.
+ */
+
+/* Unpack the int32 every cart command that isn't a getter replies with. */
+static bool cart_ack(uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
+                     uint8_t want_resp, uint32_t timeout_ms, int32_t *err)
+{
+    uint8_t resp[4];
+    uint8_t rlen = 0;
+    if (err) *err = 0;
+    if (!esp_link_xfer(cmd, tx, tx_len, want_resp, resp, sizeof(resp),
+                       &rlen, timeout_ms)) {
+        return false;
+    }
+    if (rlen < sizeof(int32_t)) return false;
+    int32_t e;
+    memcpy(&e, resp, sizeof(e));
+    if (err) *err = e;
+    return true;
+}
+
+bool esp_link_cart_power(uint8_t mode, uint32_t clock_hz,
+                         uint8_t settle_us, uint8_t access_us, int32_t *err)
+{
+    esp_link_cart_power_t req = {
+        .mode      = mode,
+        .flags     = 0,
+        .settle_us = settle_us,
+        .access_us = access_us,
+        .clock_hz  = clock_hz,
+    };
+    /* 2 s, not the usual 500 ms. Powering OFF is the path that disables
+     * cartridge SRAM first (cart-dumping.md 5.2) and powering ON waits for the
+     * rail to come up and parks sixteen address pins, so neither is instant.
+     * Timing out early on the OFF path is the dangerous one: the caller would
+     * conclude the cart is dead and move on with the rail still up. */
+    bool ok = cart_ack(ESP_LINK_CMD_CART_POWER, (const uint8_t *)&req, sizeof(req),
+                       ESP_LINK_RESP_CART_POWER, 2000, err);
+    if (!ok) {
+        printf("[esp_link] cart power(%u): no response from ESP\n", mode);
+    } else if (err && *err != 0) {
+        printf("[esp_link] cart power(%u) REFUSED: err=%ld\n", mode, (long)*err);
+    }
+    return ok;
+}
+
+bool esp_link_cart_selftest(esp_link_cart_selftest_t *out)
+{
+    uint8_t resp[sizeof(esp_link_cart_selftest_t)];
+    uint8_t rlen = 0;
+    /* Runs a few hundred patterns through the registers on the ESP side. */
+    if (!esp_link_xfer(ESP_LINK_CMD_CART_SELFTEST, NULL, 0,
+                       ESP_LINK_RESP_CART_SELFTEST, resp, sizeof(resp), &rlen, 3000)) {
+        printf("[esp_link] cart selftest: no response from ESP\n");
+        return false;
+    }
+    if (rlen < sizeof(esp_link_cart_selftest_t)) return false;
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+bool esp_link_cart_probe(esp_link_cart_info_t *out)
+{
+    uint8_t resp[sizeof(esp_link_cart_info_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_CART_PROBE, NULL, 0,
+                       ESP_LINK_RESP_CART_PROBE, resp, sizeof(resp), &rlen, 2000)) {
+        printf("[esp_link] cart probe: no response from ESP\n");
+        return false;
+    }
+    if (rlen < sizeof(esp_link_cart_info_t)) return false;
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+/* DUMP_START and RESTORE share a payload and differ only in the command. */
+static bool cart_job_start(uint8_t cmd, uint8_t want_resp,
+                           uint8_t what, uint32_t unix_time, int32_t *err)
+{
+    esp_link_cart_dump_t req = {
+        .what      = what,
+        .flags     = 0,
+        .reserved  = 0,
+        .unix_time = unix_time,
+    };
+    /* Returns as soon as the ESP has SPAWNED its job task -- the dump itself
+     * runs for minutes and is watched through CART_STATUS. That split is the
+     * whole reason the dump is a task over there and not inline in the UART
+     * handler. */
+    bool ok = cart_ack(cmd, (const uint8_t *)&req, sizeof(req), want_resp, 2000, err);
+    if (!ok) printf("[esp_link] cart job 0x%02X: no response from ESP\n", cmd);
+    return ok;
+}
+
+bool esp_link_cart_dump_start(uint8_t what, uint32_t unix_time, int32_t *err)
+{
+    return cart_job_start(ESP_LINK_CMD_CART_DUMP_START, ESP_LINK_RESP_CART_DUMP,
+                          what, unix_time, err);
+}
+
+bool esp_link_cart_restore(uint8_t what, uint32_t unix_time, int32_t *err)
+{
+    return cart_job_start(ESP_LINK_CMD_CART_RESTORE, ESP_LINK_RESP_CART_RESTORE,
+                          what, unix_time, err);
+}
+
+bool esp_link_cart_abort(int32_t *err)
+{
+    /* The ESP acks the abort REQUEST here; the job task then unwinds on its own
+     * (disabling cartridge SRAM on the way out) and lands in ST_ABORTED. So an
+     * ack is not "stopped" -- poll status until the state leaves ST_RUNNING
+     * before dropping the rail. */
+    bool ok = cart_ack(ESP_LINK_CMD_CART_ABORT, NULL, 0,
+                       ESP_LINK_RESP_CART_ABORT, 2000, err);
+    if (!ok) printf("[esp_link] cart abort: no response from ESP\n");
+    return ok;
+}
+
+bool esp_link_cart_get_status(esp_link_cart_status_t *out)
+{
+    uint8_t resp[sizeof(esp_link_cart_status_t)];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_CART_STATUS, NULL, 0,
+                       ESP_LINK_RESP_CART_STATUS, resp, sizeof(resp), &rlen, 500)) {
+        return false;
+    }
+    if (rlen < sizeof(esp_link_cart_status_t)) return false;
+    if (out) memcpy(out, resp, sizeof(*out));
+    return true;
+}
+
+bool esp_link_cart_peek(uint16_t addr, uint8_t len, uint8_t flags, uint8_t *out)
+{
+    if (len == 0 || len > ESP_LINK_CART_PEEK_MAX) return false;
+    esp_link_cart_peek_t req = { .addr = addr, .len = len, .flags = flags };
+    uint8_t resp[ESP_LINK_CART_PEEK_MAX];
+    uint8_t rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_CART_PEEK, (const uint8_t *)&req, sizeof(req),
+                       ESP_LINK_RESP_CART_PEEK, resp, sizeof(resp), &rlen, 1000)) {
+        printf("[esp_link] cart peek @%04X: no response from ESP\n", addr);
+        return false;
+    }
+    /* A SHORT reply is the ESP refusing (wrong mode, no rail) -- it answers
+     * with fewer bytes than asked rather than inventing data. Treat it as a
+     * failure, never as a partial read: a half-filled buffer here reads as
+     * plausible cartridge data and is the worst possible debug output. */
+    if (rlen < len) {
+        printf("[esp_link] cart peek @%04X: short reply (%u of %u)\n",
+               addr, rlen, len);
+        return false;
+    }
+    if (out) memcpy(out, resp, len);
+    return true;
+}
+
+bool esp_link_cart_poke(uint16_t addr, const uint8_t *data, uint8_t len,
+                        uint8_t flags, int32_t *err)
+{
+    if (!data || len == 0 || len > ESP_LINK_CART_PEEK_MAX) return false;
+    /* Header then payload in one frame; the struct has no flexible member, so
+     * it is assembled by hand. The whole thing must fit ESP_LINK_MAX_PAYLOAD,
+     * which PEEK_MAX (64) plus the 4-byte header comfortably does. */
+    uint8_t tx[sizeof(esp_link_cart_poke_t) + ESP_LINK_CART_PEEK_MAX];
+    esp_link_cart_poke_t hdr = { .addr = addr, .len = len, .flags = flags };
+    memcpy(tx, &hdr, sizeof(hdr));
+    memcpy(tx + sizeof(hdr), data, len);
+
+    bool ok = cart_ack(ESP_LINK_CMD_CART_POKE, tx, (uint8_t)(sizeof(hdr) + len),
+                       ESP_LINK_RESP_CART_POKE, 1000, err);
+    if (!ok) printf("[esp_link] cart poke @%04X: no response from ESP\n", addr);
+    return ok;
+}
+
+void esp_link_dump_cart_info(const esp_link_cart_info_t *info)
+{
+    static const char *mbcs[] = { "none", "MBC1", "MBC2", "MBC3", "?", "MBC5" };
+    if (!info) return;
+
+    /* title is NOT null-terminated in the payload -- copy through title_len. */
+    char title[17];
+    uint8_t n = info->title_len;
+    if (n > 16) n = 16;
+    memcpy(title, info->title, n);
+    title[n] = '\0';
+
+    printf("[esp_link] CART: logo=%s title=\"%s\" type=0x%02X mbc=%s cgb=0x%02X\n",
+           info->logo_ok ? "OK" : "NO CART",
+           title, info->cart_type,
+           (info->mbc < 6) ? mbcs[info->mbc] : "unsupported",
+           info->cgb_flag);
+    printf("[esp_link]   rom=%lu bytes (code 0x%02X)  ram=%lu bytes (code 0x%02X)"
+           "  rtc=%d\n",
+           (unsigned long)info->rom_bytes, info->rom_size_code,
+           (unsigned long)info->ram_bytes, info->ram_size_code,
+           !!info->has_rtc);
+    /* The header checksum recomputing correctly is what says the header was
+     * read CLEANLY, as opposed to read at all -- ladder step C's pass/fail. */
+    printf("[esp_link]   hdr_cksum=0x%02X calc=0x%02X (%s)  global=0x%04X\n",
+           info->hdr_checksum, info->hdr_checksum_calc,
+           (info->hdr_checksum == info->hdr_checksum_calc) ? "MATCH" : "MISMATCH",
+           info->global_checksum);
+}
+
+void esp_link_dump_cart_status(void)
+{
+    static const char *states[] = { "idle", "running", "done", "error", "aborted" };
+    static const char *modes[]  = { "off", "accessory", "cart" };
+
+    esp_link_cart_status_t st;
+    if (!esp_link_cart_get_status(&st)) {
+        printf("[esp_link] cart status query FAILED (no response)\n");
+        return;
+    }
+    printf("[esp_link] CART JOB: state=%s(%u) what=0x%02X power=%s last_err=%ld\n",
+           (st.state < 5) ? states[st.state] : "?", st.state, st.what,
+           (st.power_mode < 3) ? modes[st.power_mode] : "?",
+           (long)st.last_err);
+    printf("[esp_link]   progress: %lu / %lu bytes  running_cksum=0x%04X\n",
+           (unsigned long)st.done, (unsigned long)st.total, st.checksum_calc);
+    printf("[esp_link]   stage: POWERED=%d PROBED=%d FILE_OPEN=%d ROM_DONE=%d "
+           "SAV_DONE=%d SRAM_OFF=%d\n",
+           !!(st.stage_flags & ESP_LINK_CART_F_POWERED),
+           !!(st.stage_flags & ESP_LINK_CART_F_PROBED),
+           !!(st.stage_flags & ESP_LINK_CART_F_FILE_OPEN),
+           !!(st.stage_flags & ESP_LINK_CART_F_ROM_DONE),
+           !!(st.stage_flags & ESP_LINK_CART_F_SAV_DONE),
+           !!(st.stage_flags & ESP_LINK_CART_F_SRAM_OFF));
+}
+#endif /* ENABLE_CART_PORT */
+
 bool esp_link_request_download(void)
 {
     /* The stub sends RESP_ACK *before* writing the RTC force-download bit

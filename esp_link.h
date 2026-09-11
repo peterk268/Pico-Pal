@@ -18,6 +18,10 @@
 #include "hardware/uart.h"
 #include "esp_loader.h"
 #include "esp_link_proto.h"
+/* ENABLE_CART_PORT (and ENABLE_ESP) -- this header is included from both the
+ * main.c translation unit and esp_link.c, and the cart section below must be
+ * present or absent identically in the two. */
+#include "board_rev.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -210,6 +214,93 @@ bool esp_link_xfer_get_status(esp_link_xfer_status_t *out);
 
 /* Print that status, decoded. The ESP has no console of its own. */
 void esp_link_dump_sd_status(void);
+
+#if ENABLE_CART_PORT
+/* ---- Cartridge dumper (docs/cart-dumping.md) -------------------------------
+ * A real DMG/CGB cartridge on the v6 slot, driven by the ESP through four
+ * shift registers on its SPI3. The RP2350 never sees ROM data: the ESP writes
+ * the dump to the SD card itself over the lease above. These wrappers only
+ * orchestrate and report.
+ *
+ * SESSION ORDER, and it is not optional:
+ *
+ *   flush + f_unmount  ->  esp_link_sd_take_mode(MOUNT)  ->  cart_power(CART)
+ *   ->  cart_probe  ->  cart_dump_start  ->  poll cart_status  ->
+ *   cart_power(OFF)  ->  esp_link_sd_give()  ->  remount
+ *
+ * THE RULE THAT DESTROYS SAVES: cartridge SRAM must be disabled before the rail
+ * drops, on EVERY path including aborts and errors (cart-dumping.md 5.2). The
+ * ESP does that inside cart_power(OFF), which is why OFF is the only correct
+ * way to end a session -- never just walk away from a powered cart, and never
+ * rely on the board losing power to end one.
+ *
+ * Every call returns false only for a LINK failure (no answer, short frame).
+ * A cart-layer failure comes back as true with a negative code in *err or in
+ * status.last_err -- ESP_LINK_CART_ERR_* in esp_link_proto.h. The two are
+ * different problems and the UI must not conflate them: one is a dead ESP, the
+ * other is "no cartridge in the slot". */
+
+/* Rail + data-bus mux. ONE pin drives both on this hardware, so the three
+ * ESP_LINK_CART_PWR_* modes are the only reachable states -- there is no cart
+ * at 3.3 V and no powered-but-isolated (cart-dumping.md 3).
+ *
+ * `clock_hz`/`settle_us`/`access_us` are 0 for the ESP's defaults. They are
+ * runtime knobs on purpose: they are paid once per BYTE and finding how low a
+ * given cartridge tolerates them is a bench exercise (cart-dumping.md 4.5), not
+ * a lockstep firmware bump on both chips. */
+bool esp_link_cart_power(uint8_t mode, uint32_t clock_hz,
+                         uint8_t settle_us, uint8_t access_us, int32_t *err);
+
+/* Loopback the shift-register path with NO CARTRIDGE INSERTED. Run it in
+ * ACCESSORY mode: the mux then points the connector's data pins at the RP2350
+ * side, so the data-out register's drivers never reach the cart edge. A pass
+ * proves SPI, the shared clock, both latch strobes and both data registers --
+ * ladder step B, and the only test that needs neither a cart nor a good bus
+ * (cart-dumping.md 9.2). */
+bool esp_link_cart_selftest(esp_link_cart_selftest_t *out);
+
+/* Read the header. `logo_ok` IS the cart-detect -- this connector has no detect
+ * pin, so presence is "the 48 bytes at 0x0104 are the Nintendo logo", which in
+ * passing also proves the address bus, nRD, the mux B path and the 5 V
+ * translation (ladder step C). Needs CART power mode. */
+bool esp_link_cart_probe(esp_link_cart_info_t *out);
+
+/* Start the dump or the restore, then poll status. `what` is a bitmask of
+ * ESP_LINK_CART_WHAT_ROM / _SAV, so "both" is one job and one progress bar.
+ *
+ * `unix_time` feeds the timestamp in an MBC3 RTC block: the ESP has no clock
+ * and no network in this mode, and the RP2350 owns the MCP7940N, so the time
+ * has to come down with the request. 0 writes zero, which emulators read as
+ * "no elapsed-time correction".
+ *
+ * RESTORE WRITES TO THE CARTRIDGE. It is the one call here that can lose a real
+ * save, so confirm it against the probed title before sending it. */
+bool esp_link_cart_dump_start(uint8_t what, uint32_t unix_time, int32_t *err);
+bool esp_link_cart_restore(uint8_t what, uint32_t unix_time, int32_t *err);
+bool esp_link_cart_abort(int32_t *err);
+
+/* Poll ~4x/second while a job runs. Short timeout: the dump is on its own ESP
+ * task precisely so this stays answerable throughout. */
+bool esp_link_cart_get_status(esp_link_cart_status_t *out);
+
+/* The debug window (cart-dumping.md 8.3). On a chip with no console these are
+ * the only way to interrogate an MBC by hand, and they are how every "why is
+ * bank 0x20 wrong" question gets answered. `len` is capped at
+ * ESP_LINK_CART_PEEK_MAX; `flags` takes ESP_LINK_CART_ACC_SRAM to reach cart
+ * SRAM at 0xA000 rather than ROM.
+ *
+ * POKE IS THE SHARPEST EDGE IN THE SET: a write into 0x0000-0x1FFF enables
+ * cartridge SRAM, and a rail that drops while SRAM is enabled is how real save
+ * files die. Follow one with cart_power(OFF), never with a power cut. */
+bool esp_link_cart_peek(uint16_t addr, uint8_t len, uint8_t flags, uint8_t *out);
+bool esp_link_cart_poke(uint16_t addr, const uint8_t *data, uint8_t len,
+                        uint8_t flags, int32_t *err);
+
+/* Print a decoded probe / status line. Same reason as esp_link_dump_sd_status:
+ * during bring-up this side's serial console is the only console there is. */
+void esp_link_dump_cart_info(const esp_link_cart_info_t *info);
+void esp_link_dump_cart_status(void);
+#endif /* ENABLE_CART_PORT */
 
 /* The Phase-0 handover proof lives in sd_handover.h, not here: it has to mount
  * and read the card, and this translation unit deliberately stays clear of

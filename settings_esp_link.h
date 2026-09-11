@@ -8,7 +8,19 @@
 #ifndef SETTINGS_ESP_LINK_H
 #define SETTINGS_ESP_LINK_H
 
-/* Master enable for the ESP link feature. */
+/* Which board -- and so whether the ESP32 and the cart port physically exist.
+ * Pulled in HERE rather than left to the includer because esp_link.c includes
+ * this file directly and never sees settings.h; without it, ENABLE_CART_PORT
+ * would read 0 in esp_link.c while reading 1 in main.c. Header-guarded, so the
+ * settings.h path that already included it pays nothing. */
+#include "board_rev.h"
+
+/* Master enable for the ESP link feature. Derived from the board: settings.h
+ * also sets it before including this file, which is now redundant but harmless
+ * (identical value, and the #ifndef below means the first definition wins). */
+#if ENABLE_ESP && !defined(ESP_LINK_ENABLE)
+#define ESP_LINK_ENABLE 1
+#endif
 #ifndef ESP_LINK_ENABLE
 #define ESP_LINK_ENABLE 0
 #endif
