@@ -589,7 +589,12 @@ enum {
 #define ESP_LINK_CART_F_FILE_OPEN 0x04u  /* destination opened on the SD      */
 #define ESP_LINK_CART_F_ROM_DONE  0x08u  /* ROM written and closed            */
 #define ESP_LINK_CART_F_SAV_DONE  0x10u  /* save written and closed           */
-#define ESP_LINK_CART_F_SRAM_OFF  0x20u  /* SRAM re-disabled (see §5.2!)      */
+/* SRAM is NOT write-enabled (see §5.2!). An INVARIANT, not an event: it is set
+ * whenever the save is locked, including when it was never unlocked in the
+ * first place (a probe, or the A/B/C bring-up ladder). Reporting it only after
+ * an actual disable write made "never needed locking" and "left unlocked" look
+ * identical on the one status line a human reads before touching the slot. */
+#define ESP_LINK_CART_F_SRAM_OFF  0x20u
 
 /* CART_STATUS response (20 bytes). Polled ~4x/second during a dump. */
 typedef struct {

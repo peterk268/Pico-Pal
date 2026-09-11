@@ -390,6 +390,16 @@ path that touched `0x0000–0x1FFF` with `0x0A` **must** write `0x00` back befor
 `CART_EN` goes low — including the abort and error paths. This is the single
 easiest way to destroy a user's save file with this feature.
 
+`CART_STATUS`'s `SRAM_OFF` flag is how you check this from the console, and it
+reports the **invariant** "SRAM is not write-enabled" — not "a disable write was
+issued". The difference matters because it is the field a human reads before
+touching the slot: when it only tracked the write, a session that never unlocked
+SRAM (a probe, or the whole A/B/C bring-up ladder) reported `SRAM_OFF=0`, which
+is indistinguishable from having left a save unlocked. "Never needed locking"
+and "forgot to lock" must not look the same. It is kept in step with
+`s_sram_enabled` at every site that changes it, including `CART_POKE`'s
+assume-the-worst path.
+
 ### 5.3 One FatFs owner
 
 Dumps are written by the ESP through the SD lease
@@ -942,10 +952,40 @@ link. The version bump to `ESP_LINK_FW_EXPECTED_MINOR 31` is what forces the
 reflash; without it the console sees "1.30 == 1.30, up to date" and happily runs
 the old image against the new protocol.
 
+**The failure mode when you skip it used to be a boot loop, and it is now
+caught.** The version gate compared the ESP's reported version against
+`ESP_LINK_FW_EXPECTED_MINOR` and never against the image it was about to flash,
+so a stale embedded image meant: flash 1.30 → reboot to verify (which reboots
+the *console*) → read 1.30 → flash again, forever, never reaching the rest of
+`main()` where the bring-up tests live. Two changes close it:
+
+- CMake stamps the embedded app's real version into
+  `esp_link_testapp_image.h` (read from the ESP build's own `CMakeCache.txt`,
+  which is also where `-DESP_LINK_FW_MINOR` persists). `esp_link.c` refuses to
+  flash an image older than it requires and prints what to rebuild instead.
+  `ESP_LINK_ALLOW_DOWNGRADE` still bypasses this — flashing something older on
+  purpose is that flag's entire job.
+- The `.bin` files are listed in `CMAKE_CONFIGURE_DEPENDS`, so `ninja` re-runs
+  cmake when one changes. Previously the arrays were embedded at **configure
+  time only**, so `idf.py build` followed by `ninja` silently re-embedded the
+  *old* image — which is exactly how the tree ended up shipping a 1.30 array
+  against a 1.31 requirement.
+
+Note also that `idf.py -D<VAR>` writes to the ESP's `CMakeCache.txt` and
+**persists across later builds**, so pass every feature flag explicitly each
+time (`-DESP_LINK_SPI_SLAVE_ENABLE=1`) rather than trusting a bare
+`idf.py build`.
+
 ### 9.2 Bring-up ladder, in order
 
 Each step proves one thing and only needs the previous to have passed. Steps A
 and B need **no cartridge**; do them with the slot empty.
+
+> **Unplug any accessory first.** Step A drives the slot to CART mode, which is
+> 5 V on `CART_VCC`, and the accessory port is the *same physical connector*
+> (§3) published to third parties as a 3.3 V port (`accessory-port.md`). This
+> applies to the whole of `ESP_CART_BRINGUP_TEST`, not just to the cartridge
+> probe in step C.
 
 | # | Test | Proves | How you know |
 |---|------|--------|--------------|
@@ -966,6 +1006,17 @@ select.
 
 Tuning belongs after D: walk `settle_us`/`access_us` down (§4.5) and re-run D
 each time, using the global checksum as pass/fail. Raise `clock_hz` the same way.
+All three are reachable from the console build as `ESP_CART_SETTLE_US`,
+`ESP_CART_ACCESS_US` and `ESP_CART_CLOCK_HZ` (`settings_esp_link.h`, 0 = let the
+ESP choose 2 µs / 2 µs / 8 MHz); the bring-up test passes them on every
+`CART_POWER`. They are runtime fields on the wire precisely so that walking them
+costs no firmware bump on either chip — which only helps if a caller actually
+sends them, so don't hardcode zeros in `cart_app.h` either.
+
+**The ladder is strictly ordered, and the test enforces it.** Step C is skipped
+when step B did not pass: a cartridge read goes over the very data registers
+step B just showed to be broken, so it would produce a second, derived failure
+that buries the real one — and put 5 V on a cartridge to learn nothing.
 
 **What is automated, and what is not.** `esp_link_cart_bringup_test()` covers
 **A, B and C** — they are pure link commands and need neither FatFs nor the
@@ -1071,6 +1122,15 @@ inside `#if ESP_LINK_ENABLE`, so a guard placed there is skipped on exactly the
 build that needs it most — flipping `ESP_CART_BRINGUP_TEST` on while
 `ENABLE_ESP` is still 0 would produce silence rather than a diagnostic. A guard
 is only worth having where nothing can conditionally skip it.
+
+One more guard lives at the bottom of that file, and it constrains the tests
+rather than the board: **every bring-up test requires `ESP_LINK_BRINGUP_TEST=1`**.
+Despite the name that flag is not optional — `esp_link_init()` (IOX_ESP_EN high,
+uart1 configured, GPIO0 strap set) is called from exactly one place, inside its
+body. With it off the ESP is never powered and the UART never initialised, so
+the cart test transmits into nothing and reports "no response" at every step,
+which reads exactly like a wiring fault. That is a wasted bench session, so it
+fails the build instead.
 
 Three combinations `#error` out, because they describe no board that exists:
 cart without ESP (nothing drives the bus), cart without accessory (they are the

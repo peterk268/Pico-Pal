@@ -412,17 +412,37 @@ static void mbc_set_ram_bank(uint8_t bank)
     }
 }
 
+/* Keep F_SRAM_OFF in step with s_sram_enabled.
+ *
+ * The flag reports the INVARIANT "cartridge SRAM is not write-enabled", not the
+ * fact that a disable write was issued.  That distinction is the whole point:
+ * this is the field a human reads to decide the save is safe, and a run that
+ * never unlocked SRAM (the A/B/C bring-up ladder, or any probe-only session)
+ * used to report SRAM_OFF=0 -- indistinguishable from "we forgot to lock it".
+ * "Never needed locking" and "left unlocked" must not look the same. */
+static void sram_flag_sync(void)
+{
+    if (s_sram_enabled) {
+        s_st.stage_flags &= (uint8_t)~ESP_LINK_CART_F_SRAM_OFF;
+    } else {
+        s_st.stage_flags |= ESP_LINK_CART_F_SRAM_OFF;
+    }
+}
+
 /* Write-enable the cartridge's SRAM.  s_sram_enabled is not bookkeeping for its
  * own sake: esp_link_cart_power() consults it so that NO path -- abort, error,
  * link timeout, anything -- can drop the rail with the save still unlocked. */
 static void mbc_ram_enable(bool on)
 {
     if (s_mbc == ESP_LINK_CART_MBC_NONE || s_mbc == ESP_LINK_CART_MBC_UNKNOWN) {
+        /* Nothing to unlock, so SRAM is definitionally locked. */
+        sram_flag_sync();
         return;
     }
     /* MBC2 wants A8 clear here, which 0x0000 satisfies for every MBC. */
     cart_write(0x0000, on ? 0x0Au : 0x00u, false);
     s_sram_enabled = on;
+    sram_flag_sync();
 }
 
 /* ----------------------------------------------------------- MBC3 clock --
@@ -548,7 +568,6 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
     if (s_power != ESP_LINK_CART_PWR_OFF) {
         if (s_sram_enabled) {
             mbc_ram_enable(false);          /* §5.2 -- never skip this        */
-            s_st.stage_flags |= ESP_LINK_CART_F_SRAM_OFF;
         }
         bus_park();
         gpio_set_level(CART_PIN_CART_EN, 0);
@@ -582,7 +601,10 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 
     s_power = req->mode;
     s_mbc1_mode = 0;
+    /* A cartridge that has just been powered up has its MBC's RAM-enable latch
+     * reset, so SRAM is locked without us writing anything. */
     s_sram_enabled = false;
+    sram_flag_sync();
 
     /* The address '595s power up with undefined storage contents and their OE
      * tied low, so they drive SOMETHING at A0-A15 the moment the rail is up.
@@ -844,9 +866,17 @@ static const char *cart_ext(const esp_link_cart_info_t *info)
 static void unique_name(char *name, size_t n, const char *ext)
 {
     char rom[256], dir[256];
-    char base[ESP_LINK_CART_NAME_MAX + 4];
+    /* Deliberately NAME_MAX and not the caller's NAME_MAX+4: `base` is the part
+     * the "_N" suffix gets appended TO, so it has to be the smaller of the two
+     * or the concatenation cannot be shown to fit. The names that reach here
+     * are bounded by NAME_MAX anyway (s_job_name is that size, and so is the
+     * wire field), so nothing is actually being clipped -- this just lets the
+     * compiler prove it, which -Werror=format-truncation requires. */
+    char base[ESP_LINK_CART_NAME_MAX];
 
-    snprintf(base, sizeof(base), "%s", name);
+    /* "%.*s" rather than "%s": the clip to NAME_MAX is intended, and spelling
+     * it out is what tells the compiler so. */
+    snprintf(base, sizeof(base), "%.*s", (int)(sizeof(base) - 1), name);
     for (int i = 1; i < 10; ++i) {
         if (i == 1) {
             snprintf(name, n, "%s", base);
@@ -1031,7 +1061,6 @@ static int32_t dump_sav(const esp_link_cart_info_t *info, const char *name,
     }
 
     mbc_ram_enable(false);
-    s_st.stage_flags |= ESP_LINK_CART_F_SRAM_OFF;
 
     if (fclose(f) != 0) {
         return ESP_LINK_CART_ERR_FILE;
@@ -1114,7 +1143,6 @@ done:
         }
     }
     mbc_ram_enable(false);
-    s_st.stage_flags |= ESP_LINK_CART_F_SRAM_OFF;
     fclose(f);
     s_st.stage_flags |= ESP_LINK_CART_F_SAV_DONE;
     return 0;
@@ -1199,7 +1227,6 @@ out:
      * the cartridge's SRAM is locked again before this task goes away. */
     if (s_sram_enabled) {
         mbc_ram_enable(false);
-        s_st.stage_flags |= ESP_LINK_CART_F_SRAM_OFF;
     }
     if (s_st.state == ESP_LINK_CART_ST_ERROR &&
         s_st.last_err == ESP_LINK_CART_ERR_ABORTED) {
@@ -1317,6 +1344,7 @@ int32_t esp_link_cart_poke(const esp_link_cart_poke_t *req, const uint8_t *data)
      * so the power path cleans up after the debugger. */
     if (req->addr < 0x2000u) {
         s_sram_enabled = true;
+        sram_flag_sync();
     }
     return 0;
 }

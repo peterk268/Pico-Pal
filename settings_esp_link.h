@@ -26,7 +26,13 @@
 #endif
 
 /* Run the guarded end-to-end bring-up test from main() after I2C/IOX init.
- * Set to 0 for normal firmware once the link is verified. */
+ *
+ * DO NOT SET THIS TO 0. Despite the name it is not optional: esp_link_init() --
+ * which raises IOX_ESP_EN, initialises uart1 and sets the GPIO0 strap -- is
+ * called from exactly ONE place, inside this flag's body. Turning it off leaves
+ * the ESP unpowered and the UART uninitialised, so every link feature (BT,
+ * WiFi transfer, the cart port) silently talks to nothing. See the guard block
+ * below, which now refuses to build the other tests without it. */
 #ifndef ESP_LINK_BRINGUP_TEST
 #define ESP_LINK_BRINGUP_TEST 1
 #endif
@@ -245,6 +251,12 @@
  * where the mux points the connector's data pins at the RP2350 side, so the
  * data-out register never reaches the cart edge.
  *
+ * *** UNPLUG ANY ACCESSORY BEFORE RUNNING THIS. *** Step A drives the slot to
+ * CART mode, which is 5 V on CART_VCC -- and the accessory port is the SAME
+ * PHYSICAL CONNECTOR (cart-dumping.md 3), specified to third parties as a 3.3 V
+ * port (accessory-port.md). This warning is on the PARENT flag, not just on the
+ * probe below, because step A energises the connector on its own.
+ *
  * Needs ENABLE_CART_PORT, i.e. a v6 board (board_rev.h). */
 #ifndef ESP_CART_BRINGUP_TEST
 #define ESP_CART_BRINGUP_TEST 0
@@ -266,6 +278,31 @@
  * This powers the slot at 5 V. Do not run it with an accessory plugged in. */
 #ifndef ESP_CART_PROBE_TEST
 #define ESP_CART_PROBE_TEST 0
+#endif
+
+/* ---- Bus cycle shaping for the bring-up run ----
+ * These are the knobs 4.5 tells you to walk, and CART_POWER carries them at
+ * RUNTIME precisely so that finding a cartridge's floor does not cost a
+ * lockstep firmware bump on both chips. Without them reachable from here the
+ * only caller passes 0/0/0 forever, the ESP defaults always win, and step C's
+ * "raise settle_us/access_us" advice has nowhere to go.
+ *
+ * 0 = let the ESP choose (2 us / 2 us / 8 MHz). settle_us and access_us are
+ * paid ONCE PER BYTE, so they are most of a dump's wall-clock time; raise them
+ * when reads are unreliable, lower them when you are chasing throughput, and
+ * re-run ladder step D after each change with the global checksum as pass/fail.
+ * Both are uint8_t on the wire -- 255 us is the ceiling. */
+#ifndef ESP_CART_SETTLE_US
+#define ESP_CART_SETTLE_US 0u   /* address latched -> strobe asserted         */
+#endif
+#ifndef ESP_CART_ACCESS_US
+#define ESP_CART_ACCESS_US 0u   /* strobe asserted -> data latched            */
+#endif
+#ifndef ESP_CART_CLOCK_HZ
+#define ESP_CART_CLOCK_HZ 0u    /* shift-register SPI clock                   */
+#endif
+#if ESP_CART_SETTLE_US > 255 || ESP_CART_ACCESS_US > 255
+#error "ESP_CART_SETTLE_US / ESP_CART_ACCESS_US are uint8_t on the wire (max 255)"
 #endif
 
 /* The preconditions live HERE, next to the flags, and not at the call site in
@@ -426,6 +463,23 @@
 #endif
 #ifndef ESP_LINK_PARTTABLE_FLASH_OFFSET
 #define ESP_LINK_PARTTABLE_FLASH_OFFSET  0x8000u
+#endif
+
+/* ---- Every test above needs the link to have been BROUGHT UP ----
+ * Placed at the very end so all the flags it names are already defined.
+ *
+ * esp_link_init() -- IOX_ESP_EN high, uart1 configured, GPIO0 strap set -- runs
+ * in exactly one place: inside esp_link_bringup_test(), under
+ * ESP_LINK_BRINGUP_TEST. So with that flag off, every one of these tests
+ * transmits into an unpowered ESP on an uninitialised UART and reports "no
+ * response" at each step, which reads exactly like a wiring fault. That is a
+ * whole wasted bench session, and it is the kind of thing you only ever do
+ * while chasing something else. Fail the build instead. */
+#if !ESP_LINK_BRINGUP_TEST && (ESP_SPI_BRINGUP_TEST || ESP_IR_BRINGUP_TEST || \
+                               ESP_CART_BRINGUP_TEST || ESP_SD_BRINGUP_TEST || \
+                               ESP_SD_FS_BRINGUP_TEST || PW_PROBE_TEST ||      \
+                               PW_PROBE_TEST_B)
+#error "These tests need ESP_LINK_BRINGUP_TEST=1: it is what calls esp_link_init() (power + uart1 + GPIO0 strap). Without it the ESP is never enabled and every step reports 'no response'."
 #endif
 
 #endif /* SETTINGS_ESP_LINK_H */
