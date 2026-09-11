@@ -73,6 +73,19 @@
 // video engine live turns out to glitch scanout after all — the flush is short
 // and the render path is SRAM-resident, but this is the untested part.
 #define SRAM_AUTOSAVE_LCD_TEARDOWN 0
+// MBC3 cartridge clock (docs/cart-dumping.md §7.3.1). The 48-byte RTC tail is
+// always read and written — that is a plain round-trip fix, and without it a
+// save imported from a desktop emulator or dumped off a real cartridge loses
+// its clock the first time this console saves.
+//
+// This flag controls only the SECOND half: whether loading a save also adds the
+// real time that passed while the console was off, the way the clock in a real
+// cartridge keeps running. That is what makes Pokémon Gold/Silver/Crystal daily
+// events work across a power cycle. It is applied FORWARD ONLY and only when
+// both the console RTC and the save's timestamp are known — those games punish
+// a clock that moves backwards, so an unset RTC skips the correction rather
+// than guessing. 0 restores the clock exactly as saved (frozen while off).
+#define GB_RTC_APPLY_ELAPSED 1
 // Which physical board this build targets. BOARD_REV_6 is the master switch and
 // ENABLE_ESP / BOARD_HAS_ACCESSORY / BOARD_HAS_IR_LED / ENABLE_CART_PORT are all
 // derived from it — see board_rev.h, which is also included by

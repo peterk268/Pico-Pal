@@ -258,6 +258,127 @@ int build_save_path_from_flash(save_type_t type, char *out_path, size_t out_path
 }
 
 
+/* ---- MBC3 cartridge clock in the .sav (docs/cart-dumping.md 7.3.1) --------
+ *
+ * Pokemon Gold/Silver/Crystal and friends carry a real-time clock. The emulator
+ * models it (gb->rtc_real / gb->rtc_latched) and save STATES already carry it,
+ * but the .sav did not: gb_get_save_size_s() returns the cart RAM size, and
+ * write_cart_ram_file() opens FA_CREATE_ALWAYS and writes exactly that many
+ * bytes -- so any clock tail on the file was truncated away the first time the
+ * console saved. A save imported from a desktop emulator, or dumped off a real
+ * cartridge, lost its clock on the first in-game save.
+ */
+
+#define GB_RTC_TAIL_BYTES 48u
+
+/* Wall clock, seconds since the Unix epoch, 0 if unknown. Defined in rtc.h,
+ * which main.c includes AFTER this file -- same external-linkage pattern as
+ * esp_link.c's gpio_write(). */
+extern uint32_t sd_wall_clock_unix(void);
+
+/* Only cartridge types 0x0F (MBC3+TIMER+BATTERY, no RAM) and 0x10 (+RAM) have
+ * a clock.
+ *
+ * This deliberately is NOT `gb->mbc == 3`: the emulator's tick runs for any
+ * MBC3, so keying off that would append a 48-byte tail to every ordinary MBC3
+ * save. Desktop emulators size the RAM from the header and would read that
+ * tail as trailing garbage. */
+static bool gb_cart_has_rtc(struct gb_s *gb) {
+    if (!gb || gb->mbc != 3 || !gb->gb_rom_read) return false;
+    const uint8_t type = gb->gb_rom_read(gb, 0x0147);
+    return type == 0x0F || type == 0x10;
+}
+
+/* The 48-byte layout every desktop emulator agrees on, and byte-for-byte what
+ * the cartridge dumper writes (rtc_tail_build() in esp_link_cart.c): ten 32-bit
+ * little-endian words -- the five live registers, then the five latched ones,
+ * each value in its word's LOW byte -- followed by a 64-bit Unix timestamp.
+ *
+ * Agreement with the dumper is the whole point. A save read off a real cart has
+ * to load here, and one written here has to go back onto the cart. */
+static void gb_rtc_tail_build(struct gb_s *gb, uint8_t out[GB_RTC_TAIL_BYTES]) {
+    memset(out, 0, GB_RTC_TAIL_BYTES);
+    for (unsigned i = 0; i < 5; i++) {
+        out[i * 4]      = gb->rtc_real.bytes[i];
+        out[20 + i * 4] = gb->rtc_latched.bytes[i];
+    }
+    /* Writing a SANE timestamp matters: emulators that read this file compute
+     * elapsed time as (now - this), so a stale or zero value makes them jump
+     * the in-game clock by years. 0 is the agreed "don't correct" value and is
+     * what a failed RTC read yields. */
+    const uint32_t t = sd_wall_clock_unix();
+    out[40] = (uint8_t)(t      );
+    out[41] = (uint8_t)(t >>  8);
+    out[42] = (uint8_t)(t >> 16);
+    out[43] = (uint8_t)(t >> 24);
+}
+
+/* Add `secs` of real elapsed time to the cartridge clock, the way the clock in
+ * a real cartridge keeps running while the console is off.
+ *
+ * Bails out rather than guessing on anything unusual: a HALTED clock does not
+ * tick on real hardware either, and out-of-range fields (the MBC3 registers are
+ * 6/6/5 bits, so a game can leave 60-63 in `sec`) mean the save is already in a
+ * state this arithmetic would only make stranger. */
+static void gb_rtc_advance(struct gb_s *gb, uint32_t secs) {
+    union cart_rtc *r = &gb->rtc_real;
+
+    if (secs == 0)            return;
+    if (r->reg.high & 0x40)   return;   /* halt bit set: a real cart is stopped */
+    if (r->reg.sec  > 59 || r->reg.min > 59 || r->reg.hour > 23) return;
+
+    uint32_t days = (uint32_t)r->reg.yday | ((uint32_t)(r->reg.high & 0x01) << 8);
+    uint64_t total = ((((uint64_t)days * 24u + r->reg.hour) * 60u)
+                      + r->reg.min) * 60u + r->reg.sec;
+    total += secs;
+
+    const uint32_t nsec  = (uint32_t)(total % 60u); total /= 60u;
+    const uint32_t nmin  = (uint32_t)(total % 60u); total /= 60u;
+    const uint32_t nhour = (uint32_t)(total % 24u); total /= 24u;
+    uint64_t ndays = total;
+
+    r->reg.sec  = (uint8_t)nsec;
+    r->reg.min  = (uint8_t)nmin;
+    r->reg.hour = (uint8_t)nhour;
+
+    /* The day counter is 9 bits. Past 511 a real MBC3 sets the sticky overflow
+     * bit and wraps -- games read that bit to notice the clock ran away. */
+    if (ndays > 511u) {
+        r->reg.high |= 0x80;
+        ndays &= 511u;
+    }
+    r->reg.yday = (uint8_t)(ndays & 0xFFu);
+    r->reg.high = (uint8_t)((r->reg.high & ~0x01u) | ((ndays >> 8) & 0x01u));
+
+    /* Keep the latched set in step. Games latch before every read, so this is
+     * belt-and-braces -- but the alternative is that anything reading before
+     * its first latch sees the pre-power-off time. */
+    gb->rtc_latched = *r;
+}
+
+/* Restore the clock from a tail read off the card. */
+static void gb_rtc_tail_load(struct gb_s *gb, const uint8_t in[GB_RTC_TAIL_BYTES]) {
+    for (unsigned i = 0; i < 5; i++) {
+        gb->rtc_real.bytes[i]    = in[i * 4];
+        gb->rtc_latched.bytes[i] = in[20 + i * 4];
+    }
+
+#if GB_RTC_APPLY_ELAPSED
+    const uint32_t saved = (uint32_t)in[40]        | ((uint32_t)in[41] <<  8) |
+                          ((uint32_t)in[42] << 16) | ((uint32_t)in[43] << 24);
+    const uint32_t now   = sd_wall_clock_unix();
+    /* Forward only, and only when BOTH ends are known. Never run the cartridge
+     * clock backwards: Pokemon Gold/Silver punish a clock that moves back (the
+     * daily-event lockout), so a console RTC that is unset, or a save written on
+     * a machine whose clock was ahead of ours, must be left alone rather than
+     * "corrected". Skipping costs the player nothing; guessing costs them a
+     * week of in-game time. */
+    if (saved != 0 && now != 0 && now > saved) {
+        gb_rtc_advance(gb, now - saved);
+    }
+#endif
+}
+
 #if ENABLE_SRAM_AUTOSAVE
 // ===========================================================================
 // Battery-save (.sav) auto-save during gameplay — crash insurance.
@@ -379,7 +500,9 @@ static void sram_autosave_prepare(void) {
 static bool sram_autosave_flush(struct gb_s *gb) {
     size_t save_size = 0;
     gb_get_save_size_s(gb, &save_size);
-    if (save_size == 0) return true;
+    // A type-0x0F cart has no RAM and a save that is nothing but the clock.
+    const bool rtc_tail = gb_cart_has_rtc(gb);
+    if (save_size == 0 && !rtc_tail) return true;
     // `ram` is a fixed 32KB block; carts declaring 64/128KB would run off it.
     if (save_size > SRAM_MAX_BYTES) save_size = SRAM_MAX_BYTES;
 
@@ -451,6 +574,29 @@ static bool sram_autosave_flush(struct gb_s *gb) {
 #if SRAM_AUTOSAVE_DEBUG
     t_write = time_us_32() - t_write0;
 #endif
+
+    // The cartridge clock goes after the RAM. This path opens FA_OPEN_ALWAYS
+    // (no truncate), so an existing tail would SURVIVE a flush rather than be
+    // destroyed — but it would then be stale, holding whatever time the last
+    // full write saw. Rewriting it here keeps the file self-consistent, and at
+    // 48 bytes it is free: a flush costs 26-82ms almost regardless of payload.
+    //
+    // Caveat worth knowing if this feature is ever turned on: the dedupe shadow
+    // covers `ram` only, so a session where the clock advances but cart RAM
+    // never changes produces no flush at all and the tail stays stale until the
+    // next real write or the power-off save. That is the right trade — the
+    // whole point here is NOT writing — but it does mean the tail is only as
+    // fresh as the last RAM change.
+    if (rtc_tail) {
+        uint8_t tail[GB_RTC_TAIL_BYTES];
+        gb_rtc_tail_build(gb, tail);
+        UINT bw = 0;
+        fr = f_write(&fil, tail, sizeof(tail), &bw);
+        if (fr != FR_OK || bw != sizeof(tail)) {
+            printf("E sram_autosave f_write RTC tail: %s (%d)\n", FRESULT_str(fr), fr);
+            goto cleanup;
+        }
+    }
 
     ok = true;
     sram_shadow_sync_all();   // whole file just written: shadow == card
@@ -557,7 +703,11 @@ void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 	UINT br;
 
     gb_get_save_size_s(gb, &save_size);
-	if(save_size>0) {
+	/* Cartridge type 0x0F is MBC3+TIMER+BATTERY with NO cart RAM at all: its
+	 * entire save is the 48-byte clock. Gating purely on save_size skipped it,
+	 * so those carts silently started from a dead clock every boot. */
+	const bool rtc_tail = gb_cart_has_rtc(gb);
+	if(save_size>0 || rtc_tail) {
         shutdown_lcd(false, false);
 
 		sd_card_t *pSD=sd_get_by_num(0);
@@ -593,7 +743,20 @@ void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 			FSIZE_t fsz = f_size(&fil);
 			UINT to_read = (fsz > (FSIZE_t)save_size) ? (UINT)save_size : (UINT)fsz;
 			if (to_read > GB_CART_RAM_ALLOC) to_read = GB_CART_RAM_ALLOC;
-			f_read(&fil,ram,to_read,&br);
+			if (to_read) f_read(&fil,ram,to_read,&br);
+
+			/* The clock sits AFTER the RAM. Seek explicitly rather than reading
+			 * on from where the RAM read stopped -- to_read is clamped twice
+			 * above, so the file position is not reliably at save_size. */
+			if (rtc_tail && fsz >= (FSIZE_t)save_size + GB_RTC_TAIL_BYTES) {
+				uint8_t tail[GB_RTC_TAIL_BYTES];
+				if (f_lseek(&fil, (FSIZE_t)save_size) == FR_OK &&
+				    f_read(&fil, tail, sizeof(tail), &br) == FR_OK &&
+				    br == sizeof(tail)) {
+					gb_rtc_tail_load(gb, tail);
+					printf("I cart RTC restored from .sav\n");
+				}
+			}
 		} else {
 			printf("E f_open(%s) error: %s (%d)\n",save_path,FRESULT_str(fr),fr);
 		}
@@ -630,7 +793,10 @@ void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 	bool success = false;
 
     gb_get_save_size_s(gb, &save_size);
-	if (save_size == 0) {
+	/* A type-0x0F cart has no RAM and a save that is nothing but the clock, so
+	 * "no RAM" is not "nothing to save" (see read_cart_ram_file). */
+	const bool rtc_tail = gb_cart_has_rtc(gb);
+	if (save_size == 0 && !rtc_tail) {
         if (!hold_sd_busy) start_lcd(false, false);
         return;
     }
@@ -676,6 +842,20 @@ void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 		printf("E f_write(%s) error: %s (%d), bw=%u\n",
                save_path, FRESULT_str(fr), fr, (unsigned)bw);
 		goto cleanup;
+	}
+
+	/* Append the cartridge clock. FA_CREATE_ALWAYS truncated the file above, so
+	 * without this the tail on an imported or dumped save is destroyed by the
+	 * first console save -- which was the bug. */
+	if (rtc_tail) {
+		uint8_t tail[GB_RTC_TAIL_BYTES];
+		gb_rtc_tail_build(gb, tail);
+		fr = f_write(&fil, tail, sizeof(tail), &bw);
+		if (fr != FR_OK || bw != sizeof(tail)) {
+			printf("E f_write(%s) RTC tail: %s (%d), bw=%u\n",
+			       save_path, FRESULT_str(fr), fr, (unsigned)bw);
+			goto cleanup;
+		}
 	}
 
 	success = true;

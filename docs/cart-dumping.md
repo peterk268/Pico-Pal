@@ -722,13 +722,28 @@ the MCP7940N.
    written 48 bytes past it — a heap smash. It now clamps to the cart's save
    size and to the buffer. (This also protects against any oversized `.sav` from
    any other tool, so it was worth doing regardless.)
-2. The emulator **does** model the MBC3 clock (`rtc_real`/`rtc_latched` in
-   `walnut_cgb.h`) but never persists it: `gb_get_save_size_s()` returns the RAM
-   size only, and a save written by the console truncates the file to that. So a
-   dumped RTC survives being *read* by the console but is dropped the first time
-   the console *writes* the save. Making the emulator round-trip it is a
-   separate change, tracked in §9.3 — until then, treat the RTC as preserved for
-   PC emulators and for restoring back to the cartridge.
+2. ~~The emulator never persists the clock.~~ **Fixed 2026-09-11.** It models
+   the MBC3 clock (`rtc_real`/`rtc_latched` in `walnut_cgb.h`) and save *states*
+   always carried it, but the `.sav` did not: `gb_get_save_size_s()` returns the
+   RAM size only and `write_cart_ram_file()` opens `FA_CREATE_ALWAYS`, so the
+   first console save truncated any tail away. `sd.h` now reads and writes the
+   48-byte tail on cartridge types `0x0F`/`0x10`, in all three save paths
+   (load, full write, and the incremental auto-save). Two things that were easy
+   to get wrong:
+
+   - The predicate is the **cartridge type**, not `gb->mbc == 3`. The emulator
+     ticks `rtc_real` for any MBC3, so keying off that would have appended a
+     tail to every ordinary MBC3 save, which desktop emulators read as trailing
+     garbage.
+   - Type `0x0F` has **no cart RAM at all**, so `save_size == 0` — and all three
+     paths took that as "nothing to save" and returned early. Those carts would
+     have kept losing their clock even with the tail code in place.
+
+   Loading also adds the real time that passed while the console was off
+   (`GB_RTC_APPLY_ELAPSED`, default on), forward only and only when both the
+   console RTC and the save's timestamp are known — Gold/Silver punish a clock
+   that moves backwards, so an unset RTC skips the correction rather than
+   guessing.
 
 ### 7.4 What this hardware cannot do
 
@@ -816,11 +831,29 @@ Chosen so a dump is immediately *playable*, with no file management:
 | Save | `/GBC/Saves/<TITLE>/save.sav` |
 
 `<TITLE>` is the header title, trailing NULs/spaces trimmed, then run through
-**exactly** the sanitiser in `sd.h` (`sd_build_save_path`): `A–Z a–z 0–9 _ -`
+**exactly** the sanitiser in `sd.h` (`build_save_path`): `A–Z a–z 0–9 _ -`
 survive, everything else becomes `_`. It has to be exactly that function's rule,
 because the emulator derives the save folder from the ROM *filename* — if the
 two sanitisers ever disagree, dumped saves land in a folder the emulator never
-looks in. If the name is empty or collides, append `_2`, `_3`, …
+looks in. If the name is empty it becomes `CART`; if it collides, append `_2`,
+`_3`, …
+
+**Verified 2026-09-11, and it found a bug.** The two character rules do match.
+But the *collision suffix* did not: `dump_rom()` uniquified the ROM filename
+into a local buffer and threw the suffix away, so a second dump of the same
+cartridge wrote `FOO_2.gbc` while its save still went to `Saves/FOO`. The
+console derives `Saves/FOO_2` from that filename, so the new ROM had **no save
+at all** — and worse, it had silently overwritten the *first* dump's save on the
+way past. Two carts whose titles sanitise alike (or truncate alike at 16 chars)
+hit the same path.
+
+The name is now settled **once**, in `job_task()`, by `unique_name()`, which
+bumps the suffix until *both* `/GBC/<NAME>.<ext>` and `/GBC/Saves/<NAME>` are
+free — so the pair can never disagree no matter which half already exists. It
+runs only when a ROM is being written: a **save-only** dump must land in the
+existing folder (that is the point of refreshing a save for a ROM already on the
+card), and a **restore** reads an existing file, where a suffix would simply
+miss.
 
 ### 8.3 Link commands (`esp_link_proto.h`, 0x1B–0x23)
 
@@ -929,9 +962,10 @@ each time, using the global checksum as pass/fail. Raise `clock_hz` the same way
 3. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
    → "dumped, added to your library". Needs the SD-busy affordance the WiFi
    transfer app already has.
-4. **Make the emulator round-trip the MBC3 clock** (§7.3.1): today the console
-   drops the RTC tail the first time it writes a save. Needs `walnut_cgb.h` to
-   expose `rtc_real`/`rtc_latched` for save/restore and `sd.h` to write the tail.
+4. ~~**Make the emulator round-trip the MBC3 clock** (§7.3.1).~~ **Done
+   2026-09-11**, and it needed no `walnut_cgb.h` change at all — `rtc_real`/
+   `rtc_latched` are already reachable from `sd.h`, so the whole fix is in the
+   three save paths plus a wall-clock hook in `rtc.h`.
 5. **Flashing** (§7.5).
 6. Accessory-side support: nothing exists yet and there is no accessory to test
    against; `accessory-port.md` is the contract we would implement to. The first
