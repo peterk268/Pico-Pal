@@ -724,8 +724,21 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
     }
     out->hdr_checksum_calc = sum;
 
+    /* The title field SHRANK mid-generation.  On an original DMG cartridge it is
+     * the 16 bytes 0x0134-0x0143.  On a CGB-era one, 0x013F-0x0142 became a
+     * 4-character manufacturer code and 0x0143 the CGB flag, leaving 11.
+     *
+     * That manufacturer code is printable ASCII, so a scan that just runs until
+     * it hits a non-printable byte walks straight through it and glues 4 junk
+     * characters onto the name.  It hides on most carts because shorter titles
+     * are NUL-padded and the scan stops there -- it only bites when a title
+     * fills its field, which is exactly when you least want a wrong name, since
+     * the console derives the save FOLDER from this. */
+    const unsigned title_max =
+        (out->cgb_flag == 0x80 || out->cgb_flag == 0xC0) ? 11u : 16u;
+
     unsigned n = 0;
-    while (n < 16 && hdr[0x34 + n] >= 0x20 && hdr[0x34 + n] < 0x7F) {
+    while (n < title_max && hdr[0x34 + n] >= 0x20 && hdr[0x34 + n] < 0x7F) {
         ++n;
     }
     while (n > 0 && hdr[0x34 + n - 1] == ' ') {
