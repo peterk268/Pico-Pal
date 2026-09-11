@@ -105,7 +105,17 @@
 // deferred to a future external accessory (docs/pokewalker-handoff.md), so the
 // header is only pulled in when a probe is actually enabled. The file stays in
 // the tree; flipping PW_PROBE_TEST / PW_PROBE_TEST_B back on restores it.
-#if ENABLE_ESP && (PW_PROBE_TEST || PW_PROBE_TEST_B)
+//
+// BOARD_HAS_IR_LED gates it as well now: v6 removed the emitter and receiver
+// outright, so on that board these probes would drive an ESP pin that is wired
+// to the cart port instead and fail with nothing to show for it. The #error is
+// deliberate -- silently compiling out a test someone just switched ON is worse
+// than refusing to build. The IR accessory (docs/cart-dumping.md N4) is how IR
+// comes back on v6, and it will not use this path.
+#if (PW_PROBE_TEST || PW_PROBE_TEST_B) && !BOARD_HAS_IR_LED
+#error "PW_PROBE_TEST needs the on-board IR emitter, which BOARD_REV_6 removed (docs/pokewalker-handoff.md)"
+#endif
+#if ENABLE_ESP && BOARD_HAS_IR_LED && (PW_PROBE_TEST || PW_PROBE_TEST_B)
 #include "pokewalker.h"
 #endif
 
@@ -435,7 +445,10 @@ int main(void)
 	watchdog_update();
 #endif
 
-#if ENABLE_ESP && ESP_IR_BRINGUP_TEST
+#if ESP_IR_BRINGUP_TEST && !BOARD_HAS_IR_LED
+#error "ESP_IR_BRINGUP_TEST needs the on-board IR emitter, which BOARD_REV_6 removed (docs/cart-dumping.md N4)"
+#endif
+#if ENABLE_ESP && BOARD_HAS_IR_LED && ESP_IR_BRINGUP_TEST
 	// IR (docs/ir-and-pokewalker.md §7 Phase 0): configure the ESP's hardware
 	// IrDA SIR encoder on the IR LED and push a known byte pattern through it.
 	// Proves the command path and that UART2 accepted the IrDA config; it does

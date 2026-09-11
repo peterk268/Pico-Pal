@@ -73,29 +73,13 @@
 // video engine live turns out to glitch scanout after all — the flush is short
 // and the render path is SRAM-resident, but this is the untested part.
 #define SRAM_AUTOSAVE_LCD_TEARDOWN 0
-// Board variant: 1 = new HW where IOX P16 is the ESP32 boot-mode strap and the
-// SD card is hardwired-enabled; 0 = legacy HW where IOX P16 is the SD_nEN
-// (active-low SD enable). Kept 0 for backwards compatibility with older boards.
-#ifndef ENABLE_ESP
-#define ENABLE_ESP 0
-#endif
-
-// Board variant: 1 = this board has an accessory on IOX P17, so that pin is a
-// real chip-select OUTPUT (IOX_ACCESSORY_nCS). 0 = no accessory, and P17 must
-// stay an INPUT.
-//
-// P17 was originally SD card detect and on most boards it is still wired to the
-// socket's CD pin — a mechanical switch to GND that is closed whenever a card is
-// seated. Configuring it as an output then drives the IOX high into that short,
-// sinking current continuously for no reason. It has also turned up wired to the
-// IMU's INT pin on at least one board, where driving it fights the LSM6DSO's own
-// output and knocks the IMU off I2C entirely (WHO_AM_I fails -> g_step_ready
-// never set -> no step count and no step flash in the top bar, silently).
-// Input is the safe default on every board built so far; flip this to 1 only for
-// a board that genuinely has an accessory hanging off P17.
-#ifndef BOARD_HAS_ACCESSORY
-#define BOARD_HAS_ACCESSORY 0
-#endif
+// Which physical board this build targets. BOARD_REV_6 is the master switch and
+// ENABLE_ESP / BOARD_HAS_ACCESSORY / BOARD_HAS_IR_LED / ENABLE_CART_PORT are all
+// derived from it — see board_rev.h, which is also included by
+// settings_esp_link.h so the esp_link.c translation unit gets the same answers.
+// Set BOARD_REV_6 there (or -DBOARD_REV_6=1); do not redefine the derived flags
+// here, or the two translation units will disagree.
+#include "board_rev.h"
 
 // ENABLE_ESP is the single master for the ESP32 co-processor: the link feature
 // (esp_link.c) only exists on this board, so turn it on with the board. Must be

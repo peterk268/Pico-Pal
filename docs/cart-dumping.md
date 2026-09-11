@@ -916,7 +916,9 @@ each time, using the global checksum as pass/fail. Raise `clock_hz` the same way
 
 ### 9.3 After bring-up
 
-1. RP2350 client wrappers in `esp_link.c` + the `CART_STATUS` poll.
+1. ~~RP2350 client wrappers in `esp_link.c` + the `CART_STATUS` poll.~~ **Done**
+   — all nine commands wrapped, plus `esp_link_dump_cart_info/status()` for the
+   serial console. Gated by `ENABLE_CART_PORT` (see §9.4).
 2. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
    → "dumped, added to your library". Needs the SD-busy affordance the WiFi
    transfer app already has.
@@ -929,7 +931,39 @@ each time, using the global checksum as pass/fail. Raise `clock_hz` the same way
    one is likely the IR accessory — see N4 for how it gets a hardware SIR
    encoder over one buffered output and one input.
 
-### 9.4 Settled
+### 9.4 The build gate: `BOARD_REV_6`
+
+None of this hardware exists on a v5 board, so it all hangs off one flag in
+**`board_rev.h`** — a new header that is dependency-free and included by *both*
+`settings.h` and `settings_esp_link.h`. That second include is the point:
+`esp_link.c` is its own translation unit and deliberately never includes
+`settings.h`, so a board flag defined only there would read 1 in `main.c` and 0
+in `esp_link.c` with nothing to warn you. Every board-dependent switch belongs
+in `board_rev.h` for that reason.
+
+`BOARD_REV_6` is the master; these are **derived** from it:
+
+| Flag | v5 | v6 | What it controls |
+|------|----|----|------------------|
+| `ENABLE_ESP` | 0 | 1 | the co-processor link |
+| `BOARD_HAS_ACCESSORY` | 0 | 1 | IOX P17 is a chip-select output, not card-detect |
+| `BOARD_HAS_IR_LED` | 1 | **0** | the emitter/receiver came off the board |
+| `ENABLE_CART_PORT` | 0 | 1 | the cart wrappers and (later) `cart_app.h` |
+
+Each derived flag is `#ifndef`-wrapped, so an explicit `-DFLAG=x` still wins.
+That is deliberate and load-bearing: it keeps the **bodged v5 prototype** — ESP
+fitted by hand, no cart port — buildable as `-DENABLE_ESP=1` with
+`BOARD_REV_6` left at 0, which is the board the ESP link was actually validated
+on.
+
+Three combinations `#error` out, because they describe no board that exists:
+cart without ESP (nothing drives the bus), cart without accessory (they are the
+same connector — §3), and cart *with* the IR LED (the IR parts were removed to
+free GPIO32/35 for `CART_EN` and cart pin 31 — N4). The last one also guards the
+console side: `PW_PROBE_TEST` and `ESP_IR_BRINGUP_TEST` now fail the build on a
+v6 target rather than silently driving a pin that is wired somewhere else.
+
+### 9.5 Settled
 
 Recorded so they are not relitigated:
 
