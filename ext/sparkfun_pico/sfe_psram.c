@@ -67,9 +67,58 @@ const uint32_t SFE_PSRAM_MAX_SELECT_FS64 = 125000000;
 // min deselect pulse width = 50ns => 50 * 1e6 fs => 50e7 fs
 const uint32_t SFE_PSRAM_MIN_DESELECT_FS = 50000000;
 
-// from psram datasheet - max Freq with VDDat 3.3v - SparkFun RP2350 boards run at 3.3v.
-// If VDD = 3.0 Max Freq is 133 Mhz
+// LOCAL CHANGE (re-apply on re-vendor). Upstream had 70 MHz with a garbled comment
+// ("max Freq with VDD at 3.3v ... If VDD = 3.0 Max Freq is 133 Mhz") matching neither
+// datasheet figure. Our part is APS6404L-3SQR-SN at VDD 3.3V:
+//     VDD 3.0V +/-10% : 133 MHz wrapped burst
+//     VDD 3.3V +/-10% : 109 MHz wrapped burst
+//     ANY VDD         :  84 MHz LINEAR burst   <-- BINDING LIMIT
+// The RP2350 QMI reads PSRAM LINEARLY (hence PAGEBREAK_VALUE_1024 below -- a linear
+// burst cannot cross the 1024-byte page), so 84 MHz is the ceiling. NOT 109, NOT 133.
+// NEVER set this above 84e6.
+//
+// clockDivider below is a CEILING, so SCK is a STAIRCASE in sys clock and LOWERING the
+// sys clock can RAISE SCK. At 340MHz this constant is INERT (340/4 = 85MHz is 1MHz over
+// the limit, so 340 stays on divider 5 = 68MHz either way). It only bites at <=336MHz.
+// See global.h before touching the system clock -- it is pinned by SD SPI as well.
+// KEPT AT 70e6 DELIBERATELY. The true datasheet ceiling is 84e6 (above), and 80MHz was
+// verified working on HW with RXDELAY=2 -- but raising SCK measurably bought NOTHING:
+// going to 320MHz for divider 4 cost 5.6% of turbo fps and gained no emulation speed,
+// because the workload is CPU-bound and the XIP cache absorbs nearly all ROM fetches.
+// 70e6 also keeps 340MHz on divider 5 (68MHz) and leaves the 360/378MHz paths exactly
+// as they have always shipped. See the 2026-09-14 block in global.h. NEVER exceed 84e6.
 const uint32_t SFE_PSRAM_MAX_SCK_HZ = 70000000;
+
+// LOCAL CHANGE. QMI read-data sample point, in units of HALF a system clock cycle
+// (RP2350 datasheet: "Not necessarily half of an SCK cycle"). Upstream hardcoded 1.
+//
+// Per the datasheet: "At higher SCK frequencies, RXDELAY may need to be increased to
+// account for the round trip delay of the pads, and the clock-to-Q delay of the QSPI
+// memory device." The round trip is a FIXED number of nanoseconds while the SCK period
+// shrinks, so a value that works at 68MHz need not work at 80MHz.
+//
+// This is NOT analytically predictable -- it must be swept on hardware. Sweep 1..7 with
+// DEBUG_PSRAM=1 (settings.h), which byte-compares the whole ROM in PSRAM against the SD
+// file after every load and prints the first mismatch offset. The active value is
+// printed by set_psram_timing() below so the log always says what was tested.
+//
+// MEASURED ON HARDWARE 2026-09-14 -- keep this table, it cost a day to produce:
+//   68MHz (div5 @340MHz), RXDELAY=1 : GOOD. The long-shipping config.
+//   75MHz (div4 @300MHz), RXDELAY=1 : CORRUPT. Kirby threw INVALID OPCODE walking
+//                                     sequentially through the 0x4000-0x7FFF bank window.
+//   80MHz (div4 @320MHz), RXDELAY=1 : BOOT LOOP (died before reaching a ROM load).
+//   80MHz (div4 @320MHz), RXDELAY=2 : GOOD -- full 4MB ROM byte-verified clean, Music
+//                                     and gameplay both fine. So the sample-point theory
+//                                     was RIGHT and 80MHz IS reachable on this board.
+// It is still reverted to 68MHz/RXDELAY=1, because 80MHz bought no measurable speed and
+// the clock needed to reach it cost 5.6% of turbo fps. If you ever raise SCK again, this
+// table says RXDELAY must go to 2 at the same time.
+#ifndef SFE_PSRAM_RXDELAY
+#define SFE_PSRAM_RXDELAY 1u
+#endif
+#if SFE_PSRAM_RXDELAY > 7u
+#error "SFE_PSRAM_RXDELAY is a 3-bit field (0..7)"
+#endif
 
 // PSRAM SPI command codes
 const uint8_t PSRAM_CMD_QUAD_END = 0xF5;
@@ -181,7 +230,17 @@ static void __no_inline_not_in_flash_func(set_psram_timing)(void)
 
     // the maxSelect value is defined in units of 64 clock cycles
     // So maxFS / (64 * fsPerCycle) = maxSelect = SFE_PSRAM_MAX_SELECT_FS64/fsPerCycle
+    // LOCAL CHANGE: keep ONE 64-cycle unit of margin under the PSRAM's 8us tCEM
+    // (max CS-low) limit. Upstream's bare truncation lands on EXACTLY 8.000us at any
+    // sys clock where 125e6 fs divides evenly -- 320MHz is one such clock (maxSelect 40
+    // -> 40*64/320e6 = 8.000us, zero margin), whereas 340MHz (7.906us) and 300MHz
+    // (7.893us) get ~1.3% margin purely by luck of the truncation. tCEM is a HARD max:
+    // the part needs CS deasserted in time to self-refresh. Costs one extra CS break per
+    // 64 cycles of burst -- negligible -- and removes a variable that would otherwise be
+    // indistinguishable from an RXDELAY problem.
     volatile uint8_t maxSelect = SFE_PSRAM_MAX_SELECT_FS64 / fsPerCycle;
+    if (maxSelect > 1)
+        maxSelect -= 1;
 
     //  minDeselect time - in system clock cycle
     // Must be higher than 50ns (min deselect time for PSRAM) so add a fsPerCycle - 1 to round up
@@ -189,11 +248,17 @@ static void __no_inline_not_in_flash_func(set_psram_timing)(void)
 
     volatile uint8_t minDeselect = (SFE_PSRAM_MIN_DESELECT_FS + fsPerCycle - 1) / fsPerCycle;
 
-    printf("Max Select: %d, Min Deselect: %d, clock divider: %d\n", maxSelect, minDeselect, clockDivider);
+    // LOCAL CHANGE: report SCK and RXDELAY too -- the divider alone does not tell you the
+    // rate, and RXDELAY is the thing being swept. Keep this printing; it is the only
+    // record of what a given test build actually ran at.
+    printf("Max Select: %d, Min Deselect: %d, clock divider: %d -> PSRAM SCK %lu Hz, RXDELAY %u\n",
+           maxSelect, minDeselect, clockDivider,
+           (unsigned long)(sysHz / (clockDivider ? clockDivider : 1)),
+           (unsigned)SFE_PSRAM_RXDELAY);
 
     qmi_hw->m[1].timing = QMI_M1_TIMING_PAGEBREAK_VALUE_1024 << QMI_M1_TIMING_PAGEBREAK_LSB | // Break between pages.
                           3 << QMI_M1_TIMING_SELECT_HOLD_LSB | // Delay releasing CS for 3 extra system cycles.
-                          1 << QMI_M1_TIMING_COOLDOWN_LSB | 1 << QMI_M1_TIMING_RXDELAY_LSB |
+                          1 << QMI_M1_TIMING_COOLDOWN_LSB | SFE_PSRAM_RXDELAY << QMI_M1_TIMING_RXDELAY_LSB |
                           maxSelect << QMI_M1_TIMING_MAX_SELECT_LSB | minDeselect << QMI_M1_TIMING_MIN_DESELECT_LSB |
                           clockDivider << QMI_M1_TIMING_CLKDIV_LSB;
 

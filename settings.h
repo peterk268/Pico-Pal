@@ -479,6 +479,14 @@
 
 #define ENABLE_PSRAM 1
 #define ROM_FLASH 0
+// DEBUG_PSRAM=1 byte-verifies the whole ROM in PSRAM against the SD file after every
+// load and prints the first mismatch offset. It is the ONLY reliable test of a PSRAM
+// timing change -- "does the game boot" is not, because corruption in a rarely-taken
+// bank can lurk for minutes.
+// FIXED 2026-09-14: this flag used to CRASH (64 KB verify_buf on an 8 KB stack, see sd.h)
+// -- it was dead for as long as the stacks have been 8 KB, and enabling it looked exactly
+// like PSRAM corruption. It now works; leave it at 0 for normal builds because it re-reads
+// the whole ROM from SD, roughly doubling load time.
 #define DEBUG_PSRAM 0
 
 // TEST HOOK -- leave at 0 for any real build.
