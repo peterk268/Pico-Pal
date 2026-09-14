@@ -250,8 +250,12 @@ bool g_idle_checkin = false;
 //   Game:  after GAME_POCKET_SLEEP_US of no button input while in the pocket, the
 //          device sleeps (menu-sleep path) and only wakes when taken out of the
 //          pocket (in-pocket button presses are ignored).
-// Default OFF (persisted in system.bin, shares the idle_flags byte).
-bool g_pocket_detect = false;
+// Default ON (persisted in system.bin, shares the idle_flags byte). Unlike the
+// chime/Gen2-sync flags the bit is NOT stored inverted: it still means ENABLED,
+// so a card that already has a system.bin keeps whatever the user saved, and
+// only a fresh card (or one whose system.bin is deleted) picks up this default.
+// Safe to default on with no IMU -- imu_pocket_ensure_ready() gates the poll.
+bool g_pocket_detect = true;
 #define GAME_POCKET_SLEEP_US     (2ULL * 1000000ULL)   // in pocket + idle this long -> sleep (tune)
 
 // Power-on chime (the three gated sine tones fired with the homescreen reveal).
@@ -284,8 +288,11 @@ uint8_t g_hidden_apps = 0;
 
 // Gyro "twist-flick" menu gesture (IMU). When ON, a quick wrist-twist of the
 // device opens the in-game menu / MP3 menu — an alternative to SELECT+START.
-// Default OFF (persisted in system.bin idle_flags byte).
-bool g_imu_menu_gesture = false;
+// Default ON (persisted in system.bin idle_flags byte). Stored NON-inverted for
+// the same reason as g_pocket_detect above: existing cards keep their saved
+// value, fresh cards get this default. imu_twist_ensure_ready() gates the poll,
+// so defaulting on is a no-op on a board with no working IMU.
+bool g_imu_menu_gesture = true;
 // Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
 #define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
 
