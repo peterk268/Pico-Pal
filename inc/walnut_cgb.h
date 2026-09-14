@@ -786,6 +786,18 @@ struct gb_s
 	uint8_t num_ram_banks;
 
 	uint16_t selected_rom_bank;
+
+	/* Flat base pointer to the whole ROM image, for the opcode-fetch fast path in
+	 * __gb_step_cpu (see WGB_ROM_FETCH_FAST there). OPTIONAL: leave it NULL and the
+	 * fast path compiles to a NULL test that always falls back to __gb_read16, so a
+	 * front-end that cannot expose a flat ROM keeps working unchanged.
+	 *
+	 * Set it ONLY if gb_rom_read(gb, addr) is exactly rom_base[addr] for every addr --
+	 * i.e. the whole ROM is one contiguous, non-banked buffer. Our front-end mallocs the
+	 * ROM into PSRAM in one block, so it is. MUST be re-assigned whenever that buffer
+	 * moves (it is freed and re-malloc'd per ROM in main.c). */
+	const uint8_t *rom_base;
+
 	/* WRAM and VRAM bank selection not available. */
 	uint8_t cart_ram_bank;
 	uint8_t enable_cart_ram;
@@ -3643,9 +3655,58 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 		break;
 	}
 
-	/* Obtain opcode */
-	
-	oppair = __gb_read16(gb, gb->cpu_reg.pc.reg++);
+	/* Obtain opcode.
+	 *
+	 * WGB_ROM_FETCH_FAST -- the single hottest read in the emulator, taken once per
+	 * instruction. The generic path is __gb_read16(), which on this target is NOT
+	 * RAM-resident: it lands in XIP flash and is reached through a long-branch veneer
+	 * (`bl ____gb_read16_veneer` -> `ldr.w pc,[pc]`), and then does a SECOND indirect
+	 * call through gb->gb_rom_read_16bit. So every instruction paid a veneer hop, an
+	 * unpredictable indirect branch into flash, and a function-pointer call -- and the
+	 * flash code competes for the same XIP cache the PSRAM-resident ROM streams through.
+	 *
+	 * PC is in ROM for the overwhelming majority of fetches, so handle that inline here
+	 * and leave everything else (HRAM-resident code, boot ROM, bank boundaries) to
+	 * __gb_read16. This costs only a shift+add and adds NOTHING to the PGB_HOT section,
+	 * because __gb_step_cpu is already RAM-resident -- which matters, as SRAM runs at
+	 * ~317/342KB with a ~5KB hole during gameplay.
+	 *
+	 * Deliberately EXCLUDED from the fast path, all of which fall through correctly:
+	 *   - rom_base == NULL            front-end opted out
+	 *   - IO_BOOT == 0                boot ROM is overlaid at low addresses
+	 *   - pc == 0x3FFF                the 16-bit read would straddle bank0 -> switchable
+	 *   - pc == 0x7FFF                ...and this one would straddle ROM -> VRAM
+	 *   - pc >= 0x8000                not ROM at all
+	 *   - MBC1 with cart_mode_select  different bank arithmetic (see __gb_read16)
+	 * The unaligned 16-bit load is native on Cortex-M33, and the build already passes
+	 * -fno-strict-aliasing for exactly this class of access. */
+	{
+		const uint16_t pc = gb->cpu_reg.pc.reg;
+		const uint8_t *fetch_base = NULL;
+
+		if (__builtin_expect(gb->rom_base != NULL && gb->hram_io[IO_BOOT] != 0, 1))
+		{
+			if (pc < 0x3FFF)
+				fetch_base = gb->rom_base;
+			else if (pc >= 0x4000 && pc < 0x7FFF &&
+				 !(gb->mbc == 1 && gb->cart_mode_select))
+				/* SIGNED, and deliberately the same expression __gb_read16 uses.
+				 * selected_rom_bank CAN legitimately be 0 here on MBC5, in which
+				 * case this is rom_base - 0x4000 so that 0x4000-0x7FFF maps back
+				 * onto bank 0 -- matching the generic path exactly. Writing it
+				 * unsigned would only reach the same address by wraparound. */
+				fetch_base = gb->rom_base +
+					((int32_t)(gb->selected_rom_bank - 1) * ROM_BANK_SIZE);
+		}
+
+		if (__builtin_expect(fetch_base != NULL, 1))
+		{
+			oppair = *(const uint16_t *)(fetch_base + pc);
+			gb->cpu_reg.pc.reg = pc + 1;
+		}
+		else
+			oppair = __gb_read16(gb, gb->cpu_reg.pc.reg++);
+	}
 	opcode = (uint8_t)oppair; // auto-truncate
 #if (WALNUT_GB_SAFE_DUALFETCH_DMA || WALNUT_GB_SAFE_DUALFETCH_MBC)
   gb->prefetch_invalid=false;
@@ -8116,6 +8177,11 @@ enum gb_init_error_e gb_init(struct gb_s *gb,
 	/* How large the cart RAM is in banks of 8 KiB. Code $01 is unused, but
 	 * some early homebrew ROMs supposedly may use this value. */
 	const uint8_t num_ram_banks[] = { 0, 1, 1, 4, 16, 8 };
+
+	/* Opt-in opcode-fetch fast path: NULL means "use __gb_read16 for everything", which
+	 * is the original behaviour. The front-end assigns this after gb_init() if its ROM
+	 * really is one flat buffer. See the rom_base comment in struct gb_s. */
+	gb->rom_base = NULL;
 
 	gb->gb_rom_read = gb_rom_read;
 	gb->gb_rom_read_16bit = gb_rom_read16;
