@@ -149,6 +149,13 @@ repeating_timer_t pwr_led_timer;
 repeating_timer_t watchdog_timer;
 
 volatile bool battery_task_flag = false;
+// Latched by process_bat_percent() from the gauge's current sign (is_charging(),
+// which battery.h defines -- and battery.h is included after sd.h, so the status
+// bar cannot call it). Cached rather than re-read because update_status_label()
+// deliberately runs on the tick AFTER the battery read to keep gauge I2C off the
+// same loop iteration as the RTC read; this way the "+" costs no extra I2C at all.
+// Updates on the battery tick, so it can lag a plug/unplug by one interval.
+volatile bool g_bat_charging = false;
 bool low_power = false;
 bool low_power_shutdown = false;
 // When set, process_bat_percent() skips the cosmetic low-battery PWR-LED pulse

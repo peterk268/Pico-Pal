@@ -3408,6 +3408,14 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     // static label ~30x/s during the long resting phase).
     static uint32_t last_opa = 0xFFFF; static bool last_steps = false; static const void *last_lbl = NULL;
     const char *want = steps ? g_status_steps_str : g_status_time_str;
+    // The chosen string's CONTENTS change under us too -- the clock minute rolls
+    // over, and the charging "+" appears/disappears on the battery tick. Without
+    // this the text only refreshed when the steps/time rotation flipped, so on a
+    // board with no step reading yet (no IMU, or pre-first-sample) `steps` never
+    // moves and the bar would sit on whatever it was first populated with.
+    static char last_want[32];
+    bool text_changed = strncmp(want, last_want, sizeof(last_want)) != 0;
+    if (text_changed) { strncpy(last_want, want, sizeof(last_want) - 1); last_want[sizeof(last_want) - 1] = 0; }
 #if ENABLE_ESP
     // Bluetooth indicator, shown ONLY on the steps half of the rotation. The
     // time+battery string is already at the bar's width limit in its worst case
@@ -3440,7 +3448,7 @@ static void status_flash_timer_cb(lv_timer_t *t) {
              : g_bt_streaming                      ? BT_ICON_ON
              : (bt_link_busy() || g_bt_scanning)   ? BT_ICON_DIM
                                                    : BT_ICON_NONE;
-    if (label != last_lbl || steps != last_steps || icon != last_icon) {
+    if (label != last_lbl || steps != last_steps || icon != last_icon || text_changed) {
         if (icon == BT_ICON_ON)
             lv_label_set_text_fmt(label, LV_SYMBOL_BLUETOOTH "  %s", want);
         else if (icon == BT_ICON_DIM)
@@ -3450,7 +3458,7 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     }
     last_icon = icon;
 #else
-    if (label != last_lbl || steps != last_steps) lv_label_set_text(label, want);
+    if (label != last_lbl || steps != last_steps || text_changed) lv_label_set_text(label, want);
 #endif
     if (label != last_lbl || opa != last_opa)     lv_obj_set_style_text_opa(label, (lv_opa_t)opa, 0);
     last_opa = opa; last_steps = steps; last_lbl = label;
@@ -3525,8 +3533,10 @@ void update_status_label(lv_obj_t *status_label) {
     int hour12 = now.tm_hour % 12;
     if (hour12 == 0) hour12 = 12;
     const char *ampm = (now.tm_hour >= 12) ? "PM" : "AM";
-    snprintf(g_status_time_str, sizeof(g_status_time_str), "%d:%02d%s  %d%%",
-             hour12, now.tm_min, ampm, bat_percent);
+    // Trailing "+" while plugged in ("3:15PM  85%+"). Cached plug state, so this
+    // costs no I2C here; it follows the battery tick (see g_bat_charging).
+    snprintf(g_status_time_str, sizeof(g_status_time_str), "%d:%02d%s  %d%%%s",
+             hour12, now.tm_min, ampm, bat_percent, g_bat_charging ? "+" : "");
 
     snprintf(g_status_steps_str, sizeof(g_status_steps_str), "%lu steps",
              (unsigned long)g_step_total_today);
