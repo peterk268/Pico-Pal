@@ -350,18 +350,25 @@ void gen2_clock_init(struct gb_s *gb) {
     }
 }
 
+/* Only ever reached from gen2_clock_poll(), which has already established
+ * g_gen2_ok -- so the block is located and there is no fallback to make. (It
+ * used to re-locate here for the in-game menu row, which no longer exists.) */
 static bool gen2_clock_sync(struct gb_s *gb) {
-    gen2_clock_t blk;
-    if (g_gen2_ok) {
-        blk = g_gen2_blk;
-    } else if (!gen2_clock_locate(gb, &blk)) {
-        return false;
-    }
+    const gen2_clock_t blk = g_gen2_blk;
 
     if (blk.calendar) return gen2_clock_sync_calendar(gb, &blk);
 
     const uint16_t day_addr = blk.day;
-    const uint32_t now = sd_wall_clock_unix();
+    /* The CACHED wall clock, deliberately, not sd_wall_clock_unix(): that is a
+     * bounded but BLOCKING I2C transaction (up to 50 ms, ~3 frames) and this
+     * runs from the frame loop -- the cost the comment on gen2_clock_poll()
+     * below says was taken out.
+     *
+     * It also has to be the same source gen2_clock_is_wrong() used to trigger
+     * us. When they differ the check and the repair disagree, and a failed I2C
+     * read here returns 0 and bails while the cached clock keeps the check
+     * firing -- a silent retry every poll interval, forever. */
+    const uint32_t now = gb_rtc_wall_now();
     if (now == 0) return false;          /* no wall clock to sync to */
 
     /* What the game should end up showing. */
@@ -435,6 +442,27 @@ static bool gen2_clock_sync(struct gb_s *gb) {
 
 void gen2_clock_poll(struct gb_s *gb) {
     if (!g_gen2_ok || !g_gen2_auto_clock) return;
+
+    /* Only while the hardware RTC is actually driving the registers. Everything
+     * below assumes the RATE is exact and so any gap must be a bad offset --
+     * true only on the wall-clock path. With rtc_external clear the registers
+     * run off emulated cycles, which drift in turbo and through SD reads, and
+     * this would "repair" that drift by rewriting wStart* every couple of
+     * minutes forever.
+     *
+     * NOT redundant with the wall-clock check inside gen2_clock_is_wrong():
+     * sync_gb_rtc() refreshes the cached sample unconditionally (main.c), so
+     * gb_rtc_wall_now() hands back a perfectly good time even for a cart whose
+     * header has no timer bit -- which is exactly the case this guards. */
+    if (!gb->rtc_external) return;
+
+    /* A halted cartridge clock does not tick -- gb_rtc_advance_seconds()
+     * returns early on bit 6 -- so the registers sit still while the wall clock
+     * runs on. The gap that opens up is the HALT, not a bad offset, and
+     * "repairing" it rewrites wStart* every couple of minutes for as long as
+     * the halt lasts (and on Prism zeroes the cart registers each time). Gen 2
+     * clears the bit on boot, so this only covers the window before it does. */
+    if (gb->rtc_real.reg.high & 0x40) return;
 
     static uint64_t next_us = 0;
     static uint8_t  strikes = 0;

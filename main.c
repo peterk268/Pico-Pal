@@ -68,7 +68,7 @@
 #include "sd.h"
 #include "audio.h"
 #include "rtc.h"
-#include "gen2_clock.h" /* Gen 2 in-game clock sync; needs sd_wall_clock_unix() from rtc.h */
+#include "gen2_clock.h" /* Gen 2 in-game clock sync; needs gb_rtc_wall_now() from rtc.h */
 #include "night_profile.h"
 #include "imu.h"
 #include "step_counter.h"
