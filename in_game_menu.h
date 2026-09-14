@@ -101,6 +101,17 @@ void in_game_screenshot() {
     }
 }
 
+// Point a Gen 2 game's in-game clock at the system clock, so the player never
+// has to run its own clock reset (a trainer-ID password on Gold/Silver, an item
+// in some hacks). The row only exists when gen2_clock.h recognised the ROM, so
+// this cannot fire against something it does not understand.
+void in_game_sync_gen2_clock() {
+    gen2_clock_sync(&gb);
+    if (g_in_game_menu) {
+        g_request_exit_menu = true;   // back to the game so FixTime redraws it
+    }
+}
+
 void ig_toggle_auto_load_state() {
     auto_load_state = !auto_load_state;
 }
@@ -637,7 +648,8 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 26
+// 26 unconditional rows + "Sync Game Clock", which only appears on Gen 2 carts.
+#define IG_MENU_MAX 27
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -728,6 +740,14 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Bluetooth ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
 #endif
+    // Live-menu only, and only on Gen 2 Pokemon carts: gen2_clock_available()
+    // has to actually find FixTime in the loaded ROM, so the row is absent on
+    // everything else. `full &&` short-circuits first, because the PREFS scope
+    // is built from the Settings app with no game running and gb holds no ROM.
+    // Sits directly above Time & Battery, which is where its counterpart lives.
+    if (full && gen2_clock_available(&gb))
+        IG_PUT(((ig_menu_item_t){ "Sync Game Clock", IG_ITEM_ACTION, NULL, NULL, NULL, in_game_sync_gen2_clock, IG_ACT_NONE }));
+
     if (full) IG_PUT(((ig_menu_item_t){
         "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 
@@ -744,6 +764,32 @@ static bool ig_menu_items_init_heap(void) {
     menu_items = (ig_menu_item_t *)malloc(IG_MENU_MAX * sizeof(*menu_items));
     if (!menu_items) { menu_count = 0; return false; }
     menu_count = (uint8_t)ig_build_menu_items(menu_items, IG_MENU_MAX, MENU_SCOPE_FULL);
+
+    // The row count is not fixed any more -- "Sync Game Clock" only exists on a
+    // Gen 2 cart, and the Bluetooth row is build-gated -- while ig_selected and
+    // ig_page_start are statics that outlive a game. Carry a 27-row window into
+    // a 26-row menu and the last page hangs one row off the end, which draws as
+    // a blank line and corrects itself only once the user moves the selection.
+    //
+    // Re-clamp on every open. A no-op whenever the count has not changed, so it
+    // costs nothing and does not disturb the position within a session.
+    if (menu_count == 0) {
+        ig_selected = 0;
+        ig_page_start = 0;
+        return true;
+    }
+    if (ig_selected >= menu_count) ig_selected = (uint8_t)(menu_count - 1);
+
+    const uint8_t max_start = (menu_count > IG_VISIBLE_ITEMS)
+                            ? (uint8_t)(menu_count - IG_VISIBLE_ITEMS) : 0;
+    if (ig_page_start > max_start) ig_page_start = max_start;
+
+    // Keep the cursor inside the window the clamp just moved.
+    if (ig_selected < ig_page_start) {
+        ig_page_start = ig_selected;
+    } else if (ig_selected >= (uint8_t)(ig_page_start + IG_VISIBLE_ITEMS)) {
+        ig_page_start = (uint8_t)(ig_selected - IG_VISIBLE_ITEMS + 1);
+    }
     return true;
 }
 
