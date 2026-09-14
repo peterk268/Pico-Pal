@@ -763,6 +763,16 @@ struct gb_s
 		bool lcd_blank	: 1;
 		/* Set if MBC3O cart is used. */
 		bool cart_is_mbc3O : 1;
+		/* LOCAL DELTA. Set when the front-end owns the MBC3 cartridge clock,
+		 * driving it from a hardware RTC instead of emulated cycles (see
+		 * gb_set_rtc_unix() and gb_rtc_wall_apply() in rtc.h).
+		 *
+		 * Two effects: the cycle-based tick below is suppressed, and the
+		 * game's writes to the clock registers are discarded. Both are
+		 * required -- the tick counts EMULATED cycles, so it runs fast in
+		 * turbo and slow through SD reads, and a game that sets the clock
+		 * itself would otherwise fight the hardware RTC. */
+		bool rtc_external : 1;
 	};
 
 	/* Cartridge information:
@@ -921,6 +931,19 @@ struct gb_s
 	} direct;
 };
 
+/* The latched MBC3 clock register the current RAM-bank select points at.
+ *
+ * Callers reach here having already checked cart_ram_bank >= 0x08. Only
+ * 0x08-0x0C name a register; a game that parks a higher value there used to
+ * index off the end of the 5-byte file, so clamp instead. */
+static inline uint8_t wgb_rtc_latched_reg(const struct gb_s *gb)
+{
+	uint8_t idx = (uint8_t)(gb->cart_ram_bank - 0x08);
+	if(idx > 4)
+		idx = 4;
+	return gb->rtc_latched.bytes[idx];
+}
+
 PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr);
 PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val);
 PGB_HOT void __gb_write16(struct gb_s *gb, uint_fast16_t addr, uint16_t val);
@@ -1026,8 +1049,14 @@ uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
         case 0xA:
         case 0xB:
             if (gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
-                return gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08]
-                     | ((uint16_t)gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08 + 1] << 8);
+            {
+                /* Every address in the window maps to the ONE selected
+                 * register, so a wide read sees that byte repeated. Walking
+                 * bytes[] instead read the neighbouring register (and past the
+                 * end of the 5-byte file for bank 0x0C). */
+                const uint8_t r = wgb_rtc_latched_reg(gb);
+                return (uint16_t)r | ((uint16_t)r << 8);
+            }
             else if (gb->cart_ram && gb->enable_cart_ram)
             {
                 uint16_t offset;
@@ -1153,9 +1182,9 @@ uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
         case 0xB:
             if (gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
             {
-                // RTC bytes are separate; combine manually
-                return gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08]
-                     | ((uint16_t)gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08 + 1] << 8);
+                /* One selected register mirrored across the window. */
+                const uint8_t r = wgb_rtc_latched_reg(gb);
+                return (uint16_t)r | ((uint16_t)r << 8);
             }
             else if (gb->cart_ram && gb->enable_cart_ram)
             {
@@ -1308,12 +1337,9 @@ uint32_t __gb_read32(struct gb_s *gb, uint16_t addr)
         case 0xB:
             if (gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
             {
-                const uint8_t *p =
-                    &gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08];
-                return (uint32_t)p[0]
-                     | ((uint32_t)p[1] << 8)
-                     | ((uint32_t)p[2] << 16)
-                     | ((uint32_t)p[3] << 24);
+                /* One selected register mirrored across the window. */
+                const uint32_t r = wgb_rtc_latched_reg(gb);
+                return r | (r << 8) | (r << 16) | (r << 24);
             }
             else if (gb->cart_ram && gb->enable_cart_ram)
             {
@@ -1471,11 +1497,9 @@ uint32_t __gb_read32(struct gb_s *gb, uint16_t addr)
         case 0xB:
             if (gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
             {
-                // RTC bytes; manual combination
-                return (uint32_t)gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08]
-                     | ((uint32_t)gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08 + 1] << 8)
-                     | ((uint32_t)gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08 + 2] << 16)
-                     | ((uint32_t)gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08 + 3] << 24);
+                /* One selected register mirrored across the window. */
+                const uint32_t r = wgb_rtc_latched_reg(gb);
+                return r | (r << 8) | (r << 16) | (r << 24);
             }
             else if (gb->cart_ram && gb->enable_cart_ram)
             {
@@ -1792,7 +1816,7 @@ PGB_HOT uint8_t __gb_read(struct gb_s *gb, uint16_t addr)
 		}
 		if(gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
 		{
-			return gb->rtc_latched.bytes[gb->cart_ram_bank - 0x08];
+			return wgb_rtc_latched_reg(gb);
 		}
 		else if(gb->cart_ram && gb->enable_cart_ram)
 		{
@@ -2137,9 +2161,19 @@ PGB_HOT void __gb_write(struct gb_s *gb, uint_fast16_t addr, uint8_t val)
 			const uint8_t rtc_reg_mask[5] = {
 				0x3F, 0x3F, 0x1F, 0xFF, 0xC1
 			};
+			/* Only 0x08-0x0C select a register; anything above used to index
+			 * off the end of the 5-byte register file. */
 			uint8_t reg = gb->cart_ram_bank - 0x08;
+			if(reg > 4)
+				reg = 4;
 			//if(reg == 0) gb->counter.rtc_count = 0;
 
+			/* The game OWNS these registers, including under rtc_external --
+			 * the front-end only supplies the tick rate. Pokemon Gen 2 relies
+			 * on this: FixDays reduces the day counter mod 140, writes it back
+			 * through SetClock and re-bases wStartDay against it, and FixTime
+			 * then reads in-game time as (registers + wStart*). Discarding the
+			 * write makes the game re-base on every single save. */
 			gb->rtc_real.bytes[reg] = val & rtc_reg_mask[reg];
 		}
 		/* Do not write to RAM if unavailable or disabled. */
@@ -5504,8 +5538,10 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 			gb->counter.div_count -= DIV_CYCLES;
 		}
 
-		/* Check for RTC tick. */
-		if(gb->mbc == 3 && (gb->rtc_real.reg.high & 0x40) == 0)
+		/* Check for RTC tick. Skipped when the front-end drives the clock
+		 * from a hardware RTC (gb->rtc_external) -- this counts emulated
+		 * cycles, which is not real time. */
+		if(gb->mbc == 3 && !gb->rtc_external && (gb->rtc_real.reg.high & 0x40) == 0)
 		{
 			gb->counter.rtc_count += inst_cycles;
 			while(WGB_UNLIKELY(gb->counter.rtc_count >= RTC_CYCLES))
@@ -7438,8 +7474,10 @@ PGB_HOT static inline void __gb_step_cpu(struct gb_s *gb)
 			gb->counter.div_count -= DIV_CYCLES;
 		}
 
-		/* Check for RTC tick. */
-		if(gb->mbc == 3 && (gb->rtc_real.reg.high & 0x40) == 0)
+		/* Check for RTC tick. Skipped when the front-end drives the clock
+		 * from a hardware RTC (gb->rtc_external) -- this counts emulated
+		 * cycles, which is not real time. */
+		if(gb->mbc == 3 && !gb->rtc_external && (gb->rtc_real.reg.high & 0x40) == 0)
 		{
 			gb->counter.rtc_count += inst_cycles;
 			while(WGB_UNLIKELY(gb->counter.rtc_count >= RTC_CYCLES))
@@ -8235,7 +8273,108 @@ void gb_set_rtc(struct gb_s *gb, const struct tm * const time)
 	gb->rtc_real.bytes[1] = time->tm_min;
 	gb->rtc_real.bytes[2] = time->tm_hour;
 	gb->rtc_real.bytes[3] = time->tm_yday & 0xFF; /* Low 8 bits of day counter. */
-	gb->rtc_real.bytes[4] = time->tm_yday >> 8; /* High 1 bit of day counter. */
+	/* LOCAL DELTA: preserve bit 6 (halt) and bit 7 (day overflow), which belong
+	 * to the game. The stock line assigned tm_yday >> 8 outright and wiped both.
+	 *
+	 * Do not use this to drive a running cartridge -- use
+	 * gb_rtc_advance_seconds(). Games diff these registers against their own
+	 * stored baseline, so writing an absolute time shifts their clock; and
+	 * tm_yday is DAY OF YEAR, unrelated to the cartridge day counter, which
+	 * jumps by 256 past day 255 and runs backwards by 365 every New Year. */
+	gb->rtc_real.bytes[4] = (uint8_t)((gb->rtc_real.bytes[4] & 0xC0)
+	                                  | ((time->tm_yday >> 8) & 0x01));
+}
+
+/* Step the cartridge clock exactly one second, reproducing the cascade (and the
+ * invalid-value rollover quirks) the cycle tick uses. */
+static void wgb_rtc_step_second(struct gb_s *gb)
+{
+	if(gb->rtc_real.reg.sec == 63)     { gb->rtc_real.reg.sec = 0;  return; }
+	if(++gb->rtc_real.reg.sec != 60)   { return; }
+	gb->rtc_real.reg.sec = 0;
+
+	if(gb->rtc_real.reg.min == 63)     { gb->rtc_real.reg.min = 0;  return; }
+	if(++gb->rtc_real.reg.min != 60)   { return; }
+	gb->rtc_real.reg.min = 0;
+
+	if(gb->rtc_real.reg.hour == 31)    { gb->rtc_real.reg.hour = 0; return; }
+	if(++gb->rtc_real.reg.hour != 24)  { return; }
+	gb->rtc_real.reg.hour = 0;
+
+	if(++gb->rtc_real.reg.yday != 0)   { return; }
+	if(gb->rtc_real.reg.high & 1)
+		gb->rtc_real.reg.high |= 0x80;   /* sticky day overflow */
+	gb->rtc_real.reg.high ^= 1;          /* bit 8 of the day counter */
+}
+
+void gb_rtc_advance_seconds(struct gb_s *gb, uint32_t secs)
+{
+	if(secs == 0)
+		return;
+	/* A halted clock does not tick on real hardware either. */
+	if(gb->rtc_real.reg.high & 0x40)
+		return;
+
+	/* The registers are 6/6/5 bits, so a game can legally leave 60-63 in sec.
+	 * Those values have their own rollover quirk, so walk them off one second
+	 * at a time before switching to the closed-form path. */
+	while(secs && (gb->rtc_real.reg.sec  > 59 ||
+	               gb->rtc_real.reg.min  > 59 ||
+	               gb->rtc_real.reg.hour > 23))
+	{
+		wgb_rtc_step_second(gb);
+		secs--;
+	}
+	if(secs == 0)
+		return;
+
+	uint32_t days = (uint32_t)gb->rtc_real.reg.yday
+	              | ((uint32_t)(gb->rtc_real.reg.high & 0x01) << 8);
+	uint64_t total = ((((uint64_t)days * 24u + gb->rtc_real.reg.hour) * 60u)
+	                  + gb->rtc_real.reg.min) * 60u + gb->rtc_real.reg.sec;
+	total += secs;
+
+	gb->rtc_real.reg.sec  = (uint8_t)(total % 60u); total /= 60u;
+	gb->rtc_real.reg.min  = (uint8_t)(total % 60u); total /= 60u;
+	gb->rtc_real.reg.hour = (uint8_t)(total % 24u); total /= 24u;
+
+	/* Past 511 a real MBC3 sets the sticky overflow bit and wraps. */
+	if(total > 511u)
+	{
+		gb->rtc_real.reg.high |= 0x80;
+		total &= 511u;
+	}
+	gb->rtc_real.reg.yday = (uint8_t)(total & 0xFFu);
+	gb->rtc_real.reg.high = (uint8_t)((gb->rtc_real.reg.high & ~0x01u)
+	                                  | ((total >> 8) & 0x01u));
+}
+
+void gb_rtc_rewind_seconds(struct gb_s *gb, uint32_t secs)
+{
+	if(secs == 0)
+		return;
+	if(gb->rtc_real.reg.high & 0x40)
+		return;
+
+	uint32_t days = (uint32_t)gb->rtc_real.reg.yday
+	              | ((uint32_t)(gb->rtc_real.reg.high & 0x01) << 8);
+	/* Recomputing from the fields also normalises the 60-63 values a game may
+	 * have left in them; there is no hardware rewind quirk to preserve. */
+	uint64_t total = ((((uint64_t)days * 24u + gb->rtc_real.reg.hour) * 60u)
+	                  + gb->rtc_real.reg.min) * 60u + gb->rtc_real.reg.sec;
+
+	/* Clamp at zero. The counter cannot represent a negative time, and letting
+	 * it borrow would wrap to day 511 -- which the game reads as a ~1.4 YEAR
+	 * jump forwards, the opposite of what was asked for. */
+	total = (secs >= total) ? 0u : total - secs;
+
+	gb->rtc_real.reg.sec  = (uint8_t)(total % 60u); total /= 60u;
+	gb->rtc_real.reg.min  = (uint8_t)(total % 60u); total /= 60u;
+	gb->rtc_real.reg.hour = (uint8_t)(total % 24u); total /= 24u;
+	gb->rtc_real.reg.yday = (uint8_t)(total & 0xFFu);
+	/* Bit 7 (sticky day overflow) is the game's -- leave it set if it is. */
+	gb->rtc_real.reg.high = (uint8_t)((gb->rtc_real.reg.high & ~0x01u)
+	                                  | ((total >> 8) & 0x01u));
 }
 #endif // WALNUT_GB_HEADER_ONLY
 
@@ -8399,6 +8538,41 @@ void gb_tick_rtc(struct gb_s *gb);
  * \param time	Time structure with date and time.
  */
 void gb_set_rtc(struct gb_s *gb, const struct tm * const time);
+
+/**
+ * Advances the cartridge clock by `secs` seconds, the way the clock in a real
+ * cartridge runs forward. This is how a front-end drives the clock from a
+ * hardware RTC (see gb->rtc_external): the host supplies the RATE, while the
+ * register values keep the origin the game and its save file established.
+ *
+ * Do NOT set these registers to an absolute wall-clock time. Games treat them
+ * as a free-running counter they diff against their own stored baseline --
+ * Pokemon Gen 2 computes in-game time as (registers + wStart*) and rewrites the
+ * day register itself -- so an absolute value shifts the in-game clock by
+ * whatever that baseline happens to hold.
+ *
+ * No-op while the halt bit is set. Safe with out-of-range register values.
+ *
+ * \param gb	An initialised emulator context. Must not be NULL.
+ * \param secs	Seconds of real time to add.
+ */
+void gb_rtc_advance_seconds(struct gb_s *gb, uint32_t secs);
+
+/**
+ * Moves the cartridge clock BACK by `secs` seconds, clamped at zero.
+ *
+ * A real cartridge clock only counts up, so this exists purely so the front-end
+ * can follow a system clock the user deliberately set backwards -- e.g. jumping
+ * ahead to night for an encounter, then returning. It is safe for Pokemon Gen 2:
+ * FixTime computes in-game time as (wStart* + registers) with modular carry, so
+ * smaller register values simply yield an earlier in-game time.
+ *
+ * No-op while the halt bit is set. The sticky day-overflow flag is preserved.
+ *
+ * \param gb	An initialised emulator context. Must not be NULL.
+ * \param secs	Seconds of real time to remove.
+ */
+void gb_rtc_rewind_seconds(struct gb_s *gb, uint32_t secs);
 
 /**
  * Use boot ROM on reset. gb_reset() must be called for this to take affect.
@@ -10054,8 +10228,10 @@ void __gb_step_cpu_x(struct gb_s *gb)
 			gb->counter.div_count -= DIV_CYCLES;
 		}
 
-		/* Check for RTC tick. */
-		if(gb->mbc == 3 && (gb->rtc_real.reg.high & 0x40) == 0)
+		/* Check for RTC tick. Skipped when the front-end drives the clock
+		 * from a hardware RTC (gb->rtc_external) -- this counts emulated
+		 * cycles, which is not real time. */
+		if(gb->mbc == 3 && !gb->rtc_external && (gb->rtc_real.reg.high & 0x40) == 0)
 		{
 			gb->counter.rtc_count += inst_cycles;
 			while(WGB_UNLIKELY(gb->counter.rtc_count >= RTC_CYCLES))

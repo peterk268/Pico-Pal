@@ -291,6 +291,10 @@ void rtc_to_tm(const rtc_time_t *rtc, struct tm *out_tm) {
     out_tm->tm_mon  = rtc->month - 1;       // tm_mon: 0-11
     out_tm->tm_year = rtc->year + 100;      // tm_year: years since 1900
     out_tm->tm_wday = rtc->weekday % 7;     // tm_wday: 0=Sunday, 6=Saturday
+    /* Callers pass a bare stack struct, so this field arrives as garbage and
+     * mktime() reads it: a positive value shifts the result by an hour. The
+     * MCP7940N holds local time already, so there is no DST to apply. */
+    out_tm->tm_isdst = 0;
 
     // Normalize and calculate tm_yday, etc.
     mktime(out_tm);
@@ -377,14 +381,114 @@ struct tm adjust_tm_for_gbc(const struct tm *input) {
 }
 
 
-void sync_gb_rtc(struct gb_s *gb) {
-	struct tm t;
-	if (mcp7940n_get_tm(RTC_I2C_PORT, &t)) {
-		gb_set_rtc(gb, &t); // Feed it directly
-		printf("GBC RTC Set\n");
-	} else {
-		printf("Failed to read RTC\n");
+/* ===========================================================================
+ * Cartridge clock (MBC3 carts with a timer: Pokemon G/S/C and its hacks, ...)
+ *
+ * The hardware RTC is the cartridge clock's METRONOME, not its value. Every
+ * second of real time adds one second to the cart's registers; the registers
+ * themselves keep the origin the game and its save file established, and the
+ * game is free to write them (Gen 2's FixDays does, every time it re-bases).
+ *
+ * This is what SameBoy does -- GB_rtc_set_time() walks rtc_real forward from
+ * last_rtc_second to the current host second -- and the reason NOT to just set
+ * the registers to the wall clock is that games do not read them as a wall
+ * clock. Gen 2 computes in-game time as (registers + wStart*), so an absolute
+ * value displays the wall clock PLUS the player's baseline, and rewriting the
+ * day counter out from under FixDays makes it re-base on every save.
+ *
+ * So: in-game time tracks real time exactly in RATE. To line the displayed
+ * clock up with the wall clock the player sets it once in-game; after that it
+ * cannot drift, because every second here is a real second -- in menus, in
+ * turbo, through SD reads, and (via the .sav RTC tail) while powered off.
+ *
+ * Editing the clock in Settings moves the cart clock the same amount in EITHER
+ * direction, so time can be scrubbed forward to reach night and then back
+ * again. Backwards is not something a real cartridge can do, but the game
+ * copes: Gen 2's FixTime is a modular ADD of the registers onto its own
+ * baseline, so a smaller register value simply reads as an earlier time.
+ *
+ * Reading the MCP7940N is an I2C transaction, far too slow per frame, so the
+ * wall clock is sampled every RTC_WALL_RESYNC_US and interpolated off the
+ * monotonic timer in between.
+ * =========================================================================== */
+
+#define RTC_WALL_RESYNC_US 20000000ull   /* how stale a sample may get */
+#define RTC_WALL_BACKSTEP  5u            /* backward jump that counts as an edit */
+
+static uint32_t rtc_wall_base_unix = 0;  /* 0 = never sampled */
+static uint64_t rtc_wall_base_us   = 0;
+static uint32_t rtc_wall_last      = 0;  /* real second last credited to the cart */
+
+/* Re-read the hardware clock. Only touches I2C when the cached sample has aged
+ * out or was invalidated, so it is cheap to call often. */
+static void gb_rtc_wall_sample(bool force) {
+	const uint64_t now_us = time_us_64();
+	if (!force && rtc_wall_base_unix != 0 &&
+	    (now_us - rtc_wall_base_us) < RTC_WALL_RESYNC_US) {
+		return;
 	}
+	const uint32_t t = sd_wall_clock_unix();
+	if (t == 0) {
+		/* Read failed. Keep interpolating off the last good sample rather
+		 * than freezing or zeroing the cart clock. */
+		return;
+	}
+	rtc_wall_base_unix = t;
+	rtc_wall_base_us   = now_us;
+	if (rtc_wall_last == 0) rtc_wall_last = t;   /* first sample: no catch-up */
+}
+
+/* Pick up a clock the user just edited in Settings, on the next frame rather
+ * than up to RTC_WALL_RESYNC_US later.
+ *
+ * It re-reads immediately instead of only dropping the cache: gb_rtc_wall_apply()
+ * no-ops while there is no sample, so clearing the cache alone left the cart
+ * clock stalled until the 20 s battery/RTC timer happened to come round -- which
+ * is the lag this exists to remove. The caller is sitting in a menu, so one
+ * bounded I2C read here costs nothing.
+ *
+ * rtc_wall_last is deliberately left alone, so gb_rtc_wall_apply() sees the edit
+ * as a jump and applies its forward/backward policy. */
+void gb_rtc_wall_invalidate(void) {
+	rtc_wall_base_unix = 0;
+	gb_rtc_wall_sample(true);
+}
+
+/* Credit the cartridge clock with the real seconds that have passed since the
+ * last call. Safe to call every frame: no I2C, just a 64-bit subtract. */
+void gb_rtc_wall_apply(struct gb_s *gb) {
+	if (!gb->rtc_external || rtc_wall_base_unix == 0) return;
+
+	const uint64_t elapsed = (time_us_64() - rtc_wall_base_us) / 1000000ull;
+	const uint32_t now = rtc_wall_base_unix + (uint32_t)elapsed;
+
+	if (now > rtc_wall_last) {
+		gb_rtc_advance_seconds(gb, now - rtc_wall_last);
+		rtc_wall_last = now;
+	} else if (rtc_wall_last - now > RTC_WALL_BACKSTEP) {
+		/* System clock moved back by a real amount -- a deliberate Settings
+		 * edit. Carry the cart clock back with it, so setting the time forward
+		 * to reach night and then back again returns the game to where it was.
+		 *
+		 * Safe for Pokemon Gen 2: FixTime is (wStart* + registers) with modular
+		 * carry, so a smaller register value just reads as an earlier time.
+		 * Stalling until real time caught up was the alternative, and for a
+		 * correction of any size that means effectively forever. */
+		gb_rtc_rewind_seconds(gb, rtc_wall_last - now);
+		rtc_wall_last = now;
+	}
+	/* Otherwise a sub-second wobble between interpolation and a fresh sample:
+	 * ignore it, so the second is credited on the next pass instead of lost. */
+}
+
+/* Periodic entry point: force a fresh hardware read, then apply. */
+void sync_gb_rtc(struct gb_s *gb) {
+	gb_rtc_wall_sample(true);
+	if (rtc_wall_base_unix == 0) {
+		printf("Failed to read RTC\n");
+		return;
+	}
+	gb_rtc_wall_apply(gb);
 }
 
 // Push MCP7940N wall-clock into the on-chip aon_timer so FatFs's

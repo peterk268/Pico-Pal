@@ -289,6 +289,11 @@ int build_save_path_from_flash(save_type_t type, char *out_path, size_t out_path
  * esp_link.c's gpio_write(). */
 extern uint32_t sd_wall_clock_unix(void);
 
+/* Drops rtc.h's cached wall-clock sample so a clock the user just edited
+ * reaches a running cartridge on the next frame instead of up to 20 s later.
+ * Same forward-declaration pattern as sd_wall_clock_unix() above. */
+extern void gb_rtc_wall_invalidate(void);
+
 /* Only cartridge types 0x0F (MBC3+TIMER+BATTERY, no RAM) and 0x10 (+RAM) have
  * a clock.
  *
@@ -3173,6 +3178,7 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
         if (prev_start && !start) {
             mcp7940n_set_tm(RTC_I2C_PORT, &draft_tm);
             sync_aon_from_mcp7940n();   // keep SD file timestamps on the new time
+            gb_rtc_wall_invalidate();   // and let a running cartridge see it now
             break;
         }
         // B → exit without saving. Drain the release first so the caller's menu
