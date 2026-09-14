@@ -438,6 +438,19 @@ static void gb_rtc_wall_sample(bool force) {
 	if (rtc_wall_last == 0) rtc_wall_last = t;   /* first sample: no catch-up */
 }
 
+/* The wall clock WITHOUT touching I2C: the last sample plus the monotonic timer.
+ * 0 if the hardware clock has never been read.
+ *
+ * Exists so callers that run often can ask the time for free. Going through
+ * mcp7940n_get_tm() instead costs a blocking I2C transaction AND a ~50-char
+ * printf -- about a quarter of a frame over UART, which is fine once at boot
+ * and not fine on a repeating check. */
+uint32_t gb_rtc_wall_now(void) {
+	if (rtc_wall_base_unix == 0) return 0;
+	return rtc_wall_base_unix
+	     + (uint32_t)((time_us_64() - rtc_wall_base_us) / 1000000ull);
+}
+
 /* Pick up a clock the user just edited in Settings, on the next frame rather
  * than up to RTC_WALL_RESYNC_US later.
  *

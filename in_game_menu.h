@@ -101,17 +101,6 @@ void in_game_screenshot() {
     }
 }
 
-// Point a Gen 2 game's in-game clock at the system clock, so the player never
-// has to run its own clock reset (a trainer-ID password on Gold/Silver, an item
-// in some hacks). The row only exists when gen2_clock.h recognised the ROM, so
-// this cannot fire against something it does not understand.
-void in_game_sync_gen2_clock() {
-    gen2_clock_sync(&gb);
-    if (g_in_game_menu) {
-        g_request_exit_menu = true;   // back to the game so FixTime redraws it
-    }
-}
-
 void ig_toggle_auto_load_state() {
     auto_load_state = !auto_load_state;
 }
@@ -648,8 +637,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-// 26 unconditional rows + "Sync Game Clock", which only appears on Gen 2 carts.
-#define IG_MENU_MAX 27
+#define IG_MENU_MAX 26
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -740,14 +728,10 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Bluetooth ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
 #endif
-    // Live-menu only, and only on Gen 2 Pokemon carts: gen2_clock_available()
-    // has to actually find FixTime in the loaded ROM, so the row is absent on
-    // everything else. `full &&` short-circuits first, because the PREFS scope
-    // is built from the Settings app with no game running and gb holds no ROM.
-    // Sits directly above Time & Battery, which is where its counterpart lives.
-    if (full && gen2_clock_available(&gb))
-        IG_PUT(((ig_menu_item_t){ "Sync Game Clock", IG_ITEM_ACTION, NULL, NULL, NULL, in_game_sync_gen2_clock, IG_ACT_NONE }));
-
+    // No "Sync Game Clock" row on purpose: gen2_clock_poll() keeps a Gen 2
+    // game's clock on the system clock by itself, and a button for it read as
+    // "you must do this every time you change the clock", which is the opposite
+    // of what happens.
     if (full) IG_PUT(((ig_menu_item_t){
         "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 

@@ -264,6 +264,16 @@ bool g_pocket_detect = false;
 // then has nothing to gate.
 bool g_startup_chime = true;
 
+// Keep a Gen 2 Pokemon game's in-game clock pinned to the system clock
+// (gen2_clock.h). On by default, because a game whose clock disagrees with the
+// handheld is the thing people actually hit; switching it off is for deliberately
+// running the game on a different time to the real world -- playing at in-game
+// night during the day, say -- which is the only reason to want them apart.
+// Default ON, so it is persisted INVERTED in system.bin's idle_flags byte
+// (SETTINGS_GEN2SYNC_DISABLED), the same way the chime above is: existing files
+// wrote that byte zeroed, and 0 has to read back as "sync on".
+bool g_gen2_auto_clock = true;
+
 // Home-screen app visibility. Bit N (N = launcher_app_t) set = that app is
 // HIDDEN from the launcher carousel. Settings is never hideable — it is the only
 // way back to this screen, so hiding it would strand the user — and the Hide Apps

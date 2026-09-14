@@ -5686,6 +5686,9 @@ typedef struct {
 // file zeroed this byte, so the bit has to mean DISABLED for those files to read
 // back as "chime on". (The three flags above default to off, hence "enabled".)
 #define SETTINGS_CHIME_DISABLED    0x08  // !g_startup_chime (power-on chime off)
+// Also INVERTED, and for the same reason as the chime: Gen 2 clock sync defaults
+// to ON, so a zeroed byte in an existing file must read back as enabled.
+#define SETTINGS_GEN2SYNC_DISABLED 0x10  // !g_gen2_auto_clock (Gen 2 clock sync off)
     // Home-screen app visibility bitmask (g_hidden_apps): bit N = launcher_app_t
     // N is HIDDEN. Lands in the 284-byte layout's TRAILING PADDING, so sizeof
     // doesn't move and no new tolerant-read tier is needed: existing files wrote
@@ -5791,7 +5794,8 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .idle_flags = (uint8_t)((g_idle_checkin ? SETTINGS_IDLE_ENABLED : 0) |
                                 (g_pocket_detect ? SETTINGS_POCKET_ENABLED : 0) |
                                 (g_imu_menu_gesture ? SETTINGS_TWISTMENU_ENABLED : 0) |
-                                (g_startup_chime ? 0 : SETTINGS_CHIME_DISABLED)),
+                                (g_startup_chime ? 0 : SETTINGS_CHIME_DISABLED) |
+                                (g_gen2_auto_clock ? 0 : SETTINGS_GEN2SYNC_DISABLED)),
         // Settings can never be hidden (see g_hidden_apps) — mask its bit off on
         // the way out so a stale/garbage file can't persist an unreachable state.
         .hidden_apps = (uint8_t)(g_hidden_apps & ~(1u << APP_SETTINGS)),
@@ -5930,6 +5934,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_pocket_detect       = (s.idle_flags & SETTINGS_POCKET_ENABLED) != 0;
     g_imu_menu_gesture    = (s.idle_flags & SETTINGS_TWISTMENU_ENABLED) != 0;
     g_startup_chime       = (s.idle_flags & SETTINGS_CHIME_DISABLED) == 0;
+    g_gen2_auto_clock     = (s.idle_flags & SETTINGS_GEN2SYNC_DISABLED) == 0;
     // Clamp to real apps and force Settings visible: the launcher walks this mask
     // to build its carousel, so a bit for an app that no longer exists (or for
     // Settings itself) would hide a slot the user can't get back.

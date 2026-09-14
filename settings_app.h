@@ -32,7 +32,7 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    17
+#define SETTINGS_HUB_MAX    18
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
@@ -64,6 +64,18 @@ static void settings_toggle_startup_chime(void) {
     g_startup_chime = !g_startup_chime;
 }
 #endif
+
+// --- Game Clock Sync: keep a Gen 2 Pokemon game's in-game clock on the system
+//     clock (gen2_clock.h). Hub-only, like the chime: it is not per-game, and a
+//     row in the in-game menu read as "you must press this whenever the clock
+//     changes", which is the opposite of what it does. Turn it OFF to run a game
+//     on a deliberately different time to the real world. ---
+static void settings_get_gen2_clock_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_gen2_auto_clock ? "ON" : "OFF");
+}
+static void settings_toggle_gen2_clock(void) {
+    g_gen2_auto_clock = !g_gen2_auto_clock;
+}
 
 // --- Reset Wallpaper: delete BOTH of the user's wallpapers (the day and night
 //     pictures the Photo Viewer's "Set as Wallpaper" writes) so the launcher
@@ -478,6 +490,11 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
         settings_toggle_startup_chime, settings_toggle_startup_chime,
         settings_toggle_startup_chime, IG_ACT_NONE }));
 #endif
+    // Gen 2 Pokemon in-game clock sync. Only offered here -- see the helpers above.
+    SET_PUT(((ig_menu_item_t){
+        "Game Clock Sync ", IG_ITEM_TOGGLE, settings_get_gen2_clock_text,
+        settings_toggle_gen2_clock, settings_toggle_gen2_clock,
+        settings_toggle_gen2_clock, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
         "Display Offset  ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
