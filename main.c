@@ -686,6 +686,17 @@ restart_rom:
 		goto out;
 	}
 
+	// MARK: - Cartridge clock (MBC3 + TIMER carts)
+	// Make the hardware RTC the cart clock's metronome instead of emulated
+	// cycles: one real second = one cart second, so the in-game clock cannot
+	// drift in turbo, in menus or through SD reads. gb_rtc_wall_apply() below
+	// feeds it. The game still owns the register VALUES (Gen 2 rewrites them).
+	// The readability check is the fallback path: with a dead or never-set
+	// MCP7940N there is nothing to drive the clock from, so leave the core's
+	// cycle tick in charge rather than freezing the cart clock outright.
+	gb.rtc_external = gb_cart_has_rtc(&gb) && (sd_wall_clock_unix() != 0);
+	printf("Cart RTC: %s\n", gb.rtc_external ? "wall clock" : "emulated");
+
 	// MARK: - MBC7 accelerometer (Kirby Tilt 'n' Tumble, Command Master, ...)
 	// A blank 93LC56 EEPROM reads 0xFF; pre-fill the 256-byte cart RAM backing
 	// store so a save-less cart matches real hardware. read_cart_ram_file()
@@ -929,6 +940,11 @@ restart_rom:
 		// off in walnut_cgb.h — those break some games. Use gb_run_frame() to
 		// fall back to the original byte-by-byte path. Just be sure to re-add
 		// PGB-HOT to the functions as we removed them to save SRAM since unused.
+		// Cart clock tracks real time, not emulated cycles, so it has to be
+		// refreshed outside the CPU loop. No I2C here -- it interpolates off
+		// the monotonic timer between the 20 s hardware reads (rtc.h).
+		gb_rtc_wall_apply(&gb);
+
 		gb_run_frame_dualfetch(&gb);
 
 #if ENABLE_ESP
