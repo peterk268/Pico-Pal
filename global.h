@@ -335,8 +335,40 @@ volatile bool g_bt_scanning = false;
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
 #define SAFE_OVERCLOCK 1
 // Keep normal clock as an integer multiple of DPI_PCLK (20MHz) so the DPI PIO pixel clock divider is integer.
-// 340MHz = 17×20MHz: best audio balance (+0.39% at 44.1kHz, -1.18% at 48kHz) while still giving
-// ~6% more throughput vs 320MHz for demanding GBC games (e.g. Shantae).
+// 340MHz = 17x20MHz.
+//
+// THIS CLOCK IS PINNED BY THREE THINGS, AND THE CPU IS ONLY ONE OF THEM. Before changing
+// it, compute ALL of:
+//   (a) PSRAM SCK = sys / ceil(sys / SFE_PSRAM_MAX_SCK_HZ)   [sfe_psram.c]
+//   (b) SD SPI    = clk_peri / (2 * postdiv); clk_peri FOLLOWS clk_sys; target 25MHz
+//   (c) DPI pclk  = sys / 20MHz must be an INTEGER (scanvideo panics otherwise)
+//
+//      sys   PSRAM SCK      SD SPI          measured result
+//      340   68.0 (div 5)   24.29 (340/14)  BASELINE -- Shantae turbo ~90fps
+//      320   80.0 (div 4)   22.86 (320/14)  tested 2026-09-14: turbo 85fps, REVERTED
+//      300   75.0 (div 4)   25.00 (300/12)  tested 2026-09-14: broke BOTH, reverted
+//
+// === 2026-09-14: 320MHz TESTED ON HARDWARE AND REJECTED. Do not retry. ===
+// The theory was that the ROM lives in PSRAM, so raising PSRAM SCK (68->80MHz, +18%)
+// would outweigh the -5.9% CPU. It did not. Measured: **turbo 90fps -> 85fps (-5.6%)**,
+// i.e. the loss tracked the CPU clock almost exactly and the extra PSRAM bandwidth bought
+// NOTHING. ROM load also fell ~4% (1631 KB/s, tracking the slower SD clock).
+// CONCLUSION: GBC emulation here is **CPU-BOUND, not PSRAM-bandwidth-bound** -- the XIP
+// cache absorbs nearly all ROM fetches, so SCK only matters on a miss. Do not trade CPU
+// clock for PSRAM bandwidth again. The remaining win is on the CPU side (the per-
+// instruction __gb_read16 fetch goes through a veneer into XIP flash plus a function-
+// pointer indirection), which needs no clock change at all.
+// NOTE 80MHz PSRAM itself is FINE and was verified clean (full 4MB byte-compare) with
+// SFE_PSRAM_RXDELAY=2 -- it simply is not worth the CPU it costs to reach.
+//
+// === 300MHz also tested and rejected the same day ===
+// SD SPI jumped 24.29 -> 25.00MHz. spi_set_baudrate never EXCEEDS the 25MHz target, but
+// the quantization moves with clk_peri: at 300MHz the only achievable rates are 150/n --
+// 25.00 (n=6) or 21.43 (n=7). There is NO ~24.3 option. 25.00MHz is the SD default-speed
+// ceiling itself, on a link already documented as having ~zero timing margin, and it gave
+// immediate "Invalid CRC received" storms. PSRAM also corrupted at 75MHz/RXDELAY=1.
+//
+// Audio does NOT pin this any more (fractional I2S divider is near-exact at any clock).
 #define SYS_CLOCK_NORMAL_KHZ 340000u
 // 378MHz = 15×25.2MHz: use this instead of 340MHz when HDMI output is enabled (HSTX hstx_csr_clkdiv=15).
 #define SYS_CLOCK_HDMI_KHZ 378000u

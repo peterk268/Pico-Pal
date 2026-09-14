@@ -2430,12 +2430,34 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     // Rewind file
     f_lseek(&fil, 0);
 
-    uint8_t verify_buf[BLOCK_SIZE];
+    // FIXED 2026-09-14: this was `uint8_t verify_buf[BLOCK_SIZE]` -- a 64 KB array on an
+    // 8 KB stack. GCC reserves the whole frame at function ENTRY, so merely calling
+    // load_cart_rom_file() with DEBUG_PSRAM=1 smashed the stack before a single line of
+    // it ran: you saw "LOADING" and then a reset, with "I ROM size =" never printed.
+    // DEBUG_PSRAM had been unusable for as long as the stacks have been 8 KB.
+    // See the project rule: big buffers go on the HEAP, never the stack.
+    //
+    // The buffer MUST land in SRAM or the test is worthless -- a PSRAM-resident compare
+    // buffer would be checking PSRAM against PSRAM and could agree while both are wrong.
+    // 4 KB is small enough to fit the SRAM hole at this point in the boot (~8 KB) and is
+    // just the f_read chunk size; it has nothing to do with the SD block size.
+    #define PSRAM_VERIFY_CHUNK 4096u
+    uint8_t *verify_buf = (uint8_t *)malloc(PSRAM_VERIFY_CHUNK);
+    if (!verify_buf) {
+        printf("E verify: could not allocate %u-byte compare buffer -- SKIPPING\n",
+               (unsigned)PSRAM_VERIFY_CHUNK);
+        goto verify_done;
+    }
+    if (((uintptr_t)verify_buf >> 24) != 0x20u) {
+        printf("W verify: compare buffer landed at %p (NOT SRAM) -- this test is "
+               "comparing PSRAM against PSRAM and cannot be trusted\n", (void *)verify_buf);
+    }
+
     uint32_t verify_offset = 0;
     bool mismatch_found = false;
 
     for (;;) {
-        fr = f_read(&fil, verify_buf, BLOCK_SIZE, &br);
+        fr = f_read(&fil, verify_buf, PSRAM_VERIFY_CHUNK, &br);
         if (fr != FR_OK) {
             printf("E verify read error: %s (%d)\n", FRESULT_str(fr), fr);
             mismatch_found = true;
@@ -2454,13 +2476,21 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
         }
 
         verify_offset += br;
+        if (mismatch_found) break;   // stop at the FIRST bad chunk -- the message says
+                                     // "first mismatch", so don't keep scanning and
+                                     // print it once per bad chunk.
     }
 
+    free(verify_buf);
+
     if (!mismatch_found) {
-        printf("✅ Verification successful: PSRAM contents match SD file!\n");
+        printf("✅ Verification successful: %lu bytes of PSRAM match the SD file\n",
+               (unsigned long)verify_offset);
     } else {
-        printf("❌ Verification failed.\n");
+        printf("❌ Verification FAILED after %lu bytes.\n", (unsigned long)verify_offset);
     }
+verify_done:
+    ;
 #endif
 #else
     // Stream ROM file into flash
