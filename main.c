@@ -673,6 +673,15 @@ restart_rom:
 	}
 	ret = gb_init(&gb, &gb_rom_read, &gb_rom_read16, &gb_rom_read32,
 		      &gb_cart_ram_read, &gb_cart_ram_write, &gb_error, NULL);
+
+	// Enable the opcode-fetch fast path (WGB_ROM_FETCH_FAST in __gb_step_cpu). Valid
+	// only because `rom` is ONE flat malloc'd image, so gb_rom_read(gb, addr) is exactly
+	// rom[addr] -- which lets the hot loop skip the veneer into XIP flash and the
+	// gb_rom_read_16bit function-pointer call on every single instruction.
+	// MUST be re-assigned here on every load: `rom` is freed and re-malloc'd per ROM, so
+	// a stale pointer would fetch from a dead buffer. gb_init() defaults it to NULL, and
+	// NULL simply falls back to __gb_read16 for everything.
+	gb.rom_base = rom;
 #if ENABLE_BOOTROM
 	printf("Setting Boorom");
 	gb_set_bootrom(&gb, dmg_bootrom_read); // attach boot ROM
