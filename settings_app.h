@@ -490,14 +490,14 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
         settings_toggle_startup_chime, settings_toggle_startup_chime,
         settings_toggle_startup_chime, IG_ACT_NONE }));
 #endif
+    SET_PUT(((ig_menu_item_t){
+        "Display Offset  ", IG_ITEM_VALUE, settings_get_disp_offset_text,
+        settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
     // Gen 2 Pokemon in-game clock sync. Only offered here -- see the helpers above.
     SET_PUT(((ig_menu_item_t){
         "Game Clock Sync ", IG_ITEM_TOGGLE, settings_get_gen2_clock_text,
         settings_toggle_gen2_clock, settings_toggle_gen2_clock,
         settings_toggle_gen2_clock, IG_ACT_NONE }));
-    SET_PUT(((ig_menu_item_t){
-        "Display Offset  ", IG_ITEM_VALUE, settings_get_disp_offset_text,
-        settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
     // Reset the Photo Viewer's day + night wallpapers (revert to the built-in default).
     SET_PUT(((ig_menu_item_t){ "Reset Wallpaper", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_wallpaper, IG_ACT_NONE }));
     // Which apps appear on the home-screen carousel (Settings itself is always shown).
