@@ -698,6 +698,10 @@ restart_rom:
 	gb.rtc_external = gb_cart_has_rtc(&gb) && (sd_wall_clock_unix() != 0);
 	printf("Cart RTC: %s\n", gb.rtc_external ? "wall clock" : "emulated");
 
+	// Locate a Gen 2 game's clock offset block once, so gen2_clock_poll() in
+	// the frame loop can keep the in-game clock on the system clock by itself.
+	gen2_clock_init(&gb);
+
 	// MARK: - MBC7 accelerometer (Kirby Tilt 'n' Tumble, Command Master, ...)
 	// A blank 93LC56 EEPROM reads 0xFF; pre-fill the 256-byte cart RAM backing
 	// store so a save-less cart matches real hardware. read_cart_ram_file()
@@ -945,6 +949,12 @@ restart_rom:
 		// refreshed outside the CPU loop. No I2C here -- it interpolates off
 		// the monotonic timer between the 20 s hardware reads (rtc.h).
 		gb_rtc_wall_apply(&gb);
+
+		// Gen 2 only, and self-rate-limiting: recomputes what the game is
+		// DISPLAYING (its offsets + our registers) and repairs the offset if it
+		// has drifted off the system clock. Silent unless a save's offset is
+		// actually wrong. No-op on every other cart.
+		gen2_clock_poll(&gb);
 
 		gb_run_frame_dualfetch(&gb);
 
