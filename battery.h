@@ -165,6 +165,9 @@ void process_bat_percent() {
     int16_t current_mA = get_average_current_mA();
     uint16_t voltage_mV = read_voltage_mV();
 
+    // Publish the plug state for the status bar's "+" (see g_bat_charging).
+    g_bat_charging = is_charging(current_mA);
+
 #if AVG_CURRENT_DRAW
     record_current_sample(current_mA);
 #endif
