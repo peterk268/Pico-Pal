@@ -56,6 +56,25 @@ void audio_extend_window(void);
 void audio_reset_window(void);
 
 /**
+ * Battery-save support: advance the APU by one frame WITHOUT rendering.
+ *
+ * audio_callback() is the only thing that applies queued register writes and
+ * clocks the frame sequencer, so a mode that stops calling it (MODE_POWERSAVE
+ * skips the whole audio block in main.c) freezes the live synthesis state while
+ * the emulated CPU keeps writing sound registers -- and those writes are then
+ * discarded (see the queue reset in audio_write). Resuming from that stale
+ * snapshot is silent until the game happens to rewrite NR50/NR51/NR52, because
+ * apply_reg() gates every per-channel write on the APU power bit and the
+ * renderers gate on the per-channel enables. Exactly the save-state hazard
+ * described below, hit once per mode toggle instead of once per load.
+ *
+ * Call this once per emulated frame in place of audio_callback(). It costs a
+ * few hundred cycles -- the per-sample synthesis is what battery save is
+ * actually skipping -- and leaves the engine where a rendered frame would have.
+ */
+void audio_drain_frame(void);
+
+/**
  * RP2350-GBC save-state support.
  *
  * The APU's synthesis state (channel enables, frequency + envelope + length
