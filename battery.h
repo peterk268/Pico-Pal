@@ -115,9 +115,55 @@ void shutdown_peripherals(bool keep_i2c);
 
 // --- Configurable parameters ---
 #define LOW_POWER_THRESHOLD      20  // Warning threshold
-#define CRITICAL_SHUTDOWN_THRESH 5   // Shutdown threshold
-#define RECOVERY_THRESHOLD       7   // Recovery threshold
-#define BATTERY_VOLTAGE_SHUTDOWN_mV 3700 // Voltage threshold for shutdown 
+
+// Shut down at the gauge's OWN 0%, not at a percentage above it. Verified against
+// the BQ27427 TRM (SLUUCD5B, rev June 2026) -- section refs below are to it.
+//
+// The part is Impedance Track: StateOfCharge (0x1C) is RemainingCapacity over
+// FullChargeCapacity, and RemainingCapacity is the charge it predicts can still
+// be drawn BEFORE the pack reaches Terminate Voltage at the present load and
+// temperature (7.4.2.3.6). Its 0% therefore already means "about to reach the
+// configured floor", not "cell is flat" -- the protective reserve lives inside
+// the gauge. Cutting at 5% stacked a second reserve on the first and gave away
+// ~75mAh of the 1500mAh pack for margin that already existed.
+//
+// Three TRM facts this rests on:
+//  - Terminate Voltage is State subclass 82, offset 10, default 3200mV. Block 0
+//    covers offsets 0..31, so it reads at 0x4A(MSB)/0x4B(LSB) -- same window
+//    set_design_capacity() already uses for offset 6. config_battery_monitor()
+//    never writes it, so 3200mV is what we are actually running.
+//  - SoC hits 0% at Terminate Voltage + Delta Voltage, where Delta Voltage
+//    (offset 29 -> 0x5D/0x5E) is the load-spike margin the gauge LEARNS from this
+//    board and adds automatically (7.4.2.3.15). That is what covers the save-state
+//    SD burst on the shutdown path. Caveat: it defaults to 1mV and only updates
+//    after a >=500s discharge ends, capped at Max Delta Voltage (200mV) -- so on a
+//    freshly configured gauge the spike margin is not there yet, it accrues.
+//  - TermV Valid t (IT Cfg, offset 78, default 2s): a dip below Terminate Voltage
+//    lasting 2s FORCES SoC to zero regardless of the prediction. So 0% already
+//    means "predicted terminate, or actually sagged to 3200mV" -- the gauge is not
+//    purely trusting its own model here.
+//
+// Reserve Cap-mAh (offset 3) defaults to 0 and is ignored anyway at the default
+// Load Mode, so there is no hidden post-zero buffer to lean on.
+#define CRITICAL_SHUTDOWN_THRESH 0   // Shutdown threshold (gauge 0% == terminate voltage)
+#define RECOVERY_THRESHOLD       3   // Recovery threshold
+
+// Hard brownout backstop, OR'd with the percent rule -- it used to be AND'ed,
+// where it could never actually bind: a pack at 5% SoC is far below 3700mV
+// anyway, so the old rule was a pure percent cut with a dead voltage term. Now
+// that the percent side trusts the gauge completely, this is the one check that
+// does NOT, and it is what catches a gauge that has lost its learning and is
+// still reporting charge into a collapsing pack.
+//
+// Sits just below the gauge's 3200mV terminate so it is never the first to fire
+// on a pack that is merely sagging. It is nowhere near a hardware limit: the
+// TLV62595 runs to a 2.2V UVLO and goes 100% duty below roughly VOUT + IOUT *
+// (26mR + inductor DCR), i.e. ~3.35V in, so under that the 3.3V rail simply
+// tracks the pack down -- and every load on it is specced to 2.7V (DAC3101 AVDD
+// 2.7V min, SD, PSRAM). The real hardware floor is the BQ25616 dropping BATFET at
+// V_BAT_DPL, 2.18-2.62V. So if this ever false-trips there is room to lower it.
+#define BATTERY_VOLTAGE_SHUTDOWN_mV 3150 // Voltage threshold for shutdown
+#define BATTERY_VOLTAGE_RECOVER_mV  3300 // Hysteresis before the above un-latches
 
 void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy);
 
@@ -221,17 +267,6 @@ void process_bat_percent() {
             }
         }
 
-        // --- Critical shutdown ---
-        if (percent <= CRITICAL_SHUTDOWN_THRESH && !is_charging(current_mA) && voltage_mV <= BATTERY_VOLTAGE_SHUTDOWN_mV) {
-            if (!low_power_shutdown) {
-                low_power_shutdown = true;
-                // main loop handles saving
-                // faster pulse seems to mess up w timings
-                // remove_pwr_led_flash();
-                // setup_pwr_led_flash(15); // Fast pulse for critical.. has watchdog
-            }
-        }
-
     } else {
         // Battery above low-power warning
         if (low_power) {
@@ -239,8 +274,32 @@ void process_bat_percent() {
             if (!g_suppress_pwr_led_flash) remove_pwr_led_flash();
         }
     }
-    // Battery recovering after critical shutdown
-    if (low_power_shutdown && (percent > RECOVERY_THRESHOLD || is_charging(current_mA))) {
+
+    // --- Critical shutdown ---
+    // Hoisted OUT of the low-power branch on purpose. The voltage term exists for
+    // a gauge reporting a percent it has not earned, so it cannot sit inside a
+    // branch gated on that same percent -- a gauge stuck at 40% while the pack
+    // collapses would never have reached the old nested check.
+    if (!is_charging(current_mA) &&
+        (percent <= CRITICAL_SHUTDOWN_THRESH || voltage_mV <= BATTERY_VOLTAGE_SHUTDOWN_mV)) {
+        if (!low_power_shutdown) {
+            low_power_shutdown = true;
+            // main loop handles saving
+            // faster pulse seems to mess up w timings
+            // remove_pwr_led_flash();
+            // setup_pwr_led_flash(15); // Fast pulse for critical.. has watchdog
+        }
+    }
+
+    // Battery recovering after critical shutdown.
+    // Un-latching now needs the VOLTAGE back as well, not just the percent: a
+    // latch caused by the backstop above happens during a current burst, and the
+    // rail rebounds the moment that load goes away. Percent alone would clear the
+    // latch, watchdog_reboot, draw hard again, sag again -- a boot loop on a pack
+    // that really is empty. Charging still clears it immediately, as before.
+    if (low_power_shutdown &&
+        (is_charging(current_mA) ||
+         (percent > RECOVERY_THRESHOLD && voltage_mV > BATTERY_VOLTAGE_RECOVER_mV))) {
         low_power_shutdown = false;
         watchdog_reboot(0, 0, 0); // Safe reset
     }
