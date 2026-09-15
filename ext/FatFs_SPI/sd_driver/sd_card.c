@@ -889,7 +889,19 @@ static int sd_read_block(sd_card_t *pSD, uint8_t *buffer, uint32_t length) {
         // reads back over QMI -- one reason to measure it rather than assume.
         const uint32_t prof_crc_t0 = time_us_32();
 #endif
-        crc_result = crc16((void *)buffer, length);
+        // LOCAL CHANGE RP2350-GBC: prefer the CRC the DMA sniffer already computed during
+        // the transfer -- the software crc16 below is 512 table lookups and was measured
+        // at 19.6us per block, which is pure CPU time we do not need to spend.
+        uint16_t sniffed;
+        if (spi_sniffed_crc16(buffer, length, &sniffed)) {
+            crc_result = sniffed;
+        } else {
+            // Fallback: checksum the SRAM staging copy when there is one. (Worth little
+            // on its own -- measured 19.6 -> 18.6us -- because the cost is the loop, not
+            // the memory; the block is cache-warm from the memcpy that just wrote it.)
+            const uint8_t *crc_src = spi_staged_copy_of(buffer, length);
+            crc_result = crc16((void *)(crc_src ? crc_src : buffer), length);
+        }
 #if SD_PROFILE
         sd_prof_crc_us += time_us_32() - prof_crc_t0;
 #endif

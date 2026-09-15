@@ -142,6 +142,74 @@ void sd_prof_report(const char *what, uint32_t elapsed_ms) {
 #define SPI_RX_BOUNCE_BYTES 512   /* == BLOCK_SIZE_HC, the largest transfer */
 static uint8_t spi_rx_bounce[SPI_RX_BOUNCE_BYTES] __attribute__((aligned(4)));
 
+/* LOCAL CHANGE RP2350-GBC: which caller buffer spi_rx_bounce currently mirrors, so a
+ * caller can CRC the SRAM staging copy instead of re-reading its PSRAM destination
+ * over the QMI. See spi_staged_copy_of(). */
+static const void *spi_staged_dest = NULL;
+static size_t      spi_staged_len  = 0;
+
+const uint8_t *spi_staged_copy_of(const void *dest, size_t len) {
+    if (dest && dest == spi_staged_dest && len == spi_staged_len)
+        return spi_rx_bounce;
+    return NULL;
+}
+
+/* LOCAL CHANGE RP2350-GBC: opt OUT of SRAM staging, letting the RX DMA write straight to
+ * a PSRAM destination and skipping the per-block memcpy (measured 55.5us of a 280us
+ * block -- 20%).
+ *
+ * WHY THIS IS NOT JUST UNDOING THE 2026-08-06 STAGING FIX: staging was added against
+ * `ror=1` RX FIFO overruns, but the 2026-09-03 root-cause work showed staging did NOT
+ * actually fix them (they recurred with rxb=1, i.e. while staging into SRAM). The real
+ * cause was DMA ARBITRATION -- the SD RX channel was low-priority against scanvideo's
+ * HIGH_PRIORITY ch0-4, and on RP2350 a low-priority channel is not serviced AT ALL while
+ * a high-priority one is requesting. That was fixed by promoting the RX channel.
+ *
+ * So this is only safe where the aggressor is absent, which is why it is a FLAG and not a
+ * default. `load_cart_rom_file()` is exactly that case: it opens with `shutdown_lcd()`,
+ * which parks core1 AND calls `scanvideo_timing_enable(false)`, so the scanline DMA is
+ * off for the whole read. Every other staged path (launcher bg, save states, ID3 scratch)
+ * runs with scanvideo LIVE and MUST keep staging.
+ *
+ * Failure mode if this is ever wrong is LOUD, not silent: `ror=1` in the existing
+ * spi_transfer diagnostic plus block CRC errors, which sd_read_blocks already retries. */
+static bool spi_direct_psram_rx = false;
+
+void spi_set_direct_psram_rx(bool enable) { spi_direct_psram_rx = enable; }
+
+/* LOCAL CHANGE RP2350-GBC: hardware CRC-16-CCITT via the DMA sniffer.
+ *
+ * sd_read_block()'s software crc16() costs a measured 19.6us per 512-byte block -- 8.7%
+ * of the block once the staging memcpy was removed -- and it is pure COMPUTE (512 table
+ * lookups). Proven, not assumed: moving its source from PSRAM to SRAM changed it by only
+ * 1us, and pinning crc16 in RAM was previously measured as noise. So the only way to
+ * remove it is to not run it.
+ *
+ * The DMA sniffer computes CRC-16-CCITT (poly 0x1021, seed 0, MSB-first, no final XOR --
+ * exactly SD's block CRC) on data as it passes through a channel, for free, during the
+ * transfer that was happening anyway.
+ *
+ * BYTE ORDER vs the 16-bit frame path: the RP2350 datasheet states the sniff hardware is
+ * "downstream of the DMA channel byteswap performed in the read master", so the sniffer
+ * observes precisely the bytes that land in memory -- the same bytes software crc16 would
+ * have read. SNIFF_CTRL_BSWAP therefore stays OFF; enabling it would cancel the channel
+ * BSWAP and checksum the wrong order.
+ *
+ * FAILURE MODE IS SAFE: a wrong computation mismatches the card's transmitted CRC, so a
+ * block gets REJECTED and retried (loudly, via the existing diagnostics). It cannot
+ * silently accept corrupt data -- that would require colliding with the card's own CRC. */
+static uint16_t    spi_sniff_crc   = 0;
+static const void *spi_sniff_dest  = NULL;
+static size_t      spi_sniff_len   = 0;
+
+bool spi_sniffed_crc16(const void *dest, size_t len, uint16_t *out) {
+    if (dest && dest == spi_sniff_dest && len == spi_sniff_len) {
+        *out = spi_sniff_crc;
+        return true;
+    }
+    return false;
+}
+
 // RP2350 SRAM is 0x20xxxxxx; PSRAM (the QMI XIP window) is 0x11xxxxxx. Same test
 // the heap tracer uses to spot spills (sfe_pico_alloc.c).
 static inline bool spi_addr_is_sram(const void *p) {
@@ -164,10 +232,18 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     // A transfer larger than the buffer can't be staged, but none exists today:
     // block reads are exactly _block_size (512) and command reads are 1 byte.
     uint8_t *rx_dest = NULL;
-    if (rx && length <= SPI_RX_BOUNCE_BYTES && !spi_addr_is_sram(rx)) {
+    if (rx && length <= SPI_RX_BOUNCE_BYTES && !spi_addr_is_sram(rx) &&
+        !spi_direct_psram_rx) {
         rx_dest = rx;
         rx      = spi_rx_bounce;
     }
+
+    // LOCAL CHANGE RP2350-GBC: remember whether these are REAL buffers or the fixed
+    // dummies, so the 16-bit path below can swap in 16-bit-wide dummies. A non-
+    // incrementing channel still reads/writes one element per frame, so an 8-bit dummy
+    // under a 16-bit frame would source/sink the wrong width.
+    const bool tx_is_real = (tx != NULL);
+    const bool rx_is_real = (rx != NULL);
 
     // tx write increment is already false
     if (tx) {
@@ -193,21 +269,73 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     if (512 == length) sd_prof_blocks++;
 #endif
 
+    // LOCAL CHANGE RP2350-GBC: 16-BIT FRAME FAST PATH.
+    //
+    // The PL022 inserts an idle gap between frames, and the gap is PER FRAME, so it is
+    // pure overhead proportional to the frame COUNT. Measured on HW at 8 bits/frame:
+    // a 512-byte block's DMA took 210.9us against 168.6us of actual bit time = 80.5%
+    // efficiency, i.e. ~2 wasted SCK cycles per frame (8/(8+2) = 80%). Switching to
+    // 16-bit frames halves the number of gaps: 16/(16+2) = 88.9%, which should take the
+    // same block to ~190us. Nothing else changes -- same SCK, same DREQ, same card
+    // protocol; SD block data is just a byte stream and does not care how we clock it.
+    //
+    // BYTE ORDER: SPI is MSB-first, so a 16-bit frame carries byte0 in bits 15:8. A
+    // plain halfword store would land byte0 at offset 1 on this little-endian core, so
+    // both channels set BSWAP, which swaps the two bytes of each halfword. RX: DR
+    // (byte0<<8 | byte1) -> memory byte0,byte1. TX: memory byte0,byte1 -> DR
+    // (byte0<<8 | byte1). Verified by the block CRC16, which would fail loudly on any
+    // ordering mistake -- that is exactly why this is safe to land alongside the CRC
+    // change below.
+    //
+    // GATED conservatively: only even lengths of at least 64 bytes (in practice the
+    // 512-byte block transfers -- the 1-byte command/token/CRC reads stay 8-bit), and
+    // only when BOTH DMA pointers are halfword-aligned. spi_rx_bounce is aligned(4);
+    // a caller buffer might not be, so it is checked rather than assumed.
+    const bool use16 = (length >= 64) && ((length & 1u) == 0) &&
+                       (((uintptr_t)tx & 1u) == 0) && (((uintptr_t)rx & 1u) == 0);
+
+    static const uint16_t dummy16 = ((uint16_t)SPI_FILL_CHAR << 8) | SPI_FILL_CHAR;
+    static uint16_t rx_dummy16;
+
+    if (use16) {
+        // If we substituted an 8-bit dummy above, swap in the 16-bit one.
+        if (!tx_is_real) tx = (const uint8_t *)&dummy16;
+        if (!rx_is_real) rx = (uint8_t *)&rx_dummy16;
+        spi_set_format(pSPI->hw_inst, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+        channel_config_set_transfer_data_size(&pSPI->tx_dma_cfg, DMA_SIZE_16);
+        channel_config_set_transfer_data_size(&pSPI->rx_dma_cfg, DMA_SIZE_16);
+        channel_config_set_bswap(&pSPI->tx_dma_cfg, true);
+        channel_config_set_bswap(&pSPI->rx_dma_cfg, true);
+    }
+    const size_t xfer_count = use16 ? (length / 2u) : length;
+
     // Clear any stale interrupt request.
     clear_dma_irq_request(pSPI);
 
     dma_channel_configure(pSPI->tx_dma, &pSPI->tx_dma_cfg,
                           &spi_get_hw(pSPI->hw_inst)->dr,  // write address
                           tx,                              // read address
-                          length,  // element count (each element is of
-                                   // size transfer_data_size)
+                          xfer_count,  // element count (each element is of
+                                       // size transfer_data_size)
                           false);  // start
     dma_channel_configure(pSPI->rx_dma, &pSPI->rx_dma_cfg,
                           rx,                              // write address
                           &spi_get_hw(pSPI->hw_inst)->dr,  // read address
-                          length,  // element count (each element is of
-                                   // size transfer_data_size)
+                          xfer_count,  // element count (each element is of
+                                       // size transfer_data_size)
                           false);  // start
+
+    // LOCAL CHANGE RP2350-GBC: arm the CRC-16 sniffer on the RX channel for block-sized
+    // reads, so the block checksum is computed in hardware during this transfer instead
+    // of costing 19.6us of table lookups afterwards. Must come AFTER
+    // dma_channel_configure() (which rewrites CTRL from rx_dma_cfg and would clear
+    // SNIFF_EN) and BEFORE the start below. dma_sniffer_enable() pokes al1_ctrl, the
+    // NON-triggering alias, so it cannot start the channel early.
+    const bool sniff = rx_is_real && (length >= 64);
+    if (sniff) {
+        dma_sniffer_set_data_accumulator(0);   // SD block CRC16 seed is 0x0000
+        dma_sniffer_enable(pSPI->rx_dma, DMA_SNIFF_CTRL_CALC_VALUE_CRC16, true);
+    }
 
     // start them exactly simultaneously to avoid races (in extreme cases
     // the FIFO could overflow)
@@ -234,6 +362,35 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
             tight_loop_contents();
         }
     }
+
+    // LOCAL CHANGE RP2350-GBC: hand the bus back in the 8-bit state everyone else
+    // expects, BEFORE the error check -- the timeout path below returns early, and
+    // leaving spi0 in 16-bit mode would corrupt the next SD command AND whatever the
+    // other owners of this shared bus (LCD, ESP) do next. They re-claim format on
+    // their own next transfer (esp_spi_claim_format), but not before it.
+    if (use16) {
+        spi_set_format(pSPI->hw_inst, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+        channel_config_set_transfer_data_size(&pSPI->tx_dma_cfg, DMA_SIZE_8);
+        channel_config_set_transfer_data_size(&pSPI->rx_dma_cfg, DMA_SIZE_8);
+        channel_config_set_bswap(&pSPI->tx_dma_cfg, false);
+        channel_config_set_bswap(&pSPI->rx_dma_cfg, false);
+    }
+
+    // Harvest the hardware CRC and release the sniffer. Published ONLY on success: after
+    // a timeout the accumulator covers a short transfer, and a stale key could then be
+    // matched by a later read of the same buffer. Invalidate on the error path instead.
+    if (sniff) {
+        if (rc) {
+            spi_sniff_crc  = (uint16_t)dma_sniffer_get_data_accumulator();
+            spi_sniff_dest = rx_dest ? (const void *)rx_dest : (const void *)rx;
+            spi_sniff_len  = length;
+        } else {
+            spi_sniff_dest = NULL;
+            spi_sniff_len  = 0;
+        }
+        dma_sniffer_disable();
+    }
+
     if (!rc) {
         // LOCAL CHANGE RP2350-GBC: dump enough state to tell the failure modes
         // apart. A timeout here is NEVER a slow or busy card -- we generate SCK,
@@ -296,6 +453,15 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     // arriving on the bus to be dropped. Only on success: after a timeout the
     // staging buffer holds a short/garbage transfer the caller must not see.
     if (rx_dest) {
+        // LOCAL CHANGE RP2350-GBC: publish the SRAM copy so sd_read_block() can CRC it
+        // instead of the PSRAM destination. Measured: crc16 over PSRAM costs ~19.6us per
+        // block because it drags all 512 bytes back over the QMI; over SRAM it is a few
+        // us. Recorded as (dest,len) rather than a bare flag because sd_read_block does
+        // two 1-byte sd_spi_write() calls (to read the card's CRC bytes) between the
+        // block transfer and the crc16 -- those have a stack rx, so they do NOT stage and
+        // must not be able to invalidate this. Only ever set on a SUCCESSFUL staged read.
+        spi_staged_dest = rx_dest;
+        spi_staged_len  = length;
 #if SD_PROFILE
         const uint32_t prof_copy_t0 = time_us_32();
 #endif
