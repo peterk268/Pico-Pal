@@ -160,13 +160,31 @@ uint16_t get_bat_charge_percent_with_learning(uint16_t voltage_mV, uint16_t repo
 #endif
 }
 
+// Does the status bar show its charging "+"? Not is_charging(), for two reasons.
+//
+// A 0mA reading never earns it. 0 normally means nothing is being drawn out of the
+// pack, but the gauge's AverageCurrent register ALSO reads exactly 0 for the first
+// seconds after boot, before it has accumulated any samples -- and that zero means
+// "no data". One read cannot tell them apart, and the boot one was painting a "+"
+// on an unplugged board at any charge level (seen at 91%). So the "+" takes real
+// current going IN, nothing less.
+//
+// And 100% never shows it, at any current. A full pack is precisely where the two
+// zeros are impossible to separate: "plugged in, charge finished" and "booted off
+// the charger at full" both sit at 0mA at 100%, so any rule generous enough to
+// light the "+" for the first would light it for the second. It is also the level
+// where the "+" says least -- the percent already says the pack is done.
+//
+// is_charging() itself is left alone: the shutdown/recovery paths still treat 0 as
+// charging, which is the conservative answer for them.
+static bool bat_show_charging(int16_t current_mA, uint16_t percent) {
+    return current_mA > 0 && percent < 100;
+}
+
 void process_bat_percent() {
     uint16_t percent = get_bat_charge_percent();
     int16_t current_mA = get_average_current_mA();
     uint16_t voltage_mV = read_voltage_mV();
-
-    // Publish the plug state for the status bar's "+" (see g_bat_charging).
-    g_bat_charging = is_charging(current_mA);
 
 #if AVG_CURRENT_DRAW
     record_current_sample(current_mA);
@@ -176,6 +194,10 @@ void process_bat_percent() {
            percent, get_remaining_bat_capacity_mAh(), get_full_bat_capacity_mAh(), current_mA, voltage_mV);
 
     percent = get_bat_charge_percent_with_learning(voltage_mV, percent);
+
+    // Publish the plug state for the status bar's "+" (see g_bat_charging). Keyed
+    // to the post-learning percent, i.e. the number the bar actually prints.
+    g_bat_charging = bat_show_charging(current_mA, percent);
 
     // --- Low-power warning ---
     if (percent <= LOW_POWER_THRESHOLD) {
