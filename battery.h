@@ -1004,8 +1004,26 @@ static void tick_timer_stop(void) {
 // clears the latch and watchdog_reboot()s on is_charging().
 //
 // Callers have already disabled the watchdog, which is what makes a 50s __wfi safe.
+//
+// Clock/voltage come down first, the same way sleep_and_shutdown_peripherals() does
+// it before light_sleep_loop(): hyper_underclock_cpu(true) is 20MHz plus
+// VREG_VOLTAGE_1_00 (or, under USE_XOSC_FOR_UNDERCLOCK, 12MHz off XOSC with
+// pll_deinit(pll_sys)). __wfi alone only halts the core -- it leaves it clocked at
+// whatever the app was running, up to 340MHz, which is the wrong thing to idle a
+// dead pack at. Safe to do here for the same reasons it is safe there: the TIMER
+// block ticks off clk_ref, not clk_sys, so the 50s alarm keeps its period, and the
+// gauge I2C simply clocks slower -- light_sleep_loop() already calls
+// process_bat_percent() at this speed every 50s in the live sleep path.
+//
+// Nothing restores the clock on the way out, deliberately. Both exits are terminal:
+// the switch going low drops the rail in hardware, and the charger path reboots
+// (process_bat_percent -> watchdog_reboot). The reboot call returns before the
+// watchdog actually fires, so we do fall out of the loop and return normally for a
+// few microseconds at 20MHz -- harmless, the reset lands immediately after.
 void battery_dead_park(void) {
     if (!low_power_shutdown) return;
+
+    hyper_underclock_cpu(true);
 
     g_wake_swlow = false;
     g_wake_tick  = false;
