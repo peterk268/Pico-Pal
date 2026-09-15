@@ -2336,6 +2336,17 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
     sd_prof_reset();   // a whole ROM load is the cleanest sample we get
 #endif
 
+    // Let the SD RX DMA write straight into PSRAM for this read, skipping the driver's
+    // SRAM staging + memcpy (measured 55.5us of a 280us block -- 20% of the load).
+    // Safe HERE and basically nowhere else: we are inside shutdown_lcd(), so core1 is
+    // parked and scanvideo_timing_enable(false) has stopped the scanline DMA -- and DMA
+    // arbitration against those HIGH_PRIORITY channels was the actual root cause of the
+    // `ror=1` overruns that staging was (ineffectively) added to fix. See the comment on
+    // spi_direct_psram_rx in spi.c.
+    // Cleared IMMEDIATELY after the loop, before any of the failure/return handling, so
+    // no exit path can leak it into the launcher or Photos, which run with video LIVE.
+    spi_set_direct_psram_rx(true);
+
     uint32_t total_bytes = 0;
     bool read_failed = false;
     while (total_bytes < rom_size) {
@@ -2377,6 +2388,11 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
         // writing here), settle, then drop the latch (Vcc falls) and reboot as a
         // fallback if it somehow doesn't.
         if (!gpio_read(GPIO_SW_OUT)) {
+            // Drop the direct-to-PSRAM lease before the shutdown writes below. They are
+            // still inside the safe window (video is down) and this path ends in a
+            // reboot, so this is belt-and-braces -- but it keeps "cleared on every exit"
+            // literally true rather than true-by-argument.
+            spi_set_direct_psram_rx(false);
             f_close(&fil);
             f_unmount(pSD->pcName);
             step_counter_sample();
@@ -2390,6 +2406,12 @@ bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_
             watchdog_reboot(0, 0, 0);
         }
     }
+
+    // Back to SRAM staging for everybody else. MUST be before the abort path below and
+    // before every return from here on -- the launcher background, save states, Photos
+    // and the ID3 scratch all stage PSRAM reads while scanvideo is LIVE, and running
+    // those unstaged is exactly the `ror=1` overrun this flag is fenced against.
+    spi_set_direct_psram_rx(false);
 
     // ABORT on anything less than the whole file. Running a partially-filled
     // buffer is what turned a single lost byte into "game launches, screen stays
