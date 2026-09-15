@@ -466,6 +466,16 @@ static void extreme_powersave_exit(void) {
     detect_headphones();
     prev_headphones_present = !headphones_present;
 
+    // setup_dac() ends with both drivers powered and unmute_drivers()+unmute_dac(),
+    // so the chip is unmuted no matter what it was before the rail went down. The
+    // software mirror has to agree or the routing logic latches: read_volume()'s
+    // "speaker back on" edge is gated on !is_muted, and power_on_drivers() picks
+    // headphone-vs-speaker from headphones_present -- so a stale is_muted plus the
+    // jack detect misreading (it is polled ~10ms after the DAC leaves soft reset,
+    // inside its own debounce) can leave the class-D amp powered off with nothing
+    // left to turn it back on until the volume wheel moves.
+    is_muted = false;
+
     current_volume_level = 0;
     read_volume();
     button_led_duty_cycle = powersave_saved_button_brightness;

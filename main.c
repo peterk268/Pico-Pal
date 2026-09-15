@@ -981,7 +981,18 @@ restart_rom:
 #endif
 #if ENABLE_SOUND
 #if ENABLE_EXTREME_BATTERY_SAVE
-		if (run_mode != MODE_POWERSAVE)
+		// Battery save emits no audio, but the APU still has to be advanced:
+		// audio_callback() is the only thing that applies the emulated CPU's
+		// sound-register writes to the live synthesis state, so skipping it
+		// outright freezes that state for the whole mode and throws away every
+		// write made while it was on. Leaving the mode then resumes from a stale
+		// snapshot -- silent until the game happens to rewrite NR50/NR51/NR52,
+		// which is why it came back "sometimes, eventually". This is the same
+		// bookkeeping minus the per-sample synthesis, which is the part battery
+		// save is actually trying to skip. See audio_drain_frame().
+		if (run_mode == MODE_POWERSAVE) {
+			audio_drain_frame();
+		} else
 #endif
 		{
 			// if its not frame skip and not skipping audio frame and not enabling skipping then play audio

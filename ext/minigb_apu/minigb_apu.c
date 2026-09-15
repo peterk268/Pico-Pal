@@ -539,6 +539,42 @@ void audio_callback(void *userdata, int16_t *stream, size_t len)
 	apu_cycle_base = 0;	/* close the merge window for the next buffer */
 }
 
+/* Advance one frame without rendering (battery save). See the header for why
+ * skipping audio_callback() entirely strands the engine. Everything here is the
+ * bookkeeping half of audio_callback(); only the per-sample synthesis loop is
+ * left out. */
+void audio_drain_frame(void)
+{
+	/* Apply this frame's writes at frame granularity. Sub-frame timing is the
+	 * one thing genuinely lost, and it is inaudible in a mode that emits no
+	 * audio -- what matters is that apu_power, the channel enables and the
+	 * NR50/NR51 mix end up where the game put them. */
+	for (uint16_t ev = 0; ev < evq_count; ev++)
+		apply_reg(evq[ev].addr, evq[ev].val);
+
+	/* Envelopes, length counters and sweeps are clocked by the 512Hz sequencer,
+	 * not by the sample loop, so keep it running: without this a note that
+	 * should have decayed or timed out during battery save comes back at full
+	 * volume on exit. */
+	fs_counter += APU_FRAME_CYCLES;
+	while (fs_counter >= FS_PERIOD) {
+		fs_counter -= FS_PERIOD;
+		fs_clock();
+	}
+
+	/* The same NR52 readback audio_callback() maintains -- sound drivers poll it
+	 * to tell whether a channel is still sounding, and a stale answer makes them
+	 * skip the very writes that would bring audio back. */
+	audio_mem[NR52_ADDR - AUDIO_ADDR_COMPENSATION] =
+		(uint8_t)((apu_power ? 0x80 : 0x00) |
+			  (chans[3].enabled << 3) | (chans[2].enabled << 2) |
+			  (chans[1].enabled << 1) |  chans[0].enabled);
+
+	evq_count = 0;
+	last_write_cycle = 0;
+	apu_cycle_base = 0;
+}
+
 uint8_t audio_read(const uint16_t addr)
 {
 	static const uint8_t ortab[] = {
