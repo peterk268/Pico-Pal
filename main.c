@@ -939,10 +939,7 @@ restart_rom:
 			// powman_example_init(0);
 			// powman_example_off();
 		}
-		while(low_power_shutdown) {
-			process_bat_percent();
-			sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-		}
+		battery_dead_park();
 #endif
 
 		int input;

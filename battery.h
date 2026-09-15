@@ -977,6 +977,59 @@ static void tick_timer_stop(void) {
 }
 
 
+// Dead-battery park. Every path that can latch low_power_shutdown ends here, after
+// it has saved and called shutdown_peripherals(true).
+//
+// There is no way to actually power the board off from in here, and that is a
+// hardware fact rather than a missing feature: the rail is held by an OR of
+// GPIO_PWR_HOLD and the physical switch (see setup_hold_power). release_power()
+// drops the firmware half; with the switch still on, the other half keeps the rail
+// up and nothing firmware does can cut it. Only the user moving the switch is off.
+// So the job here is not to shut down -- it is to draw as close to nothing as
+// possible until either the switch moves or a charger appears.
+//
+// This used to be `while (low_power_shutdown) { process_bat_percent();
+// sleep_ms(10000); }`, which leaves the core clocked at full speed the whole time.
+// That was affordable while the cutoff was 5% and had ~75mAh of reserve under it.
+// At the gauge's 0% there is no reserve left, so that loop would coast the pack
+// down to the BQ25616's BATFET cutoff (V_BAT_DPL, 2.18-2.62V) in about an hour and
+// leave the cell parked well below its storage floor.
+//
+// So park in __wfi() between samples instead, reusing light_sleep_loop()'s tick
+// timer rather than inventing a second sleep mechanism. By this point
+// shutdown_peripherals(true) has deinit'd every GPIO except GPIO_SW_OUT, the I2C1
+// pair and the power LED, so the only things that can wake us are the switch edge
+// and the 50s tick -- exactly the set we want. I2C1 surviving is what lets the
+// tick keep polling the gauge, so plugging in still recovers: process_bat_percent()
+// clears the latch and watchdog_reboot()s on is_charging().
+//
+// Callers have already disabled the watchdog, which is what makes a 50s __wfi safe.
+void battery_dead_park(void) {
+    if (!low_power_shutdown) return;
+
+    g_wake_swlow = false;
+    g_wake_tick  = false;
+
+    // Switch-low is the real exit -- the rail drops in hardware a moment later.
+    gpio_set_irq_enabled_with_callback(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, true, &gpio_wake_cb);
+
+    tick_timer_start_50s();
+
+    while (low_power_shutdown && gpio_read(GPIO_SW_OUT) && !g_wake_swlow) {
+        __wfi();
+        tight_loop_contents();
+
+        if (g_wake_tick) {
+            g_wake_tick = false;
+            process_bat_percent();   // reboots itself if a charger turned up
+        }
+    }
+
+    tick_timer_stop();
+    gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
+}
+
+
 void light_sleep_loop(void) {
     g_wake_button = false;
 #if USE_IOX_TO_WAKEUP

@@ -650,6 +650,7 @@ bool watchdog_callback(repeating_timer_t *rt) {
 
 void process_bat_percent();
 void shutdown_peripherals(bool keep_i2c);
+void battery_dead_park(void);   // defined in battery.h
 bool minimal_battery_monitoring_cb() {
 #if ENABLE_BAT_MONITORING
 	bool was_task_flagged = false;
@@ -667,10 +668,7 @@ bool minimal_battery_monitoring_cb() {
 		shutdown_peripherals(true);
 		sleep_ms(10);
 	}
-	while(low_power_shutdown) {
-		process_bat_percent();
-		sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-	}
+	battery_dead_park();
 	return was_task_flagged;
 #else
 	// Still consume the flag so it doesn't go stale
