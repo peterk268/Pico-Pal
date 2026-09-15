@@ -50,6 +50,7 @@ static uint8_t *vol_lut_hp  = NULL;
 void set_volume(uint8_t l_volume, uint8_t r_volume);
 void dac_i2c_write(uint8_t page, uint8_t reg, uint8_t data);
 void dac_i2c_read(uint8_t page, uint8_t reg, uint8_t *data, size_t length);
+void set_3d(uint8_t msb_3d, uint8_t lsb_3d);
 
 // Audio output mode enum and extern (defined here, instantiated in mp3.h)
 typedef enum { AUDIO_AUTO = 0, AUDIO_SPK_HP } audio_output_mode_t;
@@ -252,15 +253,63 @@ void detect_headphones() {
 }
 
 #if ENABLE_DRC
-// DRC Control Registers (Page 0):
-//   0x44 = DRC Ctrl 1: D6=enable, D5-D2=threshold (-3dB steps), D1-D0=hysteresis
-//   0x45 = DRC Ctrl 2: D7-D4=attack rate, D3-D0=decay rate
-//   0x46 = DRC Ctrl 3: D7-D5=max gain, noise gate bits
-// Speaker limiter: -12dB threshold, 1dB hysteresis, fast attack, moderate decay
-#define DRC_CTRL1_ON   0x4D   // enable | threshold -12dBFS (0011) | hysteresis 1dB (01)
-#define DRC_CTRL1_OFF  0x0D   // disable | same settings preserved
-#define DRC_CTRL2      0x82   // attack ~2ms (1000) | decay ~200ms (0010)
-#define DRC_CTRL3      0x00   // max gain 0dB, noise gate disabled
+// DRC Control Registers (Page 0). Layout verified against SLAS666B (Oct 2018)
+// tables 6-79/6-80/6-81 -- the previous comment here had CTRL1's enables and
+// CTRL2/CTRL3's fields wrong, and the constants matched the wrong layout:
+//   0x44 = DRC Ctrl 1: D7 rsvd | D6=enable LEFT | D5=enable RIGHT
+//                      | D4-D2=threshold (000=-3dB .. 111=-24dB, 3dB steps)
+//                      | D1-D0=hysteresis (00=0dB .. 11=3dB)
+//   0x45 = DRC Ctrl 2: D7 rsvd | D6-D3=HOLD time (0000=disabled) | D2-D0 rsvd
+//   0x46 = DRC Ctrl 3: D7-D4=attack rate | D3-D0=decay rate
+// Speaker limiter: -12dBFS threshold, 1dB hysteresis (both a deliberate tuning
+// choice -- TI's generic recommendation is the gentler -24dB/3dB).
+//
+// Three real bugs came out of the mismapping, all on the speaker path:
+//   - 0x4D left D5 clear, so DRC ran on the LEFT CHANNEL ONLY. The right
+//     speaker was unlimited -> channel imbalance on loud passages.
+//   - CTRL2 0x82 wrote 1s into both reserved fields (D7 and D2-D0). Its hold
+//     nibble landed on 0000, which happens to be what TI recommends, so the
+//     only real damage was the reserved bits.
+//   - attack/decay live in CTRL3, not CTRL2, so the intended "fast attack,
+//     moderate decay" never got written: 0x00 is the FASTEST possible setting
+//     for BOTH, which is exactly what the datasheet warns causes audible
+//     artifacts ("high attack rates can cause audible artifacts"; "if the decay
+//     rates are programmed too high, then sudden gain changes can cause
+//     audible artifacts").
+//
+// Attack/decay are NOT TI's example values (0xB6). That example pairs slow
+// rates with a -24dB threshold AND +12dB of digital makeup gain, so its DRC is
+// a broad loudness leveler that only occasionally engages. This design is the
+// other shape: digital volume tops out at unity (DAC_MAX_VOL_SPK 92 = -0.5dB,
+// no makeup, and set_volume() clamps EQ makeup at 0dB), so the DRC here can
+// only ever ATTENUATE -- it wants LIMITER time constants: fast enough to catch
+// a peak, slow enough on release not to pump.
+//
+// RATE SCALING -- the datasheet PROSE is 10x small; the TABLES are right.
+// Rate = BASE / 2^N, with attack BASE = 4 dB/sample (2^2) and decay
+// BASE = 0.015625 dB/sample (2^-6). Both are exact powers of two, which is the
+// tell. The rev-B changelog settles it outright: "Changed Page 0, Register 70,
+// bit D3-D0 decay rate value for 0000 from DR = 1.5625e-3 to DR = 0.015625" --
+// TI corrected that value UPWARD by 10x in Oct 2018, so the small one is the
+// retracted reading. It also closes the range: decay endpoint 1111 =
+// 0.015625/2^15 = 4.7683e-7 matches the quoted minimum on that base and no
+// other. Every DERIVED figure in the prose -- both "recommended" values and the
+// two enumerated attack endpoints -- carries the same decimal-exponent slip.
+//
+// So, per 12dB of gain change at 44.1kHz:
+//   0x20 -> 0.27ms attack / 17.4ms decay   decay 0000 is the FASTEST of all 16
+//                                          settings, and the reset default;
+//                                          exactly what the warnings above are
+//                                          about. (Was briefly set here on the
+//                                          10x-small reading -- it is not 2.7/174.)
+//   0x53 -> 2.2ms attack  / 139ms decay    this file's stated intent
+//   0xB6 -> 139ms attack  / 1.11s decay    TI's example: an AGC, not a limiter
+#define DRC_ATTACK_2MS   0x5   // 0.125 dB/sample  -> 12dB of reduction in 2.2ms
+#define DRC_DECAY_139MS  0x3   // 1.9531e-3/sample -> 12dB released in 139ms
+#define DRC_CTRL1_ON   0x6D   // enable BOTH channels | threshold -12dBFS (011) | hysteresis 1dB (01)
+#define DRC_CTRL1_OFF  0x0D   // both enables clear | threshold + hysteresis preserved
+#define DRC_CTRL2      0x00   // hold disabled (TI: "set to 0 to minimize audible artifacts")
+#define DRC_CTRL3      ((DRC_ATTACK_2MS << 4) | DRC_DECAY_139MS)  // 0x53
 
 void setup_drc(void) {
     dac_i2c_write(0, 0x44, DRC_CTRL1_ON);
@@ -270,6 +319,41 @@ void setup_drc(void) {
 void enable_drc(void)  { dac_i2c_write(0, 0x44, DRC_CTRL1_ON); }
 void disable_drc(void) { dac_i2c_write(0, 0x44, DRC_CTRL1_OFF); }
 #endif
+
+// DRC and 3D are speaker-only voicing, but they live in the DAC digital path
+// that BOTH outputs share -- there is one DAC per channel feeding the class-D
+// amp and the headphone driver alike. So they can only ever follow the JACK,
+// never audio_mode: in SPK+HP both outputs are live and headphones win, the
+// same rule apply_channel_mode() resolves CH_AUTO with.
+//
+// Everything that changes either input re-runs this, because the two paths that
+// used to own the decision both had holes that left the SPEAKER RUNNING WITH NO
+// LIMITER:
+//   - read_volume()'s jack-edge handler sat inside `if (audio_mode ==
+//     AUDIO_AUTO)`, so in SPK+HP the state stayed frozen at whatever boot chose
+//     -- boot with headphones in, and the speaker came up unlimited and dry.
+//   - its unplug branch is additionally gated on !is_muted (don't power the amp
+//     while muted). Unplugging at zero volume passed the edge with the DSP still
+//     in its headphone state, and nothing ever restored it.
+// Register writes are harmless while muted or while the amp is down, so this is
+// deliberately NOT gated on either -- it just makes the state correct, and the
+// mute/power logic decides separately when sound actually comes out.
+void apply_speaker_dsp(void) {
+#if ENABLE_ESP
+    if (g_bt_streaming) return;   // codec parked in soft reset -- see apply_channel_mode()
+#endif
+    if (headphones_present) {
+#if ENABLE_DRC
+        disable_drc();  // HP doesn't need compression -- preserve full dynamic range
+#endif
+        set_3d(0x00, 0x00);  // spatial widening distorts the headphone stereo image
+    } else {
+#if ENABLE_DRC
+        enable_drc();
+#endif
+        set_3d(g_3d_enabled ? 0x15 : 0x00, 0x00);
+    }
+}
 
 void mute_dac() {
     dac_i2c_write(0, 0x40, 0x0C); // Mute DAC
@@ -608,22 +692,19 @@ void read_volume() {
         is_muted = false;
     }
 
+    // Speaker-only DSP follows the jack in EVERY audio_mode, so it is resolved
+    // before (and independently of) the amp-power decision below. See
+    // apply_speaker_dsp() for the two holes this closes.
+    if (headphones_present != prev_headphones_present) apply_speaker_dsp();
+
     // Auto-detect mode: turn off speaker when HP plugged in, turn on when unplugged
     // SPK+HP mode: respect user's choice to keep both on
     if (audio_mode == AUDIO_AUTO) {
         if (headphones_present && !prev_headphones_present) {
             dac_i2c_write(1, 0x20, 0x00); // Class-D Amplifier powered off
-#if ENABLE_DRC
-            disable_drc(); // HP doesn't need compression — preserve full dynamic range
-#endif
-            set_3d(0x00, 0x00); // Disable 3D — spatial widening distorts headphone stereo image
         } else if (!headphones_present && prev_headphones_present && !is_muted) {
             // we don't want to turn on the amp if we're muted.. we'll let the unmute logic handle that
             dac_i2c_write(1, 0x20, 0b11000110); // Class-D Amplifier powered on
-#if ENABLE_DRC
-            enable_drc(); // Re-enable limiter for speakers
-#endif
-            if (g_3d_enabled) set_3d(0x15, 0x00); // Restore 3D for speakers
         }
     }
 
@@ -1067,14 +1148,12 @@ void setup_dac() {
     setup_drc();
 #endif
 
-    // Disable speaker-only DSP if headphones are already in at boot
+    // Settle speaker-only DSP against the jack state we just read. This also
+    // honours g_3d_enabled, which the unconditional set_3d(0x15, 0x00) further
+    // up cannot -- a restored "3D off" setting no longer needs mp3.h's
+    // settings-load path to undo it.
     detect_headphones();
-    if (headphones_present) {
-        set_3d(0x00, 0x00);
-#if ENABLE_DRC
-        disable_drc();
-#endif
-    }
+    apply_speaker_dsp();
     // Now that the jack state is known, settle the data-path mux (matters for
     // CH_AUTO, where the 0x3F write above could only use the previous state).
     apply_channel_mode();

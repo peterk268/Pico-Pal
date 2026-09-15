@@ -223,7 +223,11 @@ static void mp3_gain_dec(void) {
 
 static void mp3_toggle_3d(void) {
     g_3d_enabled = !g_3d_enabled;
-    if (is_mp3_app) set_3d(g_3d_enabled ? 0x15 : 0x00, 0x00);
+    // Resolve through apply_speaker_dsp() rather than writing set_3d() directly:
+    // 3D is speaker-only voicing on a DAC path both outputs share, so turning it
+    // ON with the jack occupied must stay a no-op until the headphones come out.
+    // (The pref is still stored, so it takes effect on the unplug edge.)
+    if (is_mp3_app) apply_speaker_dsp();
 }
 
 // Stereo / Mono / Spk Mono (mono on the speaker, stereo on headphones). Live it's
@@ -357,7 +361,8 @@ static void mp3_reset_audio_defaults(void) {
 #if ENABLE_EQ
         apply_eq_preset(g_eq_preset);
 #endif
-        set_3d(0x15, 0x00);
+        // No set_3d() here -- apply_audio_mode() ends in apply_speaker_dsp(),
+        // which resolves 3D (and the DRC) against the live jack state.
         apply_channel_mode();
         apply_audio_mode();
     }

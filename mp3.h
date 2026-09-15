@@ -345,6 +345,11 @@ void apply_audio_mode(void) {
             spk_on();
             break;
     }
+    // The speaker may have just come up (SPK+HP with the jack occupied is the
+    // case read_volume()'s jack-edge handler never sees), so re-resolve the
+    // speaker-only DSP against the live jack state -- otherwise the class-D amp
+    // can run with the DRC limiter and 3D frozen at whatever boot decided.
+    apply_speaker_dsp();
 }
 
 
@@ -1063,8 +1068,8 @@ bool load_mp3_audio_settings(bool sd_mounted) {
     if (is_mp3_app) {
         set_gain(g_analog_gain);
         set_spk_driver_gain(g_spk_gain);
-        if (g_3d_enabled) set_3d(0x15, 0x00);
-        else              set_3d(0x00, 0x00);
+        // 3D is resolved by apply_speaker_dsp() at the tail of apply_audio_mode()
+        // -- writing it here would enable it on an occupied jack.
         apply_channel_mode();
         apply_audio_mode();
     }
