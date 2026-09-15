@@ -5188,10 +5188,7 @@ static void rom_selector_no_games_idle(void) {
             shutdown_peripherals(true);
             sleep_ms(10);
         }
-        while (low_power_shutdown) {
-            process_bat_percent();
-            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-        }
+        battery_dead_park();
 #endif
         if (!gpio_read(GPIO_SW_OUT)) {
             // Light power-off: persist ONLY the step total (no settings change
@@ -5424,10 +5421,7 @@ void rom_file_selector() {
 			shutdown_peripherals(true);
 			sleep_ms(10);
 		}
-		while(low_power_shutdown) {
-			process_bat_percent();
-			sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-		}
+		battery_dead_park();
 #endif
         select = gpio_read(GPIO_B_SELECT);
 		bool iox_nint = gpio_read(GPIO_IOX_nINT);
@@ -7448,10 +7442,7 @@ launcher_app_t run_launcher(void) {
             shutdown_peripherals(true);
             sleep_ms(10);
         }
-        while (low_power_shutdown) {
-            process_bat_percent();
-            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-        }
+        battery_dead_park();
 #endif
         // Switch flipped off: power is latched for the whole session, so this is
         // our software window. Tear down any in-flight scan first (releases the

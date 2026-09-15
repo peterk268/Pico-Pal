@@ -326,10 +326,7 @@ void run_step_app(void) {
             shutdown_peripherals(true);
             sleep_ms(10);
         }
-        while (low_power_shutdown) {
-            process_bat_percent();
-            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-        }
+        battery_dead_park();
 #endif
         // --- Switch flipped off: persist steps, settle the card, drop the latch. ---
         if (!gpio_read(GPIO_SW_OUT)) {

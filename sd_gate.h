@@ -253,10 +253,7 @@ void sd_boot_gate(void) {
             shutdown_peripherals(true);
             sleep_ms(10);
         }
-        while (low_power_shutdown) {
-            process_bat_percent();
-            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-        }
+        battery_dead_park();
 #endif
         // Power switch flipped off: nothing is power-latched while we sit here, so
         // the hardware cut already happened; this is just a belt-and-suspenders

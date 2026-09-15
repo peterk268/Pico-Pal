@@ -7381,10 +7381,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             shutdown_peripherals(true);
             sleep_ms(10);
         }
-        while(low_power_shutdown) {
-            process_bat_percent();
-            sleep_ms(BATTERY_TIMER_INTERVAL_MS);
-        }
+        battery_dead_park();
         timer_task_flagged = was_task_flagged;
 #else
         // Battery monitoring disabled: still consume the flag so the edge-detect
