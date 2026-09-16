@@ -3548,7 +3548,7 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     // Left label (title)
     lv_obj_t *title_label = lv_label_create(top_bar);
     lv_label_set_text(title_label, "Pico Pal");
-    lv_obj_set_style_text_font(title_label, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(title_label, UI_FONT_10, 0);
     lv_obj_set_style_text_color(title_label, bar_text, 0);
     lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 5, 0);
 
@@ -3556,7 +3556,7 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     // Rendered/animated entirely by status_flash_timer_cb; update_status_label
     // only refreshes the cached strings it draws from.
     lv_obj_t *status_label = lv_label_create(top_bar);
-    lv_obj_set_style_text_font(status_label, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(status_label, UI_FONT_10, 0);
     lv_obj_set_style_text_color(status_label, bar_text, 0);
     lv_obj_align(status_label, LV_ALIGN_RIGHT_MID, -5, 0);
 #if ENABLE_ESP
@@ -3627,14 +3627,14 @@ lv_obj_t *create_bottom_bar(lv_obj_t *parent, lv_obj_t **left_out, lv_obj_t **ri
     // Left label
     lv_obj_t *left = lv_label_create(bottom_bar);
     lv_label_set_text(left, "A: Load");
-    lv_obj_set_style_text_font(left, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(left, UI_FONT_10, 0);
     lv_obj_set_style_text_color(left, bot_text, 0);
     lv_obj_align(left, LV_ALIGN_LEFT_MID, 5, 0);
 
     // Right label
     lv_obj_t *right = lv_label_create(bottom_bar);
     lv_label_set_text(right, "Start: Resume");
-    lv_obj_set_style_text_font(right, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(right, UI_FONT_10, 0);
     lv_obj_set_style_text_color(right, bot_text, 0);
     lv_obj_align(right, LV_ALIGN_RIGHT_MID, -5, 0);
 
@@ -5151,13 +5151,13 @@ static void rom_selector_no_games_idle(void) {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
 
     lv_obj_t *title = lv_label_create(cont);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(title, UI_FONT_10, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xFFD24A), 0);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 16);
     lv_label_set_text(title, "No Games Found");
 
     lv_obj_t *body = lv_label_create(cont);
-    lv_obj_set_style_text_font(body, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(body, UI_FONT_10, 0);
     lv_obj_set_style_text_color(body, lv_color_white(), 0);
     lv_label_set_long_mode(body, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(body, DISP_HOR_RES - 20);
@@ -7180,7 +7180,7 @@ launcher_app_t run_launcher(void) {
 #if LAUNCHER_LEGACY_STYLE
     // Sits LAUNCHER_CF_NAME_Y below centre, i.e. just under the 64px icon.
     name_lbl = lv_label_create(cont);
-    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(name_lbl, UI_FONT_10, 0);
     lv_obj_set_style_text_color(name_lbl, lv_color_white(), 0);
     lv_obj_align(name_lbl, LV_ALIGN_CENTER, 0, LAUNCHER_CF_NAME_Y);
 #endif

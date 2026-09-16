@@ -399,17 +399,17 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     #define MP3_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
 
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Display       ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
+        "Display    ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
         in_game_increase_lcd_brightness, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Buttons      ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
+        "Buttons   ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
     // Browse screen: Songs / Albums / Artists. Directly above Shuffle, which is
     // the other row that changes what the track list is a list OF.
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Navigation    ", IG_ITEM_VALUE, mp3_get_nav_text,
+        "Navigation      ", IG_ITEM_VALUE, mp3_get_nav_text,
         mp3_nav_inc, mp3_nav_dec, mp3_nav_inc, IG_ACT_NONE }));
     // Directly under Navigation, and CONDITIONAL: it only appears once you have
     // browsed away from the playing track, which is the only time it does
@@ -435,7 +435,7 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
         "Sort                 ", IG_ITEM_VALUE, mp3_get_sort_text,
         mp3_toggle_sort, mp3_toggle_sort, mp3_toggle_sort, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Button Lock   ", IG_ITEM_TOGGLE, mp3_get_lock_text,
+        "Button Lock    ", IG_ITEM_TOGGLE, mp3_get_lock_text,
         mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE }));
     // Play-next queue: hold A on a track row to add/remove it, long-hold A to
     // clear; this row shows the depth and clears it from the menu too.
@@ -455,18 +455,18 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
         "3D Effect        ", IG_ITEM_TOGGLE, mp3_get_3d_text,
         mp3_toggle_3d, mp3_toggle_3d, mp3_toggle_3d, IG_ACT_NONE }));
     MP3_PUT(((ig_menu_item_t){
-        "Analog Gain   ", IG_ITEM_SLIDER, mp3_get_gain_text,
+        "Analog Gain ", IG_ITEM_SLIDER, mp3_get_gain_text,
         mp3_gain_inc, mp3_gain_dec, mp3_gain_inc, IG_ACT_NONE }));
     MP3_PUT(((ig_menu_item_t){
-        "Speaker Gain ", IG_ITEM_VALUE, mp3_get_spk_gain_text,
+        "Speaker Gain  ", IG_ITEM_VALUE, mp3_get_spk_gain_text,
         mp3_spk_gain_inc, mp3_spk_gain_dec, mp3_spk_gain_inc, IG_ACT_NONE }));
     MP3_PUT(((ig_menu_item_t){
-        "Audio Output", IG_ITEM_VALUE, mp3_get_audio_mode_text,
+        "Audio Output  ", IG_ITEM_VALUE, mp3_get_audio_mode_text,
         mp3_audio_mode_inc, mp3_audio_mode_dec, mp3_audio_mode_inc, IG_ACT_NONE }));
     // Stereo (default), a (L+R)/2 mono downmix, or "Spk Mono" = downmix only while
     // the built-in speakers are the output. All done in the DAC, free.
     MP3_PUT(((ig_menu_item_t){
-        "Channels       ", IG_ITEM_VALUE, mp3_get_mono_text,
+        "Channels         ", IG_ITEM_VALUE, mp3_get_mono_text,
         mp3_channels_inc, mp3_channels_dec, mp3_channels_inc, IG_ACT_NONE }));
     MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
@@ -488,11 +488,11 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
         mp3_toggle_always_on, mp3_toggle_always_on, mp3_toggle_always_on, IG_ACT_NONE }));
     // Idle Check-In: "Still listening?" prompt after MUSIC_CHECKIN_TIMEOUT_US of looping on repeat.
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Idle Check-In ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+        "Idle Check-In   ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
     // Pocket Detect (universal): turn the always-on display off when pocketed (pointing down).
     MP3_PUT(((ig_menu_item_t){
-        "Pocket Detect", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        "Pocket Detect ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
     MP3_PUT(((ig_menu_item_t){
@@ -506,13 +506,13 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
 
     // --- Shared system rows: live menu only (the Settings app owns these) ---
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Night Mode   ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        "Night Mode     ", IG_ITEM_VALUE, ig_get_night_mode_text,
         night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Night Start     ", IG_ITEM_VALUE, ig_get_night_start_text,
+        "Night Start      ", IG_ITEM_VALUE, ig_get_night_start_text,
         night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
     if (full) MP3_PUT(((ig_menu_item_t){
-        "Night End      ", IG_ITEM_VALUE, ig_get_night_end_text,
+        "Night End        ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
 #if ENABLE_ESP
     // Live-menu only, same reason as the in-game copy: the screen drives real
@@ -637,8 +637,8 @@ static void mp3_bg_reset_defaults(void) {
 // Rows: one per filetype (grouped MP3, AAC, ALAC, FLAC, WAV) + a reset action.
 static const ig_menu_item_t mp3_bg_items[] = {
     { "MP3                    ",  IG_ITEM_VALUE,  mp3_bg_get_mp3,  mp3_bg_inc_mp3,  mp3_bg_dec_mp3,  mp3_bg_inc_mp3,  IG_ACT_NONE },
-    { "AAC                     ",  IG_ITEM_VALUE,  mp3_bg_get_aac,  mp3_bg_inc_aac,  mp3_bg_dec_aac,  mp3_bg_inc_aac,  IG_ACT_NONE },
-    { "ALAC                   ",  IG_ITEM_VALUE,  mp3_bg_get_alac, mp3_bg_inc_alac, mp3_bg_dec_alac, mp3_bg_inc_alac, IG_ACT_NONE },
+    { "AAC                    ",  IG_ITEM_VALUE,  mp3_bg_get_aac,  mp3_bg_inc_aac,  mp3_bg_dec_aac,  mp3_bg_inc_aac,  IG_ACT_NONE },
+    { "ALAC                  ",  IG_ITEM_VALUE,  mp3_bg_get_alac, mp3_bg_inc_alac, mp3_bg_dec_alac, mp3_bg_inc_alac, IG_ACT_NONE },
     { "FLAC                   ",  IG_ITEM_VALUE,  mp3_bg_get_flac, mp3_bg_inc_flac, mp3_bg_dec_flac, mp3_bg_inc_flac, IG_ACT_NONE },
     { "WAV                   ",  IG_ITEM_VALUE,  mp3_bg_get_wav,  mp3_bg_inc_wav,  mp3_bg_dec_wav,  mp3_bg_inc_wav,  IG_ACT_NONE },
     { "Reset to Default", IG_ITEM_ACTION, NULL, NULL, NULL, mp3_bg_reset_defaults, IG_ACT_NONE },

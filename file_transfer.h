@@ -989,19 +989,19 @@ void run_file_transfer_app(void) {
         lv_obj_align(ui.var, LV_ALIGN_TOP_MID, 0, y);                         \
         lv_label_set_text(ui.var, "")
 
-    FT_ROW(head,  2,  &lv_font_montserrat_10, 0x101010);
-    FT_ROW(ssid,  22, &lv_font_montserrat_10, 0x1565C0);
-    FT_ROW(pass,  36, &lv_font_montserrat_10, 0x1565C0);
-    FT_ROW(url,   54, &lv_font_montserrat_10, 0x101010);
-    FT_ROW(stat,  76, &lv_font_montserrat_10, 0x00796B);
-    FT_ROW(count, 90, &lv_font_montserrat_10, 0x909090);
+    FT_ROW(head,  2,  UI_FONT_10, 0x101010);
+    FT_ROW(ssid,  22, UI_FONT_10, 0x1565C0);
+    FT_ROW(pass,  36, UI_FONT_10, 0x1565C0);
+    FT_ROW(url,   54, UI_FONT_10, 0x101010);
+    FT_ROW(stat,  76, UI_FONT_10, 0x00796B);
+    FT_ROW(count, 90, UI_FONT_10, 0x909090);
     #undef FT_ROW
 
 #if FT_USB_DEBUG
     // Left-aligned and dark: this is a log, not a status line, and it has to be
     // readable at a glance on a 160x144 panel.
     ft_log_label = lv_label_create(body);
-    lv_obj_set_style_text_font(ft_log_label, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(ft_log_label, UI_FONT_10, 0);
     lv_obj_set_style_text_color(ft_log_label, lv_color_hex(0x101010), 0);
     // Montserrat 10 leads at 13 px, so six lines would run into the status rows
     // at y=82. -2 brings the block to 66 px and it clears them.
