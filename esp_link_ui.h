@@ -57,7 +57,7 @@ static void esp_link_ui_begin(void) {
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
 
     lv_obj_t *title = lv_label_create(cont);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(title, UI_FONT_10, 0);
     lv_obj_set_style_text_color(title, lv_color_hex(0xFFD24A), 0);
     lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(title, DISP_HOR_RES - 16);
@@ -66,7 +66,7 @@ static void esp_link_ui_begin(void) {
     lv_label_set_text(title, "Updating Co-Processor");
 
     s_espui_body = lv_label_create(cont);
-    lv_obj_set_style_text_font(s_espui_body, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(s_espui_body, UI_FONT_10, 0);
     lv_obj_set_style_text_color(s_espui_body, lv_color_white(), 0);
     lv_label_set_long_mode(s_espui_body, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_espui_body, DISP_HOR_RES - 20);
@@ -75,7 +75,7 @@ static void esp_link_ui_begin(void) {
     lv_label_set_text(s_espui_body, "Installing ESP32 firmware.\nDo not power off.");
 
     s_espui_hint = lv_label_create(cont);
-    lv_obj_set_style_text_font(s_espui_hint, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(s_espui_hint, UI_FONT_10, 0);
     lv_obj_set_style_text_color(s_espui_hint, lv_color_hex(0x9AD0FF), 0);
     lv_label_set_long_mode(s_espui_hint, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_espui_hint, DISP_HOR_RES - 16);

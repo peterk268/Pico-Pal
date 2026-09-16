@@ -782,13 +782,13 @@ static void mp3_checkin_show_overlay(void) {
     lv_obj_t *title = lv_label_create(ov);
     lv_label_set_text(title, "Still listening?");
     lv_obj_set_style_text_color(title, lv_color_white(), 0);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(title, UI_FONT_10, 0);
     lv_obj_align(title, LV_ALIGN_CENTER, 0, -8);
 
     lv_obj_t *hint = lv_label_create(ov);
     lv_label_set_text(hint, "Press any button");
     lv_obj_set_style_text_color(hint, lv_color_hex(0xAAAAAA), 0);
-    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(hint, UI_FONT_10, 0);
     lv_obj_align(hint, LV_ALIGN_CENTER, 0, 10);
 
     g_mp3_checkin_overlay = ov;
@@ -4035,7 +4035,7 @@ static void mp3_lib_progress_open(mp3_lib_prog_kind_t kind)
     lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_t *t = lv_label_create(box);
-    lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(t, UI_FONT_10, 0);
     lv_obj_set_style_text_color(t, lv_color_hex(0xFFD24A), 0);
     lv_obj_align(t, LV_ALIGN_CENTER, 0, -16);
     lv_label_set_text(t, (kind == MP3_LIB_PROG_RESCAN)  ? "Rescanning Library"  :
@@ -4043,13 +4043,13 @@ static void mp3_lib_progress_open(mp3_lib_prog_kind_t kind)
                                                         : "Building Music Library");
 
     lv_obj_t *sub = lv_label_create(box);
-    lv_obj_set_style_text_font(sub, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(sub, UI_FONT_10, 0);
     lv_obj_set_style_text_color(sub, lv_color_white(), 0);
     lv_obj_align(sub, LV_ALIGN_CENTER, 0, 2);
     lv_label_set_text(sub, "");
 
     lv_obj_t *note = lv_label_create(box);
-    lv_obj_set_style_text_font(note, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(note, UI_FONT_10, 0);
     lv_obj_set_style_text_color(note, lv_color_hex(0x808080), 0);
     lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(note, DISP_HOR_RES - 24);
@@ -7569,7 +7569,7 @@ lv_obj_t *create_mp3_bottom_bar(lv_obj_t *parent,
     // Right label first (so we know how much space it takes)
     lv_obj_t *right = lv_label_create(bottom_bar);
     lv_label_set_text(right, "R/S/P");
-    lv_obj_set_style_text_font(right, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(right, UI_FONT_10, 0);
     lv_obj_set_style_text_color(right, lv_color_hex(0x202020), 0);
     lv_obj_align(right, LV_ALIGN_RIGHT_MID, -5, 0);
 
@@ -7585,7 +7585,7 @@ lv_obj_t *create_mp3_bottom_bar(lv_obj_t *parent,
     lv_label_set_long_mode(left, NOW_PLAYING_SCROLL ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_CLIP);
     lv_obj_set_style_anim_speed(left, 7, 0); // adjust speed
 
-    lv_obj_set_style_text_font(left, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(left, UI_FONT_10, 0);
     lv_obj_set_style_text_color(left, lv_color_hex(0x202020), 0);
     lv_obj_align(left, LV_ALIGN_LEFT_MID, 5, 0);
 
@@ -8261,13 +8261,13 @@ static void mp3_show_fullscreen_message(const char *title, const char *body)
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_t *t = lv_label_create(cont);
-    lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(t, UI_FONT_10, 0);
     lv_obj_set_style_text_color(t, lv_color_hex(0xFFD24A), 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 16);
     lv_label_set_text(t, title);
 
     lv_obj_t *bd = lv_label_create(cont);
-    lv_obj_set_style_text_font(bd, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(bd, UI_FONT_10, 0);
     lv_obj_set_style_text_color(bd, lv_color_white(), 0);
     lv_label_set_long_mode(bd, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(bd, DISP_HOR_RES - 20);

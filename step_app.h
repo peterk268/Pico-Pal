@@ -96,12 +96,12 @@ static lv_obj_t *step_app_top_bar(lv_obj_t *parent, lv_obj_t **right_out) {
 
     lv_obj_t *title = lv_label_create(top_bar);
     lv_label_set_text(title, "Pico Pal");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(title, UI_FONT_10, 0);
     lv_obj_set_style_text_color(title, bar_text, 0);
     lv_obj_align(title, LV_ALIGN_LEFT_MID, 5, 0);
 
     lv_obj_t *right = lv_label_create(top_bar);
-    lv_obj_set_style_text_font(right, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(right, UI_FONT_10, 0);
     lv_obj_set_style_text_color(right, bar_text, 0);
     lv_obj_align(right, LV_ALIGN_RIGHT_MID, -5, 0);
     lv_label_set_text(right, g_status_time_str);
@@ -264,19 +264,19 @@ void run_step_app(void) {
 
     // --- Body: big daily total, caption, then session steps in small. ---
     lv_obj_t *big = lv_label_create(body);
-    lv_obj_set_style_text_font(big, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(big, UI_FONT_28, 0);
     lv_obj_set_style_text_color(big, lv_color_hex(0x101010), 0);
     lv_label_set_text(big, "0");
     lv_obj_align(big, LV_ALIGN_CENTER, 0, -14);
 
     lv_obj_t *cap = lv_label_create(body);
-    lv_obj_set_style_text_font(cap, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(cap, UI_FONT_10, 0);
     lv_obj_set_style_text_color(cap, lv_color_hex(0x909090), 0);
     lv_label_set_text(cap, "steps today");
     lv_obj_align(cap, LV_ALIGN_CENTER, 0, 10);
 
     lv_obj_t *sess = lv_label_create(body);
-    lv_obj_set_style_text_font(sess, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(sess, UI_FONT_10, 0);
     lv_obj_set_style_text_color(sess, lv_color_hex(0x00A896), 0);
     lv_label_set_text(sess, "0 this session");
     lv_obj_align(sess, LV_ALIGN_CENTER, 0, 26);

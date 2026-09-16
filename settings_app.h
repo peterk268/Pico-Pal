@@ -455,47 +455,47 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     #define SET_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
 
     SET_PUT(((ig_menu_item_t){
-        "Display      ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
+        "Display     ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
         in_game_increase_lcd_brightness, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
-        "Buttons     ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
+        "Buttons    ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
-        "Night Mode ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        "Night Mode         ", IG_ITEM_VALUE, ig_get_night_mode_text,
         night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
-        "Night Start   ", IG_ITEM_VALUE, ig_get_night_start_text,
+        "Night Start          ", IG_ITEM_VALUE, ig_get_night_start_text,
         night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
     SET_PUT(((ig_menu_item_t){
-        "Night End    ", IG_ITEM_VALUE, ig_get_night_end_text,
+        "Night End            ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
     // Idle Check-In (universal): "Still listening?"/"Still playing?" anti-AFK.
     SET_PUT(((ig_menu_item_t){
-        "Idle Check-In  ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+        "Idle Check-In       ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
     // Pocket Detect (universal): pocket-off music always-on display + pocket auto-sleep in game.
     SET_PUT(((ig_menu_item_t){
-        "Pocket Detect ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        "Pocket Detect     ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     // Twist to Menu (universal): a wrist-twist opens the in-game / MP3 menu.
     SET_PUT(((ig_menu_item_t){
-        "Twist to Menu ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+        "Twist to Menu    ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
         ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
 #if ENABLE_SOUND && ENABLE_STARTUP_SOUND
     // Power-on chime on/off. Only offered here -- see the helpers above.
     SET_PUT(((ig_menu_item_t){
-        "Startup Chime ", IG_ITEM_TOGGLE, settings_get_startup_chime_text,
+        "Startup Chime    ", IG_ITEM_TOGGLE, settings_get_startup_chime_text,
         settings_toggle_startup_chime, settings_toggle_startup_chime,
         settings_toggle_startup_chime, IG_ACT_NONE }));
 #endif
     SET_PUT(((ig_menu_item_t){
-        "Display Offset  ", IG_ITEM_VALUE, settings_get_disp_offset_text,
+        "Display Offset    ", IG_ITEM_VALUE, settings_get_disp_offset_text,
         settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
     // Gen 2 Pokemon in-game clock sync. Only offered here -- see the helpers above.
     SET_PUT(((ig_menu_item_t){
-        "Game Clock Sync ", IG_ITEM_TOGGLE, settings_get_gen2_clock_text,
+        "Game Clock Sync", IG_ITEM_TOGGLE, settings_get_gen2_clock_text,
         settings_toggle_gen2_clock, settings_toggle_gen2_clock,
         settings_toggle_gen2_clock, IG_ACT_NONE }));
     // Reset the Photo Viewer's day + night wallpapers (revert to the built-in default).

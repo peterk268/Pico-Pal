@@ -618,7 +618,7 @@ static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
     lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(box);
     lv_obj_t *l = lv_label_create(box);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(l, UI_FONT_10, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_label_set_text(l, text);
     lv_obj_center(l);
@@ -659,7 +659,7 @@ static int photo_list_modal(lv_obj_t *cont, const char *title,
 
     if (title) {
         lv_obj_t *t = lv_label_create(panel);
-        lv_obj_set_style_text_font(t, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_font(t, UI_FONT_10, 0);
         lv_obj_set_style_text_color(t, lv_color_hex(0xA0A0A0), 0);
         lv_obj_align(t, LV_ALIGN_TOP_LEFT, 6, 0);
         lv_label_set_text(t, title);
@@ -668,7 +668,7 @@ static int photo_list_modal(lv_obj_t *cont, const char *title,
     lv_obj_t *rows[PHOTO_MODAL_MAX_ROWS];
     for (int i = 0; i < count; i++) {
         rows[i] = lv_label_create(panel);
-        lv_obj_set_style_text_font(rows[i], &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_font(rows[i], UI_FONT_10, 0);
         lv_obj_align(rows[i], LV_ALIGN_TOP_LEFT, 6, rows_y + i * PHOTO_MODAL_ROW_H);
     }
 
@@ -745,7 +745,7 @@ static bool photo_confirm_delete(lv_obj_t *cont) {
     lv_obj_move_foreground(panel);
 
     lv_obj_t *l = lv_label_create(panel);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(l, UI_FONT_10, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 0);
     lv_label_set_text(l, "Hold A to Delete");
@@ -892,7 +892,7 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
     lv_obj_add_flag(ov, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *hint = lv_label_create(cont);
-    lv_obj_set_style_text_font(hint, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(hint, UI_FONT_10, 0);
     lv_obj_set_style_text_color(hint, lv_color_white(), 0);
     lv_obj_set_style_bg_color(hint, lv_color_hex(0x101010), 0);
     lv_obj_set_style_bg_opa(hint, LV_OPA_70, 0);
@@ -1007,7 +1007,7 @@ static void photo_info_modal(lv_obj_t *cont) {
     lv_obj_move_foreground(panel);
 
     lv_obj_t *l = lv_label_create(panel);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(l, UI_FONT_10, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(l, 142);
@@ -1186,13 +1186,13 @@ void run_photo_viewer(void) {
     lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *idx_lbl = lv_label_create(ov);
-    lv_obj_set_style_text_font(idx_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(idx_lbl, UI_FONT_10, 0);
     lv_obj_set_style_text_color(idx_lbl, lv_color_white(), 0);
     lv_obj_align(idx_lbl, LV_ALIGN_LEFT_MID, 3, 0);
 
     // Date/time hugs the right edge; the N/M index hugs the left (idx_lbl above).
     lv_obj_t *date_lbl = lv_label_create(ov);
-    lv_obj_set_style_text_font(date_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(date_lbl, UI_FONT_10, 0);
     lv_obj_set_style_text_color(date_lbl, lv_color_white(), 0);
     lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, -3, 0);
     lv_label_set_text(date_lbl, "");
@@ -1212,7 +1212,7 @@ void run_photo_viewer(void) {
     lv_obj_add_flag(tov, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *rom_lbl = lv_label_create(tov);
-    lv_obj_set_style_text_font(rom_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(rom_lbl, UI_FONT_10, 0);
     lv_obj_set_style_text_color(rom_lbl, lv_color_white(), 0);
     lv_obj_set_style_text_align(rom_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(rom_lbl, LV_LABEL_LONG_DOT);
@@ -1259,7 +1259,7 @@ void run_photo_viewer(void) {
 
     // Undecodable-picture notice, hidden until a decode fails.
     g_photo_err_lbl = lv_label_create(cont);
-    lv_obj_set_style_text_font(g_photo_err_lbl, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(g_photo_err_lbl, UI_FONT_10, 0);
     lv_obj_set_style_text_color(g_photo_err_lbl, lv_color_white(), 0);
     lv_obj_set_style_text_align(g_photo_err_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_bg_color(g_photo_err_lbl, lv_color_hex(0x101010), 0);

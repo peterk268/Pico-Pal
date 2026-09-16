@@ -665,11 +665,11 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     #define IG_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
 
     if (full) IG_PUT(((ig_menu_item_t){
-        "Display      ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
+        "Display     ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
         in_game_increase_lcd_brightness, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
-        "Buttons     ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
+        "Buttons    ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
 
@@ -683,12 +683,12 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
         "Turbo                 ", IG_ITEM_TOGGLE, ig_get_fast_forward_text,
         ig_toggle_fast_forward, ig_toggle_fast_forward, ig_toggle_fast_forward, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
-        "Battery Saving  ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
+        "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
 
     // --- Persistent emulation prefs (FULL + PREFS) ---
     IG_PUT(((ig_menu_item_t){
-        "Auto Load State ", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
+        "Auto Load State", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
         ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE }));
     // Idle Check-In: "Still playing?" prompt after GAME_CHECKIN_TIMEOUT_US idle, then auto-sleep after GAME_CHECKIN_SLEEP_US.
     if (full) IG_PUT(((ig_menu_item_t){
@@ -696,40 +696,40 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
     // Pocket Detect (universal): sleep when the device sits in a pocket (pointing down) idle.
     if (full) IG_PUT(((ig_menu_item_t){
-        "Pocket Detect     ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        "Pocket Detect    ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
     if (full) IG_PUT(((ig_menu_item_t){
-        "Twist to Menu     ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+        "Twist to Menu   ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
         ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
-        "Color Palette", IG_ITEM_VALUE, ig_get_palette_text,
+        "Color Palette     ", IG_ITEM_VALUE, ig_get_palette_text,
         in_game_next_color_palette, in_game_prev_color_palette,
         in_game_next_color_palette, IG_ACT_NONE }));
     IG_PUT(((ig_menu_item_t){
-        "Wash Out    ", IG_ITEM_SLIDER, ig_get_washout_text,
+        "Wash Out ", IG_ITEM_SLIDER, ig_get_washout_text,
         in_game_increase_washout, in_game_decrease_washout,
         in_game_cycle_washout, IG_ACT_NONE }));
 
     // --- Shared system rows: live menu only (the Settings app owns these) ---
     if (full) IG_PUT(((ig_menu_item_t){
-        "Night Mode     ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        "Night Mode        ", IG_ITEM_VALUE, ig_get_night_mode_text,
         night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
-        "Night Start       ", IG_ITEM_VALUE, ig_get_night_start_text,
+        "Night Start         ", IG_ITEM_VALUE, ig_get_night_start_text,
         night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
     if (full) IG_PUT(((ig_menu_item_t){
-        "Night End        ", IG_ITEM_VALUE, ig_get_night_end_text,
+        "Night End           ", IG_ITEM_VALUE, ig_get_night_end_text,
         night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
     // Grouped with the Night rows here, but kept unconditional (FULL + PREFS) so
     // it also shows under Settings > Game Settings — unlike the schedule rows
     // above, which the Settings hub owns and are live-menu only. Warm-tint applies
     // to the GBC image while the night profile is active (rides the night shift).
     IG_PUT(((ig_menu_item_t){
-        "Night Warmth ", IG_ITEM_SLIDER, ig_get_night_warmth_text,
+        "Night Warmth   ", IG_ITEM_SLIDER, ig_get_night_warmth_text,
         night_warmth_inc, night_warmth_dec, night_warmth_inc, IG_ACT_NONE }));
 #if ENABLE_ESP
     // Live-menu only: the screen powers the ESP up/down and drives real connects,

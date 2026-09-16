@@ -169,7 +169,7 @@ static alarm_sound_mode_t g_alarm_sound_mode = ALARM_SOUND_AT_WAKE;
 // first attempt looked. Montserrat 28 was already compiled in for the Steps
 // app, so the big clock is free — and a real face beats scaling the 10px one,
 // which just smears its 4bpp antialiasing.
-#define ALARM_CLOCK_FONT    (&lv_font_montserrat_28)  // "10:30 PM" = 125px of 160
+#define ALARM_CLOCK_FONT    (UI_FONT_28)  // "10:30 PM" = 125px of 160
 #define ALARM_GREET_FONT    LV_FONT_DEFAULT           // Montserrat 10, plenty here
 #define ALARM_CLOCK_Y       46      // line box 46..76
 #define ALARM_GREET_Y       86      // line box 86..97; the pair centres on ~71

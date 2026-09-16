@@ -359,10 +359,56 @@
  *   FONT USAGE
  *===================*/
 
+/*---------------------------------------------------------------------------
+ * UI FACE TRIAL -- one line swaps the whole UI face, both the 10px list/menu
+ * font and the 28px big-number font (Steps, Alarm clock):
+ *
+ *   0 = Montserrat Medium   -- the shipping face, always the way back
+ *   1 = Rubik Medium        -- tried 2026-09-16, REJECTED (too bold, not fun,
+ *                              harder to scan). Kept in-tree, just switched off.
+ *   2 = Nunito Sans Medium  -- wght 500, humanist with rounded terminals
+ *   3 = Nunito Sans Regular -- wght 400, same face one step lighter. REJECTED
+ *                              unflashed: anything lighter stops showing at 2x.
+ *   4 = Nunito Sans Medium, SHARPENED -- same face and geometry as 2, with the
+ *                              glyph alpha ramp pushed through a contrast curve
+ *                              (tools/font_sharpen.py) so fewer edge pixels land
+ *                              as soft 2x2 grey blocks on the doubled panel.
+ *                              ~4% MORE ink, so it does not thin the face.
+ *                              REJECTED: reads grainy, loses the smoothness.
+ *   5 = Nunito Sans Medium 11px -- a whole size step up, line_height 13.
+ *                              Affordable because Nunito is narrow: same row
+ *                              density as Montserrat 10, but x-height 6 and
+ *                              cap 8, and ~17% of letter ink lands fully
+ *                              opaque instead of ~3%. Menus have the room
+ *                              (9 rows * 13 = 117px of the list's 124px).
+ *                              REJECTED: reads way too big.
+ *   6 = Nunito (ROUNDED family, not Nunito Sans) -- 4.5% narrower again,
+ *                              same x-height/cap. Metrically close to 2 but
+ *                              NOT compatible: column padding differs.
+ *
+ * Every trial face is built from the SAME ranges/opts as Montserrat 10 and is
+ * pinned to line_height 11 / base_line 2, so nothing in the UI layout moves
+ * between them. Faces live in src/font/lv_font_<face>.c and only the selected
+ * one is compiled. Re-run cmake after adding a new face file (lvgl globs src).
+ *-------------------------------------------------------------------------*/
+#define UI_FACE 2
+
+#define UI_FACE_MONTSERRAT   0
+#define UI_FACE_RUBIK        1
+#define UI_FACE_NUNITO_MED   2
+#define UI_FACE_NUNITO_REG   3
+#define UI_FACE_NUNITO_SHARP 4
+#define UI_FACE_NUNITO_11    5
+#define UI_FACE_NUNITO_RND   6
+
 /*Montserrat fonts with ASCII range and some symbols using bpp = 4
  *https://fonts.google.com/specimen/Montserrat*/
 #define LV_FONT_MONTSERRAT_8  0
+#if UI_FACE == UI_FACE_MONTSERRAT
 #define LV_FONT_MONTSERRAT_10 1
+#else
+#define LV_FONT_MONTSERRAT_10 0
+#endif
 #define LV_FONT_MONTSERRAT_12 0
 #define LV_FONT_MONTSERRAT_14 0
 #define LV_FONT_MONTSERRAT_16 0
@@ -371,7 +417,11 @@
 #define LV_FONT_MONTSERRAT_22 0
 #define LV_FONT_MONTSERRAT_24 0
 #define LV_FONT_MONTSERRAT_26 0
+#if UI_FACE == UI_FACE_MONTSERRAT
 #define LV_FONT_MONTSERRAT_28 1   /* Steps app: big "steps today" number */
+#else
+#define LV_FONT_MONTSERRAT_28 0
+#endif
 #define LV_FONT_MONTSERRAT_30 0
 #define LV_FONT_MONTSERRAT_32 0
 #define LV_FONT_MONTSERRAT_34 0
@@ -396,10 +446,70 @@
 /*Optionally declare custom fonts here.
  *You can use these fonts as default font too and they will be available globally.
  *E.g. #define LV_FONT_CUSTOM_DECLARE   LV_FONT_DECLARE(my_font_1) LV_FONT_DECLARE(my_font_2)*/
+/*The fallback chain has a face-matched twin: lv_font_intl_nunito_10 is drawn
+ *from Nunito so accented letters, curly quotes and dashes stop mixing faces.
+ *Exactly one of the two intl fonts compiles, and lv_font_jp_10 sits after
+ *either one.*/
+#define LV_FONT_NUNITO_ANY     (UI_FACE == UI_FACE_NUNITO_MED || UI_FACE == UI_FACE_NUNITO_REG || UI_FACE == UI_FACE_NUNITO_SHARP || UI_FACE == UI_FACE_NUNITO_11)
+#define LV_FONT_INTL_10              (!LV_FONT_NUNITO_ANY && UI_FACE != UI_FACE_NUNITO_RND)
+#define LV_FONT_INTL_NUNITO_10       (UI_FACE == UI_FACE_NUNITO_MED || UI_FACE == UI_FACE_NUNITO_REG || UI_FACE == UI_FACE_NUNITO_RND)
+#define LV_FONT_INTL_NUNITO_SHARP_10 (UI_FACE == UI_FACE_NUNITO_SHARP)
+#define LV_FONT_NUNITO_11            (UI_FACE == UI_FACE_NUNITO_11)
+#define LV_FONT_INTL_NUNITO_11       (UI_FACE == UI_FACE_NUNITO_11)
+#define LV_FONT_NUNITOR_10           (UI_FACE == UI_FACE_NUNITO_RND)
+#define LV_FONT_NUNITOR_28           (UI_FACE == UI_FACE_NUNITO_RND)
+
+/*Only the selected trial face is compiled; the others self-disable via these.*/
+#define LV_FONT_RUBIK_10          (UI_FACE == UI_FACE_RUBIK)
+#define LV_FONT_RUBIK_28          (UI_FACE == UI_FACE_RUBIK)
+#define LV_FONT_NUNITO_MEDIUM_10  (UI_FACE == UI_FACE_NUNITO_MED)
+#define LV_FONT_NUNITO_REGULAR_10 (UI_FACE == UI_FACE_NUNITO_REG)
+#define LV_FONT_NUNITO_SHARP_10   (UI_FACE == UI_FACE_NUNITO_SHARP)
+#define LV_FONT_NUNITO_28         LV_FONT_NUNITO_ANY
+
+#if UI_FACE == UI_FACE_RUBIK
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_rubik_10) LV_FONT_DECLARE(lv_font_rubik_28)
+#elif UI_FACE == UI_FACE_NUNITO_MED
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_medium_10) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_REG
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_regular_10) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_SHARP
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_sharp_10) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_11
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_11) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_RND
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunitor_10) LV_FONT_DECLARE(lv_font_nunitor_28)
+#else
 #define LV_FONT_CUSTOM_DECLARE
+#endif
+
+/*Project-wide handles for the UI faces. Every call site uses these instead of
+ *naming a face directly, so UI_FACE above is the single switch.*/
+#if UI_FACE == UI_FACE_RUBIK
+#define UI_FONT_10 (&lv_font_rubik_10)
+#define UI_FONT_28 (&lv_font_rubik_28)
+#elif UI_FACE == UI_FACE_NUNITO_MED
+#define UI_FONT_10 (&lv_font_nunito_medium_10)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_REG
+#define UI_FONT_10 (&lv_font_nunito_regular_10)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_SHARP
+#define UI_FONT_10 (&lv_font_nunito_sharp_10)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_11
+#define UI_FONT_10 (&lv_font_nunito_11)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_RND
+#define UI_FONT_10 (&lv_font_nunitor_10)
+#define UI_FONT_28 (&lv_font_nunitor_28)
+#else
+#define UI_FONT_10 (&lv_font_montserrat_10)
+#define UI_FONT_28 (&lv_font_montserrat_28)
+#endif
 
 /*Always set a default font*/
-#define LV_FONT_DEFAULT &lv_font_montserrat_10
+#define LV_FONT_DEFAULT UI_FONT_10
 
 /*Enable handling large font and/or fonts with a lot of characters.
  *The limit depends on the font size, font face and bpp.
