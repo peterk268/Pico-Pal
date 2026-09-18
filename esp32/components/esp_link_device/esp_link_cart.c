@@ -1272,6 +1272,21 @@ static int32_t job_start(uint8_t kind, const esp_link_cart_dump_t *req)
     s_st.crc32    = 0;
     s_st.stage_flags &= (uint8_t)(ESP_LINK_CART_F_POWERED |
                                   ESP_LINK_CART_F_PROBED);
+    /* F_SRAM_OFF is an INVARIANT derived from s_sram_enabled, not a per-job
+     * event, so the mask above must not be allowed to decide its value --
+     * re-derive it. Without this, a job that never touches SRAM (any ROM-only
+     * dump) starts with the bit cleared and nothing ever sets it again: the
+     * power-off path only syncs from inside `if (s_sram_enabled)`, which is
+     * false precisely because the job never unlocked anything. The session then
+     * ends reporting SRAM_OFF=0 -- "the save may be write-enabled" -- while the
+     * hardware is in fact locked.
+     *
+     * That is the same false alarm this flag was made an invariant to kill,
+     * just at a different site, and it is the worst kind: it fires on the one
+     * line a human reads before touching the slot, so it teaches them to
+     * ignore the line that actually matters. Found on hardware 2026-09-18 by
+     * the ESP_CART_DUMP_REPEAT path, whose second read is ROM-only. */
+    sram_flag_sync();
 
     /* Core 1 alongside the SPI slave, leaving core 0's link task free to keep
      * answering CART_STATUS for the whole multi-minute job. */

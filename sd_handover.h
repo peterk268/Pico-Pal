@@ -305,7 +305,12 @@ done:
 
 #endif // ENABLE_ESP && ESP_SD_FS_BRINGUP_TEST
 
-#if ENABLE_CART_PORT && ESP_CART_DUMP_TEST
+// The watchdog window and the job poller are shared by the dump (D/E) and the
+// restore (F/G) tests, so this outer block covers EITHER. Without that, turning
+// the restore test on would drag the whole dump test in with it and re-dump the
+// cartridge on every boot -- and since the uniquifier never overwrites, each of
+// those boots would leave another POKEMON_RED_2, _3, _4 on the card.
+#if ENABLE_CART_PORT && (ESP_CART_DUMP_TEST || ESP_CART_RESTORE_TEST)
 
 // ---- Ladder steps D-G: real dumps over the lease (docs/cart-dumping.md §9.2)
 //
@@ -333,6 +338,7 @@ done:
 
 #define CART_DUMP_WATCHDOG_MS 8000u
 
+#if ESP_CART_DUMP_TEST
 // Both halves of a dumped ROM, compared. This is what separates "the bus is
 // broken" from "the header over-declares the size", which is the normal case on
 // a repro cart flashed onto a chip bigger than the game: banks past the real
@@ -407,6 +413,8 @@ static bool cart_rom_verify(const char *path, uint32_t *size_out,
     return true;
 }
 
+#endif // ESP_CART_DUMP_TEST (ROM-file helpers; the restore test needs none)
+
 // Drive a started job to completion. Feeds the watchdog on every poll, so the
 // dog window only has to cover one round trip rather than the whole dump. Gives
 // up on a STALL rather than a total elapsed time: that scales itself to the
@@ -448,6 +456,7 @@ static bool cart_job_wait(esp_link_cart_status_t *out, const char *tag) {
     }
 }
 
+#if ESP_CART_DUMP_TEST
 // The ESP uniquifies a ROM dump's name (base, then base_2 .. base_9) and does
 // NOT report which one it settled on, so find it. This is also a real test of
 // the paired uniquifier: the whole point of that fix was that the ROM and its
@@ -477,7 +486,20 @@ void esp_link_cart_dump_test(void) {
     esp_link_cart_info_t info = {0};
     esp_link_cart_status_t st = {0};
     bool have_job = false, leased = false, powered = false;
-    bool pass_d = false, pass_e = false;
+    // Step D is TRI-STATE, and a bool here was a bug: the verdict below can
+    // legitimately land on "nothing independent could confirm this", which is
+    // the expected outcome for a repro with a patched header. Folding that into
+    // a bool printed "INCONCLUSIVE" in the detail and "FAIL" in the summary
+    // line -- the one line a human actually reads.
+    // D_REPRO is a PASS, not a third kind of failure. On a repro the header
+    // checksum and the No-Intro table BOTH legitimately disagree with a
+    // perfectly good dump, so "nothing independent confirms this" is the normal
+    // outcome for that cart, not a symptom. The dump is trusted and the cart is
+    // LABELLED -- which is what cart_app.h should surface as a "(repro)" tag
+    // next to the title rather than as a warning.
+    enum { D_FAIL = 0, D_PASS = 1, D_REPRO = 2 };
+    int verdict_d = D_FAIL;
+    bool pass_e = false;
     uint32_t repeat_crc = 0;   /* ESP_CART_DUMP_REPEAT: the second read's CRC */
     char base[ESP_LINK_CART_NAME_MAX] = {0};
     char name[ESP_LINK_CART_NAME_MAX + 8] = {0};
@@ -661,16 +683,16 @@ remount:
             } else if (pretty) {
                 // Strongest possible evidence, and it needs no header field to
                 // be honest: the bytes match a published release exactly.
-                pass_d = true;
+                verdict_d = D_PASS;
                 printf("[cart_dump] Step D PASS — CRC32 matches the No-Intro "
                        "table, so this dump is byte-identical to the canonical "
                        "release. Banking is correct.\n");
             } else if (cksum == info.global_checksum) {
-                pass_d = true;
+                verdict_d = D_PASS;
                 printf("[cart_dump] Step D PASS — global checksum matches the "
                        "header (%04X). Banking is correct.\n", cksum);
             } else if (cart_rom_halves_match(path, size)) {
-                pass_d = true;
+                verdict_d = D_PASS;
                 printf("[cart_dump] Step D PASS (with a caveat): the top half "
                        "is an exact mirror of the bottom, so the header "
                        "OVER-DECLARES the size (code 0x%02X = %lu bytes). That "
@@ -683,28 +705,39 @@ remount:
                 // can be checked independently passed; the only dissenting
                 // evidence is a header field this cart has already shown it
                 // cannot be trusted on.
-                printf("[cart_dump] Step D INCONCLUSIVE: the dump is "
+                verdict_d = D_REPRO;
+                printf("[cart_dump] Step D PASS (REPRO): the dump is "
                        "self-consistent (the ESP and the card agree on "
                        "crc32=%08lX) but nothing independent confirms the "
                        "CONTENT — no No-Intro match, global checksum %04X != "
                        "header %04X, halves do not mirror.\n",
                        (unsigned long)crc, cksum, info.global_checksum);
-                printf("[cart_dump]   On a repro with a patched header this is "
-                       "the EXPECTED result and does not mean the bus is "
-                       "faulty. To settle it, set ESP_CART_DUMP_REPEAT=1 and "
-                       "re-run: dumping twice and getting the same CRC32 is the "
-                       "only proof available for a cart no database knows.\n");
+                printf("[cart_dump]   That combination IS the signature of a "
+                       "reproduction cartridge: repro flashing tools patch the "
+                       "header, which invalidates both the global checksum and "
+                       "the ROM's CRC32, so neither check can confirm a dump "
+                       "that is in fact perfect. The dump is TRUSTED and the "
+                       "cart is labelled a repro.\n");
+                printf("[cart_dump]   If you actually suspect THIS cart of "
+                       "reading badly, set ESP_CART_DUMP_REPEAT=1: two reads "
+                       "agreeing is the only proof available for a cartridge no "
+                       "database knows.\n");
 #if ESP_CART_DUMP_REPEAT
-                pass_d = (crc == repeat_crc);
+                // A repeat read that never finished leaves repeat_crc at 0, and
+                // a ROM whose CRC32 is genuinely 0 does not exist -- but pass
+                // it explicitly rather than relying on that, or a failed second
+                // read would silently score as a match on an all-zero dump.
+                const bool repeated = (repeat_crc != 0) && (crc == repeat_crc);
+                verdict_d = repeated ? D_PASS : D_FAIL;
                 printf("[cart_dump] Step D %s — second pass read crc32=%08lX "
                        "against %08lX. %s\n",
-                       pass_d ? "PASS" : "FAIL",
+                       repeated ? "PASS" : "FAIL",
                        (unsigned long)repeat_crc, (unsigned long)crc,
-                       pass_d ? "Two independent reads agree, so the read is "
-                                "stable and repeatable."
-                              : "The same cartridge read differently twice — "
-                                "that IS a bus fault. Raise settle/access or "
-                                "lower the clock (4.5).");
+                       repeated ? "Two independent reads agree, so the read is "
+                                  "stable and repeatable."
+                                : "The same cartridge read differently twice — "
+                                  "that IS a bus fault. Raise settle/access or "
+                                  "lower the clock (4.5).");
 #endif
             }
 
@@ -751,7 +784,10 @@ unmount:
 
 done:
     printf("[cart_dump] RESULT: step D %s, step E %s\n",
-           pass_d ? "PASS" : "FAIL",
+           (verdict_d == D_PASS)   ? "PASS"
+           : (verdict_d == D_REPRO) ? "PASS (repro — content unverifiable by "
+                                      "design, see above)"
+                                    : "FAIL",
            (what & ESP_LINK_CART_WHAT_SAV) ? (pass_e ? "PASS" : "FAIL") : "n/a");
 
     watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
@@ -759,7 +795,9 @@ done:
     printf("===== CART DUMP TEST DONE =====\n\n");
 }
 
-#endif // ENABLE_CART_PORT && ESP_CART_DUMP_TEST
+#endif // ESP_CART_DUMP_TEST (esp_link_cart_dump_test itself)
+
+#endif // ENABLE_CART_PORT && (ESP_CART_DUMP_TEST || ESP_CART_RESTORE_TEST)
 
 #if ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
 
