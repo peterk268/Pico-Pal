@@ -304,3 +304,684 @@ done:
 }
 
 #endif // ENABLE_ESP && ESP_SD_FS_BRINGUP_TEST
+
+#if ENABLE_CART_PORT && ESP_CART_DUMP_TEST
+
+// ---- Ladder steps D-G: real dumps over the lease (docs/cart-dumping.md §9.2)
+//
+// A/B/C prove the BUS. These prove the PATH: cartridge -> shift registers ->
+// ESP -> FatFs on the leased card -> our FatFs after the reclaim. They live
+// here rather than in esp_link.c for the same reason the phase-1 FS test does —
+// they need the SD driver, which esp_link.c deliberately stays clear of.
+//
+// The verification is deliberately done from OUR filesystem after the lease
+// comes back, not from the status the ESP reports. The ESP telling us the CRC
+// of what it read only proves it read the cartridge; recomputing that CRC from
+// the file on the card proves the bytes actually LANDED, which is the thing a
+// dump is for. Both are printed, and a disagreement between them localises the
+// fault to the write side immediately.
+//
+// THE SESSION SHAPE, and the one rule that can destroy a save:
+//
+//   flush + f_unmount -> sd_take(MOUNT) -> cart_power(CART) -> probe
+//     -> dump_start -> poll status -> cart_power(OFF) -> sd_give() -> remount
+//
+// cart_power(OFF) is what disables cartridge SRAM, so it is the only correct
+// way to end a session and it must happen on EVERY path including the error
+// ones (§5.2). Every failure exit below goes through `power_off` for that
+// reason — it is not tidiness.
+
+#define CART_DUMP_WATCHDOG_MS 8000u
+
+// Both halves of a dumped ROM, compared. This is what separates "the bus is
+// broken" from "the header over-declares the size", which is the normal case on
+// a repro cart flashed onto a chip bigger than the game: banks past the real
+// end mirror the start, so the dump is twice the size it should be and the
+// global checksum cannot possibly match. A bus fault produces neither a clean
+// mirror nor a valid header, so the two are genuinely distinguishable.
+static bool cart_rom_halves_match(const char *path, uint32_t size) {
+    if (size < 2u || (size & 1u)) return false;
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) return false;
+
+    // 8 KB on the HEAP: this runs on an 8 KB core stack ([[feedback_big_buffers_heap]]).
+    uint8_t *a = (uint8_t *)malloc(4096);
+    uint8_t *b = (uint8_t *)malloc(4096);
+    bool same = (a && b);
+    const uint32_t half = size / 2u;
+
+    for (uint32_t off = 0; same && off < half; off += 4096u) {
+        const UINT want = (UINT)((half - off < 4096u) ? (half - off) : 4096u);
+        UINT na = 0, nb = 0;
+        if (f_lseek(&f, off) != FR_OK || f_read(&f, a, want, &na) != FR_OK ||
+            f_lseek(&f, half + off) != FR_OK || f_read(&f, b, want, &nb) != FR_OK ||
+            na != want || nb != want || memcmp(a, b, want) != 0) {
+            same = false;
+        }
+        watchdog_update();
+    }
+    free(a);
+    free(b);
+    f_close(&f);
+    return same;
+}
+
+// One pass over a dumped ROM: size, CRC32 (IEEE — the one No-Intro publishes,
+// and the key cart_name_lookup() is built on) and the Game Boy global checksum,
+// which is the 16-bit sum of every byte EXCEPT the two checksum bytes at
+// 0x014E-0x014F. Excluding those two is not an optimisation; it is how the
+// header field is defined, and including them guarantees a mismatch.
+static bool cart_rom_verify(const char *path, uint32_t *size_out,
+                            uint32_t *crc_out, uint16_t *cksum_out) {
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) {
+        printf("[cart_dump] FAIL: %s not found after the lease\n", path);
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) {
+        f_close(&f);
+        printf("[cart_dump] FAIL: no heap for the verify buffer\n");
+        return false;
+    }
+    uint32_t crc = 0xFFFFFFFFu, total = 0;
+    uint16_t sum = 0;
+    UINT n = 0;
+    while (f_read(&f, buf, 4096, &n) == FR_OK && n > 0) {
+        for (UINT i = 0; i < n; i++) {
+            const uint32_t pos = total + i;
+            if (pos != 0x014Eu && pos != 0x014Fu) sum = (uint16_t)(sum + buf[i]);
+            crc ^= buf[i];
+            for (int b = 0; b < 8; b++) {
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+            }
+        }
+        total += n;
+        watchdog_update();   // a 2 MB verify outlasts any sane dog window
+    }
+    free(buf);
+    f_close(&f);
+    *size_out  = total;
+    *crc_out   = crc ^ 0xFFFFFFFFu;
+    *cksum_out = sum;
+    return true;
+}
+
+// Drive a started job to completion. Feeds the watchdog on every poll, so the
+// dog window only has to cover one round trip rather than the whole dump. Gives
+// up on a STALL rather than a total elapsed time: that scales itself to the
+// cartridge (2 MB legitimately takes many times longer than a 32 KB save) while
+// still catching a wedged job in seconds.
+static bool cart_job_wait(esp_link_cart_status_t *out, const char *tag) {
+    uint32_t last_done = 0xFFFFFFFFu;
+    uint32_t last_progress_ms = to_ms_since_boot(get_absolute_time());
+    uint32_t last_print = 0;
+
+    for (;;) {
+        watchdog_update();
+        if (!esp_link_cart_get_status(out)) {
+            printf("[cart_dump] %s: status poll FAILED — the link went away "
+                   "mid-job\n", tag);
+            return false;
+        }
+        const uint32_t now = to_ms_since_boot(get_absolute_time());
+
+        if (out->done != last_done) {
+            last_done = out->done;
+            last_progress_ms = now;
+        } else if (now - last_progress_ms > ESP_CART_DUMP_STALL_S * 1000u) {
+            printf("[cart_dump] %s: STALLED at %lu/%lu bytes for %us\n", tag,
+                   (unsigned long)out->done, (unsigned long)out->total,
+                   (unsigned)ESP_CART_DUMP_STALL_S);
+            return false;
+        }
+
+        if (out->state != ESP_LINK_CART_ST_RUNNING) return true;
+
+        if (now - last_print >= 1000u) {
+            last_print = now;
+            const unsigned pct = out->total ? (unsigned)((uint64_t)out->done * 100u / out->total) : 0u;
+            printf("[cart_dump]   %s %lu/%lu bytes (%u%%)\n", tag,
+                   (unsigned long)out->done, (unsigned long)out->total, pct);
+        }
+        sleep_ms(ESP_CART_DUMP_POLL_MS);
+    }
+}
+
+// The ESP uniquifies a ROM dump's name (base, then base_2 .. base_9) and does
+// NOT report which one it settled on, so find it. This is also a real test of
+// the paired uniquifier: the whole point of that fix was that the ROM and its
+// save FOLDER must bump together, so whichever name we find here, the matching
+// Saves/<name> is the one that has to exist.
+static bool cart_find_dumped(const char *base, const char *ext,
+                             char *found, size_t found_sz) {
+    char path[224];
+    for (int i = 1; i < 10; ++i) {
+        if (i == 1) snprintf(found, found_sz, "%s", base);
+        else        snprintf(found, found_sz, "%s_%d", base, i);
+        snprintf(path, sizeof(path), "GBC/%s.%s", found, ext);
+        FILINFO fno;
+        if (f_stat(path, &fno) == FR_OK) return true;
+    }
+    return false;
+}
+
+void esp_link_cart_dump_test(void) {
+    printf("\n===== CART DUMP TEST (ladder D/E, docs/cart-dumping.md 9.2) =====\n");
+    printf("[cart_dump] The slot goes to 5 V. UNPLUG ANY ACCESSORY.\n");
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    hold_power();
+    watchdog_enable(CART_DUMP_WATCHDOG_MS, true);
+
+    esp_link_cart_info_t info = {0};
+    esp_link_cart_status_t st = {0};
+    bool have_job = false, leased = false, powered = false;
+    bool pass_d = false, pass_e = false;
+    uint32_t repeat_crc = 0;   /* ESP_CART_DUMP_REPEAT: the second read's CRC */
+    char base[ESP_LINK_CART_NAME_MAX] = {0};
+    char name[ESP_LINK_CART_NAME_MAX + 8] = {0};
+    const char *ext = "gb";
+    uint8_t what = ESP_LINK_CART_WHAT_ROM;
+    int32_t err = 0;
+
+    if (!sd_mount_retry("cart_dump")) {
+        printf("[cart_dump] FAIL: card not mountable before the test\n");
+        goto done;
+    }
+    // The wall clock has to be read BEFORE the lease: it comes from the RTC
+    // over I2C, not the card, but the RTC block in an MBC3 save is stamped with
+    // it and the ESP has no clock of its own in this mode.
+    const uint32_t unix_time = sd_wall_clock_unix();
+    f_unmount(pSD->pcName);
+
+    if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, 0)) {
+        printf("[cart_dump] FAIL: MOUNT-mode take refused — the ESP could not "
+               "mount the card:\n");
+        esp_link_dump_sd_status();
+        goto remount;
+    }
+    leased = true;
+
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_CART, ESP_CART_CLOCK_HZ,
+                             ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err)) {
+        printf("[cart_dump] FAIL: cart power — the LINK is down, not a cart "
+               "fault\n");
+        goto power_off;
+    }
+    if (err != 0) {
+        printf("[cart_dump] FAIL: cart power REFUSED (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    powered = true;
+
+    if (!esp_link_cart_probe(&info) || !info.logo_ok) {
+        printf("[cart_dump] FAIL: no cartridge detected (the logo at 0x0104 IS "
+               "the cart-detect on this connector)\n");
+        goto power_off;
+    }
+    esp_link_dump_cart_info(&info);
+    if (info.hdr_checksum != info.hdr_checksum_calc) {
+        printf("[cart_dump] FAIL: header checksum mismatch — the header is not "
+               "reading cleanly, so a multi-minute dump would only produce "
+               "garbage. Go back to ladder step C.\n");
+        goto power_off;
+    }
+    ext = (info.cgb_flag == 0x80 || info.cgb_flag == 0xC0) ? "gbc" : "gb";
+
+    // The console owns the destination name (esp_link_proto.h): it derives a
+    // save FOLDER from the ROM's filename, so the side that knows that rule has
+    // to pick the name. Only the header title is available now — the CRC32 that
+    // gives the canonical release name is not known until the dump is finished,
+    // which is exactly why the rename happens afterwards.
+    {
+        char title[17] = {0};
+        memcpy(title, info.title, info.title_len < 16 ? info.title_len : 16);
+        sd_sanitise_name(title, base, sizeof(base));
+    }
+    if (base[0] == '\0') snprintf(base, sizeof(base), "CART");
+
+    // ROM and save in ONE job, and this is load-bearing rather than a shortcut.
+    // The ESP settles the unique name ONCE, and only when a ROM is being
+    // written; a separate save-only job would take the name we hand it verbatim,
+    // so if the ROM had bumped to FOO_2 the save would land in Saves/FOO and be
+    // orphaned. That is the exact bug the paired uniquifier fixed.
+    if (info.ram_bytes > 0 || info.has_rtc) what |= ESP_LINK_CART_WHAT_SAV;
+    else printf("[cart_dump] cart has no save RAM — step E will be skipped\n");
+
+    printf("[cart_dump] Step D/E: dumping %s as \"%s.%s\"\n",
+           (what & ESP_LINK_CART_WHAT_SAV) ? "ROM + save" : "ROM", base, ext);
+
+    if (!esp_link_cart_dump_start(what, unix_time, base, &err) || err != 0) {
+        printf("[cart_dump] FAIL: dump_start refused (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    have_job = cart_job_wait(&st, "dump");
+    if (!have_job) {
+        int32_t aerr = 0;
+        esp_link_cart_abort(&aerr);
+    } else if (st.state != ESP_LINK_CART_ST_DONE) {
+        printf("[cart_dump] FAIL: job ended in state=%u err=%ld\n",
+               st.state, (long)st.last_err);
+        esp_link_dump_cart_status();
+        have_job = false;
+    }
+
+#if ESP_CART_DUMP_REPEAT
+    // Read the ROM a SECOND time, to a throwaway name, while the cart is still
+    // powered and the lease is still ours -- doing it in a separate session
+    // would re-seat the rail and stop it being a test of the same conditions.
+    // Only the CRC is wanted; the file itself is scratch.
+    if (have_job) {
+        char r2[ESP_LINK_CART_NAME_MAX];
+        snprintf(r2, sizeof(r2), "%.*s_R2", (int)(sizeof(r2) - 5), base);
+        printf("[cart_dump] ESP_CART_DUMP_REPEAT: reading the ROM again as "
+               "\"%s\" to check the read is repeatable...\n", r2);
+        esp_link_cart_status_t st2 = {0};
+        int32_t rerr = 0;
+        if (esp_link_cart_dump_start(ESP_LINK_CART_WHAT_ROM, unix_time, r2, &rerr) &&
+            rerr == 0 && cart_job_wait(&st2, "repeat") &&
+            st2.state == ESP_LINK_CART_ST_DONE) {
+            repeat_crc = st2.crc32;
+        } else {
+            printf("[cart_dump] WARNING: the repeat read did not finish, so "
+                   "step D cannot use it (state=%u err=%ld)\n",
+                   st2.state, (long)st2.last_err);
+        }
+    }
+#endif
+
+power_off:
+    // §5.2: this is the SRAM disable. It runs before the bus goes back, on
+    // every path, including the ones that got here by failing.
+    if (powered) {
+        int32_t perr = 0;
+        if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &perr) || perr != 0) {
+            printf("[cart_dump] WARNING: cart power OFF did not confirm "
+                   "(err=%ld) — CHECK SRAM_OFF BELOW BEFORE TOUCHING THE SLOT\n",
+                   (long)perr);
+        }
+        esp_link_dump_cart_status();
+    }
+    if (leased && !esp_link_sd_give()) {
+        printf("[cart_dump] give did not ACK cleanly (bus was reclaimed anyway)\n");
+    }
+
+remount:
+    sd_mark_uninitialized(pSD);
+    if (!sd_mount_retry("cart_dump-reclaim")) {
+        printf("[cart_dump] FAIL: card did not come back after the lease\n");
+        goto done;
+    }
+
+    if (have_job) {
+        if (!cart_find_dumped(base, ext, name, sizeof(name))) {
+            printf("[cart_dump] FAIL: no GBC/%s*.%s on the card — the job "
+                   "reported DONE but nothing landed\n", base, ext);
+            goto unmount;
+        }
+        if (strcmp(name, base) != 0) {
+            printf("[cart_dump] (name was already taken; the ESP uniquified to "
+                   "\"%s\" — its save folder must have moved with it)\n", name);
+        }
+
+        // ---- Step D: the ROM ----
+        char path[224];
+        uint32_t size = 0, crc = 0;
+        uint16_t cksum = 0;
+        snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
+        if (cart_rom_verify(path, &size, &crc, &cksum)) {
+            printf("[cart_dump] Step D: %lu bytes, crc32=%08lX, global "
+                   "checksum=%04X (header says %04X)\n",
+                   (unsigned long)size, (unsigned long)crc, cksum,
+                   info.global_checksum);
+
+            // ---- What actually proves a dump, in descending strength ----
+            //
+            // The header's own global checksum is the WEAKEST of these and on a
+            // repro it is frequently junk: two different repro carts here (Red
+            // and Yellow, different titles, different header checksums) both
+            // report global=0x04C7, which no two real games would. Treating a
+            // mismatch as a fault would condemn a perfectly good dump, so it is
+            // used only as confirmation and never on its own as a failure.
+            const char *pretty = cart_name_lookup(crc);
+
+            if (crc != st.crc32) {
+                // This one IS unambiguous and is the only hard failure here:
+                // the ESP and the card disagree about bytes the ESP itself just
+                // wrote, so the fault is on the WRITE side, not the cartridge.
+                printf("[cart_dump] Step D FAIL: the ESP read crc32=%08lX but "
+                       "the file on the card is %08lX — the cartridge read "
+                       "fine and the WRITE corrupted it.\n",
+                       (unsigned long)st.crc32, (unsigned long)crc);
+            } else if (size != info.rom_bytes) {
+                printf("[cart_dump] Step D FAIL: expected %lu bytes from the "
+                       "header, got %lu\n",
+                       (unsigned long)info.rom_bytes, (unsigned long)size);
+            } else if (pretty) {
+                // Strongest possible evidence, and it needs no header field to
+                // be honest: the bytes match a published release exactly.
+                pass_d = true;
+                printf("[cart_dump] Step D PASS — CRC32 matches the No-Intro "
+                       "table, so this dump is byte-identical to the canonical "
+                       "release. Banking is correct.\n");
+            } else if (cksum == info.global_checksum) {
+                pass_d = true;
+                printf("[cart_dump] Step D PASS — global checksum matches the "
+                       "header (%04X). Banking is correct.\n", cksum);
+            } else if (cart_rom_halves_match(path, size)) {
+                pass_d = true;
+                printf("[cart_dump] Step D PASS (with a caveat): the top half "
+                       "is an exact mirror of the bottom, so the header "
+                       "OVER-DECLARES the size (code 0x%02X = %lu bytes). That "
+                       "is a repro flashed onto a bigger chip, NOT a banking "
+                       "fault — the real ROM is the first %lu bytes.\n",
+                       info.rom_size_code, (unsigned long)info.rom_bytes,
+                       (unsigned long)(size / 2u));
+            } else {
+                // Deliberately INCONCLUSIVE rather than FAIL. Everything that
+                // can be checked independently passed; the only dissenting
+                // evidence is a header field this cart has already shown it
+                // cannot be trusted on.
+                printf("[cart_dump] Step D INCONCLUSIVE: the dump is "
+                       "self-consistent (the ESP and the card agree on "
+                       "crc32=%08lX) but nothing independent confirms the "
+                       "CONTENT — no No-Intro match, global checksum %04X != "
+                       "header %04X, halves do not mirror.\n",
+                       (unsigned long)crc, cksum, info.global_checksum);
+                printf("[cart_dump]   On a repro with a patched header this is "
+                       "the EXPECTED result and does not mean the bus is "
+                       "faulty. To settle it, set ESP_CART_DUMP_REPEAT=1 and "
+                       "re-run: dumping twice and getting the same CRC32 is the "
+                       "only proof available for a cart no database knows.\n");
+#if ESP_CART_DUMP_REPEAT
+                pass_d = (crc == repeat_crc);
+                printf("[cart_dump] Step D %s — second pass read crc32=%08lX "
+                       "against %08lX. %s\n",
+                       pass_d ? "PASS" : "FAIL",
+                       (unsigned long)repeat_crc, (unsigned long)crc,
+                       pass_d ? "Two independent reads agree, so the read is "
+                                "stable and repeatable."
+                              : "The same cartridge read differently twice — "
+                                "that IS a bus fault. Raise settle/access or "
+                                "lower the clock (4.5).");
+#endif
+            }
+
+            if (pretty) {
+                if (cart_rename_to_canonical(crc, name, ext)) {
+                    printf("[cart_dump] renamed to \"%s\" (ROM and save folder "
+                           "together)\n", pretty);
+                }
+            } else {
+                // NOT a failure. Expected for homebrew and for every repro.
+                printf("[cart_dump] CRC32 matches nothing in the table — normal "
+                       "for a repro or homebrew. Keeping the header name "
+                       "\"%s\".\n", name);
+            }
+        }
+
+        // ---- Step E: the save ----
+        if (what & ESP_LINK_CART_WHAT_SAV) {
+            const uint32_t want = info.ram_bytes +
+                                  (info.has_rtc ? ESP_LINK_CART_RTC_BYTES : 0u);
+            snprintf(path, sizeof(path), "GBC/Saves/%s/save.sav", name);
+            FILINFO fno;
+            if (f_stat(path, &fno) != FR_OK) {
+                printf("[cart_dump] Step E FAIL: %s missing — the save folder "
+                       "did not follow the ROM name\n", path);
+            } else if ((uint32_t)fno.fsize != want) {
+                printf("[cart_dump] Step E FAIL: %s is %lu bytes, expected %lu "
+                       "(%lu RAM%s)\n", path, (unsigned long)fno.fsize,
+                       (unsigned long)want, (unsigned long)info.ram_bytes,
+                       info.has_rtc ? " + 48 RTC" : "");
+            } else {
+                pass_e = true;
+                printf("[cart_dump] Step E PASS — %s is %lu bytes%s.\n", path,
+                       (unsigned long)fno.fsize,
+                       info.has_rtc ? " including the 48-byte RTC block" : "");
+            }
+        } else {
+            pass_e = true;   // nothing to do, and not a failure
+        }
+    }
+
+unmount:
+    f_unmount(pSD->pcName);
+
+done:
+    printf("[cart_dump] RESULT: step D %s, step E %s\n",
+           pass_d ? "PASS" : "FAIL",
+           (what & ESP_LINK_CART_WHAT_SAV) ? (pass_e ? "PASS" : "FAIL") : "n/a");
+
+    watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
+    release_power();
+    printf("===== CART DUMP TEST DONE =====\n\n");
+}
+
+#endif // ENABLE_CART_PORT && ESP_CART_DUMP_TEST
+
+#if ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
+
+// ---- Ladder steps F/G: RESTORE. THIS WRITES TO THE CARTRIDGE. -------------
+//
+// Step F is written as a ROUND TRIP rather than as the doc's bare "restore to a
+// junk cart", and the change is deliberate: the harness dumps the cart's
+// CURRENT save first and then restores THAT SAME FILE back onto it. The write
+// path is exercised in full — SRAM unlock, /WR timing, hold times, the lock
+// again — while the bytes being written are the bytes already there, so a cart
+// that survives the test is unchanged by it and a cart that does not was going
+// to fail on a real restore anyway. It also needs no pre-existing save file,
+// which the doc's version silently assumed.
+//
+// Step G (restore a save some OTHER machine wrote) is the same code path with a
+// different source: point ESP_CART_RESTORE_SRC at a folder under GBC/Saves and
+// it restores from there instead. That is the genuinely destructive one — it
+// overwrites the cart's save with different content — which is why the default
+// is the round trip.
+//
+// The comparison deliberately covers only the RAM, not the 48-byte MBC3 RTC
+// tail. That tail carries a unix timestamp stamped at dump time, so it differs
+// between the backup and the read-back BY DESIGN; comparing it would fail every
+// MBC3 cart for a reason that is not a fault.
+
+#ifndef ESP_CART_RESTORE_SRC
+#define ESP_CART_RESTORE_SRC ""    /* "" => round trip through the backup */
+#endif
+
+// Compare the first `len` bytes of two files. Used to prove a restore landed.
+static bool cart_files_match(const char *a_path, const char *b_path,
+                             uint32_t len, uint32_t *first_diff) {
+    FIL fa, fb;
+    if (f_open(&fa, a_path, FA_READ) != FR_OK) return false;
+    if (f_open(&fb, b_path, FA_READ) != FR_OK) { f_close(&fa); return false; }
+
+    uint8_t *a = (uint8_t *)malloc(2048);
+    uint8_t *b = (uint8_t *)malloc(2048);
+    bool same = (a && b);
+    for (uint32_t off = 0; same && off < len; off += 2048u) {
+        const UINT want = (UINT)((len - off < 2048u) ? (len - off) : 2048u);
+        UINT na = 0, nb = 0;
+        if (f_read(&fa, a, want, &na) != FR_OK || f_read(&fb, b, want, &nb) != FR_OK ||
+            na != want || nb != want) { same = false; break; }
+        for (UINT i = 0; i < want; i++) {
+            if (a[i] != b[i]) { *first_diff = off + i; same = false; break; }
+        }
+        watchdog_update();
+    }
+    free(a);
+    free(b);
+    f_close(&fa);
+    f_close(&fb);
+    return same;
+}
+
+void esp_link_cart_restore_test(void) {
+    printf("\n===== CART RESTORE TEST (ladder F/G) =====\n");
+    printf("[cart_rst] *** THIS WRITES TO THE CARTRIDGE IN THE SLOT. ***\n");
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    hold_power();
+    watchdog_enable(CART_DUMP_WATCHDOG_MS, true);
+
+    esp_link_cart_info_t info = {0};
+    esp_link_cart_status_t st = {0};
+    bool leased = false, powered = false, ok = false, wrote = false;
+    char base[ESP_LINK_CART_NAME_MAX] = {0};
+    char bak[ESP_LINK_CART_NAME_MAX] = {0};
+    char vfy[ESP_LINK_CART_NAME_MAX] = {0};
+    const char *src = NULL;
+    int32_t err = 0;
+
+    if (!sd_mount_retry("cart_rst")) {
+        printf("[cart_rst] FAIL: card not mountable before the test\n");
+        goto done;
+    }
+    const uint32_t unix_time = sd_wall_clock_unix();
+    f_unmount(pSD->pcName);
+
+    if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, 0)) {
+        printf("[cart_rst] FAIL: MOUNT-mode take refused\n");
+        esp_link_dump_sd_status();
+        goto remount;
+    }
+    leased = true;
+
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_CART, ESP_CART_CLOCK_HZ,
+                             ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err) || err != 0) {
+        printf("[cart_rst] FAIL: cart power (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    powered = true;
+
+    if (!esp_link_cart_probe(&info) || !info.logo_ok) {
+        printf("[cart_rst] FAIL: no cartridge detected\n");
+        goto power_off;
+    }
+    esp_link_dump_cart_info(&info);
+    if (info.ram_bytes == 0 && !info.has_rtc) {
+        printf("[cart_rst] FAIL: this cartridge has no save RAM — nothing to "
+               "restore to. Use a cart with a battery-backed save.\n");
+        goto power_off;
+    }
+
+    {
+        char title[17] = {0};
+        memcpy(title, info.title, info.title_len < 16 ? info.title_len : 16);
+        sd_sanitise_name(title, base, sizeof(base));
+    }
+    if (base[0] == '\0') snprintf(base, sizeof(base), "CART");
+    // Clip the base so the suffix provably fits (same reasoning as the ESP's
+    // unique_name: "%.*s" is what lets the compiler see the truncation is meant).
+    snprintf(bak, sizeof(bak), "%.*s_BAK", (int)(sizeof(bak) - 6), base);
+    snprintf(vfy, sizeof(vfy), "%.*s_VFY", (int)(sizeof(vfy) - 6), base);
+
+    // 1. Back the cart's CURRENT save up. Save-only, so the ESP takes this name
+    //    verbatim — the uniquifier only runs when a ROM is written.
+    printf("[cart_rst] Backing the cart's existing save up to Saves/%s ...\n", bak);
+    if (!esp_link_cart_dump_start(ESP_LINK_CART_WHAT_SAV, unix_time, bak, &err) || err != 0) {
+        printf("[cart_rst] FAIL: backup dump refused (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    if (!cart_job_wait(&st, "backup") || st.state != ESP_LINK_CART_ST_DONE) {
+        printf("[cart_rst] FAIL: backup did not finish (state=%u err=%ld). "
+               "REFUSING to write to a cart whose save we could not save "
+               "first.\n", st.state, (long)st.last_err);
+        esp_link_dump_cart_status();
+        goto power_off;
+    }
+
+    src = (ESP_CART_RESTORE_SRC[0] != '\0') ? ESP_CART_RESTORE_SRC : bak;
+    printf("[cart_rst] Step F/G: restoring Saves/%s/save.sav onto the cart%s\n",
+           src, (src == bak) ? " (round trip — same bytes back)" : "");
+
+    // 2. The write.
+    wrote = true;
+    if (!esp_link_cart_restore(ESP_LINK_CART_WHAT_SAV, unix_time, src, &err) || err != 0) {
+        printf("[cart_rst] FAIL: restore refused (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    if (!cart_job_wait(&st, "restore") || st.state != ESP_LINK_CART_ST_DONE) {
+        printf("[cart_rst] FAIL: restore did not finish (state=%u err=%ld)\n",
+               st.state, (long)st.last_err);
+        esp_link_dump_cart_status();
+        goto power_off;
+    }
+
+    // 3. Read it straight back out to a different folder, so the comparison is
+    //    against what the CARTRIDGE now holds rather than against the file we
+    //    just sent.
+    printf("[cart_rst] Reading back to Saves/%s ...\n", vfy);
+    if (!esp_link_cart_dump_start(ESP_LINK_CART_WHAT_SAV, unix_time, vfy, &err) || err != 0) {
+        printf("[cart_rst] FAIL: verify dump refused (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    if (!cart_job_wait(&st, "verify") || st.state != ESP_LINK_CART_ST_DONE) {
+        printf("[cart_rst] FAIL: verify dump did not finish (state=%u err=%ld)\n",
+               st.state, (long)st.last_err);
+        goto power_off;
+    }
+    ok = true;
+
+power_off:
+    if (powered) {
+        int32_t perr = 0;
+        if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &perr) || perr != 0) {
+            printf("[cart_rst] WARNING: cart power OFF did not confirm (err=%ld)"
+                   " — a rail dropping with SRAM unlocked is how saves die. "
+                   "CHECK SRAM_OFF BELOW.\n", (long)perr);
+        }
+        esp_link_dump_cart_status();
+    }
+    if (leased && !esp_link_sd_give()) {
+        printf("[cart_rst] give did not ACK cleanly (bus was reclaimed anyway)\n");
+    }
+
+remount:
+    sd_mark_uninitialized(pSD);
+    if (!sd_mount_retry("cart_rst-reclaim")) {
+        printf("[cart_rst] FAIL: card did not come back after the lease\n");
+        goto done;
+    }
+
+    if (ok) {
+        char pa[224], pb[224];
+        snprintf(pa, sizeof(pa), "GBC/Saves/%s/save.sav", src);
+        snprintf(pb, sizeof(pb), "GBC/Saves/%s/save.sav", vfy);
+        uint32_t diff = 0;
+        // RAM only — the RTC tail's timestamp differs by design (see the note
+        // at the top of this section).
+        if (cart_files_match(pa, pb, info.ram_bytes, &diff)) {
+            printf("[cart_rst] Step F PASS — %lu bytes written to the cart and "
+                   "read back byte-identical. The write path, the SRAM unlock "
+                   "and the hold timing all work.\n",
+                   (unsigned long)info.ram_bytes);
+            if (info.has_rtc) {
+                printf("[cart_rst] (RTC tail not compared: its timestamp is "
+                       "stamped at dump time and differs by design.)\n");
+            }
+        } else {
+            ok = false;
+            printf("[cart_rst] Step F FAIL: first difference at byte %lu. The "
+                   "restore did not land — raise ESP_CART_SETTLE_US / "
+                   "ESP_CART_ACCESS_US (write hold timing, §4.4) and re-run.\n",
+                   (unsigned long)diff);
+        }
+    }
+    f_unmount(pSD->pcName);
+
+done:
+    if (!ok && wrote) {
+        printf("[cart_rst] *** THE CART WAS WRITTEN TO AND THE TEST DID NOT "
+               "PASS. Its save may be damaged. The backup taken before the "
+               "write is at GBC/Saves/%s/save.sav — restore from it before "
+               "using the cart. ***\n", bak);
+    }
+    printf("[cart_rst] RESULT: %s\n", ok ? "PASS" : "FAIL");
+
+    watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
+    release_power();
+    printf("===== CART RESTORE TEST DONE =====\n\n");
+}
+
+#endif // ENABLE_CART_PORT && ESP_CART_RESTORE_TEST

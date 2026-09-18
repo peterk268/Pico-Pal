@@ -259,13 +259,17 @@
  *
  * Needs ENABLE_CART_PORT, i.e. a v6 board (board_rev.h). */
 #ifndef ESP_CART_BRINGUP_TEST
-#define ESP_CART_BRINGUP_TEST 0
+#define ESP_CART_BRINGUP_TEST 1
 #endif
 
 /* How long to DWELL in each rail mode during step A, so there is time to get a
  * probe onto a test point. 0 = walk the modes without stopping (still proves
  * the ESP accepts them; proves nothing about the rail). 3000-5000 is a sane
  * bench value. Costs 3x this in boot time -- set back to 0 once metered. */
+/* Rails METERED AND PASSED on hardware 2026-09-17 (0 V / 3.3 V / 5.0 V, and
+ * 0 V with the ESP held in reset), so the dwell is back to 0 -- it was only
+ * ever there to give a human time to get probes onto the test points, and it
+ * costs 3x this in boot time on every flash. */
 #ifndef ESP_CART_RAIL_DWELL_MS
 #define ESP_CART_RAIL_DWELL_MS 0u
 #endif
@@ -277,7 +281,7 @@
  *
  * This powers the slot at 5 V. Do not run it with an accessory plugged in. */
 #ifndef ESP_CART_PROBE_TEST
-#define ESP_CART_PROBE_TEST 0
+#define ESP_CART_PROBE_TEST 1
 #endif
 
 /* ---- Bus cycle shaping for the bring-up run ----
@@ -315,6 +319,86 @@
 #endif
 #if ESP_CART_PROBE_TEST && !ESP_CART_BRINGUP_TEST
 #error "ESP_CART_PROBE_TEST is ladder step C and runs inside ESP_CART_BRINGUP_TEST - turn that on too"
+#endif
+
+/* ---- Cart ladder steps D-G: real dumps over the SD lease (sd_handover.h) ----
+ *
+ * These live in sd_handover.h, NOT esp_link.c, because unlike A/B/C they need
+ * FatFs and the SD driver: the whole point is that the ESP writes the dump
+ * STRAIGHT to the card over the lease, and then we reclaim the bus and verify
+ * the file through our own filesystem. Same argument as the phase-1 FS test.
+ *
+ * ORDER MATTERS: do not turn these on until A/B/C pass. A dump reads over the
+ * exact registers step B proves, and it takes minutes rather than seconds, so a
+ * bus fault found here costs far more to diagnose than the same fault found
+ * there.
+ *
+ * Steps D (ROM) and E (save) are READ-ONLY with respect to the cartridge and
+ * are safe on any cart you care about. */
+#ifndef ESP_CART_DUMP_TEST
+#define ESP_CART_DUMP_TEST 1
+#endif
+
+/* How often to poll CART_STATUS while a job runs. The dump is on its own ESP
+ * task so status stays answerable throughout; each poll also feeds the
+ * watchdog, which is why the dog window only has to cover ONE round trip
+ * instead of the whole multi-minute dump. */
+#ifndef ESP_CART_DUMP_POLL_MS
+#define ESP_CART_DUMP_POLL_MS 250u
+#endif
+
+/* Give up when `done` has not advanced for this long. A STALL timeout rather
+ * than a total one: it scales itself to the cartridge (a 2 MB ROM legitimately
+ * takes many times longer than a 32 KB save) while still catching a wedged job
+ * in seconds instead of minutes. */
+#ifndef ESP_CART_DUMP_STALL_S
+#define ESP_CART_DUMP_STALL_S 20u
+#endif
+
+/* Dump the ROM TWICE and compare the two CRC32s.
+ *
+ * This is the only proof of a good dump available for a cartridge no database
+ * knows -- which, on a shelf of repros, is all of them. The header's global
+ * checksum is routinely patched to a constant by repro flashing tools (two
+ * different carts here both reported 0x04C7), and a patched header also means
+ * the CRC32 matches nothing in cart_name_db.h. With both of those useless, what
+ * is left is repeatability: a flaky bus reads differently each time, a good one
+ * does not. Costs a second full dump, so it is off by default.
+ */
+#ifndef ESP_CART_DUMP_REPEAT
+#define ESP_CART_DUMP_REPEAT 0
+#endif
+
+/* ---- Ladder steps F/G: RESTORE. THIS WRITES TO THE CARTRIDGE. ----
+ *
+ * Every other test in this file is read-only. This one drives the cart's data
+ * bus and /WR with SRAM unlocked, which is exactly how a real save dies. It is
+ * gated on a SECOND flag that has to be set by hand, and that flag's name is
+ * the whole warning: there is no way to turn this on while thinking it is safe.
+ *
+ * The harness still backs the cartridge's existing save up first and verifies
+ * the write by reading it back, but a backup written to a card you then pull is
+ * no backup at all. Use a cart whose save you are willing to lose. */
+#ifndef ESP_CART_RESTORE_TEST
+#define ESP_CART_RESTORE_TEST 0
+#endif
+#ifndef ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
+#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 0
+#endif
+
+#if ESP_CART_DUMP_TEST && !ENABLE_CART_PORT
+#error "ESP_CART_DUMP_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
+#endif
+/* The dump harness leases the SD bus, so the lease has to exist. It does not
+ * require the lease TESTS to be on -- only that this is an ESP build. */
+#if ESP_CART_DUMP_TEST && !ENABLE_ESP
+#error "ESP_CART_DUMP_TEST needs ENABLE_ESP: the dump is written by the ESP over the SD lease"
+#endif
+#if ESP_CART_RESTORE_TEST && !ESP_CART_DUMP_TEST
+#error "ESP_CART_RESTORE_TEST is ladder step F/G and reuses the dump harness - turn ESP_CART_DUMP_TEST on too"
+#endif
+#if ESP_CART_RESTORE_TEST && !ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
+#error "ESP_CART_RESTORE_TEST WRITES TO THE CARTRIDGE and can destroy a real save. Set ESP_CART_RESTORE_I_HAVE_A_JUNK_CART=1 to confirm the cart in the slot is expendable (docs/cart-dumping.md 9.2 step F)"
 #endif
 
 /* ---- SD bus lease: Phase-0 handover proof (sd_handover.h) ----

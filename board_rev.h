@@ -26,7 +26,7 @@
  *     (docs/cart-dumping.md, docs/accessory-port.md).
  */
 #ifndef BOARD_REV_6
-#define BOARD_REV_6 0
+#define BOARD_REV_6 1
 #endif
 
 /* ------------------------------------------------------- derived, rev 6 on */

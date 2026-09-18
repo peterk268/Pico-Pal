@@ -456,6 +456,29 @@ int main(void)
 	watchdog_update();
 #endif
 
+#if ENABLE_CART_PORT && ESP_CART_DUMP_TEST
+	// Cart ladder steps D/E (docs/cart-dumping.md §9.2): a REAL dump written by
+	// the ESP straight onto the leased SD card, then verified from our own
+	// filesystem after the bus comes back. Lives in sd_handover.h rather than
+	// esp_link.c because, unlike A/B/C, it needs FatFs and the SD driver.
+	//
+	// Must run AFTER the A/B/C test above and after the card is mounted, and
+	// before any app touches the bus. Manages its own watchdog window: it polls
+	// the job and feeds the dog on every poll, so the window covers one round
+	// trip rather than the whole multi-minute dump.
+	esp_link_cart_dump_test();
+	watchdog_update();
+#endif
+
+#if ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
+	// Cart ladder step F/G: RESTORE — this WRITES TO THE CARTRIDGE. Double
+	// gated (see ESP_CART_RESTORE_I_HAVE_A_JUNK_CART in settings_esp_link.h);
+	// it backs the cart's existing save up before writing and verifies by
+	// reading back.
+	esp_link_cart_restore_test();
+	watchdog_update();
+#endif
+
 #if ENABLE_ESP && BOARD_HAS_IR_LED && ESP_IR_BRINGUP_TEST
 	// IR (docs/ir-and-pokewalker.md §7 Phase 0): configure the ESP's hardware
 	// IrDA SIR encoder on the IR LED and push a known byte pattern through it.
