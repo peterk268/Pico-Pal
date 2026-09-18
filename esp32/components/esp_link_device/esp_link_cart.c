@@ -27,6 +27,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"           /* flash_wait(): completion polling deadline */
 #include "soc/gpio_reg.h"
 
 #include "esp_link_cart.h"
@@ -899,10 +900,299 @@ static void ensure_dirs(void)
     mkdir(ESP_LINK_SD_MOUNT "/GBC/Saves", 0777);
 }
 
+/* ------------------------------------------------- flash (repro carts) -- */
+/*
+ * Writing a ROM back onto a cartridge whose "ROM" is really a NOR flash.
+ * Design and the hardware evidence behind it: docs/cart-flashing.md.
+ *
+ * WHY THIS LIVES ON THE ESP AND NOT BEHIND CART_PEEK/CART_POKE. The console
+ * CAN drive a full program cycle through the debug window -- that is how the
+ * bring-up steps 1/1b/1c were done -- but one byte costs five link round trips
+ * (AA, 55, A0, data, poll) at about a millisecond each. 1 MB would take ~85
+ * minutes. Run locally the same byte is ~16 us of chip time plus a few bus
+ * cycles. The chip was never the bottleneck; the LINK was. So the loop has to
+ * be here, reading the source ROM straight off the SD lease, exactly the way
+ * dump_rom() streams in the other direction.
+ *
+ * THE ADDRESSING RULE THAT MAKES ANY OF THIS WORK. On a GB cartridge the flash
+ * sits in the ROM window, which is read-only to the CPU -- writes there are how
+ * you talk to the MBC. A repro wires the flash's /WE to the cartridge /WR, so a
+ * write reaches BOTH. The JEDEC command addresses 0xAAA/0x555 land in the
+ * FIXED bank-0 window, where the cartridge address IS the flash address
+ * whatever bank is selected upstairs, and they fall in the MBC's RAM-enable
+ * register rather than its bank register -- so the unlock cycles never disturb
+ * banking. Only the final cycle of each command (the data byte, or the sector
+ * address) goes through the switchable window and therefore needs a bank.
+ */
+
+#define FLASH_MAX_REGIONS 4u
+
+static bool     s_fl_ok;                 /* a JEDEC ID answered               */
+static uint16_t s_fl_un1, s_fl_un2;      /* where 0xAA and 0x55 go            */
+static uint16_t s_fl_cmd;                /* where opcodes go                  */
+static unsigned s_fl_stride;             /* 1 = x8 part, 2 = x16 in byte mode */
+static uint8_t  s_fl_mfr, s_fl_dev;
+static uint32_t s_fl_bytes;              /* device size, from CFI             */
+static struct { uint32_t count, size; } s_fl_region[FLASH_MAX_REGIONS];
+static unsigned s_fl_regions;
+
+static void flash_reset(void)
+{
+    /* The full AA/55/F0 then a bare F0: a few parts want the unlocked form,
+     * and an extra reset on one that does not is harmless. Leaving a part in
+     * autoselect or CFI mode makes the WHOLE cartridge read as a couple of
+     * repeating bytes, which the next thing along would report as a dead bus. */
+    cart_write(s_fl_un1, 0xAA, false);
+    cart_write(s_fl_un2, 0x55, false);
+    cart_write(s_fl_cmd, 0xF0, false);
+    cart_write(0x0000,   0xF0, false);
+}
+
+/* Map a flash byte address into the cartridge window, selecting the bank.
+ * Returns the cartridge address to drive. */
+static uint16_t flash_map(uint32_t addr)
+{
+    const uint32_t bank = addr / 0x4000u;
+    const uint16_t base = rom_bank_window(bank);
+    return (uint16_t)(base + (addr % 0x4000u));
+}
+
+/* Poll until the array reads `want`, or give up.
+ *
+ * This is Q7 data# polling: while an internal algorithm runs, reads of the
+ * address return the COMPLEMENT of the data's Q7, and only afterwards the true
+ * value. So waiting for the value IS the completion test, and it needs no
+ * timing constant -- which is the point, because a fixed delay that is too
+ * short leaves a half-programmed byte that reads as plausible garbage. */
+static bool flash_wait(uint16_t cart_addr, uint8_t want, uint32_t timeout_ms)
+{
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    int64_t next_yield = esp_timer_get_time() + 1000;   /* every ~1 ms */
+    do {
+        if (cart_read(cart_addr, false) == want) {
+            return true;
+        }
+        /* YIELD WHILE POLLING. Two reasons, and the second is the one that
+         * bites: this task is pinned to core 1 at priority 4, so a multi-second
+         * tight loop never lets core 1's idle task run and the IDF task
+         * watchdog starts complaining. It also paces the bus the same way the
+         * console's own polling does -- one read every millisecond or so rather
+         * than back-to-back address shifts and nRD strobes for ten seconds
+         * straight, which is the ONE behavioural difference between this loop
+         * and the console-driven erase that works. */
+        const int64_t now = esp_timer_get_time();
+        if (now >= next_yield) {
+            next_yield = now + 1000;
+            vTaskDelay(1);
+        }
+    } while (esp_timer_get_time() < deadline);
+    return false;
+}
+
+/* Sample the status twice, for the diagnostics below. Q6 toggling between two
+ * reads means an internal algorithm is still running; Q5 set at the same time
+ * means it gave up. Neither is visible from a bare timeout. */
+static uint16_t flash_status_pair(uint16_t cart_addr)
+{
+    const uint8_t s1 = cart_read(cart_addr, false);
+    const uint8_t s2 = cart_read(cart_addr, false);
+    return (uint16_t)((s1 << 8) | s2);
+}
+
+/* The step-1 ladder, on this side. Four variants because each lands in a
+ * DIFFERENT mapper register, which is what separates "the flash is silent"
+ * from "the mapper ate the write" -- see docs/cart-flashing.md §4 step 1. */
+static bool flash_probe(void)
+{
+    static const struct { uint16_t un1, un2, cmd; } variants[] = {
+        { 0x0AAA, 0x0555, 0x0AAA },   /* textbook AMD/Macronix, bank-0 window */
+        { 0x0555, 0x02AA, 0x0555 },   /* alternate pair                       */
+        { 0x4AAA, 0x4555, 0x4AAA },   /* same low 12 bits, upper window       */
+        { 0x5555, 0x2AAA, 0x5555 },   /* SST/Atmel                            */
+    };
+    uint8_t ref[4], id[4];
+
+    s_fl_ok = false;
+    rom_bank_window(1);                 /* a defined bank under the variants  */
+    cart_read_block(0x0000, 4, ref, false);
+
+    for (unsigned v = 0; v < sizeof(variants) / sizeof(variants[0]); ++v) {
+        s_fl_un1 = variants[v].un1;
+        s_fl_un2 = variants[v].un2;
+        s_fl_cmd = variants[v].cmd;
+
+        cart_write(s_fl_un1, 0xAA, false);
+        cart_write(s_fl_un2, 0x55, false);
+        cart_write(s_fl_cmd, 0x90, false);
+        cart_read_block(0x0000, 4, id, false);
+        flash_reset();
+        /* Undo whatever mapper register this variant disturbed. */
+        rom_bank_window(1);
+
+        if (memcmp(id, ref, 2) == 0) {
+            continue;                   /* nothing moved: the write was eaten */
+        }
+        /* A x16 die in byte mode feeds cartridge A0 to its A-1 pin, so its own
+         * A0 comes from cartridge A1 and every datasheet address DOUBLES. The
+         * tell is free: autoselect ignores A-1, so the ID bytes come back
+         * doubled (C2 C2 A8 A8) instead of consecutive. Reading id[1] as the
+         * device on such a part yields the manufacturer byte twice, which looks
+         * like a plausible ID and is not one. */
+        const bool dbl = (id[0] == id[1]) && (id[2] == id[3]);
+        s_fl_stride = dbl ? 2u : 1u;
+        s_fl_mfr    = id[0];
+        s_fl_dev    = dbl ? id[2] : id[1];
+        s_fl_ok     = true;
+        return true;
+    }
+    return false;
+}
+
+/* CFI gives the device size and the erase-block map straight from the silicon,
+ * which is what the erase loop needs and what a bare device ID only gives you
+ * via a datasheet. Falls back to a single uniform 64 KB region if the part has
+ * no table, which is the common case for older x8 parts. */
+static void flash_read_cfi(void)
+{
+    uint8_t t[128];
+    const uint16_t q    = (uint16_t)((s_fl_cmd & 0xF000u) | (0x0055u * s_fl_stride));
+    const uint16_t base = (uint16_t)(0x0010u * s_fl_stride);
+
+    s_fl_regions = 0;
+    s_fl_bytes   = 0;
+
+    cart_write(q, 0x98, false);
+    cart_read_block(base, sizeof(t), t, false);
+    #define CFI_W(w) t[((unsigned)(w) - 0x10u) * s_fl_stride]
+
+    if (CFI_W(0x10) == 'Q' && CFI_W(0x11) == 'R' && CFI_W(0x12) == 'Y') {
+        s_fl_bytes = 1u << CFI_W(0x27);
+        unsigned n = CFI_W(0x2C);
+        if (n > FLASH_MAX_REGIONS) n = FLASH_MAX_REGIONS;
+        for (unsigned r = 0; r < n; ++r) {
+            const unsigned w = 0x2D + r * 4u;
+            s_fl_region[r].count = (uint32_t)(CFI_W(w) | (CFI_W(w + 1) << 8)) + 1u;
+            s_fl_region[r].size  = (uint32_t)(CFI_W(w + 2) |
+                                              (CFI_W(w + 3) << 8)) * 256u;
+        }
+        s_fl_regions = n;
+    }
+    #undef CFI_W
+    flash_reset();
+    rom_bank_window(1);
+
+    if (s_fl_regions == 0) {
+        /* No CFI. 64 KB uniform is the safe assumption: guessing SMALLER would
+         * issue an erase per 8 KB and wrongly believe untouched space was
+         * cleared, while a too-large guess simply erases in bigger bites. */
+        s_fl_region[0].count = s_fl_bytes ? s_fl_bytes / 0x10000u : 64u;
+        s_fl_region[0].size  = 0x10000u;
+        s_fl_regions = 1;
+        if (!s_fl_bytes) s_fl_bytes = s_fl_region[0].count * 0x10000u;
+    }
+}
+
+/* Size of the erase sector containing `addr`, and its base. Sectors are not
+ * uniform on a boot-block part -- this chip has eight 8 KB sectors at the
+ * bottom and 64 KB everywhere above -- so the erase loop must walk the map
+ * rather than stride a constant. */
+static uint32_t flash_sector_at(uint32_t addr, uint32_t *base_out)
+{
+    uint32_t at = 0;
+    for (unsigned r = 0; r < s_fl_regions; ++r) {
+        const uint32_t span = s_fl_region[r].count * s_fl_region[r].size;
+        if (addr < at + span) {
+            const uint32_t idx = (addr - at) / s_fl_region[r].size;
+            *base_out = at + idx * s_fl_region[r].size;
+            return s_fl_region[r].size;
+        }
+        at += span;
+    }
+    *base_out = addr;
+    return 0;
+}
+
+static bool flash_erase_sector(uint32_t base, uint32_t *elapsed_ms)
+{
+    const uint16_t a = flash_map(base);
+
+    cart_write(s_fl_un1, 0xAA, false);
+    cart_write(s_fl_un2, 0x55, false);
+    cart_write(s_fl_cmd, 0x80, false);
+    cart_write(s_fl_un1, 0xAA, false);
+    cart_write(s_fl_un2, 0x55, false);
+    cart_write(a,        0x30, false);
+
+    /* Clear the SECTOR ERASE TIME-OUT WINDOW before polling.
+     *
+     * The confirm cycle opens a ~50 us window in which further sector addresses
+     * may be queued onto the same erase, and the embedded algorithm only starts
+     * once it closes. This loop's first read lands inside that window -- a bus
+     * cycle here is ~10-20 us -- whereas the console-driven erase that WORKS
+     * polls over the link and so never gets near it. That is one of the very
+     * few remaining behavioural differences between the two, and skipping past
+     * the window costs 200 us. */
+    esp_rom_delay_us(200);
+
+    const int64_t t0 = esp_timer_get_time();
+    const bool ok = flash_wait(a, 0xFFu, 60000u);
+    if (elapsed_ms) {
+        *elapsed_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    }
+
+    /* 60 s, not the datasheet's 0.9 s typical / 3.6 s worst case.
+     *
+     * Deliberately far too generous, because the previous 10 s limit answered
+     * the wrong question: it proved only "longer than 10 s", which is equally
+     * consistent with a slow sector, a whole-chip erase queued by mistake (35 s
+     * typical on this part), and a genuinely stuck one. The elapsed time is now
+     * reported either way, so ONE run distinguishes them -- and a real failure
+     * still terminates rather than hanging. */
+    if (!ok) {
+        /* CARRY THE EVIDENCE BACK. A bare ERR_ERASE cost two bench rounds of
+         * guessing: "the erase timed out" is compatible with the chip being
+         * busy, having refused, or never having left autoselect/CFI mode (in
+         * which address 0 answers 0xC2 forever and can never become 0xFF).
+         * Those want completely different fixes.
+         *
+         * Smuggled through two status fields that are unused during the erase
+         * phase rather than by growing esp_link_cart_status_t, which would be a
+         * protocol break for a diagnostic. The console decodes and prints them.
+         */
+        s_st.crc32         = base;
+        s_st.checksum_calc = flash_status_pair(a);
+        flash_reset();
+        return false;
+    }
+    return true;
+}
+
+static bool flash_program_byte(uint16_t cart_addr, uint8_t val)
+{
+    /* 0xFF is what an erased cell already reads, and programming cannot set
+     * bits anyway -- skipping it is free and saves a full command sequence on
+     * every byte of padding, which on a 1 MB ROM is a large fraction. */
+    if (val == 0xFFu) {
+        return true;
+    }
+    cart_write(s_fl_un1, 0xAA, false);
+    cart_write(s_fl_un2, 0x55, false);
+    cart_write(s_fl_cmd, 0xA0, false);
+    cart_write(cart_addr, val, false);
+
+    /* 16 us typical, 512 us worst case. 50 ms is far past both. */
+    if (!flash_wait(cart_addr, val, 50u)) {
+        flash_reset();
+        return false;
+    }
+    return true;
+}
+
 /* ----------------------------------------------------------- dump jobs -- */
 
 #define JOB_DUMP    0
 #define JOB_RESTORE 1
+#define JOB_FLASH   2
 
 static uint8_t  s_job_kind;
 static uint8_t  s_job_what;
@@ -1148,6 +1438,250 @@ done:
     return 0;
 }
 
+/* Open the source ROM. The console names it without an extension because it
+ * owns the naming rule, so try both -- the extension on the CARD follows
+ * whatever the file was called, not this cartridge's CGB flag. */
+static FILE *flash_open_src(const char *name, uint32_t *size_out)
+{
+    /* Four places to look, and none of them is optional.
+     *
+     * The EXTENSION varies because the name comes down without one -- the
+     * console owns naming, and a file's extension on the card follows whatever
+     * it was called, not this cartridge's CGB flag.
+     *
+     * The DIRECTORY varies because a source ROM is not a dump. Dumps land in
+     * /GBC because that is where the emulator looks, but a ROM a human copied
+     * onto the card to flash is wherever they put it, and the root is the
+     * obvious place. Searching only /GBC turns "your file is one level up" into
+     * a bare ERR_FILE. */
+    static const char *dirs[] = { ESP_LINK_SD_MOUNT "/GBC/", ESP_LINK_SD_MOUNT "/" };
+    static const char *exts[] = { "gb", "gbc" };
+    char path[256];
+
+    for (unsigned d = 0; d < 2; ++d) {
+        for (unsigned i = 0; i < 2; ++i) {
+            snprintf(path, sizeof(path), "%s%s.%s", dirs[d], name, exts[i]);
+            FILE *f = fopen(path, "rb");
+            if (!f) {
+                continue;
+            }
+            if (fseek(f, 0, SEEK_END) != 0) { fclose(f); continue; }
+            const long n = ftell(f);
+            if (n <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); continue; }
+            *size_out = (uint32_t)n;
+            return f;
+        }
+    }
+    return NULL;
+}
+
+/* Write a ROM from the SD card onto the cartridge's flash.
+ *
+ * Order is erase-all-then-program-all rather than per-sector interleaving. The
+ * interleaved version would leave a partly-old, partly-new ROM on any failure,
+ * which boots and misbehaves; this way a failure leaves the cartridge blank,
+ * which fails obviously and is retryable. Given the game is unrecoverable
+ * either way once the first sector goes, obviously-broken beats subtly-broken.
+ */
+static int32_t flash_rom(const esp_link_cart_info_t *info, const char *name,
+                         uint8_t *buf)
+{
+    uint32_t size = 0;
+    FILE *f = flash_open_src(name, &size);
+    if (!f) {
+        return ESP_LINK_CART_ERR_FILE;
+    }
+    s_st.stage_flags |= ESP_LINK_CART_F_FILE_OPEN;
+
+    if (size == 0 || (size % 0x4000u) != 0) {
+        fclose(f);
+        return ESP_LINK_CART_ERR_FILE;   /* not a whole number of 16 KB banks */
+    }
+
+    /* TAKE THE MAPPER FROM THE SOURCE ROM, NOT FROM THE CARTRIDGE.
+     *
+     * This is what makes a failed flash RE-RUNNABLE, and without it the claim
+     * that a half-flashed cart can simply be flashed again is false: once bank 0
+     * is erased the cartridge has no header and no Nintendo logo, so the probe
+     * that job_task runs first rejects it as "no cartridge" and the only
+     * recovery path is gone at exactly the moment it is needed.
+     *
+     * Reading it from the ROM about to be written is also just more correct: the
+     * header being flashed describes what this cartridge is becoming, and the
+     * banking used to program it should follow that rather than whatever the
+     * outgoing game happened to be. */
+    uint8_t hdr[0x150];
+    if (fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr)) {
+        const uint8_t src_mbc = mbc_from_type(hdr[0x0147]);
+        if (src_mbc != ESP_LINK_CART_MBC_UNKNOWN) {
+            s_mbc = src_mbc;
+        }
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return ESP_LINK_CART_ERR_FILE;
+    }
+
+    if (!flash_probe()) {
+        fclose(f);
+        return ESP_LINK_CART_ERR_NO_FLASH;
+    }
+    flash_read_cfi();
+
+    /* Two independent ceilings, and both matter. The flash may be bigger than
+     * the mapper can address (this cart is a 4 MB die behind an MBC3 that tops
+     * out at 2 MB), so a ROM that fits the chip can still be unreachable. */
+    const uint32_t mbc_max =
+        (s_mbc == ESP_LINK_CART_MBC_MBC5) ? (8u << 20) : (2u << 20);
+    if (size > s_fl_bytes || size > mbc_max) {
+        fclose(f);
+        return ESP_LINK_CART_ERR_TOO_BIG;
+    }
+
+    /* PROGRESS IS THREE PASSES of 0..size -- erase, program, verify -- rather
+     * than one monotonic count, and the stage flags say which pass is running.
+     *
+     * That is not cosmetic. The console's job poller treats "done has not moved
+     * for ESP_CART_DUMP_STALL_S" as a dead job, and erasing 1 MB is ~23 sector
+     * erases at ~0.9 s each: a phase that reported nothing would be declared
+     * stalled at 20 s, every single time, on a job that was working perfectly.
+     * Each pass resetting to 0 is also a change, so the poller stays fed across
+     * the phase boundaries too. */
+    s_st.total = size;
+    s_st.done  = 0;
+
+    /* ---- erase every sector the new ROM will occupy ---------------------
+     *
+     * Force read-array mode first. flash_probe() and flash_read_cfi() both put
+     * the chip into a mode that answers with IDs or a query table instead of
+     * the array, and both reset afterwards -- but if either reset failed to
+     * take, the erase's completion poll would be reading autoselect output
+     * (0xC2 at address 0) which can NEVER become 0xFF, and the erase would
+     * "time out" while actually having worked. One extra command is cheap
+     * insurance against a whole class of false failure. */
+    flash_reset();
+
+    for (uint32_t at = 0; at < size; ) {
+        uint32_t base = 0;
+        const uint32_t ssz = flash_sector_at(at, &base);
+        if (ssz == 0) {
+            fclose(f);
+            return ESP_LINK_CART_ERR_ERASE;
+        }
+        if (s_job_abort) {
+            fclose(f);
+            return ESP_LINK_CART_ERR_ABORTED;
+        }
+        uint32_t took = 0;
+        const bool erased = flash_erase_sector(base, &took);
+        /* Publish the FIRST sector's duration whatever the outcome. It is the
+         * number that separates "slow sector" from "this is a chip erase" from
+         * "stuck", and on a success it is otherwise invisible -- the job just
+         * takes however long it takes and nothing says why. checksum_calc is
+         * unused until the verify pass, so this costs nothing.
+         *
+         * On a FAILURE the field already carries the Q7/Q6/Q5 status pair, which
+         * is worth more than an elapsed time that is just the timeout, so only
+         * a success writes here. */
+        if (at == 0 && erased) {
+            s_st.checksum_calc = (took > 0xFFFFu) ? 0xFFFFu : (uint16_t)took;
+        }
+        if (!erased) {
+            fclose(f);
+            return ESP_LINK_CART_ERR_ERASE;
+        }
+        at = base + ssz;
+        s_st.done = (at < size) ? at : size;
+        vTaskDelay(1);
+    }
+    s_st.stage_flags |= ESP_LINK_CART_F_ERASED;
+
+    /* ---- program, bank by bank ------------------------------------------ */
+    s_st.done = 0;
+    for (uint32_t bank = 0; bank < size / 0x4000u; ++bank) {
+        const uint16_t win = rom_bank_window(bank);
+
+        for (uint32_t off = 0; off < 0x4000u; off += CART_JOB_BUF) {
+            if (s_job_abort) {
+                fclose(f);
+                return ESP_LINK_CART_ERR_ABORTED;
+            }
+            if (fread(buf, 1, CART_JOB_BUF, f) != CART_JOB_BUF) {
+                fclose(f);
+                return ESP_LINK_CART_ERR_FILE;
+            }
+            for (uint32_t i = 0; i < CART_JOB_BUF; ++i) {
+                if (!flash_program_byte((uint16_t)(win + off + i), buf[i])) {
+                    fclose(f);
+                    return ESP_LINK_CART_ERR_PROGRAM;
+                }
+            }
+            s_st.done += CART_JOB_BUF;
+        }
+        /* Same reason as dump_rom: this core's idle task has to be scheduled
+         * or the task watchdog fires partway through. */
+        vTaskDelay(1);
+    }
+    s_st.stage_flags |= ESP_LINK_CART_F_ROM_DONE;
+
+    /* ---- verify from the cartridge, not from what we think we wrote ------
+     * The program loop already checked each byte as it settled, but that reads
+     * back through the same command sequence that just ran. This re-reads the
+     * array cleanly, from the top, and compares CRC32 against the file -- the
+     * same number cart_name_db.h is keyed on, so a pass here means the cart now
+     * holds a byte-identical copy of the canonical release. */
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return ESP_LINK_CART_ERR_FILE;
+    }
+    /* HEAP, not the stack: CART_JOB_BUF is 4 KB and CART_JOB_STACK is 6 KB, so
+     * a local array of this size is a stack overflow, not a buffer. */
+    uint8_t *vbuf = heap_caps_malloc(CART_JOB_BUF, MALLOC_CAP_8BIT);
+    if (!vbuf) {
+        fclose(f);
+        return ESP_LINK_CART_ERR_FILE;
+    }
+    uint32_t crc_file = 0xFFFFFFFFu, crc_cart = 0xFFFFFFFFu;
+    uint16_t sum = 0;
+    int32_t  verr = 0;
+    s_st.done = 0;
+
+    for (uint32_t bank = 0; bank < size / 0x4000u && !verr; ++bank) {
+        const uint16_t win = rom_bank_window(bank);
+
+        for (uint32_t off = 0; off < 0x4000u; off += CART_JOB_BUF) {
+            if (fread(buf, 1, CART_JOB_BUF, f) != CART_JOB_BUF) {
+                verr = ESP_LINK_CART_ERR_FILE;
+                break;
+            }
+            cart_read_block((uint16_t)(win + off), CART_JOB_BUF, vbuf, false);
+            crc_file = crc32_update(crc_file, buf,  CART_JOB_BUF);
+            crc_cart = crc32_update(crc_cart, vbuf, CART_JOB_BUF);
+            for (uint32_t i = 0; i < CART_JOB_BUF; ++i) {
+                const uint32_t abs = bank * 0x4000u + off + i;
+                if (abs != 0x014Eu && abs != 0x014Fu) {
+                    sum = (uint16_t)(sum + vbuf[i]);
+                }
+            }
+            s_st.checksum_calc = sum;
+            s_st.crc32 = ~crc_cart;
+            s_st.done += CART_JOB_BUF;
+        }
+        vTaskDelay(1);
+    }
+    free(vbuf);
+    fclose(f);
+
+    if (verr) {
+        return verr;
+    }
+    if (crc_file != crc_cart) {
+        return ESP_LINK_CART_ERR_VERIFY;
+    }
+    s_st.stage_flags |= ESP_LINK_CART_F_VERIFIED;
+    return 0;
+}
+
 static void job_task(void *arg)
 {
     (void)arg;
@@ -1158,11 +1692,17 @@ static void job_task(void *arg)
     int32_t err;
 
     err = esp_link_cart_probe(&info);
-    if (err) {
+    /* A FLASH job must survive a cartridge with no readable header. Every other
+     * job needs the probe to succeed -- you cannot dump a cart you cannot
+     * identify -- but a flash job that has already erased bank 0 is looking at
+     * exactly that, and refusing it there would strand a half-written cartridge
+     * with no way back. The source ROM's own header supplies what is needed
+     * (see flash_rom), so the probe is advisory here. */
+    if (err && s_job_kind != JOB_FLASH) {
         job_fail(err);
         goto out;
     }
-    if (info.mbc == ESP_LINK_CART_MBC_UNKNOWN) {
+    if (info.mbc == ESP_LINK_CART_MBC_UNKNOWN && s_job_kind != JOB_FLASH) {
         job_fail(ESP_LINK_CART_ERR_UNSUP_MBC);
         goto out;
     }
@@ -1214,6 +1754,12 @@ static void job_task(void *arg)
             err = dump_sav(&info, name, buf);
             if (err) { job_fail(err); goto out; }
         }
+    } else if (s_job_kind == JOB_FLASH) {
+        /* total is set inside, once the source file's size is known -- it is a
+         * property of the ROM being written, not of the cartridge being
+         * overwritten, and those differ (that is the whole point). */
+        err = flash_rom(&info, name, buf);
+        if (err) { job_fail(err); goto out; }
     } else {
         s_st.total = info.ram_bytes +
                      (info.has_rtc ? ESP_LINK_CART_RTC_BYTES : 0u);
@@ -1307,6 +1853,11 @@ int32_t esp_link_cart_dump_start(const esp_link_cart_dump_t *req)
 int32_t esp_link_cart_restore_start(const esp_link_cart_dump_t *req)
 {
     return job_start(JOB_RESTORE, req);
+}
+
+int32_t esp_link_cart_flash_start(const esp_link_cart_dump_t *req)
+{
+    return job_start(JOB_FLASH, req);
 }
 
 int32_t esp_link_cart_abort(void)

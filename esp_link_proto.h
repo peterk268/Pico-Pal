@@ -112,6 +112,7 @@
 #define ESP_LINK_CMD_CART_RESTORE       0x21u  /* payload: esp_link_cart_dump_t    */
 #define ESP_LINK_CMD_CART_PEEK          0x22u  /* payload: esp_link_cart_peek_t    */
 #define ESP_LINK_CMD_CART_POKE          0x23u  /* payload: esp_link_cart_poke_t    */
+#define ESP_LINK_CMD_CART_FLASH_START   0x24u  /* payload: esp_link_cart_dump_t    */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
@@ -148,6 +149,7 @@
 #define ESP_LINK_RESP_CART_RESTORE  (ESP_LINK_CMD_CART_RESTORE  | ESP_LINK_RESP_FLAG) /* 0xA1 */
 #define ESP_LINK_RESP_CART_PEEK     (ESP_LINK_CMD_CART_PEEK     | ESP_LINK_RESP_FLAG) /* 0xA2 */
 #define ESP_LINK_RESP_CART_POKE     (ESP_LINK_CMD_CART_POKE     | ESP_LINK_RESP_FLAG) /* 0xA3 */
+#define ESP_LINK_RESP_CART_FLASH    (ESP_LINK_CMD_CART_FLASH_START | ESP_LINK_RESP_FLAG) /* 0xA4 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -595,6 +597,16 @@ enum {
  * an actual disable write made "never needed locking" and "left unlocked" look
  * identical on the one status line a human reads before touching the slot. */
 #define ESP_LINK_CART_F_SRAM_OFF  0x20u
+/* Flash-a-ROM-onto-the-cart phases (CART_FLASH_START). Deliberately new STAGE
+ * FLAGS rather than new status fields: esp_link_cart_status_t is a fixed-size
+ * wire struct, so growing it is a protocol break that costs a lockstep firmware
+ * bump on both chips, while spare flag bits are free (docs/cart-flashing.md §5).
+ *
+ * They also matter more than usual here, because this is the one job where
+ * stopping half way leaves the cartridge WORSE than when it started: ERASED
+ * without FLASHED means the game is gone and the new one never landed. */
+#define ESP_LINK_CART_F_ERASED    0x40u  /* target sectors erased to 0xFF     */
+#define ESP_LINK_CART_F_VERIFIED  0x80u  /* read back and CRC32 matched       */
 
 /* CART_STATUS response (20 bytes). Polled ~4x/second during a dump. */
 typedef struct {
@@ -674,6 +686,10 @@ typedef struct {
 #define ESP_LINK_CART_ERR_NO_SAVE      (-9)  /* restore: no .sav on the card   */
 #define ESP_LINK_CART_ERR_VERIFY      (-10)  /* write-back read-back mismatch  */
 #define ESP_LINK_CART_ERR_ABORTED     (-11)
+#define ESP_LINK_CART_ERR_NO_FLASH    (-12)  /* no JEDEC answer: not writable  */
+#define ESP_LINK_CART_ERR_ERASE       (-13)  /* sector erase did not complete  */
+#define ESP_LINK_CART_ERR_PROGRAM     (-14)  /* a byte never settled           */
+#define ESP_LINK_CART_ERR_TOO_BIG     (-15)  /* ROM exceeds flash or the MBC   */
 
 /* CRC-8, poly 0x07, init 0x00 (a.k.a. CRC-8/SMBus minus the final XOR). */
 static inline uint8_t esp_link_crc8(const uint8_t *data, size_t len)

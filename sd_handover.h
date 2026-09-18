@@ -310,7 +310,8 @@ done:
 // the restore test on would drag the whole dump test in with it and re-dump the
 // cartridge on every boot -- and since the uniquifier never overwrites, each of
 // those boots would leave another POKEMON_RED_2, _3, _4 on the card.
-#if ENABLE_CART_PORT && (ESP_CART_DUMP_TEST || ESP_CART_RESTORE_TEST)
+#if ENABLE_CART_PORT && (ESP_CART_DUMP_TEST || ESP_CART_RESTORE_TEST || \
+                         ESP_CART_FLASH_TEST)
 
 // ---- Ladder steps D-G: real dumps over the lease (docs/cart-dumping.md §9.2)
 //
@@ -797,7 +798,7 @@ done:
 
 #endif // ESP_CART_DUMP_TEST (esp_link_cart_dump_test itself)
 
-#endif // ENABLE_CART_PORT && (ESP_CART_DUMP_TEST || ESP_CART_RESTORE_TEST)
+#endif // ENABLE_CART_PORT && (DUMP || RESTORE || FLASH) shared helpers
 
 #if ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
 
@@ -1023,3 +1024,257 @@ done:
 }
 
 #endif // ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
+
+#if ENABLE_CART_PORT && ESP_CART_FLASH_TEST
+
+// ---- Flashing steps 4-6: WRITE A ROM ONTO THE CARTRIDGE ---------------------
+//
+// docs/cart-flashing.md. The ESP erases every sector the new ROM covers,
+// programs it from a file on the leased card, and re-reads the array comparing
+// CRC32 against the source. Lives here rather than esp_link.c because the
+// source is a file, so this needs the SD lease.
+//
+// WHY THE WHOLE JOB IS ON THE ESP. The console CAN drive a program cycle
+// through cart_poke — that is how bring-up steps 1b and 1c were done — but one
+// byte costs five link round trips, about 5 ms, so 1 MB would take ~85 minutes.
+// Locally it is ~16 us of chip time. The chip was never the bottleneck.
+//
+// *** THIS DELETES THE GAME ON THE CARTRIDGE. *** From the first sector erase
+// the old contents are gone, and on a repro they are the only copy that ever
+// existed (the content matches nothing in cart_name_db.h, so it cannot be
+// re-downloaded). Dump the cart first — that is step 3 and it is not optional.
+//
+// The one genuinely dangerous intermediate state is ERASED-but-not-ROM_DONE:
+// the cartridge is blank. It is recoverable — re-run and it erases and programs
+// again — but it does not boot until then, so the report says so explicitly
+// rather than leaving a bare "FAIL".
+void esp_link_cart_flash_test(void) {
+    printf("\n===== CART FLASH TEST (docs/cart-flashing.md steps 4-6) =====\n");
+    printf("[cart_fl] *** THIS ERASES THE CARTRIDGE AND OVERWRITES THE GAME."
+           " ***\n");
+    printf("[cart_fl] source: '%s' (.gb/.gbc, in /GBC or the card root)\n",
+           ESP_CART_FLASH_ROM_NAME);
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    hold_power();
+    watchdog_enable(CART_DUMP_WATCHDOG_MS, true);
+
+    esp_link_cart_info_t info = {0};
+    esp_link_cart_status_t st = {0};
+    bool leased = false, powered = false, ok = false, erased = false;
+    int32_t err = 0;
+
+    if (!sd_mount_retry("cart_fl")) {
+        printf("[cart_fl] FAIL: card not mountable before the test\n");
+        goto done;
+    }
+    // Confirm the source exists from OUR filesystem before handing the bus
+    // over. The ESP would report a perfectly accurate ERR_FILE, but only after
+    // a lease/power/probe cycle — and a typo'd filename is the single most
+    // likely reason this runs at all and does nothing.
+    {
+        // The SAME four places the ESP's flash_open_src() searches: /GBC and
+        // the root, .gb and .gbc. These two lists must not drift apart — a
+        // console check that is stricter than the ESP's rejects a file the ESP
+        // would have found, and one that is looser hands the ESP a path it
+        // cannot open after the lease is already up.
+        static const char *dirs[] = { "GBC/", "" };
+        static const char *exts[] = { "gb", "gbc" };
+        char p[224];
+        FILINFO fno;
+        bool found = false;
+        for (unsigned d = 0; d < 2 && !found; ++d) {
+            for (unsigned e = 0; e < 2 && !found; ++e) {
+                snprintf(p, sizeof(p), "%s%s.%s", dirs[d],
+                         ESP_CART_FLASH_ROM_NAME, exts[e]);
+                found = (f_stat(p, &fno) == FR_OK);
+            }
+        }
+        if (!found) {
+            printf("[cart_fl] FAIL: no '%s.gb' or '.gbc' in /GBC or the card "
+                   "root. Nothing has been touched.\n", ESP_CART_FLASH_ROM_NAME);
+            // Print what IS there. A name that does not match the file on the
+            // card is far and away the most likely reason this test does
+            // nothing, and the fix is one string — so spend the directory read
+            // here rather than making someone reflash to find out the spelling.
+            for (unsigned d = 0; d < 2; ++d) {
+                DIR dir;
+                const char *where = d ? "/" : "GBC";
+                if (f_opendir(&dir, where) != FR_OK) continue;
+                printf("[cart_fl] ROMs in %s:\n", d ? "the root" : "/GBC");
+                FILINFO e;
+                while (f_readdir(&dir, &e) == FR_OK && e.fname[0]) {
+                    const char *dot = strrchr(e.fname, '.');
+                    if (dot && (strcasecmp(dot, ".gb") == 0 ||
+                                strcasecmp(dot, ".gbc") == 0)) {
+                        printf("[cart_fl]     %s\n", e.fname);
+                    }
+                }
+                f_closedir(&dir);
+            }
+            printf("[cart_fl] Set ESP_CART_FLASH_ROM_NAME to one of those, "
+                   "WITHOUT the extension.\n");
+            f_unmount(pSD->pcName);
+            goto done;
+        }
+        printf("[cart_fl] source found: %s (%lu bytes)\n", p,
+               (unsigned long)fno.fsize);
+        if (fno.fsize == 0 || (fno.fsize % 0x4000u) != 0) {
+            printf("[cart_fl] FAIL: %lu bytes is not a whole number of 16 KB "
+                   "banks — that is not a GB ROM. Nothing has been touched.\n",
+                   (unsigned long)fno.fsize);
+            f_unmount(pSD->pcName);
+            goto done;
+        }
+    }
+    f_unmount(pSD->pcName);
+
+    if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, 0)) {
+        printf("[cart_fl] FAIL: MOUNT-mode take refused\n");
+        esp_link_dump_sd_status();
+        goto remount;
+    }
+    leased = true;
+
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_CART, ESP_CART_CLOCK_HZ,
+                             ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err) ||
+        err != 0) {
+        printf("[cart_fl] FAIL: cart power (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    powered = true;
+
+    // A missing logo is NOT fatal here, unlike everywhere else in this file.
+    // A cartridge whose bank 0 has already been erased by a failed flash has no
+    // header and no logo — and that is precisely the cartridge that most needs
+    // to be flashed again. Refusing it would strand the one state this whole
+    // operation is supposed to be able to recover from. The ESP takes the mapper
+    // from the SOURCE ROM's header for the same reason.
+    if (!esp_link_cart_probe(&info)) {
+        printf("[cart_fl] FAIL: the ESP did not answer the probe.\n");
+        goto power_off;
+    }
+    if (info.logo_ok) {
+        esp_link_dump_cart_info(&info);
+        printf("[cart_fl] the above is what is about to be DESTROYED.\n");
+    } else {
+        printf("[cart_fl] No Nintendo logo — the cartridge is BLANK or "
+               "partially written. Continuing anyway: that is the state a "
+               "re-run exists to fix.\n");
+    }
+
+    if (!esp_link_cart_flash_rom(ESP_CART_FLASH_ROM_NAME, &err) || err != 0) {
+        printf("[cart_fl] FAIL: flash job refused (err=%ld). Nothing has been "
+               "touched.\n", (long)err);
+        goto power_off;
+    }
+
+    // From here the cartridge is being modified. Three passes of 0..size —
+    // erase, program, verify — told apart by the stage flags, which is also
+    // what keeps the poller's stall detector fed through the ~20 s erase.
+    if (!cart_job_wait(&st, "flash")) {
+        printf("[cart_fl] FAIL: lost contact during the job.\n");
+        goto power_off;
+    }
+    erased = (st.stage_flags & ESP_LINK_CART_F_ERASED) != 0;
+
+    printf("[cart_fl] stage: ERASED=%u PROGRAMMED=%u VERIFIED=%u\n",
+           erased ? 1u : 0u,
+           (st.stage_flags & ESP_LINK_CART_F_ROM_DONE) ? 1u : 0u,
+           (st.stage_flags & ESP_LINK_CART_F_VERIFIED) ? 1u : 0u);
+    if (erased) {
+        // The first sector's erase time, published by the ESP. The single
+        // number that tells a slow sector apart from a whole-chip erase queued
+        // by mistake (35 s typical on this part) — invisible otherwise, because
+        // a job that simply takes a long time says nothing about why.
+        printf("[cart_fl] first sector erased in %u ms (console-driven erase of "
+               "the same sector took ~600 ms; ~35000 would mean a CHIP erase)\n",
+               st.checksum_calc);
+    }
+
+    if (st.state != ESP_LINK_CART_ST_DONE) {
+        printf("[cart_fl] FAIL: job ended state=%u err=%ld\n",
+               st.state, (long)st.last_err);
+        if (st.last_err == ESP_LINK_CART_ERR_ERASE) {
+            // The ESP smuggles the failing sector and two consecutive status
+            // reads back through fields that are unused during the erase phase.
+            // Worth decoding here rather than leaving a bare error code: the
+            // first ERR_ERASE cost two bench rounds precisely because "timed
+            // out" does not distinguish busy / refused / never-left-ID-mode.
+            const uint8_t s1 = (uint8_t)(st.checksum_calc >> 8);
+            const uint8_t s2 = (uint8_t)(st.checksum_calc & 0xFF);
+            printf("[cart_fl]   failing sector 0x%06lX, status %02X,%02X  "
+                   "Q7=%u Q6toggling=%u Q5=%u\n",
+                   (unsigned long)st.crc32, s1, s2,
+                   (unsigned)((s1 >> 7) & 1u),
+                   (unsigned)(((s1 ^ s2) >> 6) & 1u),
+                   (unsigned)((s1 >> 5) & 1u));
+            if (s1 == 0xC2 && s2 == 0xC2) {
+                printf("[cart_fl]   -> 0xC2 is the MANUFACTURER ID: the chip "
+                       "was still in autoselect mode, so the poll could never "
+                       "see 0xFF. The erase itself may well have worked.\n");
+            } else if (((s1 >> 5) & 1u) && (((s1 ^ s2) >> 6) & 1u)) {
+                printf("[cart_fl]   -> Q5 set while busy: the chip's internal "
+                       "algorithm GAVE UP. A real erase failure, not a slow "
+                       "one.\n");
+            } else if (((s1 ^ s2) >> 6) & 1u) {
+                printf("[cart_fl]   -> still toggling with Q5 clear: genuinely "
+                       "still erasing at the 10 s mark. Raise the timeout.\n");
+            }
+        }
+        esp_link_dump_cart_status();
+        goto power_off;
+    }
+    if (!(st.stage_flags & ESP_LINK_CART_F_VERIFIED)) {
+        printf("[cart_fl] FAIL: job reported DONE without VERIFIED — do not "
+               "trust this cartridge.\n");
+        goto power_off;
+    }
+    printf("[cart_fl] cart CRC32=%08lX global checksum=%04X\n",
+           (unsigned long)st.crc32, st.checksum_calc);
+    ok = true;
+
+power_off:
+    if (powered) {
+        int32_t perr = 0;
+        if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &perr) ||
+            perr != 0) {
+            printf("[cart_fl] WARNING: cart power OFF did not confirm "
+                   "(err=%ld). CHECK SRAM_OFF BELOW.\n", (long)perr);
+        }
+        esp_link_dump_cart_status();
+    }
+    if (leased && !esp_link_sd_give()) {
+        printf("[cart_fl] give did not ACK cleanly (bus was reclaimed anyway)\n");
+    }
+
+remount:
+    sd_mark_uninitialized(pSD);
+    if (!sd_mount_retry("cart_fl-reclaim")) {
+        printf("[cart_fl] card did not come back after the lease\n");
+        goto done;
+    }
+    f_unmount(pSD->pcName);
+
+done:
+    if (ok) {
+        printf("[cart_fl] PASS — the cartridge now holds %s, verified byte for "
+               "byte against the file on the card.\n", ESP_CART_FLASH_ROM_NAME);
+        printf("[cart_fl] TURN ESP_CART_FLASH_TEST BACK OFF. It re-erases and "
+               "re-programs on every boot, which is a pointless ~2 minutes and "
+               "needless wear on the flash.\n");
+    } else if (erased) {
+        // The state that actually needs saying out loud.
+        printf("[cart_fl] *** THE CARTRIDGE IS ERASED AND WAS NOT SUCCESSFULLY "
+               "PROGRAMMED. It will not boot. This is RECOVERABLE — fix the "
+               "cause and run this test again, which will erase and program "
+               "afresh. Do not conclude the cart is dead. ***\n");
+    }
+    printf("[cart_fl] RESULT: %s\n", ok ? "PASS" : "FAIL");
+
+    watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
+    release_power();
+    printf("===== CART FLASH TEST DONE =====\n\n");
+}
+
+#endif // ENABLE_CART_PORT && ESP_CART_FLASH_TEST

@@ -1074,6 +1074,23 @@ bool esp_link_cart_get_status(esp_link_cart_status_t *out)
     return true;
 }
 
+bool esp_link_cart_flash_rom(const char *name, int32_t *err)
+{
+    /* `what` must name ROM or the ESP rejects the job outright -- and ROM is
+     * what this is: the cartridge's ROM is the thing being replaced. The save
+     * is deliberately NOT touched; a flash and a restore are separate jobs
+     * because they fail in different ways and one should not roll back the
+     * other. */
+    esp_link_cart_dump_t req = { .what = ESP_LINK_CART_WHAT_ROM };
+    snprintf(req.name, sizeof(req.name), "%s", name ? name : "");
+
+    bool ok = cart_ack(ESP_LINK_CMD_CART_FLASH_START,
+                       (const uint8_t *)&req, sizeof(req),
+                       ESP_LINK_RESP_CART_FLASH, 2000, err);
+    if (!ok) printf("[esp_link] cart flash: no response from ESP\n");
+    return ok;
+}
+
 bool esp_link_cart_peek(uint16_t addr, uint8_t len, uint8_t flags, uint8_t *out)
 {
     if (len == 0 || len > ESP_LINK_CART_PEEK_MAX) return false;
@@ -1171,7 +1188,7 @@ void esp_link_dump_cart_status(void)
            !!(st.stage_flags & ESP_LINK_CART_F_SAV_DONE),
            !!(st.stage_flags & ESP_LINK_CART_F_SRAM_OFF));
 }
-#if ESP_CART_BRINGUP_TEST
+#if ESP_CART_BRINGUP_TEST || ESP_CART_FLASH_ID_TEST
 /* ---- Bring-up: ladder steps A, B and C (cart-dumping.md 9.2) --------------
  *
  * Deliberately lives here and not in sd_handover.h: steps A-C are pure link
@@ -1216,7 +1233,9 @@ static bool cart_power_step(uint8_t mode, const char *what)
     }
     return true;
 }
+#endif /* ESP_CART_BRINGUP_TEST || ESP_CART_FLASH_ID_TEST */
 
+#if ESP_CART_BRINGUP_TEST
 static void cart_bringup_rail(uint8_t mode, const char *name, const char *expect)
 {
     if (!cart_power_step(mode, name)) {
@@ -1366,6 +1385,1052 @@ done:
     printf("===== CART BRING-UP TEST DONE =====\n\n");
 }
 #endif /* ESP_CART_BRINGUP_TEST */
+
+#if ESP_CART_FLASH_ID_TEST
+/* ---- Flashing step 1: the JEDEC software-ID probe (cart-flashing.md 4) -----
+ *
+ * READ-ONLY WITH RESPECT TO THE FLASH ARRAY. The only opcodes issued here are
+ * 0x90 (software ID), 0x98 (CFI query) and 0xF0 (reset). There is no 0x80/0x10
+ * chip erase, no 0x30 sector erase and no 0xA0 program anywhere in this file.
+ *
+ * The question this answers is cart-flashing.md's open question 1: does a write
+ * into the ROM window reach the flash chip at all, or does the MBC absorb it?
+ * It cannot be reasoned out from a ROM dump -- it depends on how the repro's
+ * board wires the flash /WE -- so it has to be probed, and it has to be probed
+ * BEFORE anything destructive, because the answer sets the erase granularity,
+ * the command set and (open question 5) whether 5 V programming is even safe.
+ *
+ * Four address variants, and the choice of the four is the entire design:
+ *
+ *   T1  AA->0x0AAA  55->0x0555   the textbook AMD/Fujitsu/Macronix pair. Both
+ *                                land in the MBC's 0x0000-0x1FFF RAM-ENABLE
+ *                                window, and 0xAA has low nibble A, so T1
+ *                                UNLOCKS CARTRIDGE SRAM as a side effect. That
+ *                                is why this function must end in power(OFF).
+ *   T2  AA->0x0555  55->0x02AA   the alternate pair some parts use. Same
+ *                                window, same side effect.
+ *   T3  AA->0x4AAA  55->0x4555   same low 12 bits, upper window. A flash part
+ *                                only decodes A0-A11 for command addresses, so
+ *                                it still sees AAA/555 -- but now the MBC sees
+ *                                RAM-BANK selects instead of RAM-enable, i.e. a
+ *                                different mapper register eats the write. If
+ *                                T1 fails and T3 works, the MBC was the problem.
+ *   T4  AA->0x5555  55->0x2AAA   the SST/Atmel pair. 0x2AAA is the MBC's ROM
+ *                                BANK register, so this one genuinely moves the
+ *                                window mid-sequence; it is here for
+ *                                completeness and its bank damage is undone
+ *                                afterwards.
+ *
+ * The ID bytes are always read from 0x0000/0x0001 (the FIXED bank-0 window), so
+ * a variant that disturbed the bank register cannot also corrupt its own
+ * readback.
+ *
+ * Every variant is followed by a 0xF0 reset AND a re-read, and the re-read is
+ * the important half: leaving the chip in software-ID mode makes the whole
+ * cartridge read as two repeating bytes, which would look exactly like a dead
+ * data bus to the next test that ran. */
+
+/* Single-byte poke that keeps esp_link.h's link-down vs refused distinction,
+ * for the same reason cart_power_step() does. */
+static bool cart_poke1(uint16_t addr, uint8_t val)
+{
+    int32_t err = 0;
+    if (!esp_link_cart_poke(addr, &val, 1, 0, &err)) {
+        printf("[esp_link]   poke %02X->%04X: NO ANSWER -- the LINK is down\n",
+               val, addr);
+        return false;
+    }
+    if (err != 0) {
+        printf("[esp_link]   poke %02X->%04X: REFUSED by the ESP (err=%ld)\n",
+               val, addr, (long)err);
+        return false;
+    }
+    return true;
+}
+
+static const char *flash_mfr_name(uint8_t id)
+{
+    switch (id) {
+    case 0x01: return "AMD / Spansion";
+    case 0x04: return "Fujitsu";
+    case 0x1C: return "EON";
+    case 0x1F: return "Atmel";
+    case 0x20: return "ST / Numonyx";
+    case 0x37: return "AMIC";
+    case 0x89: return "Intel";
+    case 0x98: return "Toshiba";
+    case 0xAD: return "Hynix";
+    case 0xBF: return "SST";
+    case 0xC2: return "Macronix";
+    case 0xDA: return "Winbond";
+    default:   return NULL;
+    }
+}
+
+/* What the ID probe DISCOVERED, published for the write test (and, later, for
+ * erase/program) to consume. Deliberately not a set of compile-time constants:
+ * the unlock window and the byte-vs-word stride are properties of the cartridge
+ * in the slot, found at runtime, and a build-time guess at them is exactly the
+ * mistake that writes into a mapper register and blames the flash.
+ *
+ * s_flash_known is the gate. Nothing may program while it is false. */
+static bool     s_flash_known   = false;
+static uint16_t s_flash_unlock1 = 0;    /* 0xAA goes here */
+static uint16_t s_flash_unlock2 = 0;    /* 0x55 goes here */
+static uint16_t s_flash_cmd     = 0;    /* opcodes go here */
+
+struct flash_id_variant {
+    const char *name;
+    uint16_t    unlock1;      /* 0xAA goes here                                */
+    uint16_t    unlock2;      /* 0x55 goes here                                */
+    uint16_t    cmd;          /* 0x90 (enter) and 0xF0 (exit) go here          */
+    /* Mapper registers this variant's unlock writes land in, and the values
+     * that put them back. TWO of them, because a variant can disturb the ROM
+     * bank AND the RAM bank with its two unlock writes -- T4 does exactly that,
+     * and undoing only one leaves the other stale for everything after it.
+     * 0 = unused. */
+    uint16_t    undo_addr[2];
+    uint8_t     undo_val[2];
+};
+
+/* Returns true if the chip answered (the ID bytes moved away from the ROM's own
+ * content). `id` gets the 4 bytes read while in software-ID mode. */
+static bool flash_id_try(const struct flash_id_variant *v,
+                         const uint8_t *rom_ref, uint8_t *id)
+{
+    uint8_t back[4];
+
+    printf("[esp_link] %s: AA->%04X 55->%04X 90->%04X\n",
+           v->name, v->unlock1, v->unlock2, v->cmd);
+
+    if (!cart_poke1(v->unlock1, 0xAA)) return false;
+    if (!cart_poke1(v->unlock2, 0x55)) return false;
+    if (!cart_poke1(v->cmd,     0x90)) return false;
+
+    bool read_ok = esp_link_cart_peek(0x0000, 4, 0, id);
+
+    /* Exit software-ID mode. 0xF0 alone is enough on most parts; the full
+     * AA/55/F0 is issued first because a handful of them require it, and an
+     * extra reset on a part that did not need one is harmless. */
+    (void)cart_poke1(v->unlock1, 0xAA);
+    (void)cart_poke1(v->unlock2, 0x55);
+    (void)cart_poke1(v->cmd,     0xF0);
+    (void)cart_poke1(0x0000,     0xF0);
+
+    /* Put back every mapper register this variant clobbered. Not cosmetic: a
+     * stale ROM bank makes every later read in this session wrong, and the next
+     * variant would then be probing the wrong 16 KB. */
+    for (unsigned i = 0; i < count_of(v->undo_addr); i++) {
+        if (v->undo_addr[i]) (void)cart_poke1(v->undo_addr[i], v->undo_val[i]);
+    }
+
+    if (!read_ok) {
+        printf("[esp_link]   read of 0x0000 FAILED -- link or mode problem, "
+               "not a flash verdict\n");
+        return false;
+    }
+
+    printf("[esp_link]   in ID mode 0x0000: %02X %02X %02X %02X   (normally "
+           "%02X %02X %02X %02X)\n",
+           id[0], id[1], id[2], id[3],
+           rom_ref[0], rom_ref[1], rom_ref[2], rom_ref[3]);
+
+    if (esp_link_cart_peek(0x0000, 4, 0, back)) {
+        if (memcmp(back, rom_ref, 4) != 0) {
+            /* The chip is still answering with something other than its array.
+             * Say so loudly: every subsequent read in this session is suspect,
+             * and a power cycle is the guaranteed way out. */
+            printf("[esp_link]   *** STILL NOT IN READ MODE after reset: "
+                   "%02X %02X %02X %02X. Power-cycle the slot before trusting "
+                   "any further read.\n", back[0], back[1], back[2], back[3]);
+        }
+    }
+
+    if (memcmp(id, rom_ref, 2) == 0) {
+        printf("[esp_link]   no change -- the write did not reach the flash "
+               "(expected on most variants; see the summary)\n");
+        return false;
+    }
+    return true;
+}
+
+void esp_link_cart_flash_id_test(void)
+{
+    /* The 0x4000 undo is the RAM-bank register; 0 is a real RAM bank and the
+     * safe default. The 0x2000 undo is the ROM-bank register; 1 is the power-on
+     * value for the switchable window (0 is illegal on MBC1/3 and aliases up).
+     * T1 and T2 write only into 0x0000-0x1FFF, which is the RAM-ENABLE
+     * register -- undone by the cart_power(OFF) at the end, which is the one
+     * place that disable is allowed to happen. */
+    static const struct flash_id_variant variants[] = {
+        { "T1 AMD/Macronix standard ", 0x0AAA, 0x0555, 0x0AAA,
+          { 0x0000, 0x0000 }, { 0x00, 0x00 } },
+        { "T2 alternate 555/2AA     ", 0x0555, 0x02AA, 0x0555,
+          { 0x0000, 0x0000 }, { 0x00, 0x00 } },
+        { "T3 upper window (MBC-safe)", 0x4AAA, 0x4555, 0x4AAA,
+          { 0x4000, 0x0000 }, { 0x00, 0x00 } },
+        { "T4 SST/Atmel 5555/2AAA   ", 0x5555, 0x2AAA, 0x5555,
+          { 0x2000, 0x4000 }, { 0x01, 0x00 } },
+    };
+
+    printf("\n===== CART FLASH ID PROBE (docs/cart-flashing.md 4, step 1) =====\n");
+    printf("[esp_link] Issues JEDEC 0x90 / CFI 0x98 / reset 0xF0 ONLY -- no "
+           "erase, no program. The flash array cannot change.\n");
+    printf("[esp_link] Slot goes to 5 V. UNPLUG ANY ACCESSORY.\n");
+
+    if (!cart_power_step(ESP_LINK_CART_PWR_CART, "flash-ID cart mode")) {
+        printf("[esp_link] FLASH ID SKIPPED.\n");
+        goto done;
+    }
+
+    /* A cart has to actually be in there. logo_ok IS the cart-detect (there is
+     * no detect pin), and without this check an empty slot reads as "the flash
+     * never answered", which is the same output as the interesting failure. */
+    esp_link_cart_info_t info;
+    if (!esp_link_cart_probe(&info)) {
+        printf("[esp_link] FLASH ID FAIL: no answer from the ESP\n");
+        goto done;
+    }
+    if (!info.logo_ok) {
+        printf("[esp_link] FLASH ID SKIPPED: no Nintendo logo -- the slot is "
+               "empty, or ladder step C is broken. Fix that first.\n");
+        goto done;
+    }
+    esp_link_dump_cart_info(&info);
+
+    /* The reference the whole test is judged against: what 0x0000-0x0003 reads
+     * as with the chip in its normal array-read mode. Every "did anything
+     * happen" decision below is a comparison against these four bytes. */
+    uint8_t rom_ref[4];
+    if (!esp_link_cart_peek(0x0000, 4, 0, rom_ref)) {
+        printf("[esp_link] FLASH ID FAIL: could not read the reference bytes\n");
+        goto done;
+    }
+    printf("[esp_link] reference (normal read) 0x0000: %02X %02X %02X %02X\n",
+           rom_ref[0], rom_ref[1], rom_ref[2], rom_ref[3]);
+
+    int      hit = -1;
+    uint8_t  id[4] = { 0 };
+    for (unsigned i = 0; i < count_of(variants); i++) {
+        uint8_t got[4];
+        if (flash_id_try(&variants[i], rom_ref, got)) {
+            hit = (int)i;
+            memcpy(id, got, sizeof(id));
+            break;
+        }
+        watchdog_update();
+    }
+
+    if (hit < 0) {
+        printf("[esp_link] FLASH ID: NO ANSWER from any variant.\n");
+        printf("[esp_link]   This is the EXPECTED failure if the MBC absorbs "
+               "ROM-window writes, or if the board write-protects the flash "
+               "(cart-flashing.md 7, questions 1 and 4).\n");
+        printf("[esp_link]   Do NOT proceed to erase or program. Without a "
+               "chip ID the sector layout and the completion polling are both "
+               "guesses.\n");
+        goto done;
+    }
+
+    /* ---- x8 part, or x16 part strapped into byte mode? --------------------
+     * This is not a detail, it decides EVERY address used from here on.
+     *
+     * A x16 flash running with BYTE# low has an extra low-order address input
+     * (A-1), so the cartridge's A0 feeds A-1 and the chip's own A0 comes from
+     * cartridge A1. Every datasheet address therefore DOUBLES: the device ID
+     * that a x8 part puts at 0x01 lands at 0x02, the CFI query goes to 0xAA
+     * instead of 0x55, and the CFI table is at 0x20 with a stride of 2.
+     *
+     * The tell is free and unambiguous: autoselect ignores A-1, so the ID
+     * bytes come back DOUBLED -- C2 C2 A8 A8 rather than C2 A8 xx xx. Reading
+     * id[1] as the device ID on such a part reports the manufacturer byte
+     * twice, which looks like a plausible ID and is not one. */
+    const bool byte_mode_x16 = (id[0] == id[1]) && (id[2] == id[3]);
+    const uint8_t dev = byte_mode_x16 ? id[2] : id[1];
+    const unsigned stride = byte_mode_x16 ? 2u : 1u;
+
+    /* Publish the addressing for the write test. Only reached on a variant that
+     * actually answered, which is the point: s_flash_known stays false on any
+     * cart whose command addressing we failed to establish. */
+    s_flash_unlock1 = variants[hit].unlock1;
+    s_flash_unlock2 = variants[hit].unlock2;
+    s_flash_cmd     = variants[hit].cmd;
+    s_flash_known   = true;
+
+    const char *mfr = flash_mfr_name(id[0]);
+    printf("[esp_link] FLASH ID ANSWERED on %s\n", variants[hit].name);
+    printf("[esp_link]   manufacturer = 0x%02X (%s)\n",
+           id[0], mfr ? mfr : "UNKNOWN -- may be a false positive");
+    printf("[esp_link]   device       = 0x%02X\n", dev);
+    printf("[esp_link]   bus          = %s\n",
+           byte_mode_x16
+             ? "x16 part in BYTE mode -- IDs doubled, all command addresses "
+               "are 2x the datasheet's word-mode values"
+             : "x8 (native byte-wide) -- datasheet addresses used as printed");
+    if (!mfr) {
+        printf("[esp_link]   *** The bytes moved but 0x%02X is not a JEDEC "
+               "manufacturer we know. Treat this as INCONCLUSIVE, not as an "
+               "ID: a mapper side effect can also move these bytes.\n", id[0]);
+    }
+    if (id[0] == 0xC2 && (dev == 0xA7 || dev == 0xA8)) {
+        /* Worth calling out by name: it is the part actually on this bench's
+         * Pokemon Red repro, and its boot-block end decides which sectors are
+         * the small ones. Bottom boot puts the eight 8 KB sectors at address 0,
+         * i.e. underneath the cartridge header and the game's entry point. */
+        printf("[esp_link]   -> MX29LV320C/D %s BOOT, 32 Mbit / 4 MB. "
+               "8x 8KB sectors at the %s + 63x 64KB.\n",
+               (dev == 0xA8) ? "BOTTOM" : "TOP",
+               (dev == 0xA8) ? "BOTTOM (address 0)" : "TOP (end of chip)");
+        /* Nominally a 3 V part (Vcc 2.7-3.6 V, abs max 4.0 V) on a 5 V slot,
+         * which looks alarming and is not. These cartridges are built to run
+         * in 5 V Game Boys for years, so the board regulates. Step 1b settles
+         * it by experiment rather than by meter -- see cart-flashing.md 7. */
+        printf("[esp_link]   (nominally a 3 V part on a 5 V slot: the cart "
+               "board regulates. Step 1b proves programming rather than "
+               "assuming it.)\n");
+    }
+
+    /* ---- CFI: the payoff, when the part has a table -----------------------
+     * CFI reports the device size, the erase-block layout and -- the field
+     * that matters most here -- the chip's own Vcc program/erase window,
+     * directly. That is exactly what cart-flashing.md step 2 needs, straight
+     * from the silicon instead of from a datasheet hunt and a guess at which
+     * die a bootleg factory actually fitted.
+     *
+     * Entered with a plain 0x98 and no unlock cycles. TWO things vary:
+     *
+     *  - the WINDOW, inherited from whichever variant answered. If T3 or T4
+     *    won, ROM-window writes only reach the flash through 0x4000-0x7FFF and
+     *    a query sent into the 0x0000 window would be eaten by the same mapper
+     *    register that made T1 fail.
+     *  - the STRIDE. A x16 part in byte mode wants 0x98 at 0xAA, not 0x55, and
+     *    its table sits at 0x20 with every entry two bytes apart. Sending the
+     *    word-mode address to such a part queries nothing and reads back the
+     *    plain ROM, which is indistinguishable from "this chip has no CFI". */
+    const uint16_t cfi_cmd_addr =
+        (uint16_t)((variants[hit].cmd & 0xF000u) | (0x0055u * stride));
+    const uint16_t cfi_base = (uint16_t)(0x0010u * stride);
+
+    printf("[esp_link] CFI query (0x98 -> 0x%04X), table at 0x%04X stride %u:\n",
+           cfi_cmd_addr, cfi_base, stride);
+    if (cart_poke1(cfi_cmd_addr, 0x98)) {
+        /* Covers CFI word offsets 0x10-0x37 at either stride, which reaches
+         * past the last erase-region record (word 0x34). Two peeks because
+         * ESP_LINK_CART_PEEK_MAX is 64. */
+        uint8_t cfi[128];
+        bool got = esp_link_cart_peek(cfi_base, 64, 0, cfi) &&
+                   esp_link_cart_peek((uint16_t)(cfi_base + 64), 64, 0, cfi + 64);
+
+        /* Index the buffer by CFI WORD offset, so every number below reads the
+         * same as the datasheet's word-mode column regardless of stride. */
+        #define CFI_W(w) cfi[((unsigned)(w) - 0x10u) * stride]
+
+        if (got) {
+            printf("[esp_link]   ");
+            for (unsigned i = 0; i < 48; i++) printf("%02X ", cfi[i]);
+            printf("...\n");
+        }
+
+        if (got && CFI_W(0x10) == 'Q' && CFI_W(0x11) == 'R' && CFI_W(0x12) == 'Y') {
+            const unsigned size_pow  = CFI_W(0x27);
+            const unsigned regions   = CFI_W(0x2C);
+
+            printf("[esp_link]   CFI 'QRY' FOUND.\n");
+            printf("[esp_link]   size = 2^%u = %lu KB, erase-block regions = %u\n",
+                   size_pow, (unsigned long)(1ul << size_pow) / 1024ul, regions);
+
+            /* The Vcc program/erase window, BCD-encoded: high nibble volts,
+             * low nibble tenths. This is the answer to open question 5 coming
+             * from the chip itself rather than from a part number that a
+             * bootleg factory is under no obligation to have honoured. */
+            const unsigned vmin = CFI_W(0x1B), vmax = CFI_W(0x1C);
+            printf("[esp_link]   Vcc for program/erase = %u.%u V to %u.%u V\n",
+                   vmin >> 4, vmin & 0xF, vmax >> 4, vmax & 0xF);
+            if ((vmax >> 4) < 4u) {
+                /* Reads "the die wants less than 5 V", which is a fact about
+                 * the DIE, not about the slot. The cart board is what closes
+                 * that gap, and step 1b is what proves it closed. Stating it
+                 * as a warning here sent an earlier bench session looking for
+                 * a multimeter it did not need. */
+                printf("[esp_link]   (the die wants under 5 V; the cart board "
+                       "regulates the 5 V slot down. Step 1b is what proves a "
+                       "program cycle actually takes.)\n");
+            }
+
+            /* Erase-region records: word 0x2D onward, four words each --
+             * [count-1 lo, count-1 hi, size/256 lo, size/256 hi]. Decoding
+             * them is the whole point; "2 regions" on its own does not tell
+             * you where the small sectors are, and on a BOTTOM-boot part they
+             * sit under the header and the entry point. */
+            unsigned addr = 0;
+            for (unsigned r = 0; r < regions && r < 4u; r++) {
+                const unsigned w = 0x2D + r * 4u;
+                const unsigned n    = (CFI_W(w) | (CFI_W(w + 1) << 8)) + 1u;
+                const unsigned sz   = (CFI_W(w + 2) | (CFI_W(w + 3) << 8)) * 256u;
+                printf("[esp_link]     region %u: %u x %u KB  @ 0x%06X-0x%06X\n",
+                       r + 1, n, sz / 1024u, addr, addr + n * sz - 1u);
+                addr += n * sz;
+            }
+            printf("[esp_link]   -> erase granularity ANSWERED. Sector erase "
+                   "is the unit to use; chip erase is one command but runs "
+                   "tens of seconds, well past the 8 s watchdog.\n");
+        } else {
+            printf("[esp_link]   no 'QRY' -- this part has no CFI table, or "
+                   "wants a different query address. The device ID above is "
+                   "still the answer; go to the datasheet.\n");
+        }
+        #undef CFI_W
+        (void)cart_poke1(0x0000, 0xF0);   /* leave CFI mode */
+    }
+
+    printf("[esp_link] NEXT: step 1b proves a program cycle changes the array; "
+           "step 1c proves a sector erase does.\n");
+
+done:
+    /* Same rule as the bring-up ladder, and it matters MORE here: variants T1
+     * and T2 write 0xAA into 0x0000-0x1FFF, which is the MBC's RAM-enable
+     * register with the enable nibble set. The slot leaves this function with
+     * cartridge SRAM live unless OFF runs. */
+    if (!cart_power_step(ESP_LINK_CART_PWR_OFF, "power down")) {
+        printf("[esp_link] *** WARNING: the slot may still be POWERED and "
+               "cartridge SRAM may still be ENABLED. Do NOT remove the "
+               "cartridge until the status line below reads power=off "
+               "SRAM_OFF=1.\n");
+    }
+    esp_link_dump_cart_status();
+    printf("===== CART FLASH ID PROBE DONE =====\n\n");
+}
+#endif /* ESP_CART_FLASH_ID_TEST */
+
+#if ESP_CART_FLASH_WRITE_TEST
+/* ---- Flashing step 1b: prove a PROGRAM cycle actually changes the array ----
+ *
+ * The ID probe proves the flash LISTENS. This proves it OBEYS -- which is a
+ * different question, and the one that decides whether this cartridge can be
+ * rewritten at all. A board that grounds WP# answers autoselect perfectly and
+ * then quietly ignores every program cycle (cart-flashing.md 7, question 4).
+ *
+ * It also retires question 5 (a 3 V die on a 5 V slot) without a meter. The
+ * reasoning matters, because the obvious test is the wrong one: metering the
+ * flash's Vcc pin measures a PROXY. Whether the board regulates only matters
+ * because of what it implies about programming -- so test programming. And if
+ * a program cycle takes and verifies, the supply is adequate for programming by
+ * definition, whatever the number on the pin would have been.
+ *
+ * NO ERASE IS INVOLVED. A NOR program cycle only clears bits, so programming
+ * into already-blank 0xFF space is legal on its own. That is what makes this
+ * test cheap enough to run before committing to anything destructive.
+ *
+ * The target is chosen to be worthless: bank 0x7F, the top of the window an
+ * MBC3 can reach, on a 4 MB die holding a 1 MB game. And it is BLANK-CHECKED
+ * before the write -- that check, not the compile-time flag, is what makes a
+ * mis-addressed write harmless, because anything holding data is not 0xFF. */
+
+#define FLASH_TEST_BANK   0x7Fu
+#define FLASH_TEST_ADDR   0x7FF0u   /* top of the switchable window */
+#define FLASH_TEST_LEN    4u
+
+/* Program one byte and wait for the part to finish.
+ *
+ * Completion is Q7 data# polling: while the internal algorithm runs, reads of
+ * the programmed address return the COMPLEMENT of Q7, and only afterwards the
+ * true data. Polling the value is therefore self-terminating and needs no
+ * timing constant -- which is the point, because a fixed delay that is too
+ * short leaves a half-programmed byte that reads as garbage.
+ *
+ * In practice it is done before the first poll: a byte program is ~16 us
+ * typical and each peek here is a UART round trip of about a millisecond. The
+ * retry budget exists for the failure case, not the normal one. */
+static bool flash_program_byte(uint16_t addr, uint8_t val)
+{
+    if (!cart_poke1(s_flash_unlock1, 0xAA)) return false;
+    if (!cart_poke1(s_flash_unlock2, 0x55)) return false;
+    if (!cart_poke1(s_flash_cmd,     0xA0)) return false;
+    if (!cart_poke1(addr,            val )) return false;
+
+    for (unsigned tries = 0; tries < 64u; tries++) {
+        uint8_t got = 0;
+        if (!esp_link_cart_peek(addr, 1, 0, &got)) return false;
+        if (got == val) return true;
+    }
+    printf("[esp_link]   @%04X: never settled to %02X (Q7 polling timed out)\n",
+           addr, val);
+    return false;
+}
+
+void esp_link_cart_flash_write_test(void)
+{
+    /* The pattern is deliberately not 0x00: an all-zero result is what a stuck
+     * bus, a failed read and an over-erased cell all look like. Mixed bits that
+     * must each land correctly make a partial failure visible as a partial
+     * pattern rather than as plausible-looking data. */
+    static const uint8_t pattern[FLASH_TEST_LEN] = { 0x5A, 0xA5, 0x3C, 0xC3 };
+    uint8_t before[FLASH_TEST_LEN], after[FLASH_TEST_LEN];
+
+    printf("\n===== CART FLASH WRITE TEST (cart-flashing.md 4, step 1b) =====\n");
+
+    if (!s_flash_known) {
+        printf("[esp_link] SKIPPED: the ID probe did not establish this chip's "
+               "command addressing. Programming an unidentified part writes "
+               "into a mapper register and looks like a flash failure.\n");
+        return;
+    }
+
+    printf("[esp_link] Programs %u bytes into ALREADY-BLANK flash the game does "
+           "not use (bank 0x%02X @ 0x%04X). NO ERASE -- a NOR program only "
+           "clears bits, so 0xFF space takes a write directly.\n",
+           FLASH_TEST_LEN, FLASH_TEST_BANK, FLASH_TEST_ADDR);
+
+    if (!cart_power_step(ESP_LINK_CART_PWR_CART, "write-test cart mode")) {
+        printf("[esp_link] WRITE TEST SKIPPED.\n");
+        goto done;
+    }
+
+    /* Select the scratch bank. If this board never wired the top address line
+     * the select aliases down to bank 0x3F, which the dumps also showed blank
+     * -- so the blank check below stays the thing that decides, not this. */
+    if (!cart_poke1(0x2000, FLASH_TEST_BANK)) {
+        printf("[esp_link] WRITE TEST FAIL: could not select the scratch bank\n");
+        goto done;
+    }
+
+    if (!esp_link_cart_peek(FLASH_TEST_ADDR, FLASH_TEST_LEN, 0, before)) {
+        printf("[esp_link] WRITE TEST FAIL: could not read the target\n");
+        goto done;
+    }
+    printf("[esp_link] target before: %02X %02X %02X %02X\n",
+           before[0], before[1], before[2], before[3]);
+
+    /* THE INTERLOCK. Anything that is not 0xFF either holds data or is not the
+     * address we think it is, and both mean stop -- programming can only clear
+     * bits, so a non-blank target cannot be restored without a sector erase. */
+    for (unsigned i = 0; i < FLASH_TEST_LEN; i++) {
+        if (before[i] != 0xFFu) {
+            printf("[esp_link] WRITE TEST REFUSED: the target is NOT BLANK. "
+                   "Either this bank holds data or the banking is not what we "
+                   "think. Not programming.\n");
+            goto done;
+        }
+    }
+
+    bool wrote_all = true;
+    for (unsigned i = 0; i < FLASH_TEST_LEN; i++) {
+        if (!flash_program_byte((uint16_t)(FLASH_TEST_ADDR + i), pattern[i])) {
+            wrote_all = false;
+            break;
+        }
+        watchdog_update();
+    }
+
+    /* Reset to read-array before verifying, so the verify reads the ARRAY and
+     * not some leftover status output. */
+    (void)cart_poke1(s_flash_cmd, 0xF0);
+
+    if (!esp_link_cart_peek(FLASH_TEST_ADDR, FLASH_TEST_LEN, 0, after)) {
+        printf("[esp_link] WRITE TEST FAIL: could not read the target back\n");
+        goto done;
+    }
+    printf("[esp_link] target after : %02X %02X %02X %02X   (wanted %02X %02X "
+           "%02X %02X)\n", after[0], after[1], after[2], after[3],
+           pattern[0], pattern[1], pattern[2], pattern[3]);
+
+    if (memcmp(after, pattern, FLASH_TEST_LEN) == 0) {
+        printf("[esp_link] WRITE TEST PASS -- the program cycle CHANGED THE "
+               "ARRAY and verified.\n");
+        printf("[esp_link]   -> question 4 (board write-protect) ANSWERED: "
+               "there is none, or it is not engaged.\n");
+        printf("[esp_link]   -> question 5 (5 V programming) ANSWERED: the "
+               "supply the die actually sees is adequate for programming. No "
+               "meter needed -- this tested the thing the voltage was only a "
+               "proxy for.\n");
+        printf("[esp_link]   -> NEXT: step 4, sector erase. That is the first "
+               "genuinely destructive operation; back the cart up first "
+               "(step 3).\n");
+    } else if (memcmp(after, before, FLASH_TEST_LEN) == 0) {
+        printf("[esp_link] WRITE TEST FAIL: the array did not change AT ALL.\n");
+        printf("[esp_link]   The chip answers autoselect but ignores programs. "
+               "That is the signature of a board-level write protect -- WP# "
+               "grounded, or RESET# tied in a way that blocks the internal "
+               "algorithm (cart-flashing.md 7, question 4).\n");
+        printf("[esp_link]   DO NOT try an erase to 'force' it. An erase that "
+               "half-takes is how a cartridge is lost.\n");
+    } else {
+        /* Partly programmed is the one outcome that genuinely points at the
+         * supply, because it means the algorithm started and could not finish
+         * cleanly. This is where a meter finally earns its place. */
+        printf("[esp_link] WRITE TEST PARTIAL -- some bits took, some did "
+               "not.\n");
+        printf("[esp_link]   THIS is the marginal-supply signature. NOW meter "
+               "the flash Vcc pin, and do not erase until it is understood.\n");
+    }
+    if (!wrote_all) {
+        printf("[esp_link]   (a program cycle also reported failure above)\n");
+    }
+
+    /* Put the bank register back where the rest of the world expects it. */
+    (void)cart_poke1(0x2000, 0x01);
+
+done:
+    /* Same invariant as everywhere else: OFF is what disables cartridge SRAM
+     * before the rail drops. The unlock writes land in the RAM-enable register,
+     * so this is doing real work, not tidying up. */
+    if (!cart_power_step(ESP_LINK_CART_PWR_OFF, "power down")) {
+        printf("[esp_link] *** WARNING: the slot may still be POWERED and "
+               "cartridge SRAM may still be ENABLED.\n");
+    }
+    esp_link_dump_cart_status();
+    printf("===== CART FLASH WRITE TEST DONE =====\n\n");
+}
+#endif /* ESP_CART_FLASH_WRITE_TEST */
+
+#if ESP_CART_FLASH_ERASE_TEST
+/* ---- Flashing step 1c: prove a SECTOR ERASE takes -------------------------
+ *
+ * The last unknown in the write path. Erase is a different internal algorithm
+ * from program, ~56000x slower (0.9 s against 16 us), and the first genuinely
+ * destructive operation in the ladder -- so it gets proven on one worthless
+ * 64 KB sector rather than discovered halfway through a real 1 MB reflash.
+ *
+ * SELF-CLEANING BY DESIGN: it erases the sector step 1b just programmed, so a
+ * pass returns those four bytes to 0xFF and leaves the cartridge byte-identical
+ * to how it started. That is the whole reason the target is shared.
+ *
+ * The sector is 64 KB = four 16 KB MBC banks, and the flash's own CFI table
+ * said region 2 is 64 KB uniform, so the sector containing bank 0x7F is banks
+ * 0x7C-0x7F. Erase granularity is a property of the CHIP, not of the mapper --
+ * the MBC window just decides how much of it we can see at a time. */
+
+#define FLASH_SECTOR_BANKS  4u    /* 64 KB sector / 16 KB bank */
+#define FLASH_SECTOR_FIRST  (FLASH_TEST_BANK - (FLASH_SECTOR_BANKS - 1u))
+
+/* Sample a bank and report whether everything read 0xFF.
+ *
+ * Sampled rather than read in full: 64 KB through a 64-byte debug peek is 1024
+ * round trips, and the point here is a sanity check on the target, not a
+ * census. The samples deliberately include the window edges, because a banking
+ * mistake shows up at a boundary far more often than in the middle. */
+static bool flash_bank_is_blank(uint8_t bank, uint16_t skip_addr, uint8_t skip_len)
+{
+    static const uint16_t probes[] = { 0x4000, 0x4FC0, 0x5FC0, 0x6FC0,
+                                       0x7F00, 0x7FC0 };
+    if (!cart_poke1(0x2000, bank)) return false;
+
+    for (unsigned p = 0; p < count_of(probes); p++) {
+        uint8_t buf[64];
+        if (!esp_link_cart_peek(probes[p], sizeof(buf), 0, buf)) return false;
+        for (unsigned i = 0; i < sizeof(buf); i++) {
+            const uint16_t at = (uint16_t)(probes[p] + i);
+            /* Step 1b's own four bytes are expected, not a surprise. */
+            if (skip_len && at >= skip_addr && at < skip_addr + skip_len) continue;
+            if (buf[i] != 0xFFu) {
+                printf("[esp_link]   bank 0x%02X @ 0x%04X = 0x%02X, not blank\n",
+                       bank, at, buf[i]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void esp_link_cart_flash_erase_test(void)
+{
+    printf("\n===== CART FLASH ERASE TEST (cart-flashing.md 4, step 1c) =====\n");
+
+    if (!s_flash_known) {
+        printf("[esp_link] SKIPPED: the chip was never identified.\n");
+        return;
+    }
+
+    printf("[esp_link] Erases ONE 64 KB sector (banks 0x%02X-0x%02X) -- the one "
+           "step 1b programmed, so a pass also puts those bytes back to 0xFF.\n",
+           FLASH_SECTOR_FIRST, FLASH_TEST_BANK);
+
+    if (!cart_power_step(ESP_LINK_CART_PWR_CART, "erase-test cart mode")) {
+        printf("[esp_link] ERASE TEST SKIPPED.\n");
+        goto done;
+    }
+
+    /* THE INTERLOCK, same as step 1b and for the same reason: an erase cannot
+     * be undone, so the only safe target is one that provably holds nothing.
+     * Every bank of the sector is checked, not just the one we wrote to --
+     * erase granularity is 64 KB, so the blast radius is all four. */
+    for (unsigned b = 0; b < FLASH_SECTOR_BANKS; b++) {
+        const uint8_t bank = (uint8_t)(FLASH_SECTOR_FIRST + b);
+        const bool    is_target = (bank == FLASH_TEST_BANK);
+        if (!flash_bank_is_blank(bank,
+                                 is_target ? FLASH_TEST_ADDR : 0,
+                                 is_target ? FLASH_TEST_LEN  : 0)) {
+            printf("[esp_link] ERASE TEST REFUSED: sector is not blank. "
+                   "Something in these 64 KB holds data, or the banking is not "
+                   "what we think. NOT erasing.\n");
+            goto done;
+        }
+        watchdog_update();
+    }
+    printf("[esp_link] sector blank-check OK (only step 1b's 4 bytes present)\n");
+
+    /* Select the bank the erase address lives in, then issue the six-cycle
+     * sector erase. The sector is chosen by ANY address inside it. */
+    if (!cart_poke1(0x2000, FLASH_TEST_BANK)) goto done;
+
+    printf("[esp_link] issuing sector erase (AA/55/80/AA/55/30)...\n");
+    if (!cart_poke1(s_flash_unlock1, 0xAA)) goto done;
+    if (!cart_poke1(s_flash_unlock2, 0x55)) goto done;
+    if (!cart_poke1(s_flash_cmd,     0x80)) goto done;
+    if (!cart_poke1(s_flash_unlock1, 0xAA)) goto done;
+    if (!cart_poke1(s_flash_unlock2, 0x55)) goto done;
+    if (!cart_poke1(FLASH_TEST_ADDR, 0x30)) goto done;
+
+    /* Poll, do not delay. During an erase the part answers with status rather
+     * than array data (Q7 low), and only reads back 0xFF once the internal
+     * algorithm has finished -- so waiting for 0xFF IS the completion test and
+     * needs no timing constant. A fixed delay that is too short is how you get
+     * a half-erased sector that reads as plausible garbage.
+     *
+     * Budget: 0.9 s typical, 4x that worst case per the datasheet. Each poll is
+     * a UART round trip of about a millisecond, so 8000 covers it with room.
+     * The watchdog is fed throughout -- this single operation is comparable to
+     * the whole 8 s window on its own. */
+    const absolute_time_t t0 = get_absolute_time();
+    bool erased = false;
+    for (unsigned tries = 0; tries < 8000u; tries++) {
+        uint8_t got = 0;
+        if (!esp_link_cart_peek(FLASH_TEST_ADDR, 1, 0, &got)) break;
+        if (got == 0xFFu) { erased = true; break; }
+        if ((tries & 0x3Fu) == 0u) watchdog_update();
+    }
+    const int64_t ms = absolute_time_diff_us(t0, get_absolute_time()) / 1000;
+    watchdog_update();
+
+    if (!erased) {
+        printf("[esp_link] ERASE TEST FAIL: never returned to 0xFF after "
+               "%lld ms. The part accepted the command and did not finish -- "
+               "do NOT retry blindly, the sector may be partially erased.\n",
+               (long long)ms);
+        goto restore;
+    }
+    printf("[esp_link] erase completed in %lld ms (datasheet says ~900 ms "
+           "typical)\n", (long long)ms);
+
+    /* Verify the four bytes specifically, since those are the ones we know had
+     * cleared bits: a sector that was already blank would "pass" a naive 0xFF
+     * check without the erase having done anything at all. */
+    uint8_t after[FLASH_TEST_LEN];
+    if (!esp_link_cart_peek(FLASH_TEST_ADDR, FLASH_TEST_LEN, 0, after)) {
+        goto restore;
+    }
+    printf("[esp_link] step 1b's bytes now: %02X %02X %02X %02X\n",
+           after[0], after[1], after[2], after[3]);
+
+    bool all_ff = true;
+    for (unsigned i = 0; i < FLASH_TEST_LEN; i++) {
+        if (after[i] != 0xFFu) all_ff = false;
+    }
+    if (all_ff) {
+        printf("[esp_link] ERASE TEST PASS -- sector erase works, and the "
+               "cartridge is back to exactly how it started.\n");
+        printf("[esp_link]   -> the complete write path (program AND erase) is "
+               "now proven on hardware. Everything cart-flashing.md listed as "
+               "unknown is answered.\n");
+        printf("[esp_link]   -> NEXT: step 5 needs an ESP-SIDE job. Programming "
+               "1 MB through this debug peek/poke window is ~5 round trips per "
+               "BYTE and would take over an hour; the ESP must run the loop "
+               "locally, reading the ROM from the SD lease.\n");
+    } else {
+        printf("[esp_link] ERASE TEST FAIL: the poll said done but the bytes "
+               "did not all return to 0xFF. That is a partially erased sector; "
+               "investigate before trusting any erase.\n");
+    }
+
+restore:
+    (void)cart_poke1(0x2000, 0x01);   /* bank register back to the power-on value */
+done:
+    if (!cart_power_step(ESP_LINK_CART_PWR_OFF, "power down")) {
+        printf("[esp_link] *** WARNING: the slot may still be POWERED and "
+               "cartridge SRAM may still be ENABLED.\n");
+    }
+    esp_link_dump_cart_status();
+    printf("===== CART FLASH ERASE TEST DONE =====\n\n");
+}
+#endif /* ESP_CART_FLASH_ERASE_TEST */
+
+#if ESP_CART_FLASH_PROTECT_SCAN
+/* ---- Flashing step 1d: map the write-protected sectors (READ-ONLY) --------
+ *
+ * The first real flash attempt died with ERR_ERASE on sector 0 after the full
+ * 10 s timeout, while step 1c had already erased a 64 KB sector at the top of
+ * the die in 540 ms. So erase works -- somewhere. The question is where it does
+ * not, and the chip can simply be asked.
+ *
+ * JEDEC autoselect exposes a per-sector protect bit: enter autoselect, then read
+ * at (sector base + 4) in byte mode -- 0x00 unprotected, 0x01 protected. No
+ * write to the array is involved anywhere in this function.
+ *
+ * The suspicion being tested is the MX29LV320C pin-table's note 2: "the two
+ * outmost boot sectors are protected if WP#/ACC=Vil". On a BOTTOM-boot part
+ * those are the first two 8 KB sectors -- 0x000000 and 0x002000 -- which
+ * together are bank 0, holding the header, the entry point and the injected
+ * trampoline. If they are protected, they cannot be replaced, and the whole
+ * plan changes. If they are not, the erase failure is something else and this
+ * rules out a dead end cheaply. */
+
+/* Map a flash byte address into the cartridge window, selecting the bank.
+ * Bank 0 is the FIXED low window, where the cartridge address IS the flash
+ * address; everything above comes through 0x4000. */
+static bool flash_scan_map(uint32_t addr, uint16_t *cart_addr)
+{
+    const uint32_t bank = addr / 0x4000u;
+    if (bank == 0) {
+        *cart_addr = (uint16_t)addr;
+        return true;
+    }
+    if (!cart_poke1(0x2000, (uint8_t)bank)) return false;
+    *cart_addr = (uint16_t)(0x4000u + (addr % 0x4000u));
+    return true;
+}
+
+/* Returns 0 unprotected, 1 protected, -1 could not read. */
+static int flash_sector_protect(uint32_t base)
+{
+    uint16_t a;
+    uint8_t  v = 0;
+
+    /* The protect bit is read at (sector base + 4) in BYTE mode -- the
+     * datasheet's "(Sector address) X 04" row. In word mode it would be +2;
+     * this part is a x16 die strapped to byte mode, so everything doubles. */
+    if (!flash_scan_map(base + 4u, &a)) return -1;
+
+    if (!cart_poke1(s_flash_unlock1, 0xAA)) return -1;
+    if (!cart_poke1(s_flash_unlock2, 0x55)) return -1;
+    if (!cart_poke1(s_flash_cmd,     0x90)) return -1;
+
+    const bool ok = esp_link_cart_peek(a, 1, 0, &v);
+
+    (void)cart_poke1(s_flash_unlock1, 0xAA);
+    (void)cart_poke1(s_flash_unlock2, 0x55);
+    (void)cart_poke1(s_flash_cmd,     0xF0);
+    (void)cart_poke1(0x0000,          0xF0);
+
+    if (!ok) return -1;
+    return (v & 0x01u) ? 1 : 0;
+}
+
+void esp_link_cart_flash_protect_scan(void)
+{
+    /* Bottom-boot geometry, as CFI reported it on this die: eight 8 KB sectors
+     * at the bottom, then 64 KB to the top. Only a sample of the 64 KB sectors
+     * is scanned -- the ones the 1 MB ROM would actually occupy, plus the one
+     * step 1c proved erasable, which serves as the known-good control. */
+    static const uint32_t probes[] = {
+        0x000000, 0x002000, 0x004000, 0x006000,   /* the 8 KB boot block */
+        0x008000, 0x00A000, 0x00C000, 0x00E000,
+        0x010000, 0x020000, 0x040000, 0x080000,   /* 64 KB, inside the 1 MB ROM */
+        0x0C0000, 0x0F0000,
+        0x1F0000,                                  /* step 1c's sector: control */
+    };
+
+    printf("\n===== CART FLASH PROTECT SCAN (step 1d, READ-ONLY) =====\n");
+    printf("[esp_link] Autoselect sector-protect verify. Nothing is erased or "
+           "programmed.\n");
+
+    if (!s_flash_known) {
+        printf("[esp_link] SKIPPED: the chip was never identified.\n");
+        return;
+    }
+    if (!cart_power_step(ESP_LINK_CART_PWR_CART, "protect-scan cart mode")) {
+        goto done;
+    }
+
+    unsigned n_prot = 0, n_open = 0, n_bad = 0;
+    for (unsigned i = 0; i < count_of(probes); i++) {
+        const int p = flash_sector_protect(probes[i]);
+        const char *what = (p < 0) ? "READ FAILED"
+                         : (p ? "PROTECTED" : "unprotected");
+        printf("[esp_link]   sector @ 0x%06lX : %s\n",
+               (unsigned long)probes[i], what);
+        if (p < 0)      n_bad++;
+        else if (p)     n_prot++;
+        else            n_open++;
+        watchdog_update();
+    }
+    (void)cart_poke1(0x2000, 0x01);   /* bank register back to power-on value */
+
+    printf("[esp_link] %u protected, %u unprotected, %u unreadable\n",
+           n_prot, n_open, n_bad);
+
+    if (n_prot == 0) {
+        printf("[esp_link] NO sector reports protection. So the sector-0 erase "
+               "failure is NOT the WP# boot-block lock -- look elsewhere "
+               "(command addressing for the 8 KB region, or the erase "
+               "confirm cycle landing in the MBC's RAM-enable register).\n");
+    } else {
+        printf("[esp_link] Protected sectors exist. If 0x000000 and 0x002000 "
+               "are among them, that is the WP#=Vil boot-block lock from the "
+               "datasheet's pin-table note 2, and BANK 0 CANNOT BE REWRITTEN "
+               "on this board -- the header, the entry point and the injected "
+               "trampoline all live there.\n");
+    }
+
+done:
+    if (!cart_power_step(ESP_LINK_CART_PWR_OFF, "power down")) {
+        printf("[esp_link] *** WARNING: the slot may still be POWERED.\n");
+    }
+    esp_link_dump_cart_status();
+    printf("===== CART FLASH PROTECT SCAN DONE =====\n\n");
+}
+#endif /* ESP_CART_FLASH_PROTECT_SCAN */
+
+#if ESP_CART_FLASH_ERASE_DIAG
+/* ---- Flashing step 1e: bisect the sector-0 erase failure ------------------
+ *
+ * Step 1d ruled out protection, so the erase is reaching a writable sector and
+ * still not completing. The two data points in hand differ in more than one
+ * variable at once, which is why neither explains the other:
+ *
+ *   step 1c   64 KB sector, confirm to cart 0x7FF0 (upper window)   PASS 540ms
+ *   the job    8 KB sector, confirm to cart 0x0000 (low window)     TIMEOUT
+ *
+ * Sector class and address window changed together. This separates them by
+ * erasing an 8 KB sector through the UPPER window first, then sector 0 itself.
+ *
+ * It also decodes what the chip is actually saying, which the job did not.
+ * "Timed out" is not a diagnosis; Q5 is. Per the datasheet's status table:
+ *
+ *   Q7   data# polling -- complement of the final data while busy
+ *   Q6   toggles on every read while an internal algorithm runs
+ *   Q5   set when the algorithm EXCEEDED ITS TIME LIMIT, i.e. gave up
+ *
+ * Q5 high with Q6 still toggling is the chip reporting a genuine erase failure,
+ * and it is completely different from Q6 quiet (already finished) or Q6
+ * toggling with Q5 low (still working, just slow). */
+
+static void flash_diag_status(uint16_t a, const char *when)
+{
+    uint8_t s1 = 0, s2 = 0;
+    if (!esp_link_cart_peek(a, 1, 0, &s1) || !esp_link_cart_peek(a, 1, 0, &s2)) {
+        printf("[esp_link]   %s: status read FAILED\n", when);
+        return;
+    }
+    printf("[esp_link]   %-10s raw=%02X,%02X  Q7=%u Q6toggling=%u Q5=%u%s\n",
+           when, s1, s2, (unsigned)((s1 >> 7) & 1u),
+           (unsigned)(((s1 ^ s2) >> 6) & 1u), (unsigned)((s1 >> 5) & 1u),
+           (((s1 >> 5) & 1u) && (((s1 ^ s2) >> 6) & 1u))
+               ? "   <-- Q5 SET WHILE BUSY = THE ERASE FAILED, not slow" : "");
+}
+
+/* Erase one sector with the confirm cycle driven through `cart_addr`, sampling
+ * status as it goes. Returns true if the array reached 0xFF. */
+static bool flash_diag_erase(uint32_t base, uint16_t cart_addr, uint8_t bank)
+{
+    printf("[esp_link] erasing sector 0x%06lX via cart 0x%04X (bank 0x%02X)\n",
+           (unsigned long)base, cart_addr, bank);
+
+    if (bank && !cart_poke1(0x2000, bank)) return false;
+
+    uint8_t before = 0;
+    if (esp_link_cart_peek(cart_addr, 1, 0, &before)) {
+        printf("[esp_link]   before: %02X\n", before);
+    }
+
+    if (!cart_poke1(s_flash_unlock1, 0xAA)) return false;
+    if (!cart_poke1(s_flash_unlock2, 0x55)) return false;
+    if (!cart_poke1(s_flash_cmd,     0x80)) return false;
+    if (!cart_poke1(s_flash_unlock1, 0xAA)) return false;
+    if (!cart_poke1(s_flash_unlock2, 0x55)) return false;
+    if (!cart_poke1(cart_addr,       0x30)) return false;
+
+    flash_diag_status(cart_addr, "t=0");
+
+    const absolute_time_t t0 = get_absolute_time();
+    bool done = false;
+    unsigned sampled = 0;
+    for (unsigned i = 0; i < 6000u; i++) {
+        uint8_t v = 0;
+        if (!esp_link_cart_peek(cart_addr, 1, 0, &v)) break;
+        if (v == 0xFFu) { done = true; break; }
+
+        const int64_t ms = absolute_time_diff_us(t0, get_absolute_time()) / 1000;
+        /* A handful of samples across the wait, not a flood: enough to see
+         * whether Q5 ever comes up, without burying it in output. */
+        if ((ms > 200 && sampled == 0) || (ms > 1000 && sampled == 1) ||
+            (ms > 3000 && sampled == 2) || (ms > 6000 && sampled == 3)) {
+            char tag[16];
+            snprintf(tag, sizeof(tag), "t=%lldms", (long long)ms);
+            flash_diag_status(cart_addr, tag);
+            sampled++;
+        }
+        if ((i & 0x3Fu) == 0u) watchdog_update();
+    }
+    const int64_t ms = absolute_time_diff_us(t0, get_absolute_time()) / 1000;
+    watchdog_update();
+
+    if (done) {
+        printf("[esp_link]   ERASED in %lld ms\n", (long long)ms);
+    } else {
+        printf("[esp_link]   NOT ERASED after %lld ms\n", (long long)ms);
+        flash_diag_status(cart_addr, "final");
+        /* Leave the part in read mode whatever happened, or every later read in
+         * this session returns status instead of array data. */
+        (void)cart_poke1(s_flash_unlock1, 0xAA);
+        (void)cart_poke1(s_flash_unlock2, 0x55);
+        (void)cart_poke1(s_flash_cmd,     0xF0);
+        (void)cart_poke1(0x0000,          0xF0);
+    }
+    return done;
+}
+
+void esp_link_cart_flash_erase_diag(void)
+{
+    printf("\n===== CART ERASE DIAGNOSTIC (step 1e) =====\n");
+    printf("[esp_link] *** ERASES TWO SECTORS OF THE GAME, INCLUDING THE "
+           "HEADER. ***\n");
+
+    if (!s_flash_known) {
+        printf("[esp_link] SKIPPED: the chip was never identified.\n");
+        return;
+    }
+    if (!cart_power_step(ESP_LINK_CART_PWR_CART, "erase-diag cart mode")) {
+        goto done;
+    }
+
+    /* A: an 8 KB sector, but reached through the UPPER window like the erase
+     * that worked. 0x00E000 is the last of the eight boot sectors and sits in
+     * bank 3, so the header at bank 0 survives this one. */
+    const bool a_ok = flash_diag_erase(0x00E000u, 0x6000u, 0x03u);
+    printf("[esp_link] A: 8 KB sector via upper window -> %s\n",
+           a_ok ? "ERASED" : "FAILED");
+
+    /* B: sector 0, the exact case the job failed on -- 8 KB, and the confirm
+     * cycle goes to cart 0x0000, which is also the MBC's RAM-enable register. */
+    const bool b_ok = flash_diag_erase(0x000000u, 0x0000u, 0x00u);
+    printf("[esp_link] B: sector 0 via cart 0x0000 -> %s\n",
+           b_ok ? "ERASED" : "FAILED");
+
+    printf("[esp_link] ---- verdict ----\n");
+    if (a_ok && b_ok) {
+        printf("[esp_link] BOTH erased from the console. The chip and the "
+               "addressing are fine, so the fault is in the ESP-SIDE JOB -- "
+               "same commands, different code path.\n");
+    } else if (a_ok && !b_ok) {
+        printf("[esp_link] 8 KB sectors erase fine, but SECTOR 0 SPECIFICALLY "
+               "does not. The confirm cycle for sector 0 goes to cart 0x0000, "
+               "which is the MBC's RAM-enable register -- the mapper is the "
+               "prime suspect. Workaround: drive the confirm through an "
+               "address higher in the same sector (0x0001-0x1FFF).\n");
+    } else if (!a_ok) {
+        printf("[esp_link] The 8 KB BOOT-BLOCK region does not erase at all, "
+               "while 1c's 64 KB sector did. Check Q5 above: set = the chip "
+               "refused, clear = it never started.\n");
+    }
+
+done:
+    if (!cart_power_step(ESP_LINK_CART_PWR_OFF, "power down")) {
+        printf("[esp_link] *** WARNING: the slot may still be POWERED.\n");
+    }
+    esp_link_dump_cart_status();
+    printf("===== CART ERASE DIAGNOSTIC DONE =====\n\n");
+}
+#endif /* ESP_CART_FLASH_ERASE_DIAG */
 
 #endif /* ENABLE_CART_PORT */
 

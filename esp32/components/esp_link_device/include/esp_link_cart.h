@@ -132,6 +132,22 @@ int32_t esp_link_cart_dump_start(const esp_link_cart_dump_t *req);
  * reading it back. Same async contract as dump_start. */
 int32_t esp_link_cart_restore_start(const esp_link_cart_dump_t *req);
 
+/* Write a ROM from the SD card ONTO the cartridge's flash: erase every sector
+ * the new ROM covers, program it, then re-read the array and compare CRC32
+ * against the source file. Same async contract as dump_start.
+ *
+ * THE MOST DESTRUCTIVE CALL IN THIS HEADER. It overwrites the game, and once
+ * the first sector is erased the cartridge's old contents are gone — on a repro
+ * that is the only copy that ever existed. `req->name` is the SOURCE ROM's base
+ * name on the card (no directory, no extension; .gb and .gbc are both tried).
+ *
+ * Erases everything first and only then programs, deliberately: interleaving
+ * per sector would leave a half-old/half-new ROM that boots and misbehaves,
+ * where this leaves a blank cartridge that fails obviously and can be retried.
+ *
+ * Progress via ESP_LINK_CART_F_ERASED / _ROM_DONE / _VERIFIED. */
+int32_t esp_link_cart_flash_start(const esp_link_cart_dump_t *req);
+
 /* Ask a running job to stop at its next block boundary. */
 int32_t esp_link_cart_abort(void);
 

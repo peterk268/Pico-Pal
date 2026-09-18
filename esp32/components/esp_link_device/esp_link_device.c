@@ -487,6 +487,18 @@ static void handle_cart_restore(const uint8_t *payload, uint8_t len)
     send_frame(ESP_LINK_RESP_CART_RESTORE, (const uint8_t *)&err, sizeof(err));
 }
 
+static void handle_cart_flash(const uint8_t *payload, uint8_t len)
+{
+    if (len < sizeof(esp_link_cart_dump_t)) {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+        return;
+    }
+    esp_link_cart_dump_t req;
+    memcpy(&req, payload, sizeof(req));
+    int32_t err = esp_link_cart_flash_start(&req);
+    send_frame(ESP_LINK_RESP_CART_FLASH, (const uint8_t *)&err, sizeof(err));
+}
+
 static void handle_cart_status(void)
 {
     esp_link_cart_status_t st;
@@ -700,6 +712,9 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_CART_RESTORE:
             handle_cart_restore(payload, len);
+            break;
+        case ESP_LINK_CMD_CART_FLASH_START:
+            handle_cart_flash(payload, len);
             break;
         case ESP_LINK_CMD_CART_PEEK:
             handle_cart_peek(payload, len);
