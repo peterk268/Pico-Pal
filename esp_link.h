@@ -291,6 +291,21 @@ bool esp_link_cart_restore(uint8_t what, uint32_t unix_time,
                            const char *name, int32_t *err);
 bool esp_link_cart_abort(int32_t *err);
 
+/* Write a ROM from the SD card ONTO the cartridge's flash (repro carts only).
+ * `name` is the SOURCE ROM's base name in /GBC — no directory, no extension;
+ * both .gb and .gbc are tried. Async like the dump: returns once the ESP has
+ * accepted the job, then poll esp_link_cart_get_status().
+ *
+ * THIS IS THE MOST DESTRUCTIVE CALL IN THIS HEADER. It erases the cartridge
+ * before it writes, so the game that was on it is gone from the moment the
+ * first sector goes — and on a repro that is the only copy that ever existed.
+ * Back the cartridge up first.
+ *
+ * Progress is in the stage flags: F_ERASED, then F_ROM_DONE (programmed), then
+ * F_VERIFIED (re-read and CRC32-matched against the source). ERASED without
+ * ROM_DONE is the state that means the cartridge is currently blank. */
+bool esp_link_cart_flash_rom(const char *name, int32_t *err);
+
 /* Poll ~4x/second while a job runs. Short timeout: the dump is on its own ESP
  * task precisely so this stays answerable throughout. */
 bool esp_link_cart_get_status(esp_link_cart_status_t *out);
@@ -321,6 +336,70 @@ void esp_link_dump_cart_status(void);
  * and always powers the slot back down on the way out -- including on every
  * failure path, because that is what disables cartridge SRAM first. */
 void esp_link_cart_bringup_test(void);
+#endif
+
+#if ESP_CART_FLASH_ID_TEST
+/* Flashing step 1 (docs/cart-flashing.md §4): ask the cartridge's flash chip
+ * what it is, using the JEDEC software-ID and CFI query sequences.
+ *
+ * READ-ONLY with respect to the flash array -- 0x90 / 0x98 / 0xF0 only, never
+ * an erase or a program opcode. It is the gate the rest of cart-flashing.md
+ * sits behind: without an ID the erase granularity, the command set and the
+ * 5 V-programming question are all guesses.
+ *
+ * It DOES write to the ROM window, which is how you talk to the MBC, so it
+ * leaves cartridge SRAM enabled partway through and powers the slot down on
+ * every exit path to disable it again. Blocking, feeds the watchdog, needs a
+ * cart in the slot and puts 5 V on the connector. */
+void esp_link_cart_flash_id_test(void);
+#endif
+
+#if ESP_CART_FLASH_WRITE_TEST
+/* Flashing step 1b (docs/cart-flashing.md §4): prove a PROGRAM cycle actually
+ * changes the array, not just that the chip answers autoselect.
+ *
+ * Programs four bytes into already-blank flash the game does not use. NO ERASE
+ * — a NOR program only clears bits, so 0xFF space takes a write directly — and
+ * it blank-checks the target first and refuses if it is not 0xFF.
+ *
+ * MUST run after esp_link_cart_flash_id_test(), which is what establishes this
+ * cartridge's unlock addressing; it refuses to run otherwise. Leaves four bytes
+ * programmed in an unused sector, recoverable only by a sector erase. */
+void esp_link_cart_flash_write_test(void);
+#endif
+
+#if ESP_CART_FLASH_ERASE_TEST
+/* Flashing step 1c (docs/cart-flashing.md §4): prove a SECTOR ERASE takes.
+ *
+ * Erases the one 64 KB sector step 1b programmed, so a pass also puts those
+ * bytes back to 0xFF and leaves the cartridge byte-identical to how it started.
+ * Blank-checks all four banks of the sector first and refuses otherwise —
+ * erase granularity is 64 KB, so the blast radius is wider than the write's.
+ *
+ * Polls for completion rather than delaying (~900 ms typical), feeding the
+ * watchdog throughout: one erase is comparable to the whole 8 s window. */
+void esp_link_cart_flash_erase_test(void);
+#endif
+
+#if ESP_CART_FLASH_PROTECT_SCAN
+/* Flashing step 1d (docs/cart-flashing.md §4): map which sectors are write
+ * protected, using the JEDEC autoselect sector-protect-verify bit.
+ *
+ * READ-ONLY — no erase, no program, nothing in the array changes. Diagnoses an
+ * ERR_ERASE that hits some sectors and not others; in particular whether the
+ * boot block is locked by WP#, which would make bank 0 unrewritable. */
+void esp_link_cart_flash_protect_scan(void);
+#endif
+
+#if ESP_CART_FLASH_ERASE_DIAG
+/* Flashing step 1e: bisect a sector erase that does not complete.
+ *
+ * DESTRUCTIVE — erases an 8 KB sector in bank 3 and then sector 0 itself, so
+ * the cartridge's header is gone afterwards. Separates "8 KB sector class" from
+ * "address 0 specifically", and decodes the chip's Q7/Q6/Q5 status rather than
+ * only reporting a timeout. Q5 set while Q6 still toggles is the chip saying
+ * the erase FAILED, which a timeout alone cannot distinguish from slow. */
+void esp_link_cart_flash_erase_diag(void);
 #endif
 #endif /* ENABLE_CART_PORT */
 

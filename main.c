@@ -456,6 +456,20 @@ int main(void)
 	watchdog_update();
 #endif
 
+#if ENABLE_CART_PORT && ESP_CART_FLASH_ID_TEST
+	// Flashing step 1 (docs/cart-flashing.md §4): JEDEC software-ID + CFI query
+	// against the cartridge's flash chip. Read-only with respect to the flash
+	// array — no erase, no program — but it writes to the ROM window, which is
+	// how the MBC is addressed, so it powers the slot down on the way out to
+	// re-disable cartridge SRAM.
+	//
+	// Runs after the A/B/C ladder above because it only means anything once the
+	// address bus and nRD are proven; it needs no SD card, so it sits here
+	// rather than in sd_handover.h.
+	esp_link_cart_flash_id_test();
+	watchdog_update();
+#endif
+
 #if ENABLE_CART_PORT && ESP_CART_DUMP_TEST
 	// Cart ladder steps D/E (docs/cart-dumping.md §9.2): a REAL dump written by
 	// the ESP straight onto the leased SD card, then verified from our own
@@ -470,12 +484,73 @@ int main(void)
 	watchdog_update();
 #endif
 
+#if ENABLE_CART_PORT && ESP_CART_FLASH_WRITE_TEST
+	// Flashing step 1b: prove a program cycle actually changes the array, not
+	// just that the chip answers autoselect. Writes 4 bytes into already-blank
+	// flash the game does not use; no erase, and it blank-checks the target
+	// first and refuses if it is not 0xFF.
+	//
+	// Runs AFTER the dump above, not before it, and the order is deliberate:
+	// this is the first thing in the whole ladder that leaves the cartridge
+	// changed, so any backup has to already be on the card. Those 4 bytes land
+	// in erased padding, but if the scratch bank aliases down into the banks a
+	// dump actually reads, a later dump's CRC32 will differ from an earlier
+	// one — and on a repro that CRC is the only identity the cart has.
+	//
+	// It consumes the unlock addressing the ID probe discovered, and refuses
+	// to run if the chip was never identified.
+	esp_link_cart_flash_write_test();
+	watchdog_update();
+#endif
+
+#if ENABLE_CART_PORT && ESP_CART_FLASH_ERASE_TEST
+	// Flashing step 1c: prove a sector erase takes. Erases the same 64 KB
+	// sector step 1b wrote into, so a pass also undoes that write and leaves
+	// the cartridge byte-identical to how it started.
+	//
+	// Manages its own watchdog window: one sector erase is ~900 ms typical and
+	// up to ~3.6 s worst case, comparable to the whole 8 s window, so it feeds
+	// the dog inside the completion poll rather than around it.
+	esp_link_cart_flash_erase_test();
+	watchdog_update();
+#endif
+
+#if ENABLE_CART_PORT && ESP_CART_FLASH_PROTECT_SCAN
+	// Flashing step 1d: map which sectors are write protected. READ-ONLY —
+	// autoselect's sector-protect-verify bit, no erase and no program. Runs
+	// after the ID probe because it uses the addressing that probe discovers.
+	esp_link_cart_flash_protect_scan();
+	watchdog_update();
+#endif
+
+#if ENABLE_CART_PORT && ESP_CART_FLASH_ERASE_DIAG
+	// Flashing step 1e: bisect the sector-0 erase failure. DESTRUCTIVE — erases
+	// an 8 KB sector in bank 3 and then sector 0, so the header goes with it.
+	// Runs from the console over peek/poke, the path step 1c already proved, so
+	// a pass here localises the fault to the ESP-side job.
+	esp_link_cart_flash_erase_diag();
+	watchdog_update();
+#endif
+
+
 #if ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
 	// Cart ladder step F/G: RESTORE — this WRITES TO THE CARTRIDGE. Double
 	// gated (see ESP_CART_RESTORE_I_HAVE_A_JUNK_CART in settings_esp_link.h);
 	// it backs the cart's existing save up before writing and verifies by
 	// reading back.
 	esp_link_cart_restore_test();
+	watchdog_update();
+#endif
+
+#if ENABLE_CART_PORT && ESP_CART_FLASH_TEST
+	// Flashing steps 4-6 (docs/cart-flashing.md): ERASE THE CARTRIDGE AND WRITE
+	// A NEW ROM ONTO IT from a file on the SD card, then verify by re-reading
+	// the array and comparing CRC32 against the source.
+	//
+	// The most destructive thing in this boot sequence. Double-gated in
+	// settings_esp_link.h; runs last of the cart tests so everything that only
+	// READS has already had its say about whether the hardware is healthy.
+	esp_link_cart_flash_test();
 	watchdog_update();
 #endif
 

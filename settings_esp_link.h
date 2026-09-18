@@ -321,6 +321,98 @@
 #error "ESP_CART_PROBE_TEST is ladder step C and runs inside ESP_CART_BRINGUP_TEST - turn that on too"
 #endif
 
+/* ---- Flashing step 1: the JEDEC software-ID probe (docs/cart-flashing.md 4) --
+ *
+ * Asks the cartridge's flash chip what it is. It issues the JEDEC/CFI QUERY
+ * sequences ONLY -- there is no erase and no program command anywhere in it, so
+ * the flash contents cannot change. It is the gate everything else in
+ * cart-flashing.md sits behind: without a chip ID there is no erase
+ * granularity, no command set and no way to know whether 5 V programming is
+ * even safe, so guessing means erasing a cartridge that cannot be re-downloaded.
+ *
+ * It is NOT free of side effects on the MBC, which is the whole difficulty
+ * (cart-flashing.md 3): the unlock addresses land in the ROM window, so the
+ * same writes reach the mapper. The probe walks four address variants
+ * deliberately chosen to hit DIFFERENT mapper registers, and puts each one back
+ * afterwards. The worst case is a stale bank/RAM-bank select, which the
+ * cart_power(OFF) on the way out clears anyway.
+ *
+ * Writes to 0x0000-0x1FFF are how cartridge SRAM gets enabled, and two of the
+ * four variants write there -- so this test ends in cart_power(OFF) on EVERY
+ * path, same rule as the bring-up ladder (cart-dumping.md 5.2).
+ *
+ * Needs a cart in the slot, and puts 5 V on the connector. Do not run it with
+ * an accessory plugged in. */
+#ifndef ESP_CART_FLASH_ID_TEST
+#define ESP_CART_FLASH_ID_TEST 0
+#endif
+#if ESP_CART_FLASH_ID_TEST && !ENABLE_CART_PORT
+#error "ESP_CART_FLASH_ID_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
+#endif
+
+/* ---- Flashing step 1b: does a PROGRAM cycle actually take? ----------------
+ *
+ * The step-1 ID probe proves the flash LISTENS. It does not prove the array
+ * will CHANGE -- a board can ground WP# and still answer autoselect
+ * (cart-flashing.md 7, question 4), and a 3 V die on a 5 V slot could in
+ * principle read fine and program badly (question 5).
+ *
+ * This answers both, without a multimeter and without erasing anything, by
+ * programming four bytes into flash that is ALREADY BLANK and that the game
+ * never uses. A NOR program cycle only clears bits (1 -> 0), so writing into
+ * 0xFF space needs no erase -- which is what makes this the cheapest possible
+ * real test of the write path.
+ *
+ * Target is the top of the MBC-reachable window (bank 0x7F). The game is 1 MB
+ * on a 4 MB die, and the dumps already showed the upper banks reading as
+ * erased 0xFF. If the cart board never wired the top address line, bank 0x7F
+ * aliases down to bank 0x3F -- which the dump ALSO showed as blank, so both
+ * cases land on unused space.
+ *
+ * THE REAL SAFETY INTERLOCK IS THE BLANK CHECK, NOT THIS FLAG. The test reads
+ * its target first and refuses to program unless every byte is 0xFF. That is
+ * strictly stronger than a compile-time gate: a mis-addressed write cannot
+ * land on anything that holds data, because anything holding data is not
+ * blank.
+ *
+ * It DOES leave four bytes programmed in an unused sector. They can only be
+ * put back by a sector erase, which is step 4. */
+#ifndef ESP_CART_FLASH_WRITE_TEST
+#define ESP_CART_FLASH_WRITE_TEST 0
+#endif
+#if ESP_CART_FLASH_WRITE_TEST && !ESP_CART_FLASH_ID_TEST
+/* Not a convenience: the write test takes its unlock addresses AND its byte-vs-
+ * word stride from whichever variant the ID probe won with. Programming a part
+ * whose command addressing has not been established is how you write garbage
+ * into a mapper register and call it a flash failure. */
+#error "ESP_CART_FLASH_WRITE_TEST needs ESP_CART_FLASH_ID_TEST=1 - it uses the addressing that probe discovered, and must never run on an unidentified chip"
+#endif
+
+/* ---- Flashing step 1c: does a SECTOR ERASE take? -------------------------
+ *
+ * Erase is a different internal algorithm from program, an order of magnitude
+ * slower (0.9 s typical against 16 us), and the first genuinely destructive
+ * operation in the ladder. Proving it on one worthless sector is much cheaper
+ * than discovering it half-works during a real 1 MB reflash.
+ *
+ * It erases THE SECTOR STEP 1b JUST WROTE INTO, which makes it self-cleaning:
+ * a pass returns those four bytes to 0xFF and leaves the cartridge exactly as
+ * it was before the write test. That is why the two are a matched pair and why
+ * this one requires the other.
+ *
+ * The target is a 64 KB sector of erased padding in both the aliased and
+ * non-aliased banking cases (see ESP_CART_FLASH_WRITE_TEST). As there, the
+ * blank check is the real interlock: the test samples the whole sector and
+ * refuses unless everything is 0xFF apart from step 1b's own four bytes.
+ *
+ * It costs ~1 s of erase plus the poll traffic, so it is cheap to leave on. */
+#ifndef ESP_CART_FLASH_ERASE_TEST
+#define ESP_CART_FLASH_ERASE_TEST 0
+#endif
+#if ESP_CART_FLASH_ERASE_TEST && !ESP_CART_FLASH_WRITE_TEST
+#error "ESP_CART_FLASH_ERASE_TEST erases the sector ESP_CART_FLASH_WRITE_TEST writes, and shares its target. Turn that on too (it is also what proves the write path before anything destructive runs)."
+#endif
+
 /* ---- Cart ladder steps D-G: real dumps over the SD lease (sd_handover.h) ----
  *
  * These live in sd_handover.h, NOT esp_link.c, because unlike A/B/C they need
@@ -342,7 +434,7 @@
  * overwrites, so leaving it on means every boot leaves another <NAME>_2, _3 on
  * the card. Turn it back on for a new cartridge. */
 #ifndef ESP_CART_DUMP_TEST
-#define ESP_CART_DUMP_TEST 0
+#define ESP_CART_DUMP_TEST 1
 #endif
 
 /* How often to poll CART_STATUS while a job runs. The dump is on its own ESP
@@ -393,10 +485,10 @@
  * the write by reading it back, but a backup written to a card you then pull is
  * no backup at all. Use a cart whose save you are willing to lose. */
 #ifndef ESP_CART_RESTORE_TEST
-#define ESP_CART_RESTORE_TEST 0
+#define ESP_CART_RESTORE_TEST 1
 #endif
 #ifndef ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
-#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 0
+#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 1
 #endif
 
 #if ESP_CART_DUMP_TEST && !ENABLE_CART_PORT
@@ -418,6 +510,115 @@
 #if ESP_CART_RESTORE_TEST && !ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
 #error "ESP_CART_RESTORE_TEST WRITES TO THE CARTRIDGE and can destroy a real save. Set ESP_CART_RESTORE_I_HAVE_A_JUNK_CART=1 to confirm the cart in the slot is expendable (docs/cart-dumping.md 9.2 step F)"
 #endif
+
+/* ---- Flashing step 1d: WHICH SECTORS ARE WRITE-PROTECTED? ----------------
+ *
+ * READ-ONLY. Runs the JEDEC autoselect "sector protect verify" over every
+ * sector and prints a map. Nothing is erased, programmed or otherwise changed.
+ *
+ * Exists because the first real flash attempt failed with ERR_ERASE on sector 0
+ * while step 1c had already erased a 64 KB sector at the top of the die without
+ * trouble. The MX29LV320C datasheet's pin-table note 2 says "the two outmost
+ * boot sectors are protected if WP#/ACC=Vil" -- on a BOTTOM-boot part those are
+ * the first two 8 KB sectors, which is bank 0: the header, the entry point and
+ * the injected trampoline. Repro boards routinely tie WP# low.
+ *
+ * That is a hypothesis. This flag turns it into a measurement, and it is the
+ * difference between "this cartridge cannot be reflashed" and "we erased the
+ * wrong thing" -- worth one boot before writing any more code around it. */
+#ifndef ESP_CART_FLASH_PROTECT_SCAN
+#define ESP_CART_FLASH_PROTECT_SCAN 0
+#endif
+#if ESP_CART_FLASH_PROTECT_SCAN && !ESP_CART_FLASH_ID_TEST
+#error "ESP_CART_FLASH_PROTECT_SCAN uses the addressing the ID probe discovers - turn ESP_CART_FLASH_ID_TEST on too"
+#endif
+
+/* ---- Flashing step 1e: WHY does the sector-0 erase not complete? ---------
+ *
+ * *** DESTRUCTIVE: erases two sectors of the game, one of them the header. ***
+ * Gated on ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME, same as the real flash.
+ *
+ * Step 1d ruled out write protection (15 sectors scanned, none protected), so
+ * the erase command is reaching a writable sector and still not finishing. The
+ * two known data points differ in more than one way at once:
+ *
+ *   step 1c  64 KB sector, confirm cycle to cart 0x7FF0 (upper window)  PASS
+ *   the job   8 KB sector, confirm cycle to cart 0x0000 (low window)    TIMEOUT
+ *
+ * So this erases TWO sectors to separate those variables:
+ *   1. 0x00E000 -- an 8 KB boot sector reached through the UPPER window
+ *      (bank 3). If this passes, the 8 KB sector class is fine and the problem
+ *      is specific to address 0. If it fails, the whole 8 KB region is.
+ *   2. 0x000000 -- sector 0 itself, the exact case that failed.
+ *
+ * Both run from the CONSOLE over peek/poke, which is the path step 1c already
+ * proved works -- so a pass here would mean the fault is in the ESP-side job
+ * rather than in the chip or the addressing.
+ *
+ * And unlike the job, it decodes the chip's actual status: Q7 data# polling,
+ * Q6 toggle, and Q5 -- the datasheet's explicit "internal algorithm gave up"
+ * flag, which is the difference between "still busy" and "refused". */
+#ifndef ESP_CART_FLASH_ERASE_DIAG
+#define ESP_CART_FLASH_ERASE_DIAG 0
+#endif
+#if ESP_CART_FLASH_ERASE_DIAG && !ESP_CART_FLASH_ID_TEST
+#error "ESP_CART_FLASH_ERASE_DIAG uses the addressing the ID probe discovers - turn ESP_CART_FLASH_ID_TEST on too"
+#endif
+
+/* ---- Flashing steps 4-6: WRITE A ROM ONTO THE CARTRIDGE ------------------
+ *
+ * The real thing (docs/cart-flashing.md). Erases every sector the new ROM will
+ * occupy, programs it from a file on the SD card, then re-reads the array and
+ * compares CRC32 against the source.
+ *
+ * *** THIS IS THE MOST DESTRUCTIVE FLAG IN THIS FILE. *** Every other test
+ * either reads, or writes somewhere provably blank, or writes back bytes that
+ * were already there. This one DELETES THE GAME. From the moment the first
+ * sector is erased the cartridge's previous contents are gone, and on a repro
+ * that is the only copy that ever existed -- the content matches nothing in
+ * cart_name_db.h, so it cannot be re-downloaded.
+ *
+ * BACK THE CARTRIDGE UP FIRST (ESP_CART_DUMP_TEST, one boot). That is step 3
+ * and it is not optional.
+ *
+ * ESP_CART_FLASH_ROM_NAME is the SOURCE ROM's base name in /GBC on the card --
+ * no directory, no extension; both .gb and .gbc are tried. It must already be
+ * on the card. The size must be a whole number of 16 KB banks and must fit both
+ * the flash die AND what the cartridge's mapper can address, which are
+ * different limits (this cart is a 4 MB die behind an MBC3 that reaches 2 MB).
+ *
+ * Double-gated, and the second flag's name is the warning. */
+#ifndef ESP_CART_FLASH_TEST
+#define ESP_CART_FLASH_TEST 0
+#endif
+#ifndef ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME
+#define ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME 0
+#endif
+#ifndef ESP_CART_FLASH_ROM_NAME
+#define ESP_CART_FLASH_ROM_NAME "Pokemon Red"
+#endif
+
+#if ESP_CART_FLASH_TEST && !ENABLE_CART_PORT
+#error "ESP_CART_FLASH_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
+#endif
+#if ESP_CART_FLASH_TEST && !ENABLE_ESP
+#error "ESP_CART_FLASH_TEST needs ENABLE_ESP: the ROM is read from the card by the ESP over the SD lease"
+#endif
+/* Step 1e's confirm-flag guard lives HERE, not up beside the flag itself: the
+ * flag it tests is defined further down this file, so up there it read as 0 and
+ * the #error fired on exactly the configuration it exists to allow. Same trap
+ * the combined guard at the end of this file was written to avoid -- a guard is
+ * only meaningful once everything it names has been defined. */
+#if ESP_CART_FLASH_ERASE_DIAG && !ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME
+#error "ESP_CART_FLASH_ERASE_DIAG ERASES TWO SECTORS OF THE GAME, INCLUDING THE HEADER. Set ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME=1 to confirm."
+#endif
+#if ESP_CART_FLASH_TEST && !ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME
+#error "ESP_CART_FLASH_TEST ERASES THE CARTRIDGE AND OVERWRITES THE GAME. On a repro the old contents are the only copy that will ever exist and cannot be re-downloaded. Dump the cart first (ESP_CART_DUMP_TEST), then set ESP_CART_FLASH_I_WILL_DESTROY_THIS_GAME=1 to confirm."
+#endif
+/* Not an #error, because the backup is a ONE-BOOT thing and leaving the dump
+ * test on would re-dump on every boot -- and the uniquifier never overwrites,
+ * so each boot would leave another <NAME>_2, _3, _4 on the card. Requiring it
+ * here would therefore force the exact mess it is meant to prevent. */
 
 /* ---- SD bus lease: Phase-0 handover proof (sd_handover.h) ----
  * Boot-time and blocking (~1-2 s). Hands the shared spi0 bus to the ESP as SPI
@@ -534,7 +735,10 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 32   /* 1.32: SRAM_OFF false alarm. job_start() masked stage_flags down to POWERED|PROBED, clearing F_SRAM_OFF, and nothing re-set it for a job that never touches SRAM (any ROM-only dump) -- the power-off path only syncs from inside `if (s_sram_enabled)`. Sessions ended reporting "the save may be write-enabled" with the hardware actually locked. NO STRUCT CHANGED, so a 1.31 ESP still talks to this build correctly; the bump exists only to FORCE the reflash, because a same-version image is never flashed and the fix would silently not be running. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=32 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DCART_SPLIT_MISO=1 build`.
+#define ESP_LINK_FW_EXPECTED_MINOR 37   /* 1.37: measure the erase instead of guessing at it. Erase timeout 10 s -> 60 s (the 10 s limit only ever proved 'longer than 10 s', which fits a slow sector, a mis-queued CHIP erase at 35 s typical, and a stuck one equally well); a 200 us settle after the confirm cycle clears the ~50 us SECTOR ERASE TIME-OUT WINDOW that the ESP's first poll was landing inside and the console's link-paced poll never got near; and the first sector's elapsed time is reported via checksum_calc on success. No struct or command changed.\n                                         * 1.36: erase-path fixes + diagnostics. flash_wait() now YIELDS while polling (a multi-second tight loop on core 1 starved the idle task AND hammered the cart bus back-to-back, the one behavioural difference from the console-driven erase that works); an explicit flash_reset() runs before the erase loop so a stale autoselect/CFI mode cannot make a successful erase look like a timeout; and an erase failure now carries the failing sector + two status reads back in crc32/checksum_calc for the console to decode. No struct or command changed.\n                                         * 1.35: a FLASH job no longer requires a readable cartridge header. Once bank 0 is erased the cart has no Nintendo logo, so the probe that job_task runs first rejected it -- stranding the exact half-written cartridge that a re-run exists to recover. The mapper now comes from the SOURCE ROM's header instead, which is also simply more correct. No struct or command changed.
+                                         * 1.34: flash_open_src() searches the CARD ROOT as well as /GBC. A source ROM is not a dump: dumps land in /GBC because that is where the emulator looks, but a ROM a human copied on to flash is wherever they put it. No struct or command changed.
+                                         * 1.33: adds CART_FLASH_START (0x24) -- the ESP-side job that erases a repro cartridge and programs a ROM onto it from the SD lease, plus the F_ERASED / F_VERIFIED stage flags and the NO_FLASH/ERASE/PROGRAM/TOO_BIG error codes. NO EXISTING STRUCT CHANGED, so a 1.32 ESP still talks to this build correctly for everything else -- it simply NACKs the new command, which reads as "flash refused" rather than as a broken link. The bump is what forces the reflash: a same-version image is never flashed, so without it the new job would be embedded and never running. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=33 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DCART_SPLIT_MISO=1 build`.
+                                         * 1.32: SRAM_OFF false alarm -- job_start() masked stage_flags down to POWERED|PROBED, clearing F_SRAM_OFF, and nothing re-set it for a ROM-only job. Reporting bug only; no struct changed.
                                          * 1.31: CART protocol grew -- esp_link_cart_dump_t carries the console-chosen name, esp_link_cart_status_t carries crc32. BOTH STRUCTS CHANGED SIZE, so a 1.30 ESP answers CART_STATUS with 20 bytes where this side now requires 24 and every status poll fails. Also: CGB 11-byte title fix, paired ROM/save-folder uniquifier, CRC32 */
 #endif
 
@@ -581,7 +785,7 @@
 #if !ESP_LINK_BRINGUP_TEST && (ESP_SPI_BRINGUP_TEST || ESP_IR_BRINGUP_TEST || \
                                ESP_CART_BRINGUP_TEST || ESP_SD_BRINGUP_TEST || \
                                ESP_SD_FS_BRINGUP_TEST || PW_PROBE_TEST ||      \
-                               PW_PROBE_TEST_B)
+                               PW_PROBE_TEST_B || ESP_CART_FLASH_ID_TEST)
 #error "These tests need ESP_LINK_BRINGUP_TEST=1: it is what calls esp_link_init() (power + uart1 + GPIO0 strap). Without it the ESP is never enabled and every step reports 'no response'."
 #endif
 
