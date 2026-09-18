@@ -335,8 +335,14 @@
  *
  * Steps D (ROM) and E (save) are READ-ONLY with respect to the cartridge and
  * are safe on any cart you care about. */
+/* PASSED ON HARDWARE 2026-09-18: a Pokemon Red repro dumped to
+ * GBC/POKEMON_RED.gb + Saves/POKEMON_RED/save.sav, and the emulator then played
+ * that ROM at 60 fps off the dumped save -- which is stronger proof than any
+ * checksum in this file. Back to 0 because the ESP's uniquifier never
+ * overwrites, so leaving it on means every boot leaves another <NAME>_2, _3 on
+ * the card. Turn it back on for a new cartridge. */
 #ifndef ESP_CART_DUMP_TEST
-#define ESP_CART_DUMP_TEST 1
+#define ESP_CART_DUMP_TEST 0
 #endif
 
 /* How often to poll CART_STATUS while a job runs. The dump is on its own ESP
@@ -365,6 +371,13 @@
  * is left is repeatability: a flaky bus reads differently each time, a good one
  * does not. Costs a second full dump, so it is off by default.
  */
+/* OFF by default, and that is the settled policy rather than a placeholder.
+ * Repro carts are a small minority of what anyone dumps, and on one the header
+ * checksum and the No-Intro table BOTH legitimately disagree with a perfectly
+ * good dump -- so the normal outcome is "no independent confirmation", and
+ * making every such user pay a second full dump to learn nothing new is the
+ * wrong default. The dump is TRUSTED and reported as a repro instead.
+ * Turn this on when a specific cart is actually suspected of reading badly. */
 #ifndef ESP_CART_DUMP_REPEAT
 #define ESP_CART_DUMP_REPEAT 0
 #endif
@@ -394,8 +407,13 @@
 #if ESP_CART_DUMP_TEST && !ENABLE_ESP
 #error "ESP_CART_DUMP_TEST needs ENABLE_ESP: the dump is written by the ESP over the SD lease"
 #endif
-#if ESP_CART_RESTORE_TEST && !ESP_CART_DUMP_TEST
-#error "ESP_CART_RESTORE_TEST is ladder step F/G and reuses the dump harness - turn ESP_CART_DUMP_TEST on too"
+/* NOT an error: the restore test stands alone. The two share only the watchdog
+ * window and the job poller, and sd_handover.h guards those on EITHER flag.
+ * Requiring the dump test here would re-dump the whole cartridge on every boot
+ * of a restore session -- and the uniquifier never overwrites, so each boot
+ * would leave another <NAME>_2, _3, _4 on the card. */
+#if ESP_CART_RESTORE_TEST && !ENABLE_CART_PORT
+#error "ESP_CART_RESTORE_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
 #endif
 #if ESP_CART_RESTORE_TEST && !ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
 #error "ESP_CART_RESTORE_TEST WRITES TO THE CARTRIDGE and can destroy a real save. Set ESP_CART_RESTORE_I_HAVE_A_JUNK_CART=1 to confirm the cart in the slot is expendable (docs/cart-dumping.md 9.2 step F)"
@@ -516,7 +534,8 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 31   /* 1.31: CART protocol grew -- esp_link_cart_dump_t carries the console-chosen name, esp_link_cart_status_t carries crc32. BOTH STRUCTS CHANGED SIZE, so a 1.30 ESP answers CART_STATUS with 20 bytes where this side now requires 24 and every status poll fails. Must be flashed with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=31 build`. Also: CGB 11-byte title fix, paired ROM/save-folder uniquifier, CRC32 */
+#define ESP_LINK_FW_EXPECTED_MINOR 32   /* 1.32: SRAM_OFF false alarm. job_start() masked stage_flags down to POWERED|PROBED, clearing F_SRAM_OFF, and nothing re-set it for a job that never touches SRAM (any ROM-only dump) -- the power-off path only syncs from inside `if (s_sram_enabled)`. Sessions ended reporting "the save may be write-enabled" with the hardware actually locked. NO STRUCT CHANGED, so a 1.31 ESP still talks to this build correctly; the bump exists only to FORCE the reflash, because a same-version image is never flashed and the fix would silently not be running. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=32 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DCART_SPLIT_MISO=1 build`.
+                                         * 1.31: CART protocol grew -- esp_link_cart_dump_t carries the console-chosen name, esp_link_cart_status_t carries crc32. BOTH STRUCTS CHANGED SIZE, so a 1.30 ESP answers CART_STATUS with 20 bytes where this side now requires 24 and every status poll fails. Also: CGB 11-byte title fix, paired ROM/save-folder uniquifier, CRC32 */
 #endif
 
 /* 0 (production) = only reflash when the ESP is OLDER than the embedded image

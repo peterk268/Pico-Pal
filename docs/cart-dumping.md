@@ -1065,7 +1065,7 @@ So the test ranks its evidence and only fails on the unambiguous case:
 | 3 | CRC32 matches No-Intro | **PASS** — byte-identical to the canonical release |
 | 4 | Global checksum matches the header | **PASS** |
 | 5 | Top half mirrors the bottom | **PASS** — repro on an oversized chip, not a banking fault |
-| 6 | none of the above | **INCONCLUSIVE**, *not* fail |
+| 6 | none of the above | **PASS (repro)** — trusted and labelled |
 
 Case 6 is the one that matters on a shelf of repros. An earlier draft of this
 test called it a read fault, which would have condemned a perfectly good dump of
@@ -1073,11 +1073,23 @@ the Red cart: its size code `0x05` is correct so there is no mirroring to find,
 and its header checksum is junk, so every independent check simply has nothing
 to say. Reporting a good dump as a bus fault is worse than reporting nothing.
 
-**For a cart no database knows, set `ESP_CART_DUMP_REPEAT=1`.** It reads the ROM
-a second time inside the same lease and compares CRC32s. With the header
-untrustworthy and No-Intro silent, repeatability is the only proof left — a
-flaky bus reads differently each time, a good one does not. It costs a second
-full dump, so it is off by default.
+**Settled policy: case 6 is a PASS, and the cart is labelled a repro.** Landing
+there is not a symptom, it is a *signature* — repro flashing tools patch the
+header, and patching the header invalidates both the global checksum and the
+ROM's CRC32 at once, so neither check can confirm a dump that is in fact
+perfect. Those two failing *together*, on a cart whose header checksum itself
+still validates, is what a reproduction cartridge looks like.
+
+So the dump is trusted. Repros are a small minority of what anyone dumps, and
+making that minority pay a second full read to learn nothing new is the wrong
+default — while telling them their good dump is "inconclusive" is just alarming.
+**`cart_app.h` should surface this as a quiet `(repro)` tag beside the title,
+not as a warning.**
+
+`ESP_CART_DUMP_REPEAT=1` remains available and is off by default. It reads the
+ROM a second time inside the same lease and compares CRC32s; two reads agreeing
+is the only proof available for a cartridge no database knows. Turn it on when a
+*specific* cart is suspected of reading badly, not as routine practice.
 
 #### F/G is a round trip, not a one-way write
 
@@ -1122,7 +1134,10 @@ that is not a fault.
    2026-09-11**, and it needed no `walnut_cgb.h` change at all — `rtc_real`/
    `rtc_latched` are already reachable from `sd.h`, so the whole fix is in the
    three save paths plus a wall-clock hook in `rtc.h`.
-6. **Flashing** (§7.5).
+6. **Flashing** (§7.5) — planned in **`docs/cart-flashing.md`**, which is a
+   self-contained handoff: why, what already works, the JEDEC ID probe to start
+   with (read-only, zero risk), the protocol additions needed, and the five open
+   questions. Nothing run on hardware.
 7. Accessory-side support: nothing exists yet and there is no accessory to test
    against; `accessory-port.md` is the contract we would implement to. The first
    one is likely the IR accessory — see N4 for how it gets a hardware SIR
