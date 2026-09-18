@@ -1018,17 +1018,81 @@ when step B did not pass: a cartridge read goes over the very data registers
 step B just showed to be broken, so it would produce a second, derived failure
 that buries the real one — and put 5 V on a cartridge to learn nothing.
 
-**What is automated, and what is not.** `esp_link_cart_bringup_test()` covers
-**A, B and C** — they are pure link commands and need neither FatFs nor the
-display, which is why they live in `esp_link.c`. **D through G have no test path
-yet.** They all need the SD lease (unmount → `esp_link_sd_take_mode(MOUNT)` →
-cart job → `esp_link_sd_give()` → remount), so they belong next to the other
-lease tests in `sd_handover.h`, and that is the next thing to write. Until then
-D–G are reachable only from the UI, which does not exist either — so **the first
-session with the boards gets you as far as C.** That is still the session worth
-having: A, B and C are where wiring faults actually show up, and C is the step
-that proves the address bus, `nRD`, the mux B path and the 5 V translation all
-work.
+**What is automated.** `esp_link_cart_bringup_test()` covers **A, B and C** —
+they are pure link commands and need neither FatFs nor the display, which is why
+they live in `esp_link.c`. **D through G** are `esp_link_cart_dump_test()` and
+`esp_link_cart_restore_test()` in `sd_handover.h`, which is where they belong
+because unlike A/B/C they need the SD lease (unmount →
+`esp_link_sd_take_mode(MOUNT)` → cart job → `esp_link_sd_give()` → remount) and
+therefore FatFs and the SD driver.
+
+> **A, B and C PASSED ON HARDWARE 2026-09-17**, first power-up, on a v5 console
+> bodged to look like a v6. Step B: 16 patterns, 0 mismatches. Step C: logo
+> byte-perfect, `hdr_cksum 0x96 == calc 0x96`. The rails metered 0 V / 3.3 V /
+> 5.0 V, **and 0 V with the ESP held in reset** — so the `MODE` pull-down is
+> confirmed and `ESP_CART_RAIL_DWELL_MS` is back to 0.
+
+#### Why D/E verify from *our* filesystem, and why one job
+
+The dump is verified after the lease comes back, by recomputing the CRC32 from
+the file on the card — not by trusting the CRC the ESP reports. The ESP's number
+only proves it read the cartridge; recomputing it from the card proves the bytes
+**landed**, which is what a dump is for. Both are printed, so a disagreement
+localises the fault to the write side in one line.
+
+**ROM and save go out as ONE job** (`WHAT_ROM | WHAT_SAV`), and that is
+load-bearing rather than tidiness. The ESP settles the unique name once, and
+only when a ROM is being written; a separate save-only job takes the name it is
+given verbatim, so a ROM that bumped to `FOO_2` would leave its save in
+`Saves/FOO`. That is exactly the orphaned-save bug §8.2 already fixed once.
+
+#### Step D's verdict is ordered by evidence strength
+
+Measured on real hardware: **the header's global checksum cannot be trusted on a
+repro.** Two different repro carts — Pokémon Red and Pokémon Yellow, different
+titles, different header checksums (`0x20` vs `0x96`), different ROM sizes —
+both reported `global=0x04C7`, which no two real games would. Repro flashing
+tools evidently patch the field to a constant, and the console never checks it,
+so nothing catches it. A patched header also changes the ROM's CRC32, so such a
+cart matches nothing in `cart_name_db.h` either.
+
+So the test ranks its evidence and only fails on the unambiguous case:
+
+| Order | Evidence | Verdict |
+|-------|----------|---------|
+| 1 | ESP's CRC32 ≠ the card's | **FAIL** — the write corrupted it; the read was fine |
+| 2 | Size ≠ the header's `rom_bytes` | **FAIL** |
+| 3 | CRC32 matches No-Intro | **PASS** — byte-identical to the canonical release |
+| 4 | Global checksum matches the header | **PASS** |
+| 5 | Top half mirrors the bottom | **PASS** — repro on an oversized chip, not a banking fault |
+| 6 | none of the above | **INCONCLUSIVE**, *not* fail |
+
+Case 6 is the one that matters on a shelf of repros. An earlier draft of this
+test called it a read fault, which would have condemned a perfectly good dump of
+the Red cart: its size code `0x05` is correct so there is no mirroring to find,
+and its header checksum is junk, so every independent check simply has nothing
+to say. Reporting a good dump as a bus fault is worse than reporting nothing.
+
+**For a cart no database knows, set `ESP_CART_DUMP_REPEAT=1`.** It reads the ROM
+a second time inside the same lease and compares CRC32s. With the header
+untrustworthy and No-Intro silent, repeatability is the only proof left — a
+flaky bus reads differently each time, a good one does not. It costs a second
+full dump, so it is off by default.
+
+#### F/G is a round trip, not a one-way write
+
+Step F as sketched above ("restore to a junk cart") silently assumed a save file
+already existed. The harness instead dumps the cartridge's **current** save and
+restores *that same file* back onto it: the write path — SRAM unlock, `/WR`
+timing, hold times, the lock again — is exercised in full while the bytes being
+written are the bytes already there, so a cart that survives is unchanged by it.
+Step G (restoring a save some other machine wrote) is the same path with
+`ESP_CART_RESTORE_SRC` pointed elsewhere, and is the genuinely destructive one.
+
+The comparison covers the RAM only. The 48-byte MBC3 RTC tail carries a
+timestamp stamped at dump time, so it differs between the backup and the
+read-back **by design**; comparing it would fail every MBC3 cart for a reason
+that is not a fault.
 
 ### 9.3 After bring-up
 
@@ -1042,15 +1106,24 @@ work.
    not something a confirm screen can help with. Lives in `esp_link.c`, not
    `sd_handover.h`, because A–C touch neither FatFs nor the display; the dump
    steps D/E do need the SD lease and will join the other handover tests.
-3. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
+   **PASSED ON HARDWARE 2026-09-17.**
+3. ~~The D–G lease harness.~~ **Done 2026-09-18** —
+   `esp_link_cart_dump_test()` behind `ESP_CART_DUMP_TEST` (D/E, read-only) and
+   `esp_link_cart_restore_test()` behind `ESP_CART_RESTORE_TEST` **plus**
+   `ESP_CART_RESTORE_I_HAVE_A_JUNK_CART` (F/G, writes to the cartridge), both in
+   `sd_handover.h`. See §9.2 for why D/E verify from our own filesystem, why the
+   ROM and save go out as one job, and why step D's verdict is ranked rather
+   than a single checksum compare. Not yet run on hardware.
+4. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
    → "dumped, added to your library". Needs the SD-busy affordance the WiFi
-   transfer app already has.
-4. ~~**Make the emulator round-trip the MBC3 clock** (§7.3.1).~~ **Done
+   transfer app already has. It owns the session, and so owns calling
+   `cart_rename_to_canonical()` after `sd_give()` + remount.
+5. ~~**Make the emulator round-trip the MBC3 clock** (§7.3.1).~~ **Done
    2026-09-11**, and it needed no `walnut_cgb.h` change at all — `rtc_real`/
    `rtc_latched` are already reachable from `sd.h`, so the whole fix is in the
    three save paths plus a wall-clock hook in `rtc.h`.
-5. **Flashing** (§7.5).
-6. Accessory-side support: nothing exists yet and there is no accessory to test
+6. **Flashing** (§7.5).
+7. Accessory-side support: nothing exists yet and there is no accessory to test
    against; `accessory-port.md` is the contract we would implement to. The first
    one is likely the IR accessory — see N4 for how it gets a hardware SIR
    encoder over one buffered output and one input.
