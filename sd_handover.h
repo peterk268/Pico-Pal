@@ -742,8 +742,10 @@ remount:
 #endif
             }
 
+            bool renamed = false;
             if (pretty) {
-                if (cart_rename_to_canonical(crc, name, ext)) {
+                renamed = cart_rename_to_canonical(crc, name, ext);
+                if (renamed) {
                     printf("[cart_dump] renamed to \"%s\" (ROM and save folder "
                            "together)\n", pretty);
                 }
@@ -753,6 +755,41 @@ remount:
                        "for a repro or homebrew. Keeping the header name "
                        "\"%s\".\n", name);
             }
+
+#if REPRO_DEPATCH_ON_DUMP
+            // ---- Step D2: make the dump portable ----
+            //
+            // A repro's dump is useless off this console until its injected
+            // save hooks are neutered, because nothing emulates the cartridge's
+            // flash (docs/cart-batteryless-saves.md §5). Do it here, on the
+            // file, while the card is ours and -- the part that matters -- while
+            // the ORIGINAL crc32 is still in hand: on a repro that CRC is the
+            // cartridge's only identity, since the header's global checksum is a
+            // junk constant. It is preserved in the .rpx sidecar.
+            //
+            // AFTER the canonical rename so the sidecar lands beside the ROM
+            // under its final name. A repro never matches No-Intro (that is what
+            // makes it a repro), so this rebuild is normally a no-op -- but
+            // cart_rename_to_canonical does not write back through `name`, so
+            // rebuild rather than assume.
+            //
+            // ONLY on a dump that passed. verdict_d starts at D_FAIL, and the
+            // failure that matters here is "the ESP and the card disagree about
+            // bytes the ESP just wrote" -- a corrupted WRITE. Patching that file
+            // would bake edits into a dump already known to be bad and, worse,
+            // record a sidecar CRC32 that certifies it. D_REPRO is explicitly
+            // allowed through: it is a PASS, and it is the verdict every one of
+            // these carts gets.
+            if (verdict_d == D_FAIL) {
+                printf("[cart_dump] Step D2 skipped: step D did not pass, so "
+                       "this dump is not something to patch\n");
+            } else {
+                if (renamed && pretty) {
+                    snprintf(path, sizeof(path), "GBC/%s.%s", pretty, ext);
+                }
+                repro_depatch_file(path, crc);
+            }
+#endif
         }
 
         // ---- Step E: the save ----
@@ -1278,3 +1315,259 @@ done:
 }
 
 #endif // ENABLE_CART_PORT && ESP_CART_FLASH_TEST
+
+#if ENABLE_CART_PORT && ESP_CART_FLASH_REPAIR
+// ---------------------------------------------------------------------------
+// Flashing step 2: REPAIR erased boot sectors from a ROM on the card
+// ---------------------------------------------------------------------------
+// Step 1e erased two 8 KB sectors of the bench Pokemon Red repro to localise a
+// flash fault -- 0x000000 (header, Nintendo logo, entry point, the bootleg's
+// trampoline) and 0x00E000. It answered its question and left the cartridge
+// unbootable, and worse, INVISIBLE: the logo at 0x0104 is the cart-detect on
+// this connector, so every ladder step reports "no cartridge detected" on a
+// cart that is seated and answering perfectly. That symptom is the whole reason
+// this exists, and it is worth recognising on sight.
+//
+// WHY THIS IS SAFE, and it is a stronger claim than "it should work":
+//
+//  1. NO ERASE. The damaged sectors are already 0xFF and a NOR program only
+//     clears bits, so blank space takes a write directly -- the same reasoning
+//     that made step 1b cheap. Nothing here can widen the damage.
+//  2. Every byte is blank-checked in esp_link_cart_flash_program_region(): a
+//     target that is neither 0xFF nor already correct aborts the region.
+//  3. IT PROVES THE SOURCE ROM FIRST. At least one INTACT sector must match the
+//     file byte for byte before anything is written. A repro's bytes are not a
+//     clean No-Intro ROM's bytes -- the entry point and trampoline differ -- so
+//     repairing from the wrong file would write a cart that boots into nothing.
+//     An intact sector agreeing is what says "this file is this cartridge".
+//  4. No SD lease is taken. The console reads the file itself and pokes the
+//     cart over the debug window -- which is exactly the path step 1e's erases
+//     succeeded on, and notably NOT the ESP-side job path that still fails.
+//
+// Scope is the eight 8 KB boot sectors (0x000000-0x00FFFF). That is where a
+// bottom-boot part's small sectors are and where every erase this project ran
+// against live data landed. Damage outside it is not detected here.
+static void cart_repair_locate(uint32_t off, uint8_t *bank, uint16_t *addr) {
+    if (off < 0x4000u) { *bank = 0; *addr = (uint16_t)off; }            // fixed window
+    else { *bank = (uint8_t)(off / 0x4000u); *addr = (uint16_t)(0x4000u + (off % 0x4000u)); }
+}
+
+void esp_link_cart_flash_repair_test(void) {
+    printf("\n===== CART FLASH REPAIR (cart-flashing.md step 2) =====\n");
+    printf("[cart_rep] source ROM: \"%s\". The slot goes to 5 V.\n",
+           ESP_CART_FLASH_REPAIR_ROM_NAME);
+
+    sd_card_t *pSD = sd_get_by_num(0);
+    bool powered = false;
+    int32_t err = 0;
+    uint8_t *want = NULL, *have = NULL;
+    FIL f;
+    bool opened = false;
+
+    if (!sd_mount_retry("cart_repair")) {
+        printf("[cart_rep] FAIL: no card\n");
+        return;
+    }
+
+    // Same four places the rest of the cart code searches, for the same reason:
+    // a source ROM is not a dump, so it may be in the root where a human put it.
+    char path[224] = {0};
+    {
+        static const char *dirs[] = { "GBC/", "" };
+        static const char *exts[] = { "gb", "gbc" };
+        FILINFO fno;
+        bool found = false;
+        for (unsigned d = 0; d < 2 && !found; ++d)
+            for (unsigned e = 0; e < 2 && !found; ++e) {
+                snprintf(path, sizeof(path), "%s%s.%s", dirs[d],
+                         ESP_CART_FLASH_REPAIR_ROM_NAME, exts[e]);
+                found = (f_stat(path, &fno) == FR_OK);
+            }
+        if (!found) {
+            printf("[cart_rep] FAIL: no '%s.gb' or '.gbc' in /GBC or the card "
+                   "root. Nothing has been touched.\n",
+                   ESP_CART_FLASH_REPAIR_ROM_NAME);
+            goto unmount;
+        }
+    }
+    if (f_open(&f, path, FA_READ) != FR_OK) {
+        printf("[cart_rep] FAIL: cannot open %s\n", path);
+        goto unmount;
+    }
+    opened = true;
+    printf("[cart_rep] repairing from %s (%lu bytes)\n",
+           path, (unsigned long)f_size(&f));
+
+    // Heap, not stack -- 8 KB twice would blow an 8 KB core stack outright.
+    want = (uint8_t *)malloc(0x2000);
+    have = (uint8_t *)malloc(0x2000);
+    if (!want || !have) {
+        printf("[cart_rep] FAIL: no heap for the sector buffers\n");
+        goto unmount;
+    }
+
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_CART, ESP_CART_CLOCK_HZ,
+                             ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err) ||
+        err != 0) {
+        printf("[cart_rep] FAIL: cart power (err=%ld)\n", (long)err);
+        goto power_off;
+    }
+    powered = true;
+
+    // ---- survey the eight boot sectors, READ-ONLY ----
+    printf("[cart_rep] surveying the 8 KB boot sectors (read-only)...\n");
+    bool blank[8] = {0}, matches[8] = {0};
+    int n_blank = 0, n_match = 0;
+    for (int s = 0; s < 8; s++) {
+        const uint32_t base = (uint32_t)s * 0x2000u;
+        UINT br = 0;
+        if (f_lseek(&f, base) != FR_OK || f_read(&f, want, 0x2000, &br) != FR_OK ||
+            br != 0x2000) {
+            printf("[cart_rep] FAIL: cannot read %s at 0x%06lX\n",
+                   path, (unsigned long)base);
+            goto power_off;
+        }
+        uint8_t bank; uint16_t addr;
+        cart_repair_locate(base, &bank, &addr);
+        if (!esp_link_cart_poke(0x2000, &bank, 1, 0, &err) || err != 0) {
+            printf("[cart_rep] FAIL: bank select %u\n", bank);
+            goto power_off;
+        }
+        bool all_ff = true, same = true;
+        // ESP_LINK_CART_PEEK_MAX, not a round number of our own choosing: the
+        // protocol caps a peek at 64 bytes and the ESP rejects anything longer,
+        // which surfaces here as a flat "read failed" with no reason attached.
+        for (uint32_t o = 0; o < 0x2000u; o += ESP_LINK_CART_PEEK_MAX) {
+            if (!esp_link_cart_peek((uint16_t)(addr + o), ESP_LINK_CART_PEEK_MAX,
+                                    0, have + o)) {
+                printf("[cart_rep] FAIL: read cart at bank %u $%04X\n",
+                       bank, (unsigned)(addr + o));
+                goto power_off;
+            }
+            watchdog_update();
+        }
+        for (uint32_t o = 0; o < 0x2000u; o++) {
+            if (have[o] != 0xFFu)   all_ff = false;
+            if (have[o] != want[o]) same   = false;
+        }
+        blank[s] = all_ff && !same;   // blank AND the ROM says it should not be
+        matches[s] = same;
+        if (blank[s])  n_blank++;
+        if (matches[s]) n_match++;
+        printf("[cart_rep]   sector %d @0x%06lX (bank %u $%04X): %s\n", s,
+               (unsigned long)base, bank, addr,
+               same ? "INTACT (matches the ROM)"
+                    : all_ff ? "ERASED -- needs repair"
+                             : "differs from the ROM and is NOT blank");
+    }
+
+    // ---- interlock 3: is this file even this cartridge? ----
+    //
+    // EVERY intact sector must match, not merely one of them. "At least one
+    // match" is too weak to be worth having here: the bench Pokemon Red repro
+    // differs from a clean No-Intro ROM in only two of the eight boot sectors
+    // (sector 0's entry vector and injected trampoline, and sector 1's
+    // trampoline at $3FA6) -- so a CLEAN Pokemon Red.gb renamed to
+    // POKEMON_RED.gb would match sectors 2-7, satisfy a one-match rule, and
+    // then write clean bytes into the erased sector 0. That yields a cart with
+    // a stock entry point and half a bootleg patch set: broken in a way that
+    // looks fine until it runs. Requiring every intact sector to agree catches
+    // it on sector 1.
+    int n_wrong = 0;
+    for (int s = 0; s < 8; s++) if (!blank[s] && !matches[s]) n_wrong++;
+    if (n_wrong > 0 || n_match == 0) {
+        printf("[cart_rep] ABORT: %d intact sector(s) DISAGREE with %s, so this "
+               "ROM is not this cartridge. A repro's bytes are NOT a clean "
+               "ROM's bytes -- repairing from the wrong file would write a cart "
+               "that boots into nothing. Use the DUMP OF THIS CART (for the "
+               "bench Red repro, crc32 709214AE). Nothing has been written.\n",
+               n_wrong, path);
+        goto power_off;
+    }
+    printf("[cart_rep] %d intact sector(s) match the ROM -- the file is this "
+           "cartridge. %d sector(s) need repair.\n", n_match, n_blank);
+    if (n_blank == 0) {
+        printf("[cart_rep] nothing to repair. The cart's boot block is whole.\n");
+        goto power_off;
+    }
+
+    // ---- repair ----
+    for (int s = 0; s < 8; s++) {
+        if (!blank[s]) continue;
+        const uint32_t base = (uint32_t)s * 0x2000u;
+        UINT br = 0;
+        if (f_lseek(&f, base) != FR_OK || f_read(&f, want, 0x2000, &br) != FR_OK ||
+            br != 0x2000) {
+            printf("[cart_rep] FAIL: re-read of %s at 0x%06lX\n",
+                   path, (unsigned long)base);
+            goto power_off;
+        }
+        uint8_t bank; uint16_t addr;
+        cart_repair_locate(base, &bank, &addr);
+        printf("[cart_rep] programming sector %d @0x%06lX (bank %u $%04X). This "
+               "is ~8 KB of byte programs over the debug window -- expect tens "
+               "of seconds.\n", s, (unsigned long)base, bank, addr);
+        uint32_t programmed = 0;
+        if (!esp_link_cart_flash_program_region(bank, addr, want, 0x2000,
+                                                &programmed)) {
+            printf("[cart_rep] FAIL: sector %d did not program (%lu bytes in)\n",
+                   s, (unsigned long)programmed);
+            goto power_off;
+        }
+        printf("[cart_rep]   sector %d: %lu bytes programmed\n", s,
+               (unsigned long)programmed);
+    }
+
+    // ---- verify by reading the array back ----
+    printf("[cart_rep] verifying...\n");
+    {
+        int bad = 0;
+        for (int s = 0; s < 8; s++) {
+            if (!blank[s]) continue;
+            const uint32_t base = (uint32_t)s * 0x2000u;
+            UINT br = 0;
+            if (f_lseek(&f, base) != FR_OK ||
+                f_read(&f, want, 0x2000, &br) != FR_OK || br != 0x2000) break;
+            uint8_t bank; uint16_t addr;
+            cart_repair_locate(base, &bank, &addr);
+            if (!esp_link_cart_poke(0x2000, &bank, 1, 0, &err) || err != 0) break;
+            for (uint32_t o = 0; o < 0x2000u; o += ESP_LINK_CART_PEEK_MAX) {
+                if (!esp_link_cart_peek((uint16_t)(addr + o),
+                                        ESP_LINK_CART_PEEK_MAX, 0, have + o)) break;
+                watchdog_update();
+            }
+            for (uint32_t o = 0; o < 0x2000u; o++) if (have[o] != want[o]) bad++;
+        }
+        if (bad) {
+            printf("[cart_rep] VERIFY FAILED: %d byte(s) still wrong.\n", bad);
+        } else {
+            printf("[cart_rep] VERIFY PASS -- the repaired sectors match the "
+                   "ROM byte for byte.\n");
+            printf("[cart_rep] The Nintendo logo is back at 0x0104, so the next "
+                   "boot should detect the cartridge again. Turn "
+                   "ESP_CART_FLASH_REPAIR back to 0.\n");
+        }
+    }
+
+power_off:
+    if (powered) {
+        int32_t perr = 0;
+        // Unconditional, on every path including the failures: the program
+        // cycles above write 0xAA into the low window, which is the MBC's
+        // RAM-enable register with the enable nibble set. The slot leaves this
+        // function with cartridge SRAM live unless this runs.
+        if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &perr) || perr != 0) {
+            printf("[cart_rep] WARNING: power OFF did not confirm (err=%ld) -- "
+                   "do NOT pull the cart until status reads power=off "
+                   "SRAM_OFF=1\n", (long)perr);
+        }
+        esp_link_dump_cart_status();
+    }
+unmount:
+    if (opened) f_close(&f);
+    free(want);
+    free(have);
+    f_unmount(pSD->pcName);
+    printf("===== CART FLASH REPAIR DONE =====\n\n");
+}
+#endif // ENABLE_CART_PORT && ESP_CART_FLASH_REPAIR

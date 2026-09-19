@@ -401,6 +401,20 @@ void esp_link_cart_flash_protect_scan(void);
  * the erase FAILED, which a timeout alone cannot distinguish from slow. */
 void esp_link_cart_flash_erase_diag(void);
 #endif
+
+#if ESP_CART_FLASH_REPAIR
+/* Program a run of bytes into flash expected to be BLANK, from a caller that
+ * has the data (sd_handover.h reads it off the card). Every byte is
+ * blank-checked first and a non-blank, non-matching target aborts the region --
+ * a NOR program only clears bits, so writing over live data would produce the
+ * AND of the two rather than what was asked for.
+ *
+ * Requires esp_link_cart_flash_id_test() to have run: it is what discovers the
+ * command addressing. Returns false and programs nothing otherwise. */
+bool esp_link_cart_flash_program_region(uint8_t bank, uint16_t addr,
+                                        const uint8_t *data, uint32_t len,
+                                        uint32_t *programmed_out);
+#endif
 #endif /* ENABLE_CART_PORT */
 
 /* The Phase-0 handover proof lives in sd_handover.h, not here: it has to mount

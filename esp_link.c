@@ -1592,9 +1592,31 @@ void esp_link_cart_flash_id_test(void)
         goto done;
     }
     if (!info.logo_ok) {
+#if ESP_CART_FLASH_REPAIR
+        /* ADVISORY while a repair is armed, and that is not a loosened safety
+         * check -- it breaks a circular dependency that would otherwise make a
+         * damaged cart unrepairable.
+         *
+         * The logo lives at 0x0104, INSIDE the first 8 KB sector. Erase that
+         * sector and the cart-detect is gone, so: the probe refuses for want of
+         * a logo -> s_flash_known stays false -> the repair refuses for want of
+         * addressing -> the logo never comes back. Exactly the state the bench
+         * Pokemon Red repro is in after step 1e.
+         *
+         * Skipping it costs nothing, because the probe's OWN answer is a better
+         * cart-detect than the logo here: an empty slot cannot return a JEDEC
+         * manufacturer ID, so it still reports "no answer from any variant".
+         * The only thing lost is the ability to distinguish "empty slot" from
+         * "erased header" up front -- which is precisely what is in question. */
+        printf("[esp_link] no Nintendo logo -- continuing anyway because "
+               "ESP_CART_FLASH_REPAIR is armed and an erased boot sector is "
+               "what removes the logo. A JEDEC ID below means a cart IS "
+               "present; no answer means the slot really is empty.\n");
+#else
         printf("[esp_link] FLASH ID SKIPPED: no Nintendo logo -- the slot is "
                "empty, or ladder step C is broken. Fix that first.\n");
         goto done;
+#endif
     }
     esp_link_dump_cart_info(&info);
 
@@ -1802,7 +1824,7 @@ done:
 }
 #endif /* ESP_CART_FLASH_ID_TEST */
 
-#if ESP_CART_FLASH_WRITE_TEST
+#if ESP_CART_FLASH_WRITE_TEST || ESP_CART_FLASH_REPAIR
 /* ---- Flashing step 1b: prove a PROGRAM cycle actually changes the array ----
  *
  * The ID probe proves the flash LISTENS. This proves it OBEYS -- which is a
@@ -1981,7 +2003,91 @@ done:
     esp_link_dump_cart_status();
     printf("===== CART FLASH WRITE TEST DONE =====\n\n");
 }
-#endif /* ESP_CART_FLASH_WRITE_TEST */
+#endif /* ESP_CART_FLASH_WRITE_TEST (the test itself) */
+
+#if ESP_CART_FLASH_REPAIR
+/* Program a run of bytes into flash that is expected to be BLANK.
+ *
+ * Lives here, with the other flash code, because this is where the command
+ * addressing the ID probe discovered is kept (s_flash_unlock1/2, s_flash_cmd --
+ * and on this die those are not guessable: it is an x16 part strapped into BYTE
+ * mode, so every command address doubles). The caller supplying the DATA lives
+ * in sd_handover.h, because reading it needs FatFs. Same split as the dump.
+ *
+ * THE BLANK CHECK IS THE INTERLOCK, not the compile-time flag. Every target
+ * byte is read first:
+ *   - already the wanted value -> skip, nothing to do (also what makes a
+ *     re-run after an interruption cheap and safe)
+ *   - 0xFF                     -> program it
+ *   - anything else            -> ABORT the whole region
+ * A NOR program can only clear bits, so writing over a byte that holds
+ * something else cannot produce the wanted value -- it would produce the AND of
+ * the two and quietly corrupt a sector this was never meant to touch.
+ *
+ * `addr` is a CARTRIDGE address and `bank` is paged in first, so a caller can
+ * reach the low window (bank 0, $0000-$3FFF) or the switchable one.
+ */
+bool esp_link_cart_flash_program_region(uint8_t bank, uint16_t addr,
+                                        const uint8_t *data, uint32_t len,
+                                        uint32_t *programmed_out)
+{
+    if (programmed_out) *programmed_out = 0;
+    if (!s_flash_known) {
+        printf("[esp_link]   REFUSED: the flash was never identified, so the "
+               "command addressing is unknown\n");
+        return false;
+    }
+    if (!data || len == 0) return false;
+    if (!cart_poke1(0x2000, bank)) return false;
+
+    uint32_t done = 0;
+    uint32_t i = 0;
+    while (i < len) {
+        /* Blank-check a chunk at a time -- one round trip per chunk rather than
+         * per byte. The chunk is ESP_LINK_CART_PEEK_MAX and NOT a round number
+         * of our own choosing: the protocol caps a peek at 64 bytes and the ESP
+         * rejects anything longer outright, which reads back here as a flat
+         * "read failed" with nothing to say why. */
+        uint8_t got[ESP_LINK_CART_PEEK_MAX];
+        uint32_t want = len - i;
+        if (want > sizeof(got)) want = sizeof(got);
+        if ((uint32_t)addr + i + want > 0x8000u) {
+            printf("[esp_link]   REFUSED: region runs past the end of the "
+                   "window at $%04lX\n", (unsigned long)(addr + i));
+            return false;
+        }
+        if (!esp_link_cart_peek((uint16_t)(addr + i), (uint8_t)want, 0, got)) {
+            printf("[esp_link]   read failed at $%04lX\n",
+                   (unsigned long)(addr + i));
+            return false;
+        }
+
+        for (uint32_t k = 0; k < want; k++) {
+            const uint8_t wantv = data[i + k];
+            const uint8_t have  = got[k];
+            if (have == wantv) continue;              /* already right */
+            if (have != 0xFFu) {
+                printf("[esp_link]   ABORT at $%04lX: holds %02X, not blank "
+                       "and not the wanted %02X. This is not a sector the "
+                       "repair should be writing to.\n",
+                       (unsigned long)(addr + i + k), have, wantv);
+                return false;
+            }
+            if (!flash_program_byte((uint16_t)(addr + i + k), wantv)) {
+                printf("[esp_link]   program FAILED at $%04lX\n",
+                       (unsigned long)(addr + i + k));
+                return false;
+            }
+            done++;
+        }
+        i += want;
+        watchdog_update();   /* 16 KB of byte programs far outlasts the dog */
+    }
+
+    if (programmed_out) *programmed_out = done;
+    return true;
+}
+#endif /* ESP_CART_FLASH_REPAIR */
 
 #if ESP_CART_FLASH_ERASE_TEST
 /* ---- Flashing step 1c: prove a SECTOR ERASE takes -------------------------

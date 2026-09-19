@@ -2231,6 +2231,502 @@ static bool sd_bus_recover(void) {
 #define BLOCK_SIZE   (64 * 1024)   // SD read buffer size (big enough but not too big)
 
 
+// Set to 0 to load repro dumps exactly as they came off the cartridge.
+#ifndef REPRO_DEPATCH_BATTERYLESS
+#define REPRO_DEPATCH_BATTERYLESS 1
+#endif
+
+// ---------------------------------------------------------------------------
+// Batteryless reproduction cartridges
+// ---------------------------------------------------------------------------
+// A repro with no battery cannot hold a save in SRAM, so the flashing tool
+// injects its own scheme: the game still saves to SRAM through the stock MBC
+// unlock (which is left untouched), and injected code mirrors SRAM into the
+// cartridge's own flash chip, then copies it back at boot. The copier runs from
+// WRAM because a NOR part cannot be read while it is being programmed.
+//
+// That boot copy is DESTRUCTIVE under emulation. The ROM window is decoded as
+// MBC registers (see __gb_write in walnut_cgb.h), so the cart's flash does not
+// exist here -- the copier reads whatever the ROM image holds at those banks,
+// which on a dumped cart is usually erased 0xFF, and writes it over all four
+// SRAM banks. It runs AFTER the .sav has been loaded, so every launch silently
+// destroys the save and the game reports the file as destroyed. That, not the
+// flash mirror, is the reason saving "doesn't work" on such a dump.
+//
+// The fix is three bytes: NOP the boot stub's call into WRAM. The rest of the
+// stub still runs, so the ROM bank and hLoadedROMBank are left exactly as the
+// patcher intended before it jumps to the game's real entry point -- which is
+// why this is preferred over restoring the original entry vector, where we
+// would have to reproduce that setup ourselves.
+//
+// The save MIRROR is deliberately left alone. It is a separate hook, it has not
+// been shown to misbehave, and pre-emptively neutering code that may not need it
+// is how a second bug gets introduced. If a cart turns out to hang on save, that
+// is the next thing to disable -- not this one.
+//
+// There are THREE injected hooks, not one, and a cart has one family or the
+// other:
+//
+//   A. the MBC SRAM unlock was OVERWRITTEN by a call to a flash handler
+//      (the Pokemon Red repro). Restoring the five stock bytes is an EXACT
+//      repair -- the original opcodes are known, so no reference ROM is needed.
+//   B. a boot stub copies the save out of flash INTO SRAM at power-on. Under
+//      emulation it reads erased 0xFF and wipes the .sav that was just loaded.
+//   C. the save MIRROR writes SRAM back to flash after each save, then polls a
+//      status that never changes -- the freeze.
+//
+// B and C are neutered rather than repaired: the patcher injected them into
+// space the original ROM left empty, so there is nothing to restore to.
+//
+// This is a straight port of tools/repro_analyze.py --depatch, which produced
+// ROMs that were CONFIRMED SAVING in an emulator on both bench carts (Pokemon
+// Yellow and Pokemon Red repros, 2026-09-19). Keep the two in step -- the
+// Python side is where the rules were measured and where a new cart should be
+// tried first. Full write-up and the measurements: docs/cart-batteryless-saves.md.
+
+#define REPRO_BANK          0x4000u
+#define REPRO_MAX_PATCHES   24
+#define REPRO_MAX_DRIVERS   4
+
+typedef struct {
+    uint32_t    off;
+    uint8_t     len;            // 3 (NOP a call) or 5 (restore the unlock)
+    uint8_t     was[5];
+    uint8_t     now[5];
+    const char *why;
+} repro_patch_t;
+
+// ld a,$0A / ld [$0000],a -- the stock MBC SRAM unlock.
+static const uint8_t REPRO_SRAM_ENABLE[5] = { 0x3E, 0x0A, 0xEA, 0x00, 0x00 };
+
+static inline uint32_t repro_bank_of(uint32_t off) { return off / REPRO_BANK; }
+
+static inline bool repro_is_flash_addr(uint16_t a) {
+    return a == 0x0AAAu || a == 0x0555u || a == 0x5555u || a == 0x2AAAu;
+}
+
+// Do these bytes drive a NOR flash chip? Used on the block a routine copies
+// into WRAM, which is what proves the destination is a flash driver.
+static bool repro_block_is_flashy(const uint8_t *blk, uint32_t len) {
+    if (len < 3) return false;
+    for (uint32_t i = 0; i + 2 < len; i++) {
+        const uint8_t op = blk[i];
+        if (op == 0x21 || op == 0xEA || op == 0x11 || op == 0x01) {
+            if (repro_is_flash_addr((uint16_t)(blk[i + 1] | (blk[i + 2] << 8)))) return true;
+        }
+    }
+    static const uint8_t cmds[6] = { 0xAA, 0x55, 0xA0, 0x30, 0x80, 0xF0 };
+    int seen = 0;
+    for (int c = 0; c < 6; c++) {
+        for (uint32_t i = 0; i + 1 < len; i++) {
+            if (blk[i] == 0x3E && blk[i + 1] == cmds[c]) { seen++; break; }
+        }
+    }
+    return seen >= 2;
+}
+
+// WRAM addresses that injected code demonstrably installs a FLASH driver at.
+//
+// Do NOT pattern-match the call site -- every cheap rule was measured on the
+// bench carts and failed. Sweeping bank 0 for `call` into $C000-$DFFF finds 17
+// sites on the Yellow repro and 10 on the CLEAN ROM; the mirror's prologue
+// `ldh a,[$FFB8] / push af` is the stock bank-save idiom (51 occurrences in
+// clean Yellow); banks carrying NOR command addresses include banks 6 and 14 of
+// the clean ROM; and the copy trio below, alone, is 42 vs 36.
+//
+// Prove the TARGET instead, by what gets installed there. A flash driver must
+// be copied into RAM before it can run -- a NOR part cannot be read while it is
+// being programmed, which is the whole reason these carts have a WRAM driver --
+// so follow the copy to its source and ask whether those bytes drive flash.
+// Measured: 6 hits on the Yellow repro, all $DF20, and ZERO on the clean ROM.
+static int repro_proven_drivers(const uint8_t *img, uint32_t size,
+                                uint16_t *out, int max) {
+    int n = 0;
+    if (size < 10) return 0;
+    for (uint32_t off = 0; off + 9 < size; off++) {
+        if (img[off] != 0x21 || img[off + 3] != 0x11 || img[off + 6] != 0x01) continue;
+        const uint16_t hl = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
+        const uint16_t de = (uint16_t)(img[off + 4] | (img[off + 5] << 8));
+        const uint16_t ln = (uint16_t)(img[off + 7] | (img[off + 8] << 8));
+        if (ln == 0 || ln > 0x2000) continue;
+
+        // Either register can hold the destination; both orders appear.
+        for (int k = 0; k < 2; k++) {
+            const uint16_t dst = k ? de : hl;
+            const uint16_t src = k ? hl : de;
+            if (dst < 0xC000u || dst >= 0xE000u) continue;
+            if (src < REPRO_BANK || src >= 0x8000u) continue;
+            const uint32_t src_off = repro_bank_of(off) * REPRO_BANK + (src - REPRO_BANK);
+            if ((uint64_t)src_off + ln > (uint64_t)size) continue;
+            if (!repro_block_is_flashy(img + src_off, ln)) continue;
+            bool dup = false;
+            for (int j = 0; j < n; j++) if (out[j] == dst) dup = true;
+            if (!dup && n < max) out[n++] = dst;
+        }
+        if ((off & 0xFFFFu) == 0) watchdog_update();   // a 2 MB sweep outlasts the dog
+    }
+    return n;
+}
+
+// Does anything here copy a ROM window into cart SRAM? That is the batteryless
+// boot copier, and it is half of the identification gate.
+static bool repro_has_save_copier(const uint8_t *img, uint32_t size) {
+    if (size < 10) return false;
+    for (uint32_t off = 0; off + 9 < size; off++) {
+        if (img[off] != 0x21 || img[off + 3] != 0x11 ||
+            img[off + 4] != 0x00 || img[off + 5] != 0xA0 || img[off + 6] != 0x01) continue;
+        const uint16_t src = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
+        const uint16_t ln  = (uint16_t)(img[off + 7] | (img[off + 8] << 8));
+        if (src >= REPRO_BANK && (ln == 0x2000 || ln == 0x1000 || ln == 0x4000)) return true;
+        if ((off & 0xFFFFu) == 0) watchdog_update();
+    }
+    return false;
+}
+
+// The boot stub's call into WRAM -- failure mode B.
+//
+// A ROM-bank select must come FIRST: the two together make a trampoline, and
+// either alone is too common to patch a ROM on. The scan STOPS at the stub's
+// terminating jp/ret -- without that bound a fixed window runs off the end of
+// the stub into whatever the patcher put next, which on the Yellow repro is the
+// save mirror. That bound also makes this idempotent. Both facts were caught by
+// the offline harness; keep them.
+static bool repro_find_boot_restore(const uint8_t *img, uint32_t size, uint32_t *off_out) {
+    if (size < 0x8000) return false;
+    if (img[0x100] != 0x00 || img[0x101] != 0xC3) return false;
+    const uint32_t stub = (uint32_t)(img[0x102] | (img[0x103] << 8));
+    if (stub >= REPRO_BANK) return false;
+
+    uint32_t end = stub + 0x40;
+    if (end > size) end = size;
+
+    bool banked = false;
+    for (uint32_t i = stub; i + 2 < end; i++) {
+        if (img[i] == 0xC3 || img[i] == 0xC9) break;        // end of the stub
+        if (img[i] == 0xEA && img[i + 1] == 0x00 &&
+            (img[i + 2] == 0x20 || img[i + 2] == 0x21)) {
+            banked = true;                                   // ld [$2000|$2100],a
+            continue;
+        }
+        if (!banked || img[i] != 0xCD) continue;
+        const uint16_t tgt = (uint16_t)(img[i + 1] | (img[i + 2] << 8));
+        if (tgt < 0xC000u || tgt >= 0xE000u) continue;
+        *off_out = i;
+        return true;
+    }
+    return false;
+}
+
+// Build the full patch list. Returns the number of patches, 0 if this image is
+// not an identifiable patched repro (or is one that has already been done).
+static int repro_scan_patches(const uint8_t *img, uint32_t size,
+                              repro_patch_t *out, int max) {
+    if (!img || size < 0x8000 || max <= 0) return 0;
+
+    uint16_t drv[REPRO_MAX_DRIVERS];
+    const int ndrv   = repro_proven_drivers(img, size, drv, REPRO_MAX_DRIVERS);
+    const bool copier = repro_has_save_copier(img, size);
+    uint32_t boot_off = 0;
+    const bool boot   = repro_find_boot_restore(img, size, &boot_off);
+
+    int n = 0;
+
+    // ---- family A: restore the SRAM unlock the patcher overwrote ------------
+    // The replacement is byte-for-byte the same length: nop / call nn / nop.
+    for (uint32_t off = 0; off + 5 < size && n < max; off++) {
+        if (img[off] != 0x00 || img[off + 1] != 0xCD || img[off + 4] != 0x00) continue;
+        const uint16_t tgt = (uint16_t)(img[off + 2] | (img[off + 3] << 8));
+        if (tgt >= 0x8000u) continue;
+
+        // A call FROM bank 0 INTO the banked window is unresolvable -- which
+        // bank is paged in is a runtime fact, so resolving it against the call
+        // site's own bank lands somewhere unrelated in $0000-$3FFF. Never patch
+        // on a guess.
+        //
+        // Not hypothetical: de-patching writes `00 00 00` over the mirror's
+        // calls, and on the Red repro those NOPs abut `CD 19 00 / CD 00 6n`,
+        // MANUFACTURING six `00 CD 00 6n 00` shapes in bank 0 that were not in
+        // the dump. One, $6500, mis-resolved onto a real SRAM unlock at
+        // 0x002500, and a second pass "restored" 4 bytes over live game code.
+        if (repro_bank_of(off) == 0 && tgt >= REPRO_BANK) continue;
+
+        const uint32_t dst = (tgt < REPRO_BANK)
+                           ? (uint32_t)tgt
+                           : repro_bank_of(off) * REPRO_BANK + (tgt - REPRO_BANK);
+        if ((uint64_t)dst + 256 > (uint64_t)size) continue;
+
+        // The giveaway, and on the Red repro the ONLY signal that fires: the
+        // handler performs the very SRAM unlock it displaced. It has to -- the
+        // patch overwrote the game's copy, so the handler is the only place
+        // left to do it. Red's handler drives flash INDIRECTLY, through a bank 0
+        // mirror, so its first 256 bytes hold no flash address and no command
+        // byte at all. Measured: 1 hit on the Red repro, 0 on clean Red, 0 on
+        // both Yellows.
+        bool has_unlock = false;
+        for (uint32_t i = dst; i + 5 <= dst + 256 && !has_unlock; i++) {
+            if (memcmp(img + i, REPRO_SRAM_ENABLE, 5) == 0) has_unlock = true;
+        }
+        if (!has_unlock) continue;
+
+        out[n].off = off;
+        out[n].len = 5;
+        memcpy(out[n].was, img + off, 5);
+        memcpy(out[n].now, REPRO_SRAM_ENABLE, 5);
+        out[n].why = "SRAM unlock restored";
+        n++;
+    }
+    const int family_a = n;
+
+    // ---- families B and C: kill every call to a proven flash driver ---------
+    // The WHOLE ROM, not just bank 0, and that is not belt-and-braces. On both
+    // bench carts four of the five per-step routines in the firmware bank are
+    // pure installers, but the first one ALSO CALLS THE DRIVER ITSELF (Yellow
+    // 0x102107, Red 0x0C2107). Sweeping bank 0 alone leaves that reachable and
+    // the cart still hangs on save.
+    if (ndrv > 0) {
+        for (uint32_t off = 0; off + 2 < size && n < max; off++) {
+            if (img[off] != 0xCD) continue;
+            const uint16_t tgt = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
+            bool is_drv = false;
+            for (int j = 0; j < ndrv; j++) if (drv[j] == tgt) is_drv = true;
+            if (!is_drv) continue;
+            out[n].off = off;
+            out[n].len = 3;
+            memcpy(out[n].was, img + off, 3);
+            out[n].now[0] = out[n].now[1] = out[n].now[2] = 0x00;
+            out[n].why = (boot && off == boot_off) ? "boot restore neutered"
+                       : (off < REPRO_BANK)        ? "save mirror neutered"
+                                                   : "firmware flash step neutered";
+            n++;
+            if ((off & 0xFFFFu) == 0) watchdog_update();
+        }
+    }
+
+    // The bounded stub scan is the authority on the boot call and is the half of
+    // this that has been proven on hardware. If the driver rule missed it (its
+    // target need not be a proven driver), take it anyway.
+    if (boot && n < max) {
+        bool already = false;
+        for (int j = 0; j < n; j++) if (out[j].off == boot_off) already = true;
+        if (!already) {
+            out[n].off = boot_off;
+            out[n].len = 3;
+            memcpy(out[n].was, img + boot_off, 3);
+            out[n].now[0] = out[n].now[1] = out[n].now[2] = 0x00;
+            out[n].why = "boot restore neutered";
+            n++;
+        }
+    }
+
+    // The gate. Patch only an IDENTIFIED repro: every rule above is safe in that
+    // context and reckless outside it. An already-patched image still has its
+    // copier and its driver installers, so it identifies, finds nothing to do,
+    // and returns 0 -- which is the right answer, not a refusal.
+    if (family_a == 0 && !(copier && (boot || ndrv > 0))) return 0;
+
+    // Sort by offset so the log reads in file order.
+    for (int i = 1; i < n; i++) {
+        repro_patch_t t = out[i];
+        int j = i - 1;
+        while (j >= 0 && out[j].off > t.off) { out[j + 1] = out[j]; j--; }
+        out[j + 1] = t;
+    }
+    return n;
+}
+
+// Patch a ROM image in memory. The file on the card is NOT touched -- this is
+// the load-time safety net for dumps made before the card-side patcher existed,
+// and for ROMs that came from somewhere else.
+static bool repro_depatch_batteryless(uint8_t *img, uint32_t size) {
+    repro_patch_t p[REPRO_MAX_PATCHES];
+    const int n = repro_scan_patches(img, size, p, REPRO_MAX_PATCHES);
+    if (n <= 0) return false;
+
+    for (int i = 0; i < n; i++) memcpy(img + p[i].off, p[i].now, p[i].len);
+
+    printf("I repro: patched repro detected -- %d hook(s) neutered in memory "
+           "(first at 0x%06lX, %s). The .sav file is now authoritative.\n",
+           n, (unsigned long)p[0].off, p[0].why);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// De-patching a ROM ON THE CARD, so the dump is portable
+// ---------------------------------------------------------------------------
+// A patched file runs anywhere -- OpenEmu, mGBA, a real flash cart -- which an
+// in-memory patch does not. It has to be the file, because NOTHING emulates
+// this hardware: OpenEmu runs GB/GBC on Gambatte, which has no flash or
+// unlicensed mapper support; SameBoy has none; the one attempt upstream
+// (mGBA PR #2582) was GBA-only and was closed unmerged; and the GBX footer
+// cannot even describe the cart (its flags are battery/rumble/timer).
+//
+// The patch is ~20 bytes, so this does NOT rewrite the ROM. It seeks to each
+// hook and writes 3-5 bytes. A 2 MB rewrite would need watchdog nursing, a temp
+// file and a rename dance; this needs none of that and finishes in milliseconds.
+//
+// THE SIDECAR IS WRITTEN FIRST, AND THAT ORDER IS THE WHOLE CRASH STRATEGY.
+// It records the original bytes and the original CRC32 -- which on a repro is
+// the cartridge's only identity, since the header's global checksum is a junk
+// constant (both bench carts report 0x04C7). Write it first and the worst a
+// power cut can do is leave a sidecar describing bytes that were never changed,
+// and reverting from that is a no-op. Patch first and a cut leaves a modified
+// dump with no way back.
+#ifndef REPRO_DEPATCH_ON_DUMP
+#define REPRO_DEPATCH_ON_DUMP 1
+#endif
+
+// Swap the extension for ".rpx". Deliberately a REPLACE, not an append: the ROM
+// picker globs "*.gb*", so "NAME.gbc.rpx" would match the glob and be rejected
+// only by the later extension check. Not worth relying on.
+static void repro_sidecar_path(const char *rom_path, char *out, size_t out_size) {
+    snprintf(out, out_size, "%s", rom_path);
+    char *dot = strrchr(out, '.');
+    const char *slash = strrchr(out, '/');
+    if (dot && (!slash || dot > slash)) *dot = '\0';
+    const size_t len = strlen(out);
+    snprintf(out + len, (out_size > len) ? out_size - len : 0, ".rpx");
+}
+
+// Returns true only if the file was actually patched. Assumes the card is
+// already mounted -- the dump flow calls this with the bus reclaimed.
+static bool repro_depatch_file(const char *rom_path, uint32_t orig_crc) {
+    FIL f;
+    if (f_open(&f, rom_path, FA_READ) != FR_OK) {
+        printf("[repro] cannot open %s to check it for save patches\n", rom_path);
+        return false;
+    }
+    const uint32_t size = f_size(&f);
+    if (size < 0x8000u) { f_close(&f); return false; }
+
+    uint8_t *img = (uint8_t *)malloc(size);
+    if (!img) {
+        // Not fatal: the dump itself is fine, it just stays unpatched. The
+        // load-time patcher still covers running it on this console.
+        printf("[repro] no heap for a %lu byte image -- skipping the de-patch\n",
+               (unsigned long)size);
+        f_close(&f);
+        return false;
+    }
+
+    uint32_t got = 0;
+    while (got < size) {
+        UINT br = 0;
+        const UINT want = (size - got > 32768u) ? 32768u : (UINT)(size - got);
+        if (f_read(&f, img + got, want, &br) != FR_OK || br == 0) break;
+        got += br;
+        watchdog_update();
+    }
+    f_close(&f);
+    if (got != size) {
+        printf("[repro] short read (%lu/%lu) -- skipping the de-patch\n",
+               (unsigned long)got, (unsigned long)size);
+        free(img);
+        return false;
+    }
+
+    repro_patch_t p[REPRO_MAX_PATCHES];
+    const int n = repro_scan_patches(img, size, p, REPRO_MAX_PATCHES);
+    free(img);                       // the patches carry their own bytes now
+    if (n <= 0) {
+        printf("[repro] %s needs no save patches (not a patched repro, or "
+               "already done)\n", rom_path);
+        return false;
+    }
+
+    // ---- the sidecar, FIRST (see the header comment) ----
+    char side[256];
+    repro_sidecar_path(rom_path, side, sizeof(side));
+    FIL sf;
+    if (f_open(&sf, side, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
+        printf("[repro] cannot write %s -- REFUSING to patch, because without "
+               "the sidecar the change would not be reversible\n", side);
+        return false;
+    }
+    // Every write is checked. An incomplete sidecar is worse than none at all:
+    // it would look like a valid record of how to undo a patch that it does not
+    // actually describe.
+    bool side_ok = true;
+    {
+        char line[192];
+        size_t len = 0;
+        UINT bw = 0;
+
+        // snprintf returns the length it WANTED, so advancing by it blindly can
+        // walk past the buffer and make the next `sizeof(line) - len` underflow.
+        // The inputs here are all bounded and short, but clamp anyway -- this
+        // path only ever runs on hardware, where a silent overrun is expensive
+        // to find.
+        #define RPX_PUT(...) do { \
+            if (len < sizeof(line)) { \
+                const int _r = snprintf(line + len, sizeof(line) - len, __VA_ARGS__); \
+                len = (_r < 0) ? len \
+                    : ((size_t)_r >= sizeof(line) - len) ? sizeof(line) - 1 \
+                    : len + (size_t)_r; \
+            } \
+        } while (0)
+        #define RPX_FLUSH() do { \
+            if (side_ok && (f_write(&sf, line, (UINT)len, &bw) != FR_OK || bw != len)) \
+                side_ok = false; \
+            len = 0; \
+        } while (0)
+
+        RPX_PUT("RPX1\ncrc32 %08lX\nsize %lu\npatches %d\n",
+                (unsigned long)orig_crc, (unsigned long)size, n);
+        RPX_FLUSH();
+
+        for (int i = 0; i < n && side_ok; i++) {
+            RPX_PUT("%08lX %u ", (unsigned long)p[i].off, p[i].len);
+            for (int b = 0; b < p[i].len; b++) RPX_PUT("%02X", p[i].was[b]);
+            RPX_PUT(" ");
+            for (int b = 0; b < p[i].len; b++) RPX_PUT("%02X", p[i].now[b]);
+            RPX_PUT(" %s\n", p[i].why);
+            RPX_FLUSH();
+        }
+        #undef RPX_PUT
+        #undef RPX_FLUSH
+    }
+    f_close(&sf);
+
+    if (!side_ok) {
+        printf("[repro] sidecar %s did not write completely -- REFUSING to "
+               "patch, the change would not be reversible\n", side);
+        f_unlink(side);
+        return false;
+    }
+
+    // ---- now the ROM itself ----
+    if (f_open(&f, rom_path, FA_WRITE) != FR_OK) {
+        printf("[repro] sidecar written but %s could not be opened for writing "
+               "-- the dump is unchanged\n", rom_path);
+        return false;
+    }
+    int done = 0;
+    for (int i = 0; i < n; i++) {
+        UINT bw = 0;
+        if (f_lseek(&f, p[i].off) != FR_OK) break;
+        if (f_write(&f, p[i].now, p[i].len, &bw) != FR_OK || bw != p[i].len) break;
+        done++;
+    }
+    f_sync(&f);
+    f_close(&f);
+
+    if (done != n) {
+        printf("[repro] PARTIAL: %d of %d patches written to %s. Revert it with "
+               "%s before using this dump.\n", done, n, rom_path, side);
+        return false;
+    }
+
+    printf("[repro] de-patched %s on the card: %d hook(s), original crc32 "
+           "%08lX recorded in %s\n", rom_path, n, (unsigned long)orig_crc, side);
+    for (int i = 0; i < n; i++) {
+        printf("[repro]   0x%06lX  %s\n", (unsigned long)p[i].off, p[i].why);
+    }
+    printf("[repro] this ROM now saves to an ordinary .sav in any emulator. Do "
+           "NOT flash it back to a batteryless cart -- with the mirror dead it "
+           "would keep no save at all.\n");
+    return true;
+}
+
 bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
 
@@ -2542,6 +3038,13 @@ verify_done:
 
     f_close(&fil);
     f_unmount(pSD->pcName);
+
+#if ENABLE_PSRAM && !ROM_FLASH && REPRO_DEPATCH_BATTERYLESS
+    // AFTER the DEBUG_PSRAM verify on purpose: that compares PSRAM against the
+    // file on the card, so patching first would report a mismatch on a ROM that
+    // loaded perfectly.
+    repro_depatch_batteryless(rom, rom_size);
+#endif
 
     // we start save state with 1 so that we can use 0 as the auto save
     // we use 0 for the battery save slot because it will just save as save.sav to be known as the primary save file
