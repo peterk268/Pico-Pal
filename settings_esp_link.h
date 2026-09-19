@@ -413,6 +413,55 @@
 #error "ESP_CART_FLASH_ERASE_TEST erases the sector ESP_CART_FLASH_WRITE_TEST writes, and shares its target. Turn that on too (it is also what proves the write path before anything destructive runs)."
 #endif
 
+/* ---- Flashing step 2: REPAIR a cartridge whose boot sectors were erased ----
+ *
+ * Step 1e erased two 8 KB sectors of the Pokemon Red repro to prove where the
+ * flash fault was: 0x000000 (header, Nintendo logo, entry point, the bootleg's
+ * trampoline) and 0x00E000. It answered its question and left the cartridge
+ * unbootable -- and, because the logo at 0x0104 IS the cart-detect on this
+ * connector, INVISIBLE: every ladder step now reports "no cartridge detected"
+ * on a cart that is sitting in the slot and answering perfectly.
+ *
+ * This puts those bytes back from a ROM on the card.
+ *
+ * NO ERASE IS INVOLVED, and that is what makes this safe rather than merely
+ * likely to work. The damaged sectors are already 0xFF, and a NOR program cycle
+ * only clears bits, so blank space takes a write directly -- the same reasoning
+ * that made step 1b cheap. Nothing here can widen the damage.
+ *
+ * Every byte is blank-checked before it is written. A target that is neither
+ * 0xFF nor already the wanted value ABORTS the repair rather than programming
+ * over it: that is not a sector this was meant to touch.
+ *
+ * It needs the ID probe, which is what discovers the command addressing -- and
+ * on this die the addressing is not guessable (x16 in BYTE mode, so every
+ * command address doubles). Never program on guessed addressing. */
+/* PASSED ON HARDWARE 2026-09-19, and the proof is exact rather than merely
+ * plausible: sectors 0 and 7 were repaired (8108 + 8080 bytes), the verify
+ * passed byte for byte, the cartridge came back as logo=OK "POKEMON RED", and a
+ * fresh full dump read **crc32=709214AE** -- the SAME CRC32 the cart had before
+ * step 1e erased it. The cartridge is byte-identical to how it started.
+ *
+ * Back to 0: this was a one-off repair of self-inflicted damage. The code stays
+ * because the capability it proves is not a one-off -- WE CAN WRITE DATA BACK
+ * TO A CARTRIDGE, verified end to end, which is the foundation for restoring a
+ * save into a cart's flash. Turn it on when something needs putting back. */
+#ifndef ESP_CART_FLASH_REPAIR
+#define ESP_CART_FLASH_REPAIR 0
+#endif
+/* The ROM to repair FROM, in /GBC or the card root, without the extension.
+ * MUST be a dump of THIS cartridge -- a clean No-Intro ROM is NOT the same
+ * bytes as a repro and would write the wrong entry point and trampoline. */
+#ifndef ESP_CART_FLASH_REPAIR_ROM_NAME
+#define ESP_CART_FLASH_REPAIR_ROM_NAME "POKEMON_RED"
+#endif
+#if ESP_CART_FLASH_REPAIR && !ESP_CART_FLASH_ID_TEST
+#error "ESP_CART_FLASH_REPAIR needs ESP_CART_FLASH_ID_TEST=1: the probe is what discovers the command addressing (this die is x16 in BYTE mode, so every command address doubles) and what sets s_flash_known. Never program on guessed addressing."
+#endif
+#if ESP_CART_FLASH_REPAIR && !ENABLE_CART_PORT
+#error "ESP_CART_FLASH_REPAIR needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
+#endif
+
 /* ---- Cart ladder steps D-G: real dumps over the SD lease (sd_handover.h) ----
  *
  * These live in sd_handover.h, NOT esp_link.c, because unlike A/B/C they need
@@ -434,7 +483,7 @@
  * overwrites, so leaving it on means every boot leaves another <NAME>_2, _3 on
  * the card. Turn it back on for a new cartridge. */
 #ifndef ESP_CART_DUMP_TEST
-#define ESP_CART_DUMP_TEST 1
+#define ESP_CART_DUMP_TEST 0
 #endif
 
 /* How often to poll CART_STATUS while a job runs. The dump is on its own ESP
@@ -485,10 +534,10 @@
  * the write by reading it back, but a backup written to a card you then pull is
  * no backup at all. Use a cart whose save you are willing to lose. */
 #ifndef ESP_CART_RESTORE_TEST
-#define ESP_CART_RESTORE_TEST 1
+#define ESP_CART_RESTORE_TEST 0
 #endif
 #ifndef ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
-#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 1
+#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 0
 #endif
 
 #if ESP_CART_DUMP_TEST && !ENABLE_CART_PORT

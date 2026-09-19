@@ -470,6 +470,23 @@ int main(void)
 	watchdog_update();
 #endif
 
+#if ENABLE_CART_PORT && ESP_CART_FLASH_REPAIR
+	// Flashing step 2 (docs/cart-flashing.md): put erased boot sectors back from
+	// a ROM on the card. Programs into already-blank flash, so NO erase is
+	// involved and nothing here can widen the damage.
+	//
+	// IMMEDIATELY after the ID probe, and that ordering is required rather than
+	// tidy: the probe is what discovers this die's command addressing (x16 in
+	// BYTE mode, so every command address doubles) and what sets s_flash_known.
+	// The repair refuses to run without it.
+	//
+	// BEFORE the dump test, because a cart with an erased sector 0 has no
+	// Nintendo logo, and the logo IS the cart-detect on this connector -- so the
+	// dump cannot even see the cartridge until this has run.
+	esp_link_cart_flash_repair_test();
+	watchdog_update();
+#endif
+
 #if ENABLE_CART_PORT && ESP_CART_DUMP_TEST
 	// Cart ladder steps D/E (docs/cart-dumping.md §9.2): a REAL dump written by
 	// the ESP straight onto the leased SD card, then verified from our own

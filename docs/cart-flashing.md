@@ -592,3 +592,77 @@ verified. So:
 Had it come back **PARTIAL** — some bits taking, some not — *that* would have
 been the marginal-supply signature and the one case where a meter earns its
 place. It did not.
+
+---
+
+## Step 2 — REPAIRING a cartridge, and the capability it proves
+
+**PASSED ON HARDWARE 2026-09-19.** `ESP_CART_FLASH_REPAIR` /
+`esp_link_cart_flash_repair_test()` (sd_handover.h), driving the new public
+`esp_link_cart_flash_program_region()` (esp_link.c).
+
+Step 1e left the Pokémon Red repro with two erased 8 KB sectors — `0x000000`
+and `0x00E000`. This put them back from the cart's own dump on the SD card:
+
+```
+[cart_rep]   sector 0 @0x000000 (bank 0 $0000): ERASED -- needs repair
+[cart_rep]   sector 1..6                       : INTACT (matches the ROM)
+[cart_rep]   sector 7 @0x00E000 (bank 3 $6000): ERASED -- needs repair
+[cart_rep] 6 intact sector(s) match the ROM -- the file is this cartridge.
+[cart_rep]   sector 0: 8108 bytes programmed
+[cart_rep]   sector 7: 8080 bytes programmed
+[cart_rep] VERIFY PASS -- the repaired sectors match the ROM byte for byte.
+```
+
+**The proof is exact, not merely plausible.** The next step in the same boot
+probed `logo=OK title="POKEMON RED"` and dumped the whole 1 MB to
+**`crc32=709214AE`** — the *same CRC32 the cart had before step 1e erased it*.
+The cartridge is byte-identical to how it started. On a repro that CRC32 is the
+cart's only identity, so this is the strongest check available.
+
+### Why it was safe
+
+1. **No erase anywhere.** The damaged sectors were already `0xFF`, and a NOR
+   program only clears bits, so blank space takes a write directly. Nothing in
+   the repair path could widen the damage.
+2. **Per-byte blank check.** Already-correct → skip; `0xFF` → program; anything
+   else → abort the region.
+3. **The source ROM is proven first.** *Every* intact sector must match the file
+   before a byte is written. Red's repro differs from a clean No-Intro ROM in
+   only two of the eight boot sectors, so a weaker "one sector matches" rule
+   would have accepted a clean `Pokemon Red.gb` and written stock bytes into the
+   erased sector 0 — a cart with a stock entry point and half a bootleg patch
+   set, broken in a way that looks fine until it runs.
+4. **No SD lease.** The console reads the file itself and pokes the cart over
+   the debug window — the path step 1e's erases succeeded on, not the ESP-side
+   job path that still fails `ERR_ERASE`.
+
+### Three bugs it took to get there, all worth remembering
+
+- **`ESP_LINK_CART_PEEK_MAX` is 64.** The first version peeked 128;
+  `esp_link_cart_peek()` rejects an over-long length *outright*, which surfaces
+  as a bare "read cart FAILED" with no reason attached. **If a cart read fails
+  for no visible reason, check the peek length first.**
+- **The ID probe's logo gate is circular on a headless cart.** The logo is at
+  `0x0104`, *inside* sector 0: erase it and the probe refuses for want of a logo
+  → `s_flash_known` stays false → the repair refuses for want of addressing →
+  the logo never comes back. The gate is now advisory when
+  `ESP_CART_FLASH_REPAIR` is armed, which is safe because the probe's own JEDEC
+  answer is a better cart-detect than the logo — an empty slot cannot return a
+  manufacturer ID.
+- **"No cartridge detected" can BE the damage.** With sector 0 erased, every
+  ladder step reports an empty slot on a cart that is seated and answering
+  perfectly (`peek 0x0104: FF FF ...`). Recognise it; don't chase a seating or
+  bus fault.
+
+### What this unlocks
+
+The repair itself was a one-off, and the flag is back to 0. The **capability**
+is not: writing bytes back into a cartridge's flash is now proven end to end —
+addressed, programmed, verified, and confirmed by an independent full-dump CRC32.
+That is the foundation for writing a save back into a batteryless cart's own
+flash save region (the regions `repro_analyze.py` already locates by decoding
+the copier). The remaining wrinkle there is the one FlashGBX documents: the save
+regions are 8 KB inside 64 KB erase sectors, so writing one means a
+read-modify-erase-write of the whole sector — and *that* path does need an
+erase, unlike this one.
