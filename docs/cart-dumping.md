@@ -1093,6 +1093,12 @@ is the only proof available for a cartridge no database knows. Turn it on when a
 
 #### F/G is a round trip, not a one-way write
 
+> **The phased plan for actually running F/G — and for the clock — is
+> `docs/cart-saves-rtc.md`** (2026-09-21). It sequences the write path behind a
+> junk cart, keeps the irreplaceable cartridge until last, and names the gate
+> for each phase. Written once a Japanese Pokémon Crystal (type `0x10`, the
+> first real cart *and* the first with an RTC) and a GBA SP were on the way.
+
 Step F as sketched above ("restore to a junk cart") silently assumed a save file
 already existed. The harness instead dumps the cartridge's **current** save and
 restores *that same file* back onto it: the write path — SRAM unlock, `/WR`
