@@ -54,10 +54,30 @@ the things only Crystal can prove, rather than on debugging `/WR` timing.
 
 # Track 1 — runnable now (Red repro)
 
-## P0 — Step F: the round trip
+## P0 — Step F: the round trip — **PASSED ON HARDWARE 2026-09-21**
 
 **Proves:** the write path — SRAM unlock, `/WR` timing, hold times, lock again —
 runs to completion without destroying the cart.
+
+> **Result.** Two consecutive boots, Pokémon Red repro, both `Step F PASS —
+> 32768 bytes written to the cart and read back byte-identical`. All three jobs
+> reached `state=done(2)` with `last_err=0`, no `first_diff`, and the cart still
+> probes `logo=OK  hdr_cksum=0x20 calc=0x20 (MATCH)` afterwards. `SRAM_OFF=1` on
+> the post-power-off status, so the invariant held across the write. The restore
+> progressed `8192 → 20480 → 32768`, i.e. the bank-select path walked all four
+> 8 KB banks. `rtc=0` on this cart, so `mbc3_rtc_write()` remains unrun — as
+> intended. **Timing knobs were untouched: `SETTLE_US`/`ACCESS_US`/`CLOCK_HZ`
+> all still 0 (defaults), so the write path needs no added hold time.**
+>
+> **The re-run hazard, found by reading the harness and confirmed by the second
+> boot.** The backup is a save-only dump, so the ESP takes the name verbatim —
+> the uniquifier only runs for ROMs. Every boot therefore re-dumps the cart over
+> the *same* `Saves/<N>_BAK`. After a *failed* write that overwrites the good
+> backup with the damaged save, and the harness's own "restore from the backup"
+> advice then points at a file that no longer holds the original. Since the test
+> fires on every boot, a bare power cycle is enough to do it. **Copy `_BAK` off
+> the card before re-running, and keep the pristine save in a folder the harness
+> never writes** — which is also what P1 needs (see `_ORIG` below).
 
 ```
 -DESP_CART_RESTORE_TEST=1 -DESP_CART_RESTORE_I_HAVE_A_JUNK_CART=1
@@ -104,13 +124,28 @@ completes and destroys nothing; it cannot prove causation.
 
 **Method,** minimal risk and conclusive:
 
-1. Run P0 first so `Saves/<N>_BAK` exists and is verified.
-2. Copy that folder, flip a handful of bytes in the copy — spread them across
-   all four 8 KB SRAM banks so the bank-select path is covered too, and avoid
-   byte 0 of the file so a truncated write is not mistaken for a successful one.
-3. Restore from the mutated copy via `ESP_CART_RESTORE_SRC`.
+1. Run P0 first so `Saves/<N>_BAK` exists and is verified. **Done 2026-09-21.**
+2. Copy that folder **twice**, to `<N>_ORIG` (untouched) and `<N>_MUT`. Flip a
+   handful of bytes in `_MUT` — spread them across all four 8 KB SRAM banks so
+   the bank-select path is covered too, and avoid byte 0 of the file so a
+   truncated write is not mistaken for a successful one.
+3. Restore from `_MUT` via `ESP_CART_RESTORE_SRC`.
 4. Read back and confirm the **flipped** bytes are present on the cart.
-5. Restore `Saves/<N>_BAK` to put the cart back.
+5. Restore from **`_ORIG`** to put the cart back.
+
+**Why step 5 says `_ORIG` and not `_BAK`, which is a trap rather than a
+preference.** The harness backs the cart up *before* every restore, always to
+`<N>_BAK`, and save-only dumps take that name verbatim. So the put-it-back run
+would first overwrite `_BAK` with the cart's **mutated** contents and then
+restore from it — writing the mutations straight back and reporting PASS. The
+pristine save has to live somewhere the harness never writes, and `_BAK` is not
+that place. (`_ORIG` is also what makes step 3 safe to repeat.)
+
+**The gate reads itself.** With `ESP_CART_RESTORE_SRC` set, the harness compares
+`_MUT` against the read-back rather than the cart's own bytes — so `Step F PASS`
+*is* the P1 gate, and a no-op `/WR` now fails with a `first_diff` instead of
+passing silently. Confirm independently by diffing the `_VFY` folder against
+`_ORIG` off the card: it should show exactly the planted flips and nothing else.
 
 **Gate:** the read-back contains the mutations, at the right offsets, in every
 bank. Anything less and the write path is not proven regardless of what P0 said.
