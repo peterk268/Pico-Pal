@@ -40,8 +40,11 @@ see `docs/cart-dumping.md` §9.2 for the ladder and §9.3 for what remains.
   has never fired. Re-confirmed 2026-09-21: the Red repro still reports
   `CRC32 matches nothing in the table`.
 
-**Track 1 is now P2 (`cart_app.h`) only.** Everything electrical on the write
-side is proven, and none of it needed the timing knobs moved off their defaults.
+**Track 1 is DONE.** Everything electrical on the write side is proven, none of
+it needed the timing knobs moved off their defaults, and **P2 (`cart_app.h`)
+landed 2026-09-21** — built and building clean on both board configs, not yet
+exercised on hardware. See the P2 section below for what shipped and what the
+on-device checklist is.
 
 ## 1. Ordering principle
 
@@ -229,7 +232,7 @@ catastrophically wrong — stuck bus, wrong chip select — the round trip is th
 version that discovers it while writing bytes that were already there. Do the
 harmless one first, then the conclusive one.
 
-## P2 — `cart_app.h`: the UI
+## P2 — `cart_app.h`: the UI  *(LANDED 2026-09-21)*
 
 **Proves:** nothing electrical. It is what turns the feature from compile-time
 flags and a serial console into something usable by anyone not rebuilding
@@ -265,6 +268,220 @@ to localise.
 rename can be exercised with what is on the bench, so the UI should be finished
 and driving real dumps before Crystal arrives — at which point Crystal's first
 session is a *use* of the app rather than a bring-up of it.
+
+### What actually shipped, and the two places it departs from the plan above
+
+`cart_app.h`, `APP_CART`, a generated `images/cart.png` (rebuild with
+`tools/gen_cart_icon.py`), and the Hide Apps row. `ESP_CART_BRINGUP_TEST` and
+`ESP_CART_PROBE_TEST` went back to **0**: A/B/C passed on this board in
+September and the ladder now runs before the launcher, energises the slot and
+blocks for seconds on every boot, which makes the app it was a stepping stone to
+unpleasant to use. Turn them back on for a NEW board.
+
+**Departure 1 — the persistence change is two bytes, not a `uint16_t`.**
+`hidden_apps` sits at **offset 281**, which is odd, so declaring it `uint16_t`
+would have padded it to 282 and every existing `system.bin` would stop reading
+byte 281 as the mask — silently resetting everyone's hidden apps. It is now
+`hidden_apps` + `hidden_apps_hi`, the low byte stays put, byte 282 was trailing
+padding (so it reads back 0 = nothing hidden on an old file), `sizeof` stays 284,
+and a `_Static_assert` on the offset locks it. `g_hidden_apps` is `uint16_t` in
+RAM. Verified on the host: an old file with `0x21` at byte 281 migrates to
+`0x021`.
+
+**Departure 2 — `APP_CART` is 6, not appended after Settings.** It sits beside
+Transfer (the other "move data on and off this thing" app), which shifts
+`APP_TRANSFER` to 7 and `APP_SETTINGS` to 8. That costs one boot per existing
+card, where the saved `last_used_app` and hidden-apps bits name the neighbouring
+app before being re-saved. Called deliberately by Peter: four prototypes exist
+and nothing has shipped, so carousel order beats a storage format with no
+installed base.
+
+**Two sessions per operation, not one.** Probe in a short session, close it, show
+the sheet with the card mounted and ours, then open a second session for the job.
+A single long session would hold 5 V on the connector and the filesystem away
+from us for as long as the user reads the screen — and the app needs a mounted
+card at exactly that moment, to list restore sources and to pick a backup folder
+name nothing is using. The second session re-probes, which also catches a cart
+swapped while the sheet was up (it refuses, rather than writing one game's save
+onto another game's cart).
+
+**The `_BAK` clobber trap is closed in the app.** The console uniquifies the
+backup folder (`<base>_BAK`, `_BAK2`…`_BAK9`) from the pre-session directory
+listing, because the ESP's uniquifier only runs when a ROM is written — a
+save-only job takes the name verbatim. All ten taken is a refusal, not a
+silent overwrite of the oldest good backup.
+
+**No read-back verify pass in the app, on purpose.** `restore_sav()` on the ESP
+reads every byte back as it writes it and fails the job with
+`ESP_LINK_CART_ERR_VERIFY` on the first mismatch, so `state == DONE` already
+means verified. The harness's extra `_VFY` dump exists to compare against the
+SOURCE file, which is a P1 concern, not a user-facing one — and it would litter
+the card with a folder per restore.
+
+**Shared code, one copy.** `cart_job_wait()`, `cart_rom_verify()`,
+`cart_rom_halves_match()` and `cart_find_dumped()` moved out from behind the test
+flags to plain `ENABLE_CART_PORT` in `sd_handover.h`; the app calls them. The
+"what actually proves a dump" ranking in particular must not exist twice.
+`cart_job_wait()` grew a `tick` callback that OWNS THE DELAY when non-NULL, so
+the app runs its own ~33 ms frame loop inside each poll and the clock, battery
+and buttons stay alive across a multi-minute dump. Every existing caller passes
+`NULL` and behaves exactly as before.
+
+### First hardware run, 2026-09-21 — two bugs, both fixed
+
+**No progress bar during a dump.** `body` is created before the top and bottom
+bars, so the bars draw over it, and it carries the default theme padding on top
+of that. The bar was aligned at y=108 and landed underneath the bottom bar. The
+progress rows now sit at y=52 (text) and y=72 (bar), inside the region the file
+transfer app has already proved safe, and the bar is explicitly styled because
+the theme's default indicator is nearly the same value as its track.
+
+**"Card copy does not match" on a good dump — it was verifying a STALE FILE.**
+`cart_find_dumped()` returned the first candidate name that EXISTS, while the
+ESP's `unique_name()` writes to the first that is FREE. On a card that already
+held `POKEMON_RED.gb` the app therefore CRC'd the oldest dump of that cart — and
+worse, `REPRO_DEPATCH_ON_DUMP` had rewritten that file in place on an earlier
+harness run, so it could never match. Fixed by snapshotting the taken names with
+`cart_name_taken_mask()` while the card is still ours (the last moment it can be
+done) and looking for the candidate that is NEWLY present. The all-nine-taken
+case resolves to the last candidate, which is the one `unique_name()` overwrites.
+Both CRCs now go to the log on a mismatch, so the next occurrence is one line to
+diagnose.
+
+**A successful RESTORE reported a failure — it fell through into the ROM-verify
+tail.** `cart_run_job()` returned early for a backup but not for a restore, so
+after writing the save it went on to locate a ROM dump, CRC it off the card and
+compare against `st.crc32`. A restore writes no ROM, so that field is 0, while
+`cart_find_dumped()` cheerfully turned up an earlier dump of the same cart:
+`MISMATCH: ESP read crc32=00000000, the file on the card is 709214AE`. The cart
+had already verified every byte as it was written. Fixed with an early return,
+and the restore result screen now names the folder the previous save was backed
+up to — the one thing needed to undo it.
+
+**The Restore row read "none on card" on the first sheet only.**
+`cart_scan_saves()` reads the card directly, but it ran at the top of the app
+loop BEFORE anything had mounted — the launcher does not guarantee a mounted
+card. It then fixed itself on the next pass, because `cart_sess_close()` had
+remounted by then, which is the "press it once and it refreshes" symptom. Now
+gated on `sd_mount_retry()`.
+
+### Screen wording
+
+**No "Cart" heading anywhere in the app.** `head` holds the SUBJECT on every
+screen — the game's title on the sheet, the outcome on the result — so spending
+it on the name of the icon the user just pressed was both redundant and the one
+place that broke the pattern. The state goes there instead: **"Checking the
+slot"** from the moment the app opens — the entry screen and the loop's first
+screen deliberately say the SAME thing, because all that sits between them is
+the ESP power-up and two different headings just flash past each other. A failed
+probe gets an instruction rather than a diagnosis: "Reinsert the cartridge", or
+"Reseat the cartridge" + "It didn't read cleanly" when a cart WAS seen but its
+header would not read. `detail` stays empty unless it says something the heading
+does not — how to put a cartridge in is not that. The top bar still reads
+"Pico Pal"; that is the device's name and every app shows it.
+
+**The working dots are driven by real progress, not a timer.** Each blocking
+stage of a session (mount, unmount, lease, rail up, probe) steps them on its way
+past, so they move because something happened. A timed animation would need a
+thread this app does not have, and faking one over a blocking call is precisely
+what makes a genuine hang invisible. `s_cart_dots_obj` points at the head on the
+probe screen and at the status row during a job, where the head is busy holding
+the cart's title.
+
+### Screen geometry — worked out, not eyeballed
+
+Eyeballing it produced a 15 px dead band under the title AND two rows that were
+never visible. With `LV_DPI_DEF 130` the default theme's `PAD_DEF` is
+`lv_disp_dpx(130,16) = 13` and `BORDER_WIDTH` is 2, so `cont`'s content starts
+15 px in — which is exactly what the bars' own ±15 offsets cancel:
+
+```
+top bar    TOP_MID    -15, h 20  ->  screen   0..20
+bottom bar BOTTOM_MID +15, h 20  ->  screen 124..144
+```
+
+The old `body` was 124 tall at +7 and kept the theme's 13 px padding, so its
+content began at screen 35 (the dead band) and ran to 146 — under the bottom bar
+and off the panel. `msg` at y=92 and the first progress bar at y=108 were both
+in that dead zone.
+
+**`body` is now 160x104 with `pad_all` 0, aligned to screen y=20**, so a child's
+y is a pixel offset from the bottom of the top bar and the last usable row
+starts at `104 - 13 = 91`. Only `body` changed: `cont` keeps the theme padding
+the bars are written against, and zeroing THAT is what puts the bars off-screen
+(`step_app.h` says the same).
+
+The sheet carries a title, ONE summary line and four action rows. Two header
+lines plus four rows does not fit in 104 px, which is why the MBC and the sizes
+were merged — `MBC3   1 MB   32 KB save   RTC`. The third line is a CONTEXT line
+that describes the selected row, which is a better home for "Writes to the
+cartridge" than the footer it used to sit on (where it was invisible anyway).
+
+### The working indicator is a bar, not dots
+
+Dots appended to a CENTRED label change its width, so each step shoved the text
+sideways — and since the SD lease takes most of the wait, the text sat still and
+then lurched once, which reads as a glitch rather than as progress. A bar moves
+without touching a glyph. It is still driven by real progress: each of the five
+blocking stages of `cart_sess_open()` steps it. During a job the session owns
+the first `CART_OPEN_SPAN`% and the job's own percentage maps into the rest, so
+the whole operation is ONE bar that only goes forwards instead of one that
+fills, resets and fills again.
+
+### Flash cartridge — placeholder row
+
+`CART_ACT_FLASH` is listed on every cart, greyed even when selected, with the
+context line reading "Not available yet"; A swallows the press. The ESP side
+(`esp_link_cart_flash_rom`) and the design (`docs/cart-flashing.md`) exist —
+nothing here calls them. It is listed now so the sheet's spacing was laid out
+for its final row count rather than re-tuned when it lands. It is offered on
+every cart because whether a cart is flashable cannot be known without a JEDEC
+probe, so a row that appeared and vanished would be worse than one that says so.
+
+### Hot-swapping and batch dumping
+
+**The slot is already dead on every screen the user can act on**, and that falls
+out of the two-session design rather than being bolted on: `cart_sess_close()`
+runs `cart_power(OFF)` — which is the SRAM disable — before the sheet, the
+confirm and the result are drawn. So a cart can be pulled at any of them. What
+was missing was saying so, and a way to pick up a swap that happened mid-sheet:
+
+- The sheet's status row reads **"Slot is off - safe to swap"** whenever the
+  selected action is not Restore (which keeps its own "Writes to the cartridge"
+  warning).
+- The result screen says the same and keeps `A: OK`, so a stack of carts is
+  **swap → A → A** per cart: A dismisses the result, the loop re-probes, and the
+  sheet comes back describing the new cart.
+- Swapping while the sheet is already up is no longer an error. `cart_run_job()`
+  returns `CART_JOB_SWAPPED` from its re-probe — nothing has been written at
+  that point — and the app loops straight back to a fresh probe instead of
+  showing "A different cart is in the slot" on a failure screen.
+
+While fixing it: the app now runs `repro_depatch_file()` on a finished dump like
+the harness does, **strictly after** `cart_rom_verify()` and after the rename. It
+modifies the file, so patching before the compare would manufacture exactly the
+mismatch above. A dump that had save patches removed says so on the result
+screen.
+
+### On-device checklist
+
+1. Home screen shows Cart between G-Meter and Transfer, with the new icon.
+2. Empty slot → "No cartridge in the slot", A retries, B leaves.
+3. Red repro → sheet shows the title, `MBC3 + Save`, `ROM 1 MB   Save 32 KB`.
+4. Dump → progress bar moves, result names the file, tag reads **(repro)** and
+   the ROM lands in `GBC/` with its save in `GBC/Saves/<name>/`. Dump the SAME
+   cart twice in a row: the second lands at `_2` and must still verify — that is
+   the stale-file regression.
+5. B during a dump stops it; B during a restore is ignored (by design).
+5b. The result screen offers **A: OK only** and lands back on the sheet. B does
+   nothing there: it means "leave the app" on the sheet alone, so it can never
+   exit from the screen the user has just finished working on.
+6. Back up the save → lands in `_BAK`; do it twice → the second lands in `_BAK2`.
+7. Restore → confirm screen appears first; L/R walks the source folders; the
+   cart's own folder is offered first; the result reads "Save restored" and
+   names the `_BAK` folder (NOT a CRC mismatch — that was the fall-through).
+8. Settings → Hide Apps → Cart hides it, and survives a reboot (this is the row
+   that proves the two-byte mask migration works end to end).
 
 ---
 

@@ -258,8 +258,14 @@
  * probe below, because step A energises the connector on its own.
  *
  * Needs ENABLE_CART_PORT, i.e. a v6 board (board_rev.h). */
+/* OFF since cart_app.h landed (P2). A/B/C all PASSED on hardware 2026-09-17 and
+ * the ladder has nothing left to prove on this board -- but it runs BEFORE the
+ * launcher, energises the slot to 5 V and blocks for seconds on every boot, so
+ * leaving it on makes the app it was a stepping stone to unpleasant to use.
+ * Turn it back on for a NEW board, where steps A and B (meter the rails, loopback
+ * an empty slot) are still the only way in. */
 #ifndef ESP_CART_BRINGUP_TEST
-#define ESP_CART_BRINGUP_TEST 1
+#define ESP_CART_BRINGUP_TEST 0
 #endif
 
 /* How long to DWELL in each rail mode during step A, so there is time to get a
@@ -280,8 +286,11 @@
  * empty board, or a missing cart reads as a failure of everything above it.
  *
  * This powers the slot at 5 V. Do not run it with an accessory plugged in. */
+/* OFF with its parent (see above). The Cart app probes on entry and puts the
+ * same header, both checksums and the decoded sizes on the screen, so a probe
+ * at boot is now a slower duplicate of a thing you can do with a button. */
 #ifndef ESP_CART_PROBE_TEST
-#define ESP_CART_PROBE_TEST 1
+#define ESP_CART_PROBE_TEST 0
 #endif
 
 /* ---- Bus cycle shaping for the bring-up run ----
