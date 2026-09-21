@@ -482,6 +482,16 @@
  * checksum in this file. Back to 0 because the ESP's uniquifier never
  * overwrites, so leaving it on means every boot leaves another <NAME>_2, _3 on
  * the card. Turn it back on for a new cartridge. */
+/* ON for ONE BOOT alongside P1 (see the restore flags below), and the pairing is
+ * deliberate rather than convenient. main.c runs the dump test BEFORE the
+ * restore test, so this boot captures the cart's PRISTINE ROM and save in the
+ * moments before P1 mutates the SRAM -- and re-dumping the ROM re-checks its
+ * CRC32 against 709214AE, which is a free regression statement that P0's writes
+ * went nowhere near flash.
+ *
+ * ONE boot. The uniquifier never overwrites, so a second boot leaves a
+ * POKEMON_RED_2 -- and worse, after P1 that second dump would capture the
+ * MUTATED save under a name that looks pristine. */
 #ifndef ESP_CART_DUMP_TEST
 #define ESP_CART_DUMP_TEST 0
 #endif
@@ -533,25 +543,56 @@
  * The harness still backs the cartridge's existing save up first and verifies
  * the write by reading it back, but a backup written to a card you then pull is
  * no backup at all. Use a cart whose save you are willing to lose. */
-/* ON for P0 of docs/cart-saves-rtc.md (Track 1): the step F round trip, which is
- * the FIRST TIME /WR ever drives a cartridge with SRAM unlocked. The cart in the
- * slot must be the POKEMON RED REPRO -- genuine 32 KB battery SRAM, already read
- * from, and expendable. NOT the Yellow repro: it is batteryless and re-copies
- * SRAM from ROM banks 0x44-0x47 at every power-up, so a perfectly good write
- * reads back as a failure (docs/cart-batteryless-saves.md).
+/* PASSED ON HARDWARE 2026-09-21, both phases, on the Pokemon Red repro, and
+ * back to 0 because this writes to the cartridge on EVERY boot:
+ *   P0 (round trip, ESP_CART_RESTORE_SRC "")          -- two boots, both PASS.
+ *   P1 (different content, SRC "POKEMON_RED_MUT")     -- PASS, which is the one
+ *      that proves the write path WRITES rather than merely completing.
+ * Cart restored from POKEMON_RED_ORIG afterwards and verified byte-identical.
+ * Timing knobs were untouched throughout (SETTLE_US/ACCESS_US/CLOCK_HZ all 0).
+ *
+ * To run it again: the cart must be the RED repro -- genuine 32 KB battery SRAM
+ * and expendable. NOT the Yellow repro, which is batteryless and re-copies SRAM
+ * from ROM banks 0x44-0x47 at every power-up, so a perfectly good write reads
+ * back as a failure (docs/cart-batteryless-saves.md).
  *
  * DO NOT RE-RUN BLIND AFTER A FAILURE. The backup is a save-only dump, so the
  * ESP takes the name VERBATIM -- the uniquifier only runs for ROMs. A second
  * boot therefore overwrites Saves/POKEMON_RED_BAK with whatever the cart holds
  * *now*, which after a failed write is the damaged save, and the good backup is
- * gone. Copy _BAK off the card before re-running.
- *
- * Back to 0 once P0 passes: this writes to the cartridge on every boot. */
+ * gone. Keep the pristine copy in a folder this harness never writes. */
 #ifndef ESP_CART_RESTORE_TEST
-#define ESP_CART_RESTORE_TEST 1
+#define ESP_CART_RESTORE_TEST 0
 #endif
 #ifndef ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
-#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 1
+#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 0
+#endif
+
+/* Which folder under GBC/Saves the restore reads from. "" is the round trip
+ * (restore the cart's own backup), which is P0 and is now PASSED.
+ *
+ * P1: point it at a copy of that verified save with bytes flipped across all
+ * four 8 KB banks. This is the phase P0 structurally CANNOT replace -- a round
+ * trip writes the bytes already on the cart, so a /WR that never asserts reads
+ * back identical and PASSES having written nothing. With a different-content
+ * source the harness compares the SOURCE against the read-back, so a no-op
+ * write path finally fails with a first_diff.
+ *
+ * PUT THE CART BACK with "POKEMON_RED_ORIG" on the following boot -- NOT with
+ * "" and NOT with _BAK. The harness re-dumps the cart over Saves/<N>_BAK before
+ * every restore, so by then _BAK holds the MUTATED save; restoring from it
+ * would write the mutations straight back and report PASS. _ORIG is a folder
+ * the harness never writes, which is the whole reason it exists.
+ *
+ * Both folders are generated in cart_p1/ -- see cart_p1/MUTATIONS.txt for the
+ * 16 planted offsets. */
+/* BACK TO "" ON PURPOSE. This is inert while ESP_CART_RESTORE_TEST is 0, but it
+ * is the value whoever turns that flag back on inherits -- and "" is the round
+ * trip, the only setting that cannot write foreign bytes onto a cartridge. A
+ * leftover folder name here would silently make someone's first re-run a
+ * destructive restore from a folder they have forgotten the contents of. */
+#ifndef ESP_CART_RESTORE_SRC
+#define ESP_CART_RESTORE_SRC ""
 #endif
 
 #if ESP_CART_DUMP_TEST && !ENABLE_CART_PORT
