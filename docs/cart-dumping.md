@@ -994,8 +994,8 @@ and B need **no cartridge**; do them with the slot empty.
 | C | `CART_PROBE` with a cart in | address bus, `nRD`, mux B path, 5 V translation | Nintendo logo matches and the header checksum recomputes |
 | D | `CART_DUMP_START` ROM | banking (and the MBC1 hole, on a large MBC1 cart) | global checksum equals the header's |
 | E | `CART_DUMP_START` SAV | `CS_SRAM`, the SRAM unlock, and the clock | the `.sav` opens in the emulator with your real save; on an MBC3 cart the file is 48 bytes longer than the RAM |
-| F | `CART_RESTORE` to a **junk cart** | write path, hold timing (§4.4) | verify pass, byte-identical read-back |
-| G | `CART_RESTORE` of an emulator-written `.sav` | the round trip | a real Game Boy sees the save |
+| F | `CART_RESTORE` to a **junk cart** | write path, hold timing (§4.4) | verify pass, byte-identical read-back — **PASSED 2026-09-21**, both as a round trip and with different content |
+| G | `CART_RESTORE` of an emulator-written `.sav` | the round trip | a real Game Boy sees the save — blocked on the GBA SP |
 
 Step B is the one worth appreciating: because `MODE_SELECT` routes the data bus
 away from the connector in accessory mode, the entire shift-register path can be
@@ -1112,6 +1112,41 @@ timestamp stamped at dump time, so it differs between the backup and the
 read-back **by design**; comparing it would fail every MBC3 cart for a reason
 that is not a fault.
 
+> **PASSED ON HARDWARE 2026-09-21** on the Pokémon Red repro, at default timing
+> (`SETTLE_US`/`ACCESS_US`/`CLOCK_HZ` all still 0). Both halves, because the
+> round trip alone is not sufficient:
+>
+> - **Round trip** (`ESP_CART_RESTORE_SRC ""`), two boots, both `Step F PASS`.
+> - **Different content** (`SRC "POKEMON_RED_MUT"`, 16 flips spread across all
+>   four 8 KB banks), `Step F PASS` — comparing the *source* against the
+>   read-back, so the planted bytes are provably on the cartridge.
+>
+> **The second one is not redundant, and the reason is structural.** A round
+> trip writes the bytes the cart already holds. If `/WR` never asserted — dead
+> strobe, mux on the wrong side, hold time too short to latch — the cart still
+> holds exactly those bytes, the read-back matches, and **F passes having
+> written nothing.** A no-op write path is indistinguishable from a working one
+> under a round trip. Only different content can prove causation. Do both, in
+> that order: the round trip is the safety net that discovers a catastrophically
+> wrong bus while writing bytes that were already there.
+>
+> Watch the log line, not just the verdict. `Step F/G: restoring Saves/<N>/...`
+> carries the suffix `(round trip — same bytes back)` **only** in round-trip
+> mode; if it appears when you meant to test different content, the source
+> folder did not take and the PASS proves nothing new.
+>
+> Two ways this leaves a loaded gun on the SD card, both from the same cause —
+> a save-only dump takes its name **verbatim**, because the ESP's uniquifier
+> only runs for ROMs, so every run re-dumps the cart over the same `<N>_BAK`:
+>
+> - After a *failed* write, re-running overwrites the good backup with the
+>   damaged save — and this harness's own "restore from the backup" advice then
+>   names a file that no longer holds the original.
+> - After a *successful* different-content write, `<N>_BAK` holds the **mutated**
+>   save under a name that reads like a good one. Putting the cart back must
+>   therefore restore from a separate untouched folder (`<N>_ORIG`), never from
+>   `<N>_BAK` — which would write the mutations straight back and report PASS.
+
 ### 9.3 After bring-up
 
 1. ~~RP2350 client wrappers in `esp_link.c` + the `CART_STATUS` poll.~~ **Done**
@@ -1131,11 +1166,22 @@ that is not a fault.
    `ESP_CART_RESTORE_I_HAVE_A_JUNK_CART` (F/G, writes to the cartridge), both in
    `sd_handover.h`. See §9.2 for why D/E verify from our own filesystem, why the
    ROM and save go out as one job, and why step D's verdict is ranked rather
-   than a single checksum compare. Not yet run on hardware.
-4. `cart_app.h` — the UI. Probe → confirm sheet (title, MBC, sizes) → progress
-   → "dumped, added to your library". Needs the SD-busy affordance the WiFi
-   transfer app already has. It owns the session, and so owns calling
-   `cart_rename_to_canonical()` after `sd_give()` + remount.
+   than a single checksum compare. **D/E passed 2026-09-18; F passed
+   2026-09-21** (both round trip and different-content — see §9.2). G is blocked
+   on the GBA SP.
+4. `cart_app.h` — the UI, and **the only thing left in Track 1 of
+   `docs/cart-saves-rtc.md`**; everything electrical on the write side is now
+   proven. Probe → confirm sheet (title, MBC, sizes) → progress → "dumped, added
+   to your library". Needs the SD-busy affordance the WiFi transfer app already
+   has. It owns the session, and so owns calling `cart_rename_to_canonical()`
+   after `sd_give()` + remount.
+
+   **Land the persistence change first and on its own:** `APP_COUNT` is exactly
+   8 and `system_settings_t.hidden_apps` is a `uint8_t`, so adding `APP_CART`
+   needs it widened to `uint16_t` — watch the 284-byte `_Static_assert` — or the
+   Hide Apps row for Cart silently never persists and `(1u << APP_COUNT) - 1`
+   truncates to `0xFF` in the sanitiser. It touches `system.bin`; a
+   settings-migration bug found alongside new UI is twice the work to localise.
 5. ~~**Make the emulator round-trip the MBC3 clock** (§7.3.1).~~ **Done
    2026-09-11**, and it needed no `walnut_cgb.h` change at all — `rtc_real`/
    `rtc_latched` are already reachable from `sd.h`, so the whole fix is in the

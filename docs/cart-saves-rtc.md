@@ -22,15 +22,26 @@ see `docs/cart-dumping.md` §9.2 for the ladder and §9.3 for what remains.
 | D | ROM dump — Pokémon Red repro, CRC32 stable across two independent reads | 2026-09-18 |
 | E | Save dump — `save.sav` written, **and the emulator played the dumped ROM off it at 60 fps** | 2026-09-18 |
 | — | Flash repair — two erased sectors reprogrammed, cart back to `crc32=709214AE` | 2026-09-19 |
+| **P0** | **Step F round trip — first `/WR` into a cart with SRAM unlocked** | **2026-09-21** |
+| **P1** | **Different-content write — the write path provably WRITES** | **2026-09-21** |
 
 **Written but never executed against silicon:**
 
-- `restore_sav()` (`esp_link_cart.c:1370`) — the save write path.
-- `mbc3_rtc_write()` (`esp_link_cart.c:480`) — the clock write path.
-- `esp_link_cart_restore_test()` (`sd_handover.h:895`) — the F/G harness.
+- ~~`restore_sav()` (`esp_link_cart.c:1370`) — the save write path.~~ **Run and
+  passed 2026-09-21**, both round trip (P0) and different content (P1), at
+  default timing. Its per-chunk inline read-back verify also works.
+- `mbc3_rtc_write()` (`esp_link_cart.c:480`) — the clock write path. Still
+  unrun: the Red repro has no RTC, which is exactly why P0/P1 used it. First
+  execution is P5, on the Crystal.
+- ~~`esp_link_cart_restore_test()` (`sd_handover.h:895`) — the F/G harness.~~
+  **Run 2026-09-21**, four times across P0/P1 and the put-the-cart-back boot.
 - `cart_rename_to_canonical()` (`sd.h:758`) — it is *called* by the dump test,
   but has never had a CRC32 that actually hits `cart_name_db.h`, so the rename
-  has never fired.
+  has never fired. Re-confirmed 2026-09-21: the Red repro still reports
+  `CRC32 matches nothing in the table`.
+
+**Track 1 is now P2 (`cart_app.h`) only.** Everything electrical on the write
+side is proven, and none of it needed the timing knobs moved off their defaults.
 
 ## 1. Ordering principle
 
@@ -110,9 +121,72 @@ never run. That separation is the point — P0 isolates the RAM write path.
 > never provide the "a real Game Boy loaded my save" proof, which is why that
 > claim lives in Track 2.
 
-## P1 — Different-content write: the phase F cannot replace
+## P1 — Different-content write: the phase F cannot replace — **PASSED ON HARDWARE 2026-09-21**
 
 **Proves:** that the write path actually *writes*.
+
+> **Result.** 16 flips planted across all four 8 KB banks (`cart_p1/`, offsets in
+> `MUTATIONS.txt`), restored from `Saves/POKEMON_RED_MUT`, read back to `_VFY`:
+> `Step F PASS — 32768 bytes ... byte-identical`. The log line reads
+> `restoring Saves/POKEMON_RED_MUT/save.sav onto the cart` with **no**
+> `(round trip — same bytes back)` suffix, which is how you confirm the
+> different-content path actually ran rather than the harness quietly falling
+> back to the round trip. The comparison is source-vs-read-back, so PASS here
+> means the planted bytes are physically on the cartridge. **The write path
+> writes.**
+>
+> Same boot re-dumped the ROM: `crc32=709214AE`, identical to the value from
+> before P0 — so the save writes went nowhere near flash. Step D landed in case
+> 6 (`D_REPRO`) as expected for this cart.
+>
+> Timing knobs were still at their 0 defaults for this too.
+>
+> **The cart was put back** on the following boot, restoring from
+> `POKEMON_RED_ORIG` with the dump test off: `Step F PASS`. The Pokémon Red
+> repro is byte-identical to how it started, and all three restore flags are
+> back to 0.
+>
+> **`POKEMON_RED_BAK` on the SD card now holds the MUTATED save**, because the
+> put-back boot dumped the cart *before* restoring it and the cart still had the
+> flips on it at that moment. The name reads like a good backup and the contents
+> are the corrupted version — delete it, or keep that straight. This is the
+> `_BAK` trap below, firing on the success path rather than the failure path.
+>
+> **Reproducing it:** `tools/cart_mutate_save.py <verified.sav> <outdir>` writes
+> the `_ORIG`/`_MUT` pair plus a `MUTATIONS.txt` manifest. The pair itself is
+> not kept in the repo — it is derived, and it is specific to one cartridge's
+> save. What was planted on 2026-09-21 (source `crc32=616AA5D8`, mutated
+> `crc32=FC1C5FA8`):
+>
+> | bank | offset | old → new | | bank | offset | old → new |
+> |---|---|---|---|---|---|---|
+> | 0 | `0x0001` | `FF` → `A5` | | 2 | `0x4001` | `70` → `2A` |
+> | 0 | `0x0ABC` | `FF` → `A5` | | 2 | `0x4ABC` | `00` → `5A` |
+> | 0 | `0x1000` | `FE` → `A4` | | 2 | `0x5000` | `10` → `4A` |
+> | 0 | `0x1FFF` | `FF` → `A5` | | 2 | `0x5FFF` | `12` → `48` |
+> | 1 | `0x2001` | `D7` → `8D` | | 3 | `0x6001` | `00` → `5A` |
+> | 1 | `0x2ABC` | `FF` → `A5` | | 3 | `0x6ABC` | `00` → `5A` |
+> | 1 | `0x3000` | `FF` → `A5` | | 3 | `0x7000` | `A2` → `F8` |
+> | 1 | `0x3FFF` | `FF` → `A5` | | 3 | `0x7FFF` | `01` → `5B` |
+>
+> **The Red repro's SRAM held no actual save** — banks 0 and 1 read as
+> uninitialised noise (no `0x00` bytes at all, ~48% `0xFF`), which is expected:
+> this cart's own game code cannot save, its SRAM-enable opcode having been
+> replaced by a call into a bootleg flash handler. That does not weaken anything
+> here. P0/P1 prove the *transport*, and 32768 bytes surviving a write and a
+> read-back prove it whatever the bytes mean. It is in fact mildly useful
+> evidence on its own: uninitialised-but-stable content that round-tripped
+> identically across power cycles is real battery-backed SRAM, not a floating
+> bus.
+>
+> Three things about that offset choice are deliberate. **Just past each bank
+> boundary** (`0x0001`/`0x2001`/`0x4001`/`0x6001`) is what proves the bank
+> switch landed rather than every write piling into bank 0. **Each bank's last
+> byte** (`0x1FFF`/`0x3FFF`/…) catches a write truncated at the far end. And
+> **no new value is `0x00` or `0xFF`** — those are what a dead bus reads, so a
+> planted byte that happened to equal one could not be told apart from a
+> failure. Offset 0 of the file is skipped for the same reason the method says
+> to skip it.
 
 **This is the gap that matters, and it is structural.** Step F restores the
 cartridge's own bytes and then reads them back to compare. If `/WR` never
