@@ -891,7 +891,7 @@ flags: assume you are debugging blind, because you are.
 | `esp32/components/esp_link_device/esp_link_cart.c/.h` | ESP | pin map, power mux, bus primitives, MBC logic, dump task |
 | `esp_link_proto.h` | shared | commands + payload structs above |
 | `esp_link.c/.h` | RP2350 | client wrappers — **not yet written**, §9.3 |
-| `cart_app.h` | RP2350 | the UI — **not yet written**, §9.3 |
+| `cart_app.h` | RP2350 | the UI — **written 2026-09-21**, §9.3 |
 
 ---
 
@@ -1011,7 +1011,7 @@ All three are reachable from the console build as `ESP_CART_SETTLE_US`,
 ESP choose 2 µs / 2 µs / 8 MHz); the bring-up test passes them on every
 `CART_POWER`. They are runtime fields on the wire precisely so that walking them
 costs no firmware bump on either chip — which only helps if a caller actually
-sends them, so don't hardcode zeros in `cart_app.h` either.
+sends them, so don't hardcode zeros in `cart_app.h` either. (It does not: `cart_sess_open()` passes all three through.)
 
 **The ladder is strictly ordered, and the test enforces it.** Step C is skipped
 when step B did not pass: a cartridge read goes over the very data registers
@@ -1083,7 +1083,7 @@ still validates, is what a reproduction cartridge looks like.
 So the dump is trusted. Repros are a small minority of what anyone dumps, and
 making that minority pay a second full read to learn nothing new is the wrong
 default — while telling them their good dump is "inconclusive" is just alarming.
-**`cart_app.h` should surface this as a quiet `(repro)` tag beside the title,
+**`cart_app.h` surfaces this as a quiet `(repro)` tag beside the title,
 not as a warning.**
 
 `ESP_CART_DUMP_REPEAT=1` remains available and is off by default. It reads the
@@ -1169,19 +1169,22 @@ that is not a fault.
    than a single checksum compare. **D/E passed 2026-09-18; F passed
    2026-09-21** (both round trip and different-content — see §9.2). G is blocked
    on the GBA SP.
-4. `cart_app.h` — the UI, and **the only thing left in Track 1 of
-   `docs/cart-saves-rtc.md`**; everything electrical on the write side is now
-   proven. Probe → confirm sheet (title, MBC, sizes) → progress → "dumped, added
-   to your library". Needs the SD-busy affordance the WiFi transfer app already
-   has. It owns the session, and so owns calling `cart_rename_to_canonical()`
-   after `sd_give()` + remount.
+4. ~~`cart_app.h` — the UI.~~ **Written 2026-09-21**, which closes Track 1 of
+   `docs/cart-saves-rtc.md`; not yet exercised on hardware. Probe → confirm
+   sheet (title, MBC, sizes) → progress → result, with the canonical rename
+   after `sd_give()` + remount. It runs **two sessions per operation** (probe,
+   close, sheet, job) so the slot is not left at 5 V and the card is mounted and
+   ours while the sheet is up — which is what lets it list restore sources and
+   uniquify the backup folder. The full write-up, including where it departs
+   from this plan, is in `cart-saves-rtc.md` §P2.
 
-   **Land the persistence change first and on its own:** `APP_COUNT` is exactly
-   8 and `system_settings_t.hidden_apps` is a `uint8_t`, so adding `APP_CART`
-   needs it widened to `uint16_t` — watch the 284-byte `_Static_assert` — or the
-   Hide Apps row for Cart silently never persists and `(1u << APP_COUNT) - 1`
-   truncates to `0xFF` in the sanitiser. It touches `system.bin`; a
-   settings-migration bug found alongside new UI is twice the work to localise.
+   The persistence change is **two bytes, not a `uint16_t`**: `hidden_apps` sits
+   at offset 281, which is odd, so a `uint16_t` there would pad to 282 and every
+   existing `system.bin` would stop reading byte 281 as the mask. It is
+   `hidden_apps` + `hidden_apps_hi` instead, `sizeof` stays 284, and a
+   `_Static_assert` on the offset locks the low byte in place. `APP_CART` is 6
+   (beside Transfer), not appended — a deliberate one-boot shift of the saved
+   `last_used_app`/hidden bits, taken because nothing has shipped.
 5. ~~**Make the emulator round-trip the MBC3 clock** (§7.3.1).~~ **Done
    2026-09-11**, and it needed no `walnut_cgb.h` change at all — `rtc_real`/
    `rtc_latched` are already reachable from `sd.h`, so the whole fix is in the
@@ -1248,7 +1251,7 @@ in `board_rev.h` for that reason.
 | `ENABLE_ESP` | 0 | 1 | the co-processor link |
 | `BOARD_HAS_ACCESSORY` | 0 | 1 | IOX P17 is a chip-select output, not card-detect |
 | `BOARD_HAS_IR_LED` | 1 | **0** | the emitter/receiver came off the board |
-| `ENABLE_CART_PORT` | 0 | 1 | the cart wrappers and (later) `cart_app.h` |
+| `ENABLE_CART_PORT` | 0 | 1 | the cart wrappers, `cart_app.h` and `APP_CART` |
 
 Each derived flag is `#ifndef`-wrapped, so an explicit `-DFLAG=x` still wins.
 That is deliberate and load-bearing: it keeps the **bodged v5 prototype** — ESP

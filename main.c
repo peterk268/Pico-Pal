@@ -99,6 +99,10 @@
 // After sd.h + usb_msc.h + esp_link.h + battery.h: the File Transfer app
 // (APP_TRANSFER) -- USB mass storage, and Wi-Fi when there is an ESP to host it.
 #include "file_transfer.h"
+// After sd.h + esp_link.h + sd_handover.h + audio.h: the Cart app (APP_CART) --
+// dump a real cartridge to the card, and write a save back onto it. It reuses
+// sd_handover.h's job poller and ROM verify, so it must follow that include.
+#include "cart_app.h"
 // After gpu.h + esp_link.h: the "Updating Co-Processor" flash screen callback.
 #include "esp_link_ui.h"
 // After esp_link.h: the Pokewalker packet layer (framing, checksum, 0xAA
@@ -726,6 +730,10 @@ int main(void)
 		// an ESP. USB needs no co-processor, so this is no longer ESP-gated.
 		if (chosen == APP_TRANSFER) { run_file_transfer_app(); while (1) { tight_loop_contents(); } }
 		if (chosen == APP_SETTINGS) { run_settings_app(); while (1) { tight_loop_contents(); } }
+#if ENABLE_CART_PORT
+		// Cart: dump the cartridge in the slot / write a save back (B reboots home).
+		if (chosen == APP_CART) { run_cart_app(); while (1) { tight_loop_contents(); } }
+#endif
 		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
 	}
 

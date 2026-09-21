@@ -310,8 +310,13 @@ done:
 // the restore test on would drag the whole dump test in with it and re-dump the
 // cartridge on every boot -- and since the uniquifier never overwrites, each of
 // those boots would leave another POKEMON_RED_2, _3, _4 on the card.
-#if ENABLE_CART_PORT && (ESP_CART_DUMP_TEST || ESP_CART_RESTORE_TEST || \
-                         ESP_CART_FLASH_TEST)
+// Guarded on the BOARD, not on the test flags, because cart_app.h reuses every
+// helper in this block for the user-facing dump — the poller, the ROM verify and
+// the uniquified-name search are the same operations whether a serial ladder
+// step or a button on the home screen started them. Keeping a second copy in the
+// app is how the two would drift, and the verify in particular encodes a ranking
+// of evidence (see the verdict comments below) that must not exist twice.
+#if ENABLE_CART_PORT
 
 // ---- Ladder steps D-G: real dumps over the lease (docs/cart-dumping.md §9.2)
 //
@@ -339,7 +344,6 @@ done:
 
 #define CART_DUMP_WATCHDOG_MS 8000u
 
-#if ESP_CART_DUMP_TEST
 // Both halves of a dumped ROM, compared. This is what separates "the bus is
 // broken" from "the header over-declares the size", which is the normal case on
 // a repro cart flashed onto a chip bigger than the game: banks past the real
@@ -414,14 +418,22 @@ static bool cart_rom_verify(const char *path, uint32_t *size_out,
     return true;
 }
 
-#endif // ESP_CART_DUMP_TEST (ROM-file helpers; the restore test needs none)
-
 // Drive a started job to completion. Feeds the watchdog on every poll, so the
 // dog window only has to cover one round trip rather than the whole dump. Gives
 // up on a STALL rather than a total elapsed time: that scales itself to the
 // cartridge (2 MB legitimately takes many times longer than a 32 KB save) while
 // still catching a wedged job in seconds.
-static bool cart_job_wait(esp_link_cart_status_t *out, const char *tag) {
+//
+// `tick` is the UI's way in, and it OWNS THE DELAY when it is non-NULL: the
+// serial path just sleeps ESP_CART_DUMP_POLL_MS between polls, but cart_app.h
+// has to keep LVGL, the clock and the buttons alive across a multi-minute dump,
+// which means running its own ~33 ms loop inside that quarter second. Returning
+// false from it asks to stop, and is reported exactly like a stall so that every
+// caller's existing abort path covers it. NULL keeps the original behaviour.
+typedef bool (*cart_tick_cb_t)(const esp_link_cart_status_t *st);
+
+static bool cart_job_wait(esp_link_cart_status_t *out, const char *tag,
+                          cart_tick_cb_t tick) {
     uint32_t last_done = 0xFFFFFFFFu;
     uint32_t last_progress_ms = to_ms_since_boot(get_absolute_time());
     uint32_t last_print = 0;
@@ -453,29 +465,97 @@ static bool cart_job_wait(esp_link_cart_status_t *out, const char *tag) {
             printf("[cart_dump]   %s %lu/%lu bytes (%u%%)\n", tag,
                    (unsigned long)out->done, (unsigned long)out->total, pct);
         }
-        sleep_ms(ESP_CART_DUMP_POLL_MS);
+        if (tick) {
+            if (!tick(out)) {
+                printf("[cart_dump] %s: stop requested at %lu/%lu bytes\n", tag,
+                       (unsigned long)out->done, (unsigned long)out->total);
+                return false;
+            }
+        } else {
+            sleep_ms(ESP_CART_DUMP_POLL_MS);
+        }
     }
 }
 
-#if ESP_CART_DUMP_TEST
+// The ESP's candidate name for index i: 1 => base, else base_i. Mirrors
+// unique_name() in esp_link_cart.c and must keep mirroring it.
+static void cart_candidate_name(const char *base, int i, char *out, size_t n) {
+    if (i == 1) snprintf(out, n, "%s", base);
+    else        snprintf(out, n, "%s_%d", base, i);
+}
+
+// Which candidate names are ALREADY taken, as a bitmask over i = 1..9. The test
+// is ROM file OR save folder because that is exactly what unique_name() skips
+// over -- the pair has to stay consistent or a dump's save is orphaned.
+//
+// Call this while the card is OURS and BEFORE the lease. It is the snapshot
+// cart_find_dumped() below needs to tell the file the ESP just wrote apart from
+// one that was already sitting there.
+static uint16_t cart_name_taken_mask(const char *base, const char *ext) {
+    uint16_t mask = 0;
+    char name[ESP_LINK_CART_NAME_MAX + 8], path[224];
+    FILINFO fno;
+    for (int i = 1; i < 10; ++i) {
+        cart_candidate_name(base, i, name, sizeof(name));
+        snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
+        bool taken = (f_stat(path, &fno) == FR_OK);
+        if (!taken) {
+            snprintf(path, sizeof(path), "GBC/Saves/%s", name);
+            taken = (f_stat(path, &fno) == FR_OK);
+        }
+        if (taken) mask |= (uint16_t)(1u << i);
+        watchdog_update();
+    }
+    return mask;
+}
+
 // The ESP uniquifies a ROM dump's name (base, then base_2 .. base_9) and does
 // NOT report which one it settled on, so find it. This is also a real test of
 // the paired uniquifier: the whole point of that fix was that the ROM and its
 // save FOLDER must bump together, so whichever name we find here, the matching
 // Saves/<name> is the one that has to exist.
-static bool cart_find_dumped(const char *base, const char *ext,
+//
+// `before` is cart_name_taken_mask() from before the dump, and it is what makes
+// this correct on a card that has been dumped to before. THE BUG IT FIXES: the
+// ESP writes to the LOWEST FREE index, while "first name that exists" finds the
+// LOWEST TAKEN one -- i.e. the OLDEST dump. Verifying that file against the CRC
+// the ESP just reported then reports a write-side corruption that never
+// happened, and on this bench it did: an earlier dump left POKEMON_RED.gb on the
+// card, REPRO_DEPATCH_ON_DUMP then rewrote it in place, and the next app dump
+// compared the cart against a stale, deliberately-modified file.
+//
+// `before == 0` (no snapshot available) falls back to the old behaviour, which
+// is the same answer on a card that had none of these names.
+static bool cart_find_dumped(const char *base, const char *ext, uint16_t before,
                              char *found, size_t found_sz) {
     char path[224];
+    FILINFO fno;
+    // Pass 1: a name that was free before the dump and holds a ROM now. That is
+    // the file the ESP just created, and there can only be one.
     for (int i = 1; i < 10; ++i) {
-        if (i == 1) snprintf(found, found_sz, "%s", base);
-        else        snprintf(found, found_sz, "%s_%d", base, i);
+        if (before & (1u << i)) continue;
+        cart_candidate_name(base, i, found, found_sz);
         snprintf(path, sizeof(path), "GBC/%s.%s", found, ext);
-        FILINFO fno;
+        if (f_stat(path, &fno) == FR_OK) return true;
+    }
+    // All nine were taken before the dump: unique_name() falls through on its
+    // LAST candidate and overwrites that one, so that is the file.
+    if ((before & 0x03FEu) == 0x03FEu) {
+        cart_candidate_name(base, 9, found, found_sz);
+        snprintf(path, sizeof(path), "GBC/%s.%s", found, ext);
+        return f_stat(path, &fno) == FR_OK;
+    }
+    // Pass 2: no snapshot to work from. Same answer as the old behaviour, which
+    // is correct whenever the card had none of these names to begin with.
+    for (int i = 1; i < 10; ++i) {
+        cart_candidate_name(base, i, found, found_sz);
+        snprintf(path, sizeof(path), "GBC/%s.%s", found, ext);
         if (f_stat(path, &fno) == FR_OK) return true;
     }
     return false;
 }
 
+#if ESP_CART_DUMP_TEST
 void esp_link_cart_dump_test(void) {
     printf("\n===== CART DUMP TEST (ladder D/E, docs/cart-dumping.md 9.2) =====\n");
     printf("[cart_dump] The slot goes to 5 V. UNPLUG ANY ACCESSORY.\n");
@@ -579,7 +659,7 @@ void esp_link_cart_dump_test(void) {
         printf("[cart_dump] FAIL: dump_start refused (err=%ld)\n", (long)err);
         goto power_off;
     }
-    have_job = cart_job_wait(&st, "dump");
+    have_job = cart_job_wait(&st, "dump", NULL);
     if (!have_job) {
         int32_t aerr = 0;
         esp_link_cart_abort(&aerr);
@@ -603,7 +683,7 @@ void esp_link_cart_dump_test(void) {
         esp_link_cart_status_t st2 = {0};
         int32_t rerr = 0;
         if (esp_link_cart_dump_start(ESP_LINK_CART_WHAT_ROM, unix_time, r2, &rerr) &&
-            rerr == 0 && cart_job_wait(&st2, "repeat") &&
+            rerr == 0 && cart_job_wait(&st2, "repeat", NULL) &&
             st2.state == ESP_LINK_CART_ST_DONE) {
             repeat_crc = st2.crc32;
         } else {
@@ -638,7 +718,11 @@ remount:
     }
 
     if (have_job) {
-        if (!cart_find_dumped(base, ext, name, sizeof(name))) {
+        // 0 = no before-the-dump snapshot. This harness has none to take: `base`
+        // is not known until the probe, which is already inside the lease. It is
+        // right on a clean card and it is what this test has always done; the
+        // app takes a real snapshot (cart_app.h) because it probes first.
+        if (!cart_find_dumped(base, ext, 0, name, sizeof(name))) {
             printf("[cart_dump] FAIL: no GBC/%s*.%s on the card — the job "
                    "reported DONE but nothing landed\n", base, ext);
             goto unmount;
@@ -835,7 +919,7 @@ done:
 
 #endif // ESP_CART_DUMP_TEST (esp_link_cart_dump_test itself)
 
-#endif // ENABLE_CART_PORT && (DUMP || RESTORE || FLASH) shared helpers
+#endif // ENABLE_CART_PORT (shared dump/restore helpers, used by cart_app.h too)
 
 #if ENABLE_CART_PORT && ESP_CART_RESTORE_TEST
 
@@ -959,7 +1043,7 @@ void esp_link_cart_restore_test(void) {
         printf("[cart_rst] FAIL: backup dump refused (err=%ld)\n", (long)err);
         goto power_off;
     }
-    if (!cart_job_wait(&st, "backup") || st.state != ESP_LINK_CART_ST_DONE) {
+    if (!cart_job_wait(&st, "backup", NULL) || st.state != ESP_LINK_CART_ST_DONE) {
         printf("[cart_rst] FAIL: backup did not finish (state=%u err=%ld). "
                "REFUSING to write to a cart whose save we could not save "
                "first.\n", st.state, (long)st.last_err);
@@ -977,7 +1061,7 @@ void esp_link_cart_restore_test(void) {
         printf("[cart_rst] FAIL: restore refused (err=%ld)\n", (long)err);
         goto power_off;
     }
-    if (!cart_job_wait(&st, "restore") || st.state != ESP_LINK_CART_ST_DONE) {
+    if (!cart_job_wait(&st, "restore", NULL) || st.state != ESP_LINK_CART_ST_DONE) {
         printf("[cart_rst] FAIL: restore did not finish (state=%u err=%ld)\n",
                st.state, (long)st.last_err);
         esp_link_dump_cart_status();
@@ -992,7 +1076,7 @@ void esp_link_cart_restore_test(void) {
         printf("[cart_rst] FAIL: verify dump refused (err=%ld)\n", (long)err);
         goto power_off;
     }
-    if (!cart_job_wait(&st, "verify") || st.state != ESP_LINK_CART_ST_DONE) {
+    if (!cart_job_wait(&st, "verify", NULL) || st.state != ESP_LINK_CART_ST_DONE) {
         printf("[cart_rst] FAIL: verify dump did not finish (state=%u err=%ld)\n",
                st.state, (long)st.last_err);
         goto power_off;
@@ -1209,7 +1293,7 @@ void esp_link_cart_flash_test(void) {
     // From here the cartridge is being modified. Three passes of 0..size —
     // erase, program, verify — told apart by the stage flags, which is also
     // what keeps the poller's stall detector fed through the ~20 s erase.
-    if (!cart_job_wait(&st, "flash")) {
+    if (!cart_job_wait(&st, "flash", NULL)) {
         printf("[cart_fl] FAIL: lost contact during the job.\n");
         goto power_off;
     }

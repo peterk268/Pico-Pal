@@ -237,7 +237,7 @@ static void hide_apps_get_text(uint8_t app, char *out, size_t out_sz) {
     snprintf(out, out_sz, "%s", (g_hidden_apps & (1u << app)) ? "Hide" : "Show");
 }
 static void hide_apps_toggle(uint8_t app) {
-    g_hidden_apps ^= (uint8_t)(1u << app);
+    g_hidden_apps ^= (uint16_t)(1u << app);
 }
 #define HIDE_APP_ROW(sfx, app) \
     static void hide_apps_get_##sfx(char *out, size_t sz) { hide_apps_get_text((app), out, sz); } \
@@ -249,6 +249,9 @@ HIDE_APP_ROW(alarm,  APP_ALARM)
 HIDE_APP_ROW(photos, APP_PHOTOS)
 HIDE_APP_ROW(steps,  APP_STEPS)
 HIDE_APP_ROW(gmeter, APP_GMETER)
+#if ENABLE_CART_PORT
+HIDE_APP_ROW(cart,   APP_CART)
+#endif
 HIDE_APP_ROW(transfer, APP_TRANSFER)
 
 #undef HIDE_APP_ROW
@@ -265,6 +268,12 @@ static const hide_app_row_t hide_app_rows[] = {
     { APP_GMETER, hide_apps_get_gmeter, hide_apps_tog_gmeter },
     // File Transfer exists on every board: its USB transport is pure RP2350 +
     // TinyUSB, and only the Wi-Fi transport needs the co-processor.
+#if ENABLE_CART_PORT
+    // Board-gated, unlike every other row: with no cartridge slot there is no
+    // Cart app on the carousel, so a row to hide it would toggle a bit nothing
+    // reads. Matches the same #if in the launcher's carousel build (sd.h).
+    { APP_CART,   hide_apps_get_cart,   hide_apps_tog_cart   },
+#endif
     { APP_TRANSFER, hide_apps_get_transfer, hide_apps_tog_transfer },
 };
 #define HIDE_APPS_ROWS ((int)(sizeof(hide_app_rows) / sizeof(hide_app_rows[0])))

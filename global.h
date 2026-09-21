@@ -282,9 +282,12 @@ bool g_gen2_auto_clock = true;
 // HIDDEN from the launcher carousel. Settings is never hideable — it is the only
 // way back to this screen, so hiding it would strand the user — and the Hide Apps
 // editor doesn't offer a row for it. Default 0 = every app shown. Persisted in
-// system.bin (its own byte; see system_settings_t.hidden_apps). Declared here
+// system.bin (see system_settings_t.hidden_apps / hidden_apps_hi). Declared here
 // rather than next to launcher_app_t because global.h is included before sd.h.
-uint8_t g_hidden_apps = 0;
+//
+// 16-bit since APP_CART took the mask past 8 apps. The FILE still stores it as
+// two separate bytes on purpose — see the comment on system_settings_t.
+uint16_t g_hidden_apps = 0;
 
 // Gyro "twist-flick" menu gesture (IMU). When ON, a quick wrist-twist of the
 // device opens the in-game menu / MP3 menu — an alternative to SELECT+START.
