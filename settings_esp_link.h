@@ -533,11 +533,25 @@
  * The harness still backs the cartridge's existing save up first and verifies
  * the write by reading it back, but a backup written to a card you then pull is
  * no backup at all. Use a cart whose save you are willing to lose. */
+/* ON for P0 of docs/cart-saves-rtc.md (Track 1): the step F round trip, which is
+ * the FIRST TIME /WR ever drives a cartridge with SRAM unlocked. The cart in the
+ * slot must be the POKEMON RED REPRO -- genuine 32 KB battery SRAM, already read
+ * from, and expendable. NOT the Yellow repro: it is batteryless and re-copies
+ * SRAM from ROM banks 0x44-0x47 at every power-up, so a perfectly good write
+ * reads back as a failure (docs/cart-batteryless-saves.md).
+ *
+ * DO NOT RE-RUN BLIND AFTER A FAILURE. The backup is a save-only dump, so the
+ * ESP takes the name VERBATIM -- the uniquifier only runs for ROMs. A second
+ * boot therefore overwrites Saves/POKEMON_RED_BAK with whatever the cart holds
+ * *now*, which after a failed write is the damaged save, and the good backup is
+ * gone. Copy _BAK off the card before re-running.
+ *
+ * Back to 0 once P0 passes: this writes to the cartridge on every boot. */
 #ifndef ESP_CART_RESTORE_TEST
-#define ESP_CART_RESTORE_TEST 0
+#define ESP_CART_RESTORE_TEST 1
 #endif
 #ifndef ESP_CART_RESTORE_I_HAVE_A_JUNK_CART
-#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 0
+#define ESP_CART_RESTORE_I_HAVE_A_JUNK_CART 1
 #endif
 
 #if ESP_CART_DUMP_TEST && !ENABLE_CART_PORT
