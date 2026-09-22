@@ -1158,37 +1158,10 @@ static void mp3_tl_cache_drop(void)
     s_tl_sel_slot = -1;
 }
 
-// Hold the start of a newly selected name still for this long before the
-// marquee starts moving, and pause the same amount between loops. Without it
-// the name begins sliding immediately and the first characters are gone before
-// you can read them while arrowing through the list. 1000 ms was the first try
-// and read as sluggish -- it also gates the LOOP pause, so it was stalling the
-// wrap as well as the start.
-#define MP3_TL_MARQUEE_PAUSE_MS 500
-
-// Animation TEMPLATE for the selected row's scrolling name. This is LVGL's
-// supported way to put a delay on a scrolling label, and it fixes a second
-// problem for free: lv_label_refr_text() only takes its "keep the old position
-// when the text is updated mid-scrolling" branch when NO template is set. With
-// one, it seeds act_time from the template (negative = start delay) and leaves
-// early_apply set, so every text change snaps the offset back to 0 immediately
-// and then waits. That is precisely the restart the destroy/recreate path used
-// to give us, without the stale-offset flash that lv_anim_del() alone left.
-//
-// MUST be static: lv_obj_set_style_anim() stores a POINTER to it, not a copy.
-static lv_anim_t s_tl_marquee_tmpl;
-static bool      s_tl_marquee_tmpl_ready = false;
-
-static const lv_anim_t *mp3_tl_marquee_template(void)
-{
-    if (!s_tl_marquee_tmpl_ready) {
-        lv_anim_init(&s_tl_marquee_tmpl);
-        lv_anim_set_delay(&s_tl_marquee_tmpl, MP3_TL_MARQUEE_PAUSE_MS);
-        lv_anim_set_repeat_delay(&s_tl_marquee_tmpl, MP3_TL_MARQUEE_PAUSE_MS);
-        s_tl_marquee_tmpl_ready = true;
-    }
-    return &s_tl_marquee_tmpl;
-}
+// The marquee's pause, speed and animation template now live in sd.h as
+// UI_MARQUEE_* / ui_label_marquee(), because every list since this one has
+// copied these numbers by hand. They were settled here; sd.h is just where
+// they are kept so a new screen inherits them instead of re-picking them.
 
 // Style a freshly created row. Separator rows and unselected track rows are
 // styled IDENTICALLY (that is what lets a slot switch between the two on a
@@ -1202,12 +1175,7 @@ static void mp3_tl_style_row(lv_obj_t *item, bool selected_row)
     if (selected_row) {
         lv_obj_set_style_bg_color(item, lv_color_hex(ACCENT_COLOR), LV_PART_MAIN);
         lv_obj_set_style_text_color(item, lv_color_hex(0xFFFFFF), 0);
-        lv_label_set_long_mode(item, LV_LABEL_LONG_SCROLL_CIRCULAR);
-        lv_obj_set_style_anim_speed(item, 20, 0);
-        // Pause before scrolling, and drive the per-text-change restart. Set
-        // BEFORE the long mode takes effect on later refreshes; the template is
-        // read on every lv_label_refr_text().
-        lv_obj_set_style_anim(item, mp3_tl_marquee_template(), LV_PART_MAIN);
+        ui_label_marquee(item, true, LV_LABEL_LONG_CLIP);
         // Track list highlights the selection as a rounded pill: all four
         // corners curved wherever the row sits, not just at the ends of the
         // list. Passing first+last takes the both-ends branch, which keeps
@@ -1215,7 +1183,7 @@ static void mp3_tl_style_row(lv_obj_t *item, bool selected_row)
         ui_list_row_edges(item, true, true, lv_color_hex(ACCENT_COLOR));
     } else {
         lv_obj_set_width(item, DISP_HOR_RES - 30);
-        lv_label_set_long_mode(item, LV_LABEL_LONG_CLIP);
+        ui_label_marquee(item, false, LV_LABEL_LONG_CLIP);
     }
 }
 

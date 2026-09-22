@@ -520,6 +520,18 @@ static void rtc_tail_parse(const uint8_t in[ESP_LINK_CART_RTC_BYTES],
     }
 }
 
+/* Defined with the flasher, down in the flash section, but called from the
+ * PROBE: "did a NOR flash answer" is the genuine-vs-reproduction test the
+ * confirm sheet colours its title with, and it has to be the same routine the
+ * flasher uses or the two would disagree about the same cartridge. */
+static bool flash_probe(void);
+/* Its answer, read back through accessors rather than by hoisting the s_fl_*
+ * statics up here: they belong with the flasher that maintains them, and a
+ * second tentative definition of the same object is the sort of thing that
+ * compiles today and stops compiling on the next toolchain. */
+static uint8_t flash_id_mfr(void);
+static uint8_t flash_id_dev(void);
+
 /* Present a ROM bank and say where to read it from.
  *
  * The MBC1 hole: writing 0 to its low bank register yields bank 1, so banks
@@ -774,6 +786,32 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
     if (!out->logo_ok) {
         return ESP_LINK_CART_ERR_NO_CART;
     }
+
+    /* Genuine cartridge or reproduction, answered here rather than after a
+     * two-minute dump. A mask ROM physically cannot respond to the JEDEC
+     * unlock sequence; a repro's NOR flash returns its ID. That is the whole
+     * test, and it is the same flash_probe() the flasher runs -- a second
+     * implementation is how the sheet and the flasher would start disagreeing
+     * about what is in the slot.
+     *
+     * ONLY ONCE THE LOGO MATCHED, which is deliberate: flash_probe() WRITES to
+     * the cartridge bus, and the one thing that must never see unsolicited
+     * writes at 5 V is whatever is plugged in when there is no cartridge.
+     *
+     * It is safe on a real cart, and the unwinding is flash_probe()'s own: it
+     * runs flash_reset() and rom_bank_window(1) after EVERY variant, before it
+     * decides anything, so both outcomes leave the cartridge with its RAM gate
+     * shut (reset ends on 0x0000 <- 0xF0) and a defined bank selected. Adding
+     * a reset here would only write junk into the mapper on the no-flash path.
+     *
+     * s_mbc has to be set FIRST: flash_probe() reaches bank 1 through
+     * rom_bank_window(), which switches on it. */
+    out->is_flash = flash_probe() ? ESP_LINK_CART_FL_YES : ESP_LINK_CART_FL_NO;
+    if (out->is_flash == ESP_LINK_CART_FL_YES) {
+        out->flash_mfr = flash_id_mfr();
+        out->flash_dev = flash_id_dev();
+    }
+
     s_st.stage_flags |= ESP_LINK_CART_F_PROBED;
     return 0;
 }
@@ -935,6 +973,9 @@ static uint8_t  s_fl_mfr, s_fl_dev;
 static uint32_t s_fl_bytes;              /* device size, from CFI             */
 static struct { uint32_t count, size; } s_fl_region[FLASH_MAX_REGIONS];
 static unsigned s_fl_regions;
+
+static uint8_t flash_id_mfr(void) { return s_fl_mfr; }
+static uint8_t flash_id_dev(void) { return s_fl_dev; }
 
 static void flash_reset(void)
 {

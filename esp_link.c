@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>          /* offsetof(): the CART_PROBE back-compat length */
 
 #include "pico/stdlib.h"
 #include "pico/time.h"
@@ -995,6 +996,15 @@ bool esp_link_cart_selftest(esp_link_cart_selftest_t *out)
     return true;
 }
 
+/* Everything up to and including `title` -- the response as it was before the
+ * flash-probe fields were appended. An ESP flashed before that change answers
+ * exactly this much, and the fields after it stay zero, which is
+ * ESP_LINK_CART_FL_UNKNOWN. Accepting the short answer rather than failing the
+ * probe outright is what keeps an un-reflashed co-processor usable: every other
+ * field it sends is still correct, and only the genuine/repro dot goes away. */
+#define ESP_LINK_CART_INFO_V1 \
+    (offsetof(esp_link_cart_info_t, title) + sizeof(((esp_link_cart_info_t *)0)->title))
+
 bool esp_link_cart_probe(esp_link_cart_info_t *out)
 {
     uint8_t resp[sizeof(esp_link_cart_info_t)];
@@ -1004,8 +1014,12 @@ bool esp_link_cart_probe(esp_link_cart_info_t *out)
         printf("[esp_link] cart probe: no response from ESP\n");
         return false;
     }
-    if (rlen < sizeof(esp_link_cart_info_t)) return false;
-    if (out) memcpy(out, resp, sizeof(*out));
+    if (rlen < ESP_LINK_CART_INFO_V1) return false;
+    if (rlen > sizeof(esp_link_cart_info_t)) rlen = sizeof(esp_link_cart_info_t);
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        memcpy(out, resp, rlen);
+    }
     return true;
 }
 
@@ -1161,6 +1175,21 @@ void esp_link_dump_cart_info(const esp_link_cart_info_t *info)
            info->hdr_checksum, info->hdr_checksum_calc,
            (info->hdr_checksum == info->hdr_checksum_calc) ? "MATCH" : "MISMATCH",
            info->global_checksum);
+    /* UNKNOWN here means the ESP predates the flash probe, not that the answer
+     * was ambiguous -- worth spelling out, because it is the state the dot on
+     * the confirm sheet silently disappears in. */
+    switch (info->is_flash) {
+    case ESP_LINK_CART_FL_YES:
+        printf("[esp_link]   flash JEDEC mfr=0x%02X dev=0x%02X -> REPRODUCTION\n",
+               info->flash_mfr, info->flash_dev);
+        break;
+    case ESP_LINK_CART_FL_NO:
+        printf("[esp_link]   no flash answered -> mask ROM (genuine)\n");
+        break;
+    default:
+        printf("[esp_link]   flash probe not answered (older ESP firmware)\n");
+        break;
+    }
 }
 
 void esp_link_dump_cart_status(void)

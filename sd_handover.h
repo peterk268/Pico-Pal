@@ -849,20 +849,18 @@ remount:
             // file, while the card is ours and -- the part that matters -- while
             // the ORIGINAL crc32 is still in hand: on a repro that CRC is the
             // cartridge's only identity, since the header's global checksum is a
-            // junk constant. It is preserved in the .rpx sidecar.
+            // junk constant. It is printed to the log, and nowhere else.
             //
-            // AFTER the canonical rename so the sidecar lands beside the ROM
-            // under its final name. A repro never matches No-Intro (that is what
-            // makes it a repro), so this rebuild is normally a no-op -- but
-            // cart_rename_to_canonical does not write back through `name`, so
-            // rebuild rather than assume.
+            // AFTER the canonical rename so the path is the ROM's final name. A
+            // repro never matches No-Intro (that is what makes it a repro), so
+            // this rebuild is normally a no-op -- but cart_rename_to_canonical
+            // does not write back through `name`, so rebuild rather than assume.
             //
             // ONLY on a dump that passed. verdict_d starts at D_FAIL, and the
             // failure that matters here is "the ESP and the card disagree about
             // bytes the ESP just wrote" -- a corrupted WRITE. Patching that file
-            // would bake edits into a dump already known to be bad and, worse,
-            // record a sidecar CRC32 that certifies it. D_REPRO is explicitly
-            // allowed through: it is a PASS, and it is the verdict every one of
+            // would bake edits into a dump already known to be bad. D_REPRO is
+            // explicitly allowed through: it is a PASS, and it is the verdict every one of
             // these carts gets.
             if (verdict_d == D_FAIL) {
                 printf("[cart_dump] Step D2 skipped: step D did not pass, so "

@@ -604,14 +604,13 @@ static void draw_options_list(lv_obj_t *list,
 
         if (idx == selected) {
             lv_obj_set_style_bg_color(row_obj, lv_color_hex(accent_hex), LV_PART_MAIN);
-            lv_label_set_long_mode(row_obj, LV_LABEL_LONG_SCROLL_CIRCULAR);
-            lv_obj_set_style_anim_speed(row_obj, 20, 0);
+            ui_label_marquee(row_obj, true, LV_LABEL_LONG_CLIP);
             // Curve the top/bottom of the bar at the ends of the menu.
             ui_list_row_edges(row_obj, idx == 0, idx == (item_count - 1),
                               lv_color_hex(accent_hex));
         } else {
             lv_obj_set_width(row_obj, DISP_HOR_RES - 30);
-            lv_label_set_long_mode(row_obj, LV_LABEL_LONG_CLIP);
+            ui_label_marquee(row_obj, false, LV_LABEL_LONG_CLIP);
         }
 
         lv_label_set_recolor(row_obj, true);

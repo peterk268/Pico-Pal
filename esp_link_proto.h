@@ -507,9 +507,10 @@ typedef struct {
 #define ESP_LINK_CART_MBC_MBC5    5u
 #define ESP_LINK_CART_MBC_UNKNOWN 0xFFu  /* MBC6/7, TAMA5, HuC*, cameras...    */
 
-/* CART_PROBE response (36 bytes). Everything the UI needs to draw a confirm
- * screen, plus both checksums so "did this read correctly" is answerable
- * before committing to a multi-minute dump.
+/* CART_PROBE response (40 bytes; 36 before the flash fields were appended).
+ * Everything the UI needs to draw a confirm screen, plus both checksums so
+ * "did this read correctly" is answerable before committing to a multi-minute
+ * dump.
  *
  * `logo_ok` IS the cart-detect: there is no detect pin on this connector, so
  * presence is "the 48 bytes at 0x0104 are the Nintendo logo". That one test
@@ -530,7 +531,28 @@ typedef struct {
     uint8_t  title_len;
     uint8_t  has_rtc;          /* MBC3+TIMER: the save carries an RTC block    */
     char     title[16];        /* NOT null-terminated; use title_len          */
+    /* --- appended after the original 36-byte response. An ESP that predates
+     * these fields answers 36 bytes and the console zeroes them, which reads as
+     * is_flash = FL_UNKNOWN. Anything added here must keep that property: grow
+     * the tail, never reorder the head. --- */
+    uint8_t  is_flash;         /* ESP_LINK_CART_FL_*                          */
+    uint8_t  flash_mfr;        /* JEDEC manufacturer, valid iff is_flash==YES  */
+    uint8_t  flash_dev;        /* JEDEC device id, same condition             */
+    uint8_t  reserved0;        /* pads the struct to 40; keeps the wire size
+                                * equal to sizeof() on both sides            */
 } esp_link_cart_info_t;
+
+/* Mask ROM or NOR flash, from the JEDEC autoselect probe the flasher already
+ * uses (esp_link_cart.c flash_probe). This is the ONLY real-vs-reproduction
+ * test available before a dump: a mask ROM cannot answer an unlock sequence,
+ * a repro's flash can. The post-dump verdict (No-Intro CRC32 + global checksum)
+ * is more thorough but costs the whole dump first.
+ *
+ * UNKNOWN is not a third cartridge type — it means nobody asked, which is what
+ * an empty slot, a failed header read or an older ESP all produce. */
+#define ESP_LINK_CART_FL_UNKNOWN  0u
+#define ESP_LINK_CART_FL_NO       1u   /* silent: mask ROM => genuine cart     */
+#define ESP_LINK_CART_FL_YES      2u   /* answered: flash => reproduction      */
 
 /* What a DUMP_START / RESTORE acts on. Bitmask so "dump both" is one command
  * and one progress bar. */

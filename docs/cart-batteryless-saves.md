@@ -423,29 +423,29 @@ One engine, two callers:
 hook and writes 3–5 bytes: milliseconds, no watchdog nursing, no temp file, no
 rename dance. A 2 MB rewrite would have needed all three.
 
-**The `.rpx` sidecar is written FIRST, and that ordering is the whole crash
-strategy.** It records the original bytes and the original CRC32 — which on a
-repro is the cartridge's only identity, the header's global checksum being a
-junk constant. Write it first and the worst a power cut can do is leave a
-sidecar describing bytes that were never changed, which reverts as a no-op.
-Patch first and a cut leaves a modified dump with no way back. If the sidecar
-cannot be written completely the ROM is **not touched at all** — an incomplete
-sidecar is worse than none, because it looks like a valid record of how to undo
-a patch it does not describe.
+**There is no undo file.** Until 2026-09-22 this wrote a `.rpx` sidecar beside
+every de-patched dump — the original bytes and the original CRC32, which on a
+repro is the cartridge's only identity since the header's global checksum is a
+junk constant — and wrote it *before* the patch, so a power cut could at worst
+leave a record of a change that had not happened.
 
-The extension is *replaced*, not appended (`NAME.rpx`, not `NAME.gbc.rpx`):
-the ROM picker globs `*.gb*`, which the appended form would match, leaving only
-the later extension check to reject it. Not worth relying on.
+It is gone. Nothing ever read it, and the undo it protected is not the one
+anyone performs: the patched original is still on the **cartridge**, so
+reverting means putting the cart back in with `REPRO_DEPATCH_ON_DUMP` off and
+dumping it again. Two files per dump for that is clutter on the card. What moved
+is now only in the log:
 
-Sidecar format:
 ```
-RPX1
-crc32 A60A6AC0
-size 2097152
-patches 8
-00000609 3 CD00C0 000000 boot restore neutered
-...
+[repro] de-patched GBC/POKEMON_RED_4.gb on the card: 8 hook(s),
+        original crc32 709214AE
+[repro]   0x003FAF  save mirror neutered  CD..  ->  00..
 ```
+
+`repro_sidecar_path()` survives for exactly one reason: the cart app unlinks a
+stale `.rpx` when it replaces a dump, so cards written by an older build clean
+themselves up. The extension was *replaced* rather than appended (`NAME.rpx`,
+not `NAME.gbc.rpx`) because the ROM picker globs `*.gb*` — which is why the
+stale files are named the way they are.
 
 **Deliberately NOT done at load time on the card.** Patching the card only after
 a dump means the console never rewrites a ROM the user put there themselves.
@@ -457,7 +457,7 @@ A real dump of the Pokémon Red repro, straight off the console:
 ```
 [cart_dump] Step D PASS (REPRO): ... crc32=709214AE
 [repro] de-patched GBC/POKEMON_RED_4.gb on the card: 8 hook(s),
-        original crc32 709214AE recorded in GBC/POKEMON_RED_4.rpx
+        original crc32 709214AE
 [repro]   0x003FAF  save mirror neutered          (x6)
 [repro]   0x073B6A  SRAM unlock restored
 [repro]   0x0C2107  firmware flash step neutered

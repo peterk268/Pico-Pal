@@ -7,13 +7,20 @@
 // Settings.)
 //
 // This is the user-facing face of the ladder the serial harness in sd_handover.h
-// proved out: steps D/E (dump ROM + save) and step F (restore a save). It shares
+// proved out: steps D/E (dump the ROM, dump the save -- SEPARATE rows here, one
+// job each) and step F (write a save back). It shares
 // that harness's helpers rather than re-implementing them — cart_job_wait(),
 // cart_rom_verify(), cart_rom_halves_match() and cart_find_dumped() all live in
 // sd_handover.h and are compiled on any board with ENABLE_CART_PORT. In
 // particular the "what actually proves a dump" ranking exists ONCE; a second
 // copy here is how the app and the harness would start disagreeing about
 // whether a given cart dumped correctly.
+//
+// NOTHING IS POWERED UNTIL THE USER SAYS SO. The app opens on a gate screen
+// asking for a cartridge, and the ESP is not even woken until A is pressed.
+// This connector is also the accessory port, and in cart mode it sits at 5 V:
+// an app that started probing on launch would put that across whatever was
+// already plugged in, off a launcher icon that gave no warning.
 //
 // TWO SESSIONS PER OPERATION, and that is deliberate. A cart session means the
 // card is leased to the ESP (our FatFs is unmounted) and the slot is at 5 V, so
@@ -42,9 +49,10 @@
 // lvgl_fb, and only ILI9488 COMMAND writes go over the shared SPI bus. This app
 // issues none — no shutdown_lcd, no display_freeze, no start_lcd.
 //
-// B MEANS "LEAVE THE APP" ON EXACTLY ONE SCREEN: the sheet (and the no-cart
-// screen that stands in for it). Everywhere else it either means "cancel this"
-// — the restore confirm — or nothing at all: the result screen is an
+// B MEANS "LEAVE THE APP" ON THE SCREENS THAT HAVE NOTHING IN PROGRESS: the
+// gate, the sheet, and the no-cart screen that stands in for the sheet.
+// Everywhere else it either means "cancel this" — the restore confirm, the
+// already-dumped prompt — or nothing at all: the result screen is an
 // acknowledgement with A as its only way out, because a button that exits the
 // app from the screen the user has just finished working on is a button that
 // exits by accident.
@@ -110,8 +118,9 @@ typedef enum {
 
 typedef struct {
     lv_obj_t *head;         // cart title, or the screen's title
+    lv_obj_t *dot;          // genuine/reproduction pip, left of `head`
     lv_obj_t *sub;          // MBC / type line
-    lv_obj_t *info;         // ROM + save sizes
+    lv_obj_t *info;         // second detail line (result + confirm screens)
     lv_obj_t *rows[CART_ACT_MAX];
     lv_obj_t *msg;          // status, progress text, failure reason
     lv_obj_t *bar;          // job progress
@@ -309,6 +318,81 @@ static void cart_scan_saves(cart_saves_t *s) {
     }
 }
 
+// Delete every file in a save folder, then the folder. f_unlink refuses a
+// directory that is not empty, so the readdir pass is what makes the rmdir
+// work -- and getting that wrong is not cosmetic: the ESP's unique_name()
+// treats a surviving folder as a taken name, so a "Replace" that left one
+// behind would quietly dump to <base>_2 while the screen said it was
+// overwriting <base>.
+static void cart_rm_save_dir(const char *name) {
+    char path[224];
+    DIR dir;
+    snprintf(path, sizeof(path), "GBC/Saves/%s", name);
+    if (f_opendir(&dir, path) == FR_OK) {
+        FILINFO fno;
+        while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
+            if (fno.fattrib & AM_DIR) continue;   // nothing nests here today
+            snprintf(path, sizeof(path), "GBC/Saves/%s/%s", name, fno.fname);
+            f_unlink(path);
+            watchdog_update();
+        }
+        f_closedir(&dir);
+    }
+    snprintf(path, sizeof(path), "GBC/Saves/%s", name);
+    f_unlink(path);
+}
+
+// Remove a dump of this cart so the ESP's uniquifier lands back on that same
+// name. BOTH halves have to go -- the ROM and the save folder -- because
+// unique_name() skips an index if EITHER exists.
+static void cart_rm_dump(const char *name, const char *ext) {
+    char path[224], side[224];
+    snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
+    repro_sidecar_path(path, side, sizeof(side));
+    f_unlink(path);
+    // Nothing writes .rpx any more, but a card that was dumped to by an older
+    // build still has them. Sweeping one here is the only cleanup they get, and
+    // it costs an FR_NO_FILE on every other dump.
+    f_unlink(side);
+    cart_rm_save_dir(name);
+}
+
+// Has this cartridge been dumped to this card already, and under what name?
+// Checks the ESP's own candidate list in its own order, so the name reported is
+// the one a plain re-dump would collide with first.
+//
+// It only sees dumps that kept their HEADER name: a dump whose CRC32 matched
+// the No-Intro table was renamed to the release title (ROM and save folder
+// together), and nothing short of the CRC -- which costs the whole dump -- can
+// tie that back to the cartridge in the slot. So this under-reports rather than
+// over-reports, which is the right way round: the cost of a miss is a second
+// copy on the card, not a lost one.
+static bool cart_existing_dump(const char *base, const char *ext,
+                               char *out, size_t n) {
+    FILINFO fno;
+    char path[224];
+    for (int i = 1; i < 10; i++) {
+        cart_candidate_name(base, i, out, n);
+        snprintf(path, sizeof(path), "GBC/%s.%s", out, ext);
+        if (f_stat(path, &fno) == FR_OK) return true;
+        watchdog_update();
+    }
+    out[0] = '\0';
+    return false;
+}
+
+// The name a dump would land under if nothing were deleted first -- i.e. what
+// "keep both" produces. Mirrors unique_name()'s fall-through: with all nine
+// taken it names the last one, which is the one that gets overwritten.
+static void cart_next_free_name(const char *base, const char *ext,
+                                char *out, size_t n) {
+    const uint16_t taken = cart_name_taken_mask(base, ext);
+    for (int i = 1; i < 10; i++) {
+        if (!(taken & (1u << i))) { cart_candidate_name(base, i, out, n); return; }
+    }
+    cart_candidate_name(base, 9, out, n);
+}
+
 static bool cart_saves_have(const cart_saves_t *s, const char *name) {
     if (!s) return false;
     for (int i = 0; i < s->n; i++) {
@@ -317,14 +401,16 @@ static bool cart_saves_have(const cart_saves_t *s, const char *name) {
     return false;
 }
 
-// Pick a backup folder that does not already exist.
+// Pick a save folder that does not already exist, for "keep both" -- the ONLY
+// thing that makes a _BAK folder now. Nothing backs a save up behind the user's
+// back any more: a restore no longer copies the cart's old save first, and
+// dumping a save writes where the emulator looks.
 //
 // THE CONSOLE HAS TO UNIQUIFY THIS, because the ESP will not: its uniquifier
 // only runs when a ROM is being written, so a save-only job takes the name it is
-// handed VERBATIM. Writing every backup to "<base>_BAK" therefore overwrites the
-// previous one — and a re-run after a FAILED restore would replace the last good
-// copy of the save with the damaged one. (That trap cost a phase of the serial
-// ladder; see docs/cart-saves-rtc.md P1.)
+// handed VERBATIM. Writing every one to "<base>_BAK" would therefore overwrite
+// the previous one, so "keep both" twice would keep one. (That trap cost a
+// phase of the serial ladder; see docs/cart-saves-rtc.md P1.)
 //
 // Returns false when all ten names are taken, which the caller surfaces rather
 // than silently clobbering _BAK.
@@ -438,6 +524,126 @@ static void cart_bar_show(cart_ui_t *ui, bool on) {
     else    lv_obj_add_flag(ui->bar, LV_OBJ_FLAG_HIDDEN);
 }
 
+// A menu row's look. The cursor is the SELECTION ITSELF -- a filled bar in the
+// same brown the progress bar's indicator uses -- rather than a ">" glyph in
+// column 0. Two reasons it is not both: the rows are centred, so a leading
+// marker shifts every label sideways by the width of a space the moment it
+// moves, and a highlight the user can see from across the room does not need a
+// second, smaller thing agreeing with it.
+//
+// `live` false keeps the row unpressable-looking even under the cursor. That is
+// the only signal "Write ROM" has, so it survives selection instead of being
+// overwritten by it: the text goes muted against the brown rather than white.
+#define CART_BROWN  0x8D6E63
+static void cart_row_style(lv_obj_t *row, bool sel, bool live) {
+    lv_obj_set_style_bg_opa(row, sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    if (sel) {
+        lv_obj_set_style_bg_color(row, lv_color_hex(CART_BROWN), 0);
+        lv_obj_set_style_radius(row, 3, 0);
+    }
+    lv_obj_set_style_text_color(
+        row, lv_color_hex(sel ? (live ? 0xFFFFFF : 0xD7C6C0)
+                              : (live ? 0x101010 : 0x909090)), 0);
+    // ONLY THE SELECTED ROW SCROLLS, on the device's shared marquee: 20 px/s
+    // after a 500 ms hold, the same numbers the track list and the in-game menu
+    // use (ui_label_marquee in sd.h). A row long enough to need it -- "Keep
+    // both, as POKEMON_RED_2" -- is unreadable ellipsised, but two labels
+    // crawling at once is worse than the clipping was.
+    //
+    // DOT when idle, not the lists' CLIP: these rows are CENTRE-aligned, so
+    // clipping eats both ends of the text instead of just the tail.
+    ui_label_marquee(row, sel, LV_LABEL_LONG_DOT);
+}
+
+// The genuine/reproduction pip, parked immediately left of `head`'s glyphs.
+//
+// It has to be POSITIONED from the text, not just placed once: `head` is a
+// full-width centred label, so the glyphs move whenever the title changes and a
+// fixed x would leave the dot floating in the gap. Measured in pixels for the
+// same reason menu columns are ([[reference_menu_column_align]]) -- the UI font
+// is proportional, so a character count is not a width.
+//
+// Hidden on FL_UNKNOWN, which is not a third kind of cartridge: it is an empty
+// slot, a header that did not read, or an ESP too old to answer. Showing a
+// grey dot there would invite reading it as a verdict.
+#define CART_DOT_SZ  7      // the pip's diameter
+#define CART_DOT_CAP 7      // cap height of the 10 px UI face, in pixels. NOT
+                            // in lv_font_t -- LVGL stores line_height and
+                            // base_line and nothing about where capitals stop
+                            // -- so it is measured once and written down.
+static void cart_dot_set(cart_ui_t *ui, const char *text, uint8_t is_flash,
+                         lv_coord_t head_y) {
+    if (is_flash != ESP_LINK_CART_FL_NO && is_flash != ESP_LINK_CART_FL_YES) {
+        lv_obj_add_flag(ui->dot, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_coord_t w = lv_txt_get_width(text, (uint32_t)strlen(text), UI_FONT_10, 0,
+                                    LV_TEXT_FLAG_NONE);
+    // A title long enough to be ellipsised is as wide as the label, and half of
+    // that plus the gap puts the dot off the left edge. Clamp to what the label
+    // can actually show.
+    const lv_coord_t max_w = DISP_HOR_RES - 8 - 18;
+    if (w > max_w) w = max_w;
+    lv_obj_set_style_bg_color(ui->dot,
+        lv_color_hex(is_flash == ESP_LINK_CART_FL_YES ? 0xC62828 : 0x2E7D32), 0);
+    // CENTRED ON THE CAPITALS, not on the line box. A label's line box is
+    // line_height tall (11 on the 10 px UI face) with the baseline base_line up
+    // from its bottom, so the baseline is at 11 - 2 = 9 from the top and the
+    // capitals of a cart title -- GB header titles are all caps -- sit in the
+    // ~7 px above it, y = 2..9. Their middle is 5.5, so a 7 px dot starts at 2.
+    // Centring it on the line box instead lands it at 3, and that one pixel is
+    // what made it read as sitting below the text.
+    //
+    // ONE division, deliberately: (baseline - (cap + dot) / 2) truncates once,
+    // where centring the cap band and then the dot truncates twice and rounds
+    // the pixel straight back.
+    const lv_coord_t baseline =
+        (lv_coord_t)lv_font_get_line_height(UI_FONT_10) - UI_FONT_10->base_line;
+    lv_obj_align(ui->dot, LV_ALIGN_TOP_MID, (lv_coord_t)(-(w / 2) - 7),
+                 (lv_coord_t)(head_y + baseline - (CART_DOT_CAP + CART_DOT_SZ) / 2));
+    lv_obj_clear_flag(ui->dot, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Title + summary + pip, from the probe. ONE place, because it is drawn on two
+// screens that are not adjacent: the sheet, and the progress screen a job runs
+// behind.
+//
+// THE PROGRESS SCREEN CALLS IT TOO, and that is the point rather than a
+// convenience. It used to just leave `head` and `sub` holding whatever the last
+// screen put there, which was fine while that was always the sheet -- and
+// stopped being fine the moment a confirm screen sat in between, because a dump
+// then ran for two minutes under the heading "Already dumped".
+//
+// `head_y` is where the caller has aligned the title, which the pip needs in
+// order to sit on the same line as it.
+static void cart_draw_header(cart_ui_t *ui, const esp_link_cart_info_t *info,
+                             lv_coord_t head_y) {
+    char title[17] = {0}, base[ESP_LINK_CART_NAME_MAX];
+    char romsz[16], ramsz[16], line[64];
+
+    cart_title_text(info, title, sizeof(title));
+    cart_base_name(info, base, sizeof(base));
+    const char *shown = title[0] ? title : base;
+    lv_label_set_text(ui->head, shown);
+    lv_obj_set_style_text_color(ui->head, lv_color_hex(0x101010), 0);
+    cart_dot_set(ui, shown, info->is_flash, head_y);
+
+    // ONE summary line, not two. The action rows plus a title leave room for
+    // exactly one, and the sizes read better beside the MBC than on a line of
+    // their own anyway.
+    cart_fmt_bytes(romsz, sizeof(romsz), info->rom_bytes);
+    cart_fmt_bytes(ramsz, sizeof(ramsz), info->ram_bytes);
+    if (info->ram_bytes > 0) {
+        snprintf(line, sizeof(line), "%s   %s   %s save%s", cart_mbc_name(info->mbc),
+                 romsz, ramsz, info->has_rtc ? "   RTC" : "");
+    } else {
+        snprintf(line, sizeof(line), "%s   %s%s", cart_mbc_name(info->mbc),
+                 romsz, info->has_rtc ? "   RTC" : "");
+    }
+    lv_label_set_text(ui->sub, line);
+    lv_obj_set_style_text_color(ui->sub, lv_color_hex(0x101010), 0);
+}
+
 // ---------------------------------------------------------------- the layouts
 //
 // `body` is a bare 160x104 canvas sitting exactly between the two bars (see
@@ -454,37 +660,57 @@ static void cart_hide_rows(cart_ui_t *ui) {
     for (int i = 0; i < CART_ACT_MAX; i++) lv_obj_add_flag(ui->rows[i], LV_OBJ_FLAG_HIDDEN);
 }
 
-// Probe / no-cart: one statement in the middle of the screen, with the session
-// bar under it. Deliberately NOT top-aligned -- there is no title to anchor to,
-// and a lone line at the top of an empty screen reads as a layout bug.
+// Probe / no-cart / the opening gate: a centred block, with the session bar
+// under it. Deliberately NOT top-aligned -- there is no title to anchor to, and
+// a lone line at the top of an empty screen reads as a layout bug.
+//
+// EVERY screen that is only a statement uses this one, including the very first
+// one drawn. That is the whole reason it exists as a function: setting a label
+// before any layout ran left it at the y it was created with (0), so the app
+// opened with its title glued to the top bar and then jumped to the middle one
+// frame later.
+#define CART_STATUS_Y 30
 static void cart_layout_status(cart_ui_t *ui) {
-    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, 34);
-    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, 34 + CART_LINE + 3);
-    lv_obj_align(ui->bar,  LV_ALIGN_TOP_MID, 0, 58);
+    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, CART_STATUS_Y);
+    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, CART_STATUS_Y + CART_LINE + 5);
+    lv_obj_align(ui->info, LV_ALIGN_TOP_MID, 0, CART_STATUS_Y + 2 * CART_LINE + 8);
+    lv_obj_align(ui->bar,  LV_ALIGN_TOP_MID, 0, CART_STATUS_Y + 28);
     cart_hide_rows(ui);
     lv_label_set_text(ui->msg, "");
 }
 
-// The sheet: title, one summary line, one context line, then the actions. The
-// four rows end at 90 + 13 = 103, one pixel inside the canvas -- which is why
-// the summary and the sizes were merged into a single line. Two header lines
-// plus four rows does not fit, and the sizes belong next to the MBC anyway.
+// The sheet: title, one summary line, then the actions.
+//
+// NO CONTEXT LINE. There used to be a sentence under the summary restating what
+// the highlighted row does ("Copies the game to SD" under "Dump ROM"), and it
+// was reading the row back to the user -- the rows already say what they do.
+// Dropping it is what pays for the 15 px row pitch below: the selected row is
+// now a filled bar 13 px tall, and at the old 14 px pitch the bars would touch.
+//
+// CENTRED AS ONE BLOCK, and the arithmetic is why the numbers look arbitrary.
+// The block is head(13) + 2 + sub(13) + 6 + four rows(3*15 + 13 = 58) = 92 tall
+// in a 104 px canvas, so it starts at (104 - 92) / 2 = 6 and the last row ends
+// at 98 -- six pixels clear of each bar. Starting at 1 instead left the title
+// touching the top bar and eleven pixels of dead space under the last row.
+#define CART_SHEET_HEAD_Y 6
 static void cart_layout_sheet(cart_ui_t *ui) {
-    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, 1);
-    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, 15);
-    lv_obj_align(ui->info, LV_ALIGN_TOP_MID, 0, 29);
+    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, CART_SHEET_HEAD_Y);
+    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, CART_SHEET_HEAD_Y + 15);
     for (int i = 0; i < CART_ACT_MAX; i++) {
-        lv_obj_align(ui->rows[i], LV_ALIGN_TOP_MID, 0, 48 + i * 14);
+        lv_obj_align(ui->rows[i], LV_ALIGN_TOP_MID, 0,
+                     CART_SHEET_HEAD_Y + 34 + i * 15);
     }
+    lv_label_set_text(ui->info, "");
     lv_label_set_text(ui->msg, "");
 }
 
-// Running a job: the title and the cart summary STAY PUT from the sheet, so it
-// is visible throughout which cartridge is being read, and the rows give way to
-// the status line and the bar.
+// Running a job: the title and the cart summary sit where the sheet had them,
+// so it is visible throughout which cartridge is being read, and the rows give
+// way to the status line and the bar.
+#define CART_PROG_HEAD_Y 6
 static void cart_layout_progress(cart_ui_t *ui) {
-    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, 1);
-    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, 15);
+    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, CART_PROG_HEAD_Y);
+    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, CART_PROG_HEAD_Y + 15);
     lv_obj_align(ui->msg,  LV_ALIGN_TOP_MID, 0, 46);
     lv_obj_align(ui->bar,  LV_ALIGN_TOP_MID, 0, 64);
     cart_hide_rows(ui);
@@ -501,12 +727,88 @@ static void cart_layout_result(cart_ui_t *ui) {
     for (int i = 1; i < CART_ACT_MAX; i++) lv_obj_add_flag(ui->rows[i], LV_OBJ_FLAG_HIDDEN);
 }
 
+// "There is already one of these on the card" -- for a ROM and for a save, which
+// are the same question about two different things and so are the same screen.
+//
+// Returns CART_EXISTS_REPLACE / _KEEP / _CANCEL; *off is set if the session has
+// to end instead (switch flipped, battery gave up).
+//
+// `what` is the thing that already exists, on its OWN line. That split is the
+// whole reason this is not one sentence: "POKEMON_RED.gb is already on the card"
+// is 37 characters against a 152 px label, where the name alone can never
+// overflow -- a header title is 16 bytes and the suffix is at most "_9.gbc".
+// `keep_as` is the only string here the user cannot predict, so it is the only
+// one that can need to scroll, and cart_row_style() scrolls just the row under
+// the cursor.
+enum { CART_EXISTS_CANCEL = 0, CART_EXISTS_REPLACE, CART_EXISTS_KEEP };
+static int cart_exists_prompt(cart_ui_t *ui, const char *head, const char *what,
+                              const char *keep_as, bool *off);
+
 static void cart_clear_sheet(cart_ui_t *ui) {
     lv_label_set_text(ui->sub,  "");
     lv_label_set_text(ui->info, "");
     lv_label_set_text(ui->msg,  "");
     cart_rows_show(ui, 0);
     cart_bar_show(ui, false);
+    lv_obj_add_flag(ui->dot, LV_OBJ_FLAG_HIDDEN);
+    // The rows double as plain text on the confirm and result screens, so the
+    // sheet's selection highlight has to come OFF here -- otherwise whichever
+    // row was under the cursor keeps its brown bar and white text on a screen
+    // that has no cursor.
+    for (int i = 0; i < CART_ACT_MAX; i++) cart_row_style(ui->rows[i], false, false);
+}
+
+static int cart_exists_prompt(cart_ui_t *ui, const char *head, const char *what,
+                              const char *keep_as, bool *off) {
+    char line[80];
+
+    cart_clear_sheet(ui);
+    cart_layout_result(ui);
+    lv_obj_set_style_text_color(ui->head, lv_color_hex(0x101010), 0);
+    lv_label_set_text(ui->head, head);
+    lv_label_set_text(ui->sub, what);
+    lv_obj_set_style_text_color(ui->sub, lv_color_hex(0x101010), 0);
+    lv_label_set_text(ui->info, "is already on the card");
+    lv_obj_set_style_text_color(ui->info, lv_color_hex(0x909090), 0);
+    lv_label_set_text(ui->bl, "B: Back");
+    lv_label_set_text(ui->br, "A: Choose");
+
+    // "Replace it" needs no name: the thing it replaces is the one named two
+    // lines above it.
+    lv_obj_align(ui->rows[0], LV_ALIGN_TOP_MID, 0, 58);
+    lv_obj_align(ui->rows[1], LV_ALIGN_TOP_MID, 0, 73);
+    lv_label_set_text(ui->rows[0], "Replace it");
+    snprintf(line, sizeof(line), "Keep both, as %s", keep_as);
+    lv_label_set_text(ui->rows[1], line);
+    cart_rows_show(ui, 2);
+
+    int sel = 0;                 // Replace: the cursor starts on the thing the
+                                 // user pressed A to do, not on the safest one
+    bool redraw = true;
+    read_io_expander_states(0);
+    bool pa = !gpio_read(IOX_B_A), pb = !gpio_read(IOX_B_B);
+    bool pu = !gpio_read(IOX_B_UP), pd = !gpio_read(IOX_B_DOWN);
+    for (;;) {
+        watchdog_update();
+        if (cart_housekeeping()) { *off = true; return CART_EXISTS_CANCEL; }
+        if (redraw) {
+            redraw = false;
+            cart_row_style(ui->rows[0], sel == 0, true);
+            cart_row_style(ui->rows[1], sel == 1, true);
+            cart_paint();
+        }
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            const bool a = !gpio_read(IOX_B_A), b = !gpio_read(IOX_B_B);
+            const bool u = !gpio_read(IOX_B_UP), d = !gpio_read(IOX_B_DOWN);
+            if ((u && !pu) || (d && !pd)) { sel ^= 1; redraw = true; }
+            if (a && !pa) return sel == 0 ? CART_EXISTS_REPLACE : CART_EXISTS_KEEP;
+            if (b && !pb) return CART_EXISTS_CANCEL;
+            pa = a; pb = b; pu = u; pd = d;
+        }
+        cart_pump();
+        sleep_ms(CART_APP_LOOP_MS);
+    }
 }
 
 // Progress, once per cart_job_wait() poll. Owns the delay: it runs the app's own
@@ -598,9 +900,15 @@ static const char *cart_rom_verdict(const esp_link_cart_info_t *info,
 // rename needs.
 //
 // `head`/`msg` are left holding the result.
+// `save_dest` is where a CART_ACT_BACKUP writes: the save FOLDER, chosen by the
+// caller while the card was still ours, because that is the only side that can
+// see what is already there. It is normally the folder the emulator will load
+// this game's save from -- dumping a save is meant to make the game playable
+// here, and a save filed under a name nothing loads is a backup, not a dump.
 static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
                          const esp_link_cart_info_t *probed,
-                         const char *restore_src, const cart_saves_t *saves,
+                         const char *restore_src, const char *save_dest,
+                         const cart_saves_t *saves,
                          char *result, size_t result_sz,
                          char *note, size_t note_sz) {
     cart_sess_t s;
@@ -638,14 +946,17 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     // two on a 32 KB cart, so there is nothing to escape from.
     s_cart_can_stop = (act != CART_ACT_RESTORE);
 
-    // head and sub keep the sheet's title and cart summary, so it stays visible
-    // throughout a two-minute dump WHICH cartridge is being read.
+    // The title and summary are REDRAWN here, not inherited. Whatever screen
+    // the user came through -- the sheet, the restore confirm, the
+    // already-dumped prompt -- this one is about the cartridge, so it says
+    // which cartridge for the whole two minutes it is up.
     cart_layout_progress(ui);
+    cart_draw_header(ui, probed, CART_PROG_HEAD_Y);
     cart_bar_show(ui, true);
     lv_bar_set_value(ui->bar, 0, LV_ANIM_OFF);
     lv_label_set_text(ui->bl, s_cart_can_stop ? "B: Stop" : "");
     lv_label_set_text(ui->br, "");
-    lv_label_set_text(ui->msg, "Waking the slot");
+    lv_label_set_text(ui->msg, "Starting...");
     cart_paint();
 
     // Opening the session owns the first CART_OPEN_SPAN% of the bar and the job
@@ -686,30 +997,12 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     }
 
     if (act == CART_ACT_RESTORE) {
-        // Back the cart's CURRENT save up before overwriting it, and REFUSE if
-        // that fails: writing to a cart whose save could not be saved first is
-        // the one move here with no way back.
-        if (!cart_pick_backup(saves, base, bak, sizeof(bak))) {
-            why = "Too many backups on the card";
-            goto finish;
-        }
-        s_cart_tag = "Backing up";
-        lv_label_set_text(ui->msg, "Backing up the cart's save...");
-        cart_paint();
-        if (!esp_link_cart_dump_start(ESP_LINK_CART_WHAT_SAV, s.unix_time, bak, &err) ||
-            err != 0) {
-            printf("[cart_app] backup refused (err=%ld)\n", (long)err);
-            why = "Could not back the save up";
-            goto finish;
-        }
-        if (!cart_job_wait(&st, "backup", cart_job_tick) ||
-            st.state != ESP_LINK_CART_ST_DONE) {
-            cart_abort_job();
-            esp_link_dump_cart_status();
-            why = s_cart_power_off ? "Stopped" : "Could not back the save up";
-            goto finish;
-        }
-
+        // NO AUTOMATIC BACKUP FIRST. This used to dump the cart's current save
+        // to <base>_BAK before overwriting it, and refuse the whole write if
+        // that failed. It is gone: "Dump Save" is one row above this one on the
+        // same screen, so anyone who wants the old save has already been
+        // offered it, and a _BAK folder per restore was piling up copies of
+        // saves nobody asked to keep.
         s_cart_tag = "Restoring";
         wrote = true;
         if (!esp_link_cart_restore(ESP_LINK_CART_WHAT_SAV, s.unix_time,
@@ -732,26 +1025,30 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
             goto finish;
         }
         ok = true;
-        snprintf(result, result_sz, "Backup: Saves/%s", bak);
+        snprintf(result, result_sz, "From Saves/%s", restore_src);
         goto finish;
     }
 
-    // ROM and save go out as ONE job, and that is load-bearing rather than a
-    // shortcut: the ESP settles the unique name once, and only when a ROM is
-    // being written. A separate save-only job would take the name verbatim, so a
-    // ROM that bumped to FOO_2 would orphan its save in Saves/FOO.
+    // ROM ONLY. These used to go out as one job, and the reason was naming: the
+    // ESP settles a unique name only when a ROM is being written, so a
+    // save-only job takes its name verbatim and a ROM that bumped to FOO_2
+    // would have orphaned its save in Saves/FOO. That is no longer a problem --
+    // Dump Save derives its folder from the ROM actually on the card
+    // (cart_existing_dump), so it follows the bump -- and "Dump ROM" quietly
+    // writing a save file as well was a second operation the user did not ask
+    // for, on a row that names exactly one thing.
     if (act == CART_ACT_DUMP) {
         what = ESP_LINK_CART_WHAT_ROM;
-        if (info.ram_bytes > 0 || info.has_rtc) what |= ESP_LINK_CART_WHAT_SAV;
         s_cart_tag = "Dumping";
         did_rom = true;
     } else {
         what = ESP_LINK_CART_WHAT_SAV;
         s_cart_tag = "Reading the save";
-        if (!cart_pick_backup(saves, base, bak, sizeof(bak))) {
-            why = "Too many backups on the card";
-            goto finish;
-        }
+        // The caller settled the folder, collision and all. NOT cart_pick_backup
+        // any more: that always produced <base>_BAK, so dumping a save filed it
+        // somewhere the emulator does not look and the game still started with
+        // an empty save. A _BAK name is now only what "keep both" picks.
+        snprintf(bak, sizeof(bak), "%s", save_dest && *save_dest ? save_dest : base);
     }
 
     if (!esp_link_cart_dump_start(what, s.unix_time, did_rom ? base : bak, &err) ||
@@ -783,11 +1080,12 @@ finish:
     if (!ok) {
         snprintf(result, result_sz, "%s", why);
         if (wrote) {
-            // The write started. Say so plainly and name the backup, because the
-            // cart's save may now be part old and part new.
+            // The write started, so the cart's save may now be part old and
+            // part new. There is no automatic backup to point at any more --
+            // say what happened and let them write it again.
             printf("[cart_app] the cart WAS written to and the job did not "
-                   "complete — the backup is at GBC/Saves/%s/save.sav\n", bak);
-            snprintf(result, result_sz, "%s - restore Saves/%s", why, bak);
+                   "complete — its save is part old, part new\n");
+            snprintf(result, result_sz, "%s - save half written", why);
         }
         return CART_JOB_FAIL;
     }
@@ -863,50 +1161,33 @@ finish:
     // A repro's dump is useless off this console until its injected save hooks
     // are neutered, because nothing emulates the cartridge's flash
     // (docs/cart-batteryless-saves.md §5). Normally a no-op; on a patched
-    // bootleg it rewrites ~20 bytes and leaves a .rpx sidecar holding the
-    // originals and the ORIGINAL crc32.
+    // bootleg it rewrites ~20 bytes in place. It writes no second file -- the
+    // old .rpx undo sidecar is gone.
     //
     // STRICTLY AFTER cart_rom_verify(). It MODIFIES the file, so a dump patched
     // before the compare would read back as "SD copy differs from the cart" --
     // which is the mistake a stale depatched file from an earlier run already
-    // caused once. It also has to be after the rename, so the sidecar lands
-    // beside the ROM under its final name.
+    // caused once. It also has to be after the rename, so it edits the ROM
+    // under its final name.
     // Only when the rename really happened: cart_rename_to_canonical() is
     // best-effort and leaves the files under the old name when it fails.
     if (renamed) snprintf(path, sizeof(path), "GBC/%s.%s", pretty, ext);
     if (repro_depatch_file(path, crc)) {
-        snprintf(note, note_sz, "Save patches removed");
+        // What actually happened, in the user's terms: the bootleg's injected
+        // save hooks are gone and the file is the original game again.
+        // "Save patches removed" described the edit, which only means anything
+        // if you already know the cartridge had been tampered with.
+        snprintf(note, note_sz, "Repro ROM repaired");
     }
 #endif
 
-    // The save rode out in the SAME job, so check it landed too — a ROM on the
-    // card with no save beside it is a silent half-success, and the emulator
-    // would just open the game with an empty save. Checked AFTER the rename,
-    // which moves the ROM and its save folder together, and under the SANITISED
-    // name because that is the rule the console derives a save folder by.
-    if ((what & ESP_LINK_CART_WHAT_SAV) && info.ram_bytes > 0) {
-        char safe[ESP_LINK_CART_NAME_MAX + 8];
-        FILINFO fno = {0};          // f_stat may not touch it; the log reads fsize
-        const uint32_t want = info.ram_bytes +
-                              (info.has_rtc ? ESP_LINK_CART_RTC_BYTES : 0u);
-        sd_sanitise_name(name, safe, sizeof(safe));
-        snprintf(path, sizeof(path), "GBC/Saves/%s/save.sav", safe);
-        if (f_stat(path, &fno) != FR_OK || (uint32_t)fno.fsize != want) {
-            // Still a success: the ROM is verified and on the card, and telling
-            // the user the dump failed would push them into re-reading 2 MB that
-            // are already known good. Say what is actually missing instead.
-            printf("[cart_app] ROM ok but %s is missing or %lu bytes (want %lu)\n",
-                   path, (unsigned long)fno.fsize, (unsigned long)want);
-            snprintf(result, result_sz, "ROM ok - save did not land");
-        }
-    }
-
-    // The repro tag is a quiet suffix on the TITLE, not a warning: those checks
-    // failing together on a cart whose header checksum still validates is the
-    // signature of a reproduction, and the dump is trusted.
-    char shown[sizeof(name) + 12];
-    snprintf(shown, sizeof(shown), "%s%s", name, repro ? "  (repro)" : "");
-    lv_label_set_text(ui->head, shown);
+    // No "(repro)" suffix any more: the probe's JEDEC answer already coloured
+    // the pip beside the title, it said so BEFORE the dump rather than after,
+    // and two markers for one fact is one too many. `repro` still matters --
+    // it is what makes a dump that no independent check confirmed a PASS
+    // instead of a warning (cart_rom_verdict) -- it just no longer prints.
+    (void)repro;
+    lv_label_set_text(ui->head, name);
     return CART_JOB_OK;
 }
 
@@ -991,7 +1272,10 @@ void run_cart_app(void) {
         lv_label_set_text((var), "")
 
     CART_ROW(ui.head, 0, 0x101010);
-    CART_ROW(ui.sub,  0, 0x5D4037);
+    // BLACK, not the brown it used to be. The brown is the app's ACCENT now --
+    // it is the selected row's bar and the progress indicator -- and a line of
+    // body text wearing the same colour reads as if it were selected too.
+    CART_ROW(ui.sub,  0, 0x101010);
     CART_ROW(ui.info, 0, 0x909090);
     // Braces are load-bearing: CART_ROW is a multi-statement macro with no
     // do/while wrapper, so an unbraced loop body would only run its first line.
@@ -1012,51 +1296,89 @@ void run_cart_app(void) {
     lv_obj_set_style_radius(ui.bar, 4, LV_PART_INDICATOR);
     lv_obj_add_flag(ui.bar, LV_OBJ_FLAG_HIDDEN);
 
+    // The genuine/reproduction pip. A plain round object rather than a glyph:
+    // the UI font has no filled-circle character, and a coloured letter would
+    // have to be a letter.
+    ui.dot = lv_obj_create(body);
+    lv_obj_set_size(ui.dot, CART_DOT_SZ, CART_DOT_SZ);
+    lv_obj_set_style_radius(ui.dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(ui.dot, 0, 0);
+    lv_obj_set_style_pad_all(ui.dot, 0, 0);
+    lv_obj_clear_flag(ui.dot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ui.dot, LV_OBJ_FLAG_HIDDEN);
+
     // Published before the first cart_housekeeping() can run: the top-bar clock
     // is reached through this pointer.
     s_cart_ui = &ui;
 
-    // No "Cart" heading anywhere in this app. `head` holds the SUBJECT on every
-    // other screen -- the game's title on the sheet, the outcome on the result --
-    // so spending it on the name of the icon the user just pressed is both
-    // redundant and the one place that breaks the pattern. The state goes here
-    // instead. (The top bar still reads "Pico Pal", as it does in every app; it
-    // is the device's name, not a screen title.)
-    // Says the SAME thing the loop's first screen says, on purpose. Two
-    // different headings here just flash past each other on the way in, because
-    // all that sits between them is the ESP power-up.
-    lv_label_set_text(ui.head, "Checking the slot");
-    lv_label_set_text(ui.msg, "");
+    // ---- the gate ----
+    //
+    // THE FIRST THING THIS APP DOES IS ASK, and it asks BEFORE anything is
+    // powered. The accessory port and the cartridge slot are the same
+    // connector, and in cart mode it sits at 5 V -- so an app that started
+    // probing on launch would put 5 V across whatever was already plugged in,
+    // from an icon press that gave no hint of what it was about to do. One
+    // deliberate press is the whole cost of never doing that by accident.
+    //
+    // ONE LINE. The bottom bar already says what A and B do, and a screen that
+    // says "insert a cartridge" before anything is powered has made its point;
+    // paragraphs about rails and accessories underneath it are the app talking
+    // to itself.
+    cart_layout_status(&ui);
+    lv_label_set_text(ui.head, "Insert a cartridge");
+    lv_label_set_text(ui.sub,  "");
+    lv_label_set_text(ui.info, "");
+    lv_label_set_text(ui.bl, "B: Back");
+    lv_label_set_text(ui.br, "A: Continue");
     __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
     cart_paint();
 
+    read_io_expander_states(0);
+    // Seeded from what is held RIGHT NOW. Arriving from the launcher leaves A
+    // down, and an edge seeded false would fire instantly -- which on THIS
+    // screen would mean the confirmation was never actually given
+    // ([[project_button_handoff_gate]]).
+    bool gate_pa = !gpio_read(IOX_B_A), gate_pb = !gpio_read(IOX_B_B);
+    bool gate_go = false, gate_off = false;
+    while (true) {
+        watchdog_update();
+        if (cart_housekeeping()) { gate_off = true; break; }
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            const bool a = !gpio_read(IOX_B_A), b = !gpio_read(IOX_B_B);
+            if (a && !gate_pa) { gate_go = true; break; }
+            if (b && !gate_pb) break;
+            gate_pa = a; gate_pb = b;
+        }
+        cart_pump();
+        sleep_ms(CART_APP_LOOP_MS);
+    }
+    cart_saves_t *saves = gate_go ? cart_saves_alloc() : NULL;
+    bool power_off = gate_off;
     // The ESP is powered only while it has a job, so at the home screen it is
-    // normally OFF — and every UART call into an unpowered ESP costs a full
-    // timeout and then reads exactly like a dead co-processor. Blocking is right
-    // here: there is nothing to do until it can answer. No matching power-down:
-    // this app always exits through watchdog_reboot().
-    bt_esp_power_up_blocking();
-
-    cart_saves_t *saves = cart_saves_alloc();
+    // normally off, and waking it is a blocking second or two. It gets NO
+    // SCREEN OF ITS OWN: it is one of the steps of "Checking the slot", drawn
+    // below as one more notch on that screen's bar. A "Waking the slot" screen
+    // in front of a "Checking the slot" screen is two headings for one wait.
+    bool esp_up = false;
 
     // ---- the app loop: probe, offer, act, report, round again ----
-    bool power_off = false;
-    while (!power_off) {
+    while (gate_go && !power_off) {
         cart_sess_t s;
         const char *why = "Something went wrong";
         esp_link_cart_info_t info = {0};
         bool probed = false;
 
-        // MOUNT FIRST. On the first pass through this loop the launcher has not
-        // necessarily left us a mounted card, and cart_scan_saves() reads it
-        // directly -- so the very first sheet listed no restore sources at all
-        // and the Restore row read "none on card". It then fixed itself on the
-        // next pass, because by then cart_sess_close() had remounted, which is
-        // exactly the "press it once and it refreshes" symptom.
-        if (saves && sd_mount_retry("cart_app-scan")) cart_scan_saves(saves);
-
+        // SCREEN UP FIRST, then the slow parts behind it. Everything below this
+        // point blocks -- waking the ESP, mounting, leasing, the probe -- and
+        // each one used to have somewhere different to say so.
         cart_clear_sheet(&ui);
         cart_layout_status(&ui);
+        // Back to black. The restore confirm turns `head` amber to carry its
+        // warning, and cancelling it lands straight back here -- so without
+        // this, "Checking the slot" arrives wearing the warning colour of a
+        // screen the user just backed out of.
+        lv_obj_set_style_text_color(ui.head, lv_color_hex(0x101010), 0);
         lv_label_set_text(ui.head, "Checking the slot");
         lv_label_set_text(ui.sub, "");
         lv_label_set_text(ui.bl, "");
@@ -1067,6 +1389,23 @@ void run_cart_app(void) {
         s_cart_step = 0;
         s_cart_span = 100u;
         cart_paint();
+
+        // Waking the ESP is just the first notch on that bar. Once only: the
+        // co-processor stays up for the rest of the app, and there is no
+        // matching power-down because every exit here is a watchdog_reboot().
+        if (!esp_up) {
+            bt_esp_power_up_blocking();
+            esp_up = true;
+            cart_step();
+        }
+
+        // MOUNT BEFORE THE SHEET. On the first pass the launcher has not
+        // necessarily left us a mounted card, and cart_scan_saves() reads it
+        // directly -- so the very first sheet listed no restore sources at all
+        // and the Restore row read "none on card". It then fixed itself on the
+        // next pass, because by then cart_sess_close() had remounted, which is
+        // exactly the "press it once and it refreshes" symptom.
+        if (saves && sd_mount_retry("cart_app-scan")) cart_scan_saves(saves);
 
         const char *detail = "";
         if (cart_sess_open(&s, &why)) {
@@ -1134,7 +1473,7 @@ void run_cart_app(void) {
         // ---- the confirm sheet ----
         char base[ESP_LINK_CART_NAME_MAX];
         char title[17] = {0};
-        char romsz[16], ramsz[16], line[64];
+        char line[80];
         cart_title_text(&info, title, sizeof(title));
         cart_base_name(&info, base, sizeof(base));
 
@@ -1176,21 +1515,10 @@ void run_cart_app(void) {
         }
         acts[n_acts++] = CART_ACT_FLASH;
 
+        // Title, summary and the green/red pip, from the one place that draws
+        // them -- the progress screen uses the same call.
         cart_layout_sheet(&ui);
-        lv_label_set_text(ui.head, title[0] ? title : base);
-        // ONE summary line, not two. Four action rows plus a title leave room
-        // for exactly one, and the sizes read better beside the MBC than on a
-        // line of their own anyway.
-        cart_fmt_bytes(romsz, sizeof(romsz), info.rom_bytes);
-        cart_fmt_bytes(ramsz, sizeof(ramsz), info.ram_bytes);
-        if (info.ram_bytes > 0) {
-            snprintf(line, sizeof(line), "%s   %s   %s save%s", cart_mbc_name(info.mbc),
-                     romsz, ramsz, info.has_rtc ? "   RTC" : "");
-        } else {
-            snprintf(line, sizeof(line), "%s   %s%s", cart_mbc_name(info.mbc),
-                     romsz, info.has_rtc ? "   RTC" : "");
-        }
-        lv_label_set_text(ui.sub, line);
+        cart_draw_header(&ui, &info, CART_SHEET_HEAD_Y);
         cart_rows_show(&ui, n_acts);
         lv_label_set_text(ui.bl, "B: Back");
         lv_label_set_text(ui.br, "A: Go");
@@ -1204,7 +1532,6 @@ void run_cart_app(void) {
         bool prev_a = !gpio_read(IOX_B_A);
         bool prev_b = !gpio_read(IOX_B_B);
         bool prev_u = !gpio_read(IOX_B_UP),    prev_d = !gpio_read(IOX_B_DOWN);
-        bool prev_l = !gpio_read(IOX_B_LEFT),  prev_r = !gpio_read(IOX_B_RIGHT);
 
         while (true) {
             watchdog_update();
@@ -1213,52 +1540,18 @@ void run_cart_app(void) {
             if (redraw) {
                 redraw = false;
                 for (int i = 0; i < n_acts; i++) {
-                    const char *cur = (i == sel) ? ">" : " ";
+                    const char *label;
                     switch (acts[i]) {
-                    case CART_ACT_DUMP:
-                        snprintf(line, sizeof(line), "%s Dump game to SD", cur);
-                        break;
-                    case CART_ACT_BACKUP:
-                        snprintf(line, sizeof(line), "%s Back up the save", cur);
-                        break;
-                    case CART_ACT_FLASH:
-                        snprintf(line, sizeof(line), "%s Flash cartridge", cur);
-                        break;
-                    default:
-                        // The one row with a VALUE, so L/R changes it — the same
-                        // mapping every other menu on this device uses.
-                        snprintf(line, sizeof(line), "%s Restore: %s", cur,
-                                 src_n ? saves->name[src_idx[src_sel]] : "none on card");
-                        break;
+                    case CART_ACT_DUMP:    label = "Dump ROM";   break;
+                    case CART_ACT_BACKUP:  label = "Dump Save";  break;
+                    case CART_ACT_RESTORE: label = "Write Save"; break;
+                    default:               label = "Write ROM";  break;
                     }
-                    lv_label_set_text(ui.rows[i], line);
-                    // Flash stays grey even when it is the cursor's row: it is
+                    lv_label_set_text(ui.rows[i], label);
+                    // Flash stays muted even when it is the cursor's row: it is
                     // the one entry here that cannot be pressed, and looking
                     // different is how that reads before you press it.
-                    const bool live = (acts[i] != CART_ACT_FLASH);
-                    lv_obj_set_style_text_color(ui.rows[i],
-                        lv_color_hex((i == sel && live) ? 0x101010 : 0x909090), 0);
-                }
-                // The context line under the summary. It says what the SELECTED
-                // row will do -- which is where the restore warning belongs, far
-                // more visible there than on a footer row.
-                switch (acts[sel]) {
-                case CART_ACT_RESTORE:
-                    lv_label_set_text(ui.info, "Writes to the cartridge");
-                    lv_obj_set_style_text_color(ui.info, lv_color_hex(0xB26A00), 0);
-                    break;
-                case CART_ACT_FLASH:
-                    lv_label_set_text(ui.info, "Not available yet");
-                    lv_obj_set_style_text_color(ui.info, lv_color_hex(0x909090), 0);
-                    break;
-                case CART_ACT_BACKUP:
-                    lv_label_set_text(ui.info, "Copies the save to SD");
-                    lv_obj_set_style_text_color(ui.info, lv_color_hex(0x909090), 0);
-                    break;
-                default:
-                    lv_label_set_text(ui.info, "Copies the game to SD");
-                    lv_obj_set_style_text_color(ui.info, lv_color_hex(0x909090), 0);
-                    break;
+                    cart_row_style(ui.rows[i], i == sel, acts[i] != CART_ACT_FLASH);
                 }
             }
 
@@ -1266,18 +1559,18 @@ void run_cart_app(void) {
                 read_io_expander_states(0);
                 const bool a = !gpio_read(IOX_B_A),     b = !gpio_read(IOX_B_B);
                 const bool u = !gpio_read(IOX_B_UP),    d = !gpio_read(IOX_B_DOWN);
-                const bool l = !gpio_read(IOX_B_LEFT),  r = !gpio_read(IOX_B_RIGHT);
 
                 if (u && !prev_u) { sel = (sel + n_acts - 1) % n_acts; redraw = true; }
                 if (d && !prev_d) { sel = (sel + 1) % n_acts;          redraw = true; }
-                if (src_n > 1 && acts[sel] == CART_ACT_RESTORE) {
-                    if (l && !prev_l) { src_sel = (src_sel + src_n - 1) % src_n; redraw = true; }
-                    if (r && !prev_r) { src_sel = (src_sel + 1) % src_n;         redraw = true; }
-                }
-                if (a && !prev_a) { run_it = true; }
+                // A does NOTHING on the flash row -- not "breaks out and gets
+                // swallowed further down", which is what it used to do, and
+                // which fell out of this loop and round the app loop into a
+                // fresh probe. From the outside that is a screen that blinks
+                // and redraws itself when you press an unavailable option.
+                if (a && !prev_a && acts[sel] != CART_ACT_FLASH) { run_it = true; }
                 if (b && !prev_b) { leave = true; }
 
-                prev_a = a; prev_b = b; prev_u = u; prev_d = d; prev_l = l; prev_r = r;
+                prev_a = a; prev_b = b; prev_u = u; prev_d = d;
             }
             if (run_it || leave) break;
 
@@ -1287,12 +1580,9 @@ void run_cart_app(void) {
         if (power_off) break;
         if (leave) break;
 
+        // Never CART_ACT_FLASH: A does not set run_it on that row at all, so
+        // the press never gets this far (see cart_action_t).
         const cart_action_t act = (cart_action_t)acts[sel];
-        // Inert by design (see cart_action_t). The row is already greyed and the
-        // context line already reads "Not available yet", so swallowing the
-        // press silently is the honest response -- a toast would only repeat
-        // what is on screen.
-        if (act == CART_ACT_FLASH) continue;
         if (act == CART_ACT_RESTORE && src_n == 0) {
             lv_label_set_text(ui.msg, "Dump the cart first");
             cart_paint();
@@ -1300,42 +1590,142 @@ void run_cart_app(void) {
             continue;
         }
 
-        // ---- restore gets a confirm screen the dumps do not ----
+        // The cartridge's extension, and the save FOLDER the emulator derives
+        // from a ROM's filename. `have_rom` is this cart's dump if one is
+        // already on the card -- which is what makes the save land beside the
+        // ROM that is actually there, including a dump that bumped to _2.
+        const char *dext = (info.cgb_flag == 0x80 || info.cgb_flag == 0xC0)
+                               ? "gbc" : "gb";
+        char had[ESP_LINK_CART_NAME_MAX + 8] = {0};
+        const bool have_rom = cart_existing_dump(base, dext, had, sizeof(had));
+        char sav_dest[ESP_LINK_CART_NAME_MAX + 8];
+        sd_sanitise_name(have_rom ? had : base, sav_dest, sizeof(sav_dest));
+
+        // ---- something already on the card gets asked about ----
+        //
+        // Not stopped, asked. Re-dumping is a perfectly ordinary thing to want
+        // -- a first read that came out badly, a cart re-seated -- and so is
+        // keeping both. What is NOT ordinary is finding out afterwards that a
+        // two-minute read landed in <name>_2, or that a save was quietly
+        // overwritten, because nobody was asked.
+        if (act == CART_ACT_DUMP && have_rom) {
+            char keep[ESP_LINK_CART_NAME_MAX + 8];
+            cart_next_free_name(base, dext, keep, sizeof(keep));
+            snprintf(line, sizeof(line), "%s.%s", had, dext);
+
+            const int choice = cart_exists_prompt(&ui, "Already dumped", line,
+                                                  keep, &power_off);
+            if (power_off) break;
+            if (choice == CART_EXISTS_CANCEL) continue;
+            if (choice == CART_EXISTS_REPLACE) {
+                // Deleting is the ONLY thing that frees that index for the
+                // ESP's uniquifier to land on again, and it has to happen
+                // before the dump -- so a replace that then fails leaves
+                // neither copy. That is the plain meaning of the word, and it
+                // is why this screen names what it is about to remove.
+                cart_rows_show(&ui, 0);     // `msg` sits where rows[1] was
+                lv_label_set_text(ui.msg, "Removing the old dump...");
+                cart_paint();
+                cart_rm_dump(had, dext);
+                // NOT rescanned here, deliberately. `src_idx` holds indices
+                // into the list as it stands, and a rescan that dropped the
+                // folder just deleted would leave them pointing past the end.
+                // Nothing in a DUMP reads the list anyway -- the ESP owns that
+                // name -- and the top of the loop rescans before the next sheet.
+            }
+        }
+
+        // Dumping a save writes it where the EMULATOR will look for it, so the
+        // game is playable here straight afterwards. It used to always go to
+        // <name>_BAK, which no emulator loads -- that made "Dump Save" produce
+        // a backup nobody asked for and a game that still started empty. A _BAK
+        // name is now only what "keep both" picks.
+        if (act == CART_ACT_BACKUP) {
+            char path[224];
+            FILINFO fno;
+            snprintf(path, sizeof(path), "GBC/Saves/%s/save.sav", sav_dest);
+            if (f_stat(path, &fno) == FR_OK && fno.fsize > 0) {
+                char keep[ESP_LINK_CART_NAME_MAX + 8];
+                if (!cart_pick_backup(saves, sav_dest, keep, sizeof(keep))) {
+                    lv_label_set_text(ui.msg, "Too many backups on the card");
+                    cart_paint();
+                    for (int i = 0; i < 40; i++) { sleep_ms(25); watchdog_update(); cart_pump(); }
+                    continue;
+                }
+                // The folder, not a sentence about it -- same rule as the ROM
+                // prompt, and "Saves/" plus a 16-byte header title always fits.
+                snprintf(line, sizeof(line), "Saves/%s", sav_dest);
+                const int choice = cart_exists_prompt(&ui, "Save already there",
+                                                      line, keep, &power_off);
+                if (power_off) break;
+                if (choice == CART_EXISTS_CANCEL) continue;
+                // Replace needs no delete: the ESP opens save.sav "wb", so
+                // naming the folder IS overwriting it.
+                if (choice == CART_EXISTS_KEEP) {
+                    snprintf(sav_dest, sizeof(sav_dest), "%s", keep);
+                }
+            }
+        }
+
+        // ---- writing to the cart gets a confirm screen the dumps do not ----
         //
         // Dumping is read-only. Writing is the operation that can destroy a save
         // the user cannot get back, so it costs one more deliberate press.
+        //
+        // THE SOURCE IS CHOSEN HERE, not on the sheet. It used to be a value on
+        // the sheet's row ("Restore: POKEMON_RED"), which made one row look and
+        // behave unlike the other three and put a folder name where the other
+        // rows had a verb. It belongs on the screen that is already about this
+        // one operation, where there is room to name it in full.
         if (act == CART_ACT_RESTORE) {
             cart_clear_sheet(&ui);
             cart_layout_result(&ui);     // same four-line rhythm as the result
             lv_label_set_text(ui.head, "Overwrite the save?");
             lv_obj_set_style_text_color(ui.head, lv_color_hex(0xB26A00), 0);
             lv_label_set_text(ui.sub, title[0] ? title : base);
-            snprintf(line, sizeof(line), "From Saves/%s", saves->name[src_idx[src_sel]]);
-            lv_label_set_text(ui.info, line);
-            lv_obj_set_style_text_color(ui.info, lv_color_hex(0x909090), 0);
-            lv_label_set_text(ui.rows[0], "The cart's save is replaced");
-            lv_obj_set_style_text_color(ui.rows[0], lv_color_hex(0x909090), 0);
-            cart_rows_show(&ui, 1);
             lv_label_set_text(ui.bl, "B: Cancel");
-            lv_label_set_text(ui.br, "A: Restore");
-            cart_paint();
+            lv_label_set_text(ui.br, "A: Write");
+            cart_rows_show(&ui, 0);
+            // The one label on this screen holding a name the user cannot
+            // predict, so it is the one allowed to scroll. Put back on the way
+            // out -- `info` is a plain detail line everywhere else.
+            ui_label_marquee(ui.info, true, LV_LABEL_LONG_DOT);
 
             read_io_expander_states(0);
             bool pa = !gpio_read(IOX_B_A), pb = !gpio_read(IOX_B_B);
-            bool go = false;
+            bool pl = !gpio_read(IOX_B_LEFT), pr = !gpio_read(IOX_B_RIGHT);
+            bool go = false, sredraw = true;
             while (true) {
                 watchdog_update();
                 if (cart_housekeeping()) { power_off = true; break; }
+                if (sredraw) {
+                    sredraw = false;
+                    snprintf(line, sizeof(line), "From Saves/%s",
+                             saves->name[src_idx[src_sel]]);
+                    lv_label_set_text(ui.info, line);
+                    lv_obj_set_style_text_color(ui.info, lv_color_hex(0x101010), 0);
+                    // Only worth saying when there is something to move to.
+                    lv_label_set_text(ui.msg, src_n > 1 ? "L/R: another save" : "");
+                    cart_paint();
+                }
                 if (!gpio_read(GPIO_IOX_nINT)) {
                     read_io_expander_states(0);
                     const bool a = !gpio_read(IOX_B_A), b = !gpio_read(IOX_B_B);
+                    const bool l = !gpio_read(IOX_B_LEFT), r = !gpio_read(IOX_B_RIGHT);
+                    // L/R changes the value, the same mapping every other menu
+                    // on this device uses ([[feedback_menu_dpad_mapping]]).
+                    if (src_n > 1) {
+                        if (l && !pl) { src_sel = (src_sel + src_n - 1) % src_n; sredraw = true; }
+                        if (r && !pr) { src_sel = (src_sel + 1) % src_n;         sredraw = true; }
+                    }
                     if (a && !pa) { go = true; break; }
                     if (b && !pb) break;
-                    pa = a; pb = b;
+                    pa = a; pb = b; pl = l; pr = r;
                 }
                 cart_pump();
                 sleep_ms(CART_APP_LOOP_MS);
             }
+            ui_label_marquee(ui.info, false, LV_LABEL_LONG_DOT);
             if (power_off) break;
             if (!go) continue;
         }
@@ -1344,7 +1734,7 @@ void run_cart_app(void) {
         char result[80] = {0}, note[48] = {0};
         const cart_job_result_t jr = cart_run_job(&ui, act, &info,
                                          src_n ? saves->name[src_idx[src_sel]] : "",
-                                         saves, result, sizeof(result),
+                                         sav_dest, saves, result, sizeof(result),
                                          note, sizeof(note));
         if (s_cart_power_off) { power_off = true; break; }
 
@@ -1367,8 +1757,11 @@ void run_cart_app(void) {
             switch (act) {
             case CART_ACT_DUMP:
                 // head already holds the name it landed under (renamed if the
-                // CRC32 matched a No-Intro release).
+                // CRC32 matched a No-Intro release), so the pip goes beside it
+                // exactly as it did on the sheet -- this screen is showing the
+                // same cartridge under a different name.
                 lv_label_set_text(ui.sub, "Added to your library");
+                cart_dot_set(&ui, lv_label_get_text(ui.head), info.is_flash, 6);
                 break;
             case CART_ACT_BACKUP:
                 lv_label_set_text(ui.head, "Save backed up");
@@ -1380,8 +1773,8 @@ void run_cart_app(void) {
                 break;
             }
             // `result` is the dump's verdict, or for a restore the folder the
-            // cart's PREVIOUS save was backed up to on the way in -- which is
-            // the one thing the user needs if they want to undo this.
+            // save came FROM -- which is what makes a screen saying "Save
+            // restored" answerable if the user restored the wrong one.
             if (act != CART_ACT_BACKUP) lv_label_set_text(ui.info, result);
             lv_label_set_text(ui.msg, note);
             // The rail came down inside cart_sess_close() before this screen was
