@@ -160,9 +160,6 @@ static bool        s_cart_power_off= false;  // switch flipped / battery gave up
 // which reads as a glitch rather than as progress. A bar moves without touching
 // a single glyph.
 #define CART_OPEN_STEPS 5
-// What share of a job's bar the session open is worth. Small on purpose: it is
-// a second or two against a dump that can run for minutes.
-#define CART_OPEN_SPAN  12u
 static uint8_t s_cart_step = 0;   // how many of them are done
 static uint8_t s_cart_span = 0;   // percent of the bar they own (0 = no bar)
 
@@ -830,10 +827,11 @@ static bool cart_job_tick(const esp_link_cart_status_t *st) {
     const unsigned pct = st->total ? (unsigned)((uint64_t)st->done * 100u / st->total) : 0u;
     snprintf(line, sizeof(line), "%s  %u%%", s_cart_tag, pct);
     lv_label_set_text(s_cart_ui->msg, line);
-    // Continues where cart_sess_open() left the bar rather than restarting it.
-    lv_bar_set_value(s_cart_ui->bar,
-                     (int32_t)(CART_OPEN_SPAN + pct * (100u - CART_OPEN_SPAN) / 100u),
-                     LV_ANIM_OFF);
+    // The bar IS `pct`, with no offset folded in. It used to start at
+    // CART_OPEN_SPAN so the session open could own a slice, which made the bar
+    // and the percentage next to it say different things from the very first
+    // frame.
+    lv_bar_set_value(s_cart_ui->bar, (int32_t)pct, LV_ANIM_OFF);
 
     const absolute_time_t deadline = make_timeout_time_ms(CART_APP_POLL_MS);
     do {
@@ -967,17 +965,35 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     lv_bar_set_value(ui->bar, 0, LV_ANIM_OFF);
     lv_label_set_text(ui->bl, s_cart_can_stop ? "B: Stop" : "");
     lv_label_set_text(ui->br, "");
-    lv_label_set_text(ui->msg, "Starting...");
+    // "<tag>  0%", NOT "Starting...". The job's label is decided here rather
+    // than down in the branches below so the FIRST frame already reads the way
+    // every later frame does -- cart_job_tick() prints this exact string with a
+    // live percentage, so opening the slot no longer interrupts it with a
+    // different sentence that then vanishes.
+    s_cart_tag = (act == CART_ACT_RESTORE) ? "Restoring"
+               : (act == CART_ACT_DUMP)    ? "Dumping"
+                                           : "Reading the save";
+    {
+        char line[48];
+        snprintf(line, sizeof(line), "%s  0%%", s_cart_tag);
+        lv_label_set_text(ui->msg, line);
+    }
     cart_paint();
 
-    // Opening the session owns the first CART_OPEN_SPAN% of the bar and the job
-    // maps into the rest, so the whole operation is ONE bar that only ever goes
-    // forwards -- rather than one that fills, resets and fills again.
+    // THE BAR BELONGS TO THE JOB, AND ONLY TO THE JOB. Opening the session used
+    // to own the first CART_OPEN_SPAN% of it, so that the whole operation read
+    // as one bar that only ever went forwards. The cost was that the dump
+    // announced "Dumping 0%" over a bar already a tenth of the way along, which
+    // is simply not true and is the first thing anyone notices. A bar that
+    // disagrees with the number beside it is worse than a bar that waits.
+    //
+    // So the open phase leaves it at zero (span 0 makes cart_step() a no-op)
+    // under the job's own "<tag>  0%" label, set above. One bar and one sentence
+    // for the whole operation, both starting where they say they are.
     s_cart_step = 0;
-    s_cart_span = CART_OPEN_SPAN;
+    s_cart_span = 0;
 
     if (!cart_sess_open(&s, &why)) goto finish;
-    s_cart_span = 0;
 
     // Re-probe. Cheap, and it catches a cartridge swapped while the sheet was up
     // — which would otherwise write one game's save onto another game's cart.
@@ -1014,7 +1030,6 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
         // same screen, so anyone who wants the old save has already been
         // offered it, and a _BAK folder per restore was piling up copies of
         // saves nobody asked to keep.
-        s_cart_tag = "Restoring";
         wrote = true;
         if (!esp_link_cart_restore(ESP_LINK_CART_WHAT_SAV, s.unix_time,
                                    restore_src, &err) || err != 0) {
@@ -1050,11 +1065,9 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     // for, on a row that names exactly one thing.
     if (act == CART_ACT_DUMP) {
         what = ESP_LINK_CART_WHAT_ROM;
-        s_cart_tag = "Dumping";
         did_rom = true;
     } else {
         what = ESP_LINK_CART_WHAT_SAV;
-        s_cart_tag = "Reading the save";
         // The caller settled the folder, collision and all. NOT cart_pick_backup
         // any more: that always produced <base>_BAK, so dumping a save filed it
         // somewhere the emulator does not look and the game still started with
@@ -1494,6 +1507,26 @@ void run_cart_app(void) {
         // dump-only rather than refusing to start.
         const bool has_save = (info.ram_bytes > 0 || info.has_rtc) && saves != NULL;
 
+        // The cartridge's extension, and the save FOLDER the emulator derives
+        // from a ROM's filename. `have_rom` is this cart's dump if one is
+        // already on the card -- which is what makes the save land beside the
+        // ROM that is actually there, including a dump that bumped to _2.
+        //
+        // COMPUTED HERE, ABOVE THE SOURCE LIST, because that list needs it too.
+        // It used to sit below, after the action was picked, which was fine
+        // while a ROM's filename and its save folder were the same string.
+        // They are not any more -- the ROM is "POKEMON RED.gb" and the folder is
+        // "Saves/POKEMON_RED" -- so a list that matched folders against `base`
+        // stopped recognising this cart's own save and pre-selected whatever
+        // happened to be first on the card. Match on `sav_dest`, the same value
+        // Dump Save writes to, and the two can never disagree again.
+        const char *dext = (info.cgb_flag == 0x80 || info.cgb_flag == 0xC0)
+                               ? "gbc" : "gb";
+        char had[ESP_LINK_CART_NAME_MAX + 8] = {0};
+        const bool have_rom = cart_existing_dump(base, dext, had, sizeof(had));
+        char sav_dest[ESP_LINK_CART_NAME_MAX + 8];
+        sd_sanitise_name(have_rom ? had : base, sav_dest, sizeof(sav_dest));
+
         // Restore sources: every folder under GBC/Saves that holds a save.sav,
         // with this cart's own name first so the common case needs no scrolling.
         int src_n = 0, src_sel = 0;
@@ -1501,7 +1534,7 @@ void run_cart_app(void) {
         if (saves) {
             for (int i = 0; i < saves->n; i++) {
                 if (!saves->has_sav[i]) continue;
-                if (strncmp(saves->name[i], base, ESP_LINK_CART_NAME_MAX) == 0) {
+                if (strncmp(saves->name[i], sav_dest, ESP_LINK_CART_NAME_MAX) == 0) {
                     // Move it to the front rather than just selecting it: L/R
                     // then walks away from the obvious choice in both directions.
                     for (int k = src_n; k > 0; k--) src_idx[k] = src_idx[k - 1];
@@ -1600,17 +1633,6 @@ void run_cart_app(void) {
             for (int i = 0; i < 40; i++) { sleep_ms(25); watchdog_update(); cart_pump(); }
             continue;
         }
-
-        // The cartridge's extension, and the save FOLDER the emulator derives
-        // from a ROM's filename. `have_rom` is this cart's dump if one is
-        // already on the card -- which is what makes the save land beside the
-        // ROM that is actually there, including a dump that bumped to _2.
-        const char *dext = (info.cgb_flag == 0x80 || info.cgb_flag == 0xC0)
-                               ? "gbc" : "gb";
-        char had[ESP_LINK_CART_NAME_MAX + 8] = {0};
-        const bool have_rom = cart_existing_dump(base, dext, had, sizeof(had));
-        char sav_dest[ESP_LINK_CART_NAME_MAX + 8];
-        sd_sanitise_name(have_rom ? had : base, sav_dest, sizeof(sav_dest));
 
         // ---- something already on the card gets asked about ----
         //

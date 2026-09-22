@@ -2422,14 +2422,36 @@ static bool repro_has_save_copier(const uint8_t *img, uint32_t size) {
     return false;
 }
 
-// The boot stub's call into WRAM -- failure mode B.
+// The boot stub's call to the save copier -- failure mode B, and the one that
+// eats your save SILENTLY instead of hanging.
+//
+// TWO SHAPES, and only the first was handled until the Red repro was
+// re-examined on hardware 2026-09-22.
+//
+//   1. The copier is installed in WRAM and called there ($C000-$DFFF). That is
+//      the Yellow repro, and the shape this was originally validated on.
+//   2. THE COPIER IS NOT IN WRAM AT ALL. Red's runs straight out of ROM bank
+//      0x30 -- the stub does `ld a,$30 / ld [$2000],a / call $7C00`. Looking
+//      only into WRAM walked straight past it, so a de-patched Red dump kept a
+//      live boot restore: every launch copied the cartridge's blank flash save
+//      region over cart SRAM before the game ran, wiping whatever the emulator
+//      had just loaded from the .sav. Saving appeared to work and a relaunch
+//      showed no save at all. The Yellow result did not generalise, and "both
+//      carts are the same patcher relocated" was wrong in exactly this detail.
 //
 // A ROM-bank select must come FIRST: the two together make a trampoline, and
-// either alone is too common to patch a ROM on. The scan STOPS at the stub's
-// terminating jp/ret -- without that bound a fixed window runs off the end of
-// the stub into whatever the patcher put next, which on the Yellow repro is the
-// save mirror. That bound also makes this idempotent. Both facts were caught by
-// the offline harness; keep them.
+// either alone is too common to patch a ROM on. For shape 2 that select is also
+// what makes the target RESOLVABLE, and this is the ONLY place a call from bank
+// 0 into $4000-$7FFF may be resolved at all -- the stub pages the bank in three
+// bytes earlier, so which bank is mapped is a static fact HERE and a runtime
+// fact everywhere else (which is why repro_scan_patches() refuses to guess it).
+// Even so the target must PROVE itself by holding a ROM->SRAM copy trio: a bank
+// select followed by a call is not, on its own, evidence of anything.
+//
+// The scan STOPS at the stub's terminating jp/ret -- without that bound a fixed
+// window runs off the end of the stub into whatever the patcher put next, which
+// on the Yellow repro is the save mirror. That bound also makes this idempotent.
+// Both facts were caught by the offline harness; keep them.
 static bool repro_find_boot_restore(const uint8_t *img, uint32_t size, uint32_t *off_out) {
     if (size < 0x8000) return false;
     if (img[0x100] != 0x00 || img[0x101] != 0xC3) return false;
@@ -2439,19 +2461,54 @@ static bool repro_find_boot_restore(const uint8_t *img, uint32_t size, uint32_t 
     uint32_t end = stub + 0x40;
     if (end > size) end = size;
 
-    bool banked = false;
+    bool     banked     = false;
+    bool     bank_known = false;
+    uint32_t bank       = 0;      // what `ld [$2000],a` last committed
+    bool     has_a      = false;
+    uint8_t  pending_a  = 0;      // the operand of the last `ld a,n`
+
     for (uint32_t i = stub; i + 2 < end; i++) {
         if (img[i] == 0xC3 || img[i] == 0xC9) break;        // end of the stub
+        if (img[i] == 0x3E) {                                // ld a,n
+            pending_a = img[i + 1];
+            has_a = true;
+            i++;                    // skip the operand: an immediate that reads
+            continue;               // as 0xCD is not a call
+        }
         if (img[i] == 0xEA && img[i + 1] == 0x00 &&
             (img[i + 2] == 0x20 || img[i + 2] == 0x21)) {
             banked = true;                                   // ld [$2000|$2100],a
+            if (has_a) { bank = pending_a; bank_known = true; }
             continue;
         }
         if (!banked || img[i] != 0xCD) continue;
         const uint16_t tgt = (uint16_t)(img[i + 1] | (img[i + 2] << 8));
-        if (tgt < 0xC000u || tgt >= 0xE000u) continue;
-        *off_out = i;
-        return true;
+
+        // Shape 1: the WRAM-resident copier.
+        if (tgt >= 0xC000u && tgt < 0xE000u) { *off_out = i; return true; }
+
+        // Shape 2: the copier sitting in the bank the stub just paged in.
+        if (bank_known && tgt >= REPRO_BANK && tgt < 0x8000u) {
+            const uint64_t dst = (uint64_t)bank * REPRO_BANK + (tgt - REPRO_BANK);
+            if (dst + 10 > (uint64_t)size) continue;
+            // BOUND THE WINDOW AT THE ROUTINE'S OWN ret/jp. A flat 256 bytes
+            // runs off the end of the called routine into whatever the patcher
+            // put next in that bank -- and on the Yellow repro what comes next
+            // IS the real copier, so an unbounded window matched `call $7C00`
+            // (the harmless WRAM installer, 26 bytes ending in C9) instead of
+            // the `call $C000` three bytes later that is the actual boot
+            // restore. Patching that would have neutered the install and left
+            // the restore LIVE. Same overrun that bit the stub scan once
+            // already, same fix. Caught by re-running the harness on Yellow --
+            // do not skip that ROM when touching this.
+            uint32_t win = 0;
+            while (win < 256u && dst + win < (uint64_t)size) {
+                const uint8_t op = img[dst + win];
+                if (op == 0xC9 || op == 0xC3) break;    // end of the routine
+                win++;
+            }
+            if (repro_has_save_copier(img + dst, win)) { *off_out = i; return true; }
+        }
     }
     return false;
 }
