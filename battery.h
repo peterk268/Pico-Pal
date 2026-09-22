@@ -776,10 +776,26 @@ void verify_terminate_voltage() {
 // Sleep Current is in Data Memory: State subclass (0x52), offset 23, type I2 (signed
 // 16-bit), units mA. TRM 7.4.2.3.11: range 0..1000, DEFAULT 10mA. It is the threshold
 // the gauge compares |AverageCurrent()| against to drop into SLEEP mode (2.4.5, only
-// if OpConfig [SLEEP] is set), where it idles and wakes every 48s to measure. The TRM's
-// guidance is that it "should be below any normal application currents" -- for this
-// board that means below the ~6mA step-app sleep floor, not below the active draw, so
-// 10mA is arguably already too HIGH here and would want lowering if this is ever used.
+// if OpConfig [SLEEP] is set).
+//
+// DON'T LOWER IT TO KEEP THE GAUGE OUT OF SLEEP DURING OUR SLEEP STATES. The 10mA
+// default sits above the 6mA step-app sleep floor, so the gauge does drop into SLEEP
+// there -- and that is correct and wanted. SLEEP is the gauge's INTENDED steady state,
+// not a degraded one: 2.4.4 says outright that "the Impedance Track algorithm minimizes
+// the time the fuel gauge remains in [NORMAL]". It keeps measuring, just every ~48s
+// instead of every 1s, charge integration is unaffected, and an internal hardware
+// comparator wakes it early on any instantaneous current past ~+/-30mA, so no real load
+// burst is ever missed. It also costs 9uA instead of NORMAL's 50uA.
+//
+// The one visible side effect: process_bat_percent() samples every
+// BATTERY_TIMER_INTERVAL_MS, faster than a sleeping gauge updates, so
+// CURRENT_HIST_LEN slots fill with duplicate gauge values and the rolling average's
+// "~100s window" is really only ~2 distinct updates. Harmless -- the screen is off in
+// every state where this happens.
+//
+// (Note 2.4.5 says "wakes up briefly every 48seconds" and then "after taking the
+// measurements on the 20-second interval" two paragraphs later. That inconsistency is
+// TI's, not a typo here.)
 //
 // Offset 23 is inside block 0 (offsets 0..31), so the bytes live at 0x40 + 23 = 0x57
 // and 0x58. BYTE ORDER: TI block data is big-endian -- MSB at the LISTED offset, LSB
