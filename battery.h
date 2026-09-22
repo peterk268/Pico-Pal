@@ -630,8 +630,163 @@ void verify_design_capacity() {
     printf("Confirm Checksum: 0x%02X\n", check_csum);
 }
 
-// Sleep Current is in Data Memory: State subclass (0x52), offset 23, type I2 (signed 16-bit), units mA
-// Offset 23 is inside block 0 (offsets 0..31), so bytes live at 0x40 + 23 = 0x57 (LSB) and 0x58 (MSB)
+// Terminate Voltage -- State subclass (0x52), offset 10, I2, mV. Offset 10 is inside
+// block 0 (offsets 0..31), so the bytes sit at 0x40 + 10 = 0x4A (MSB) and 0x4B (LSB):
+// the same window set_design_capacity() drives for offset 6, and big-endian like it.
+// TRM range is 2500..3700 with a 3200 default (SLUUCD5B table 7-2).
+//
+// WHY WE OVERRIDE THE 3200 DEFAULT. The TRM's own rule (7.4.2.3.6) is to set this to
+// "the lowest possible value at which the system will operate" -- and on this board
+// that floor is set by the REGULATOR, not by the cell. The TLV62595 is a BUCK, not a
+// buck-boost. Per its datasheet 7.3.3 eq. 3, once
+//
+//     V_IN < V_OUT + I_OUT,MAX * (RDS(on) + R_L)        RDS(on) = 26mR high-side
+//
+// it enters 100% mode: high-side FET permanently on, no regulation left, and the 3V3
+// rail simply TRACKS THE PACK DOWN. Nothing brown-outs -- every load is specced to
+// 2.7V -- but the display LEDs visibly dim, because brightness follows the rail.
+//
+// The aggressor is the speaker, and it is not even on this rail: speaker VDD goes
+// straight to VBAT. A bass transient pulls a few hundred mA out of the pack, that
+// current crosses every series resistance between cell and buck input, and the
+// resulting VBAT sag lands on the BUCK'S INPUT. Audio dips the rail the LEDs are on
+// without ever touching it. The full series budget:
+//
+//     cell internal R at low SoC   ~80-200mR   dominant, and the reason this is a
+//                                              near-empty-only symptom
+//     BQ27427 sense resistor          7mR      integrated, BAT-to-SRX (TRM 2.2)
+//     BQ25616 BATFET RON_BATFET    19.5mR      typ; 26mR max @85C, 30mR @125C
+//     trace + connector            ~10-30mR
+//
+// The silicon totals ~27-60mR, but the CELL outweighs all of it by 3-5x, and cell IR
+// roughly doubles from mid-SoC to the knee while the silicon stays flat. That ratio
+// is the whole explanation for "only near empty": the same transient that costs
+// ~30mV at 3.9V costs enough at 3.3V to cross the dropout point.
+//
+// VSYS_MIN IS NOT A FLOOR HERE, despite being 3.5V typ / 3.65V max in the BQ25616
+// table. It is an ADAPTER-PRESENT feature -- datasheet 9.3.6.1 regulates SYS to
+// ~180mV above it by running the input buck, and figure 9-2 is drawn with VBUS
+// applied. On battery, 9.3.2 applies instead: "the BATFET turns on and connects the
+// battery to the system. The REGN stays off." It is a plain switch, SYS = VBAT -
+// I*RON_BATFET, no regulation, nothing held up -- a switch cannot make 3.5V out of a
+// 3.3V cell. Useful corollary for bench work: the flicker CANNOT reproduce while
+// plugged in at any SoC, because then SYS really is held at ~3.68V. If it ever does
+// reproduce on the charger, the cause is not this one.
+//
+// The flicker is itself the proof: a 2.2MHz buck with headroom swallows a 60Hz load
+// step without visible output motion, its loop being three decades faster. Flicker
+// locked to the audio envelope means the loop is out of the picture. Nor is it a
+// decoupling problem -- Q = C*dV makes the 600uF on the audio rail worth ~60uC, i.e.
+// a couple hundred microseconds at these currents, against an envelope lasting tens
+// of milliseconds. No practical capacitance fixes an envelope-rate droop; only
+// headroom does.
+//
+// WHY 3300 AND NOT 3400. 3400 is where the rail stays regulated through the worst
+// transient, but it throws away the whole knee (~15-20 min) to prevent an artifact
+// the user would rather tolerate than be shut down for -- and during MP3 playback,
+// where the bass lives, the panel is torn down on idle by default anyway
+// (g_mp3_always_on defaults to 0 = sleep on idle, sd.h). 3300 keeps the rail in
+// regulation for the STEADY-STATE
+// load all the way to 0%, so brightness is correct except on peaks in the last
+// stretch, and the percent scale stops lying: the old 1% plateau existed because
+// SoC hit bottom against a 3200mV floor the board could not actually hold.
+//
+// Two things that make 3300 safe to pick:
+//  - It needs no change to BATTERY_VOLTAGE_SHUTDOWN_mV (3150) or
+//    BATTERY_VOLTAGE_RECOVER_mV (3300). 3150 stays 150mV below the new 0% point, so
+//    it remains what it was built to be -- a distant catch for a gauge that has lost
+//    its learning -- rather than becoming the rule that actually fires.
+//  - A bass transient dipping under 3300 cannot spuriously zero the gauge: TermV
+//    Valid t (IT Cfg 80 / offset 78) defaults to 2s, and the TRM (7.4.2.1.19)
+//    requires the voltage to stay below Terminate for that long before
+//    RemainingCapacity() and StateOfCharge() are forced to zero.
+//
+// Raise this to 3400 if the flicker ever turns out to be objectionable; that is the
+// only knob involved, and 3400 is still inside the TRM's range.
+#define BQ_TERMINATE_VOLTAGE_mV 3300
+
+void set_terminate_voltage(uint16_t mV) {
+    if (mV < 2500) mV = 2500;   // TRM table 7-2 range
+    if (mV > 3700) mV = 3700;
+
+    printf("\n--- Setting Terminate Voltage to %dmV ---\n", mV);
+
+    // --- Step 1: Enable Block Data Control ---
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x61, 0x00}, 2, false);
+
+    // --- Step 2: Select State subclass (0x52) ---
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x3E, 0x52}, 2, false);
+
+    // --- Step 3: Select block 0 (offsets 0..31) ---
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x3F, 0x00}, 2, false);
+
+    // --- Step 4: Read the CURRENT value and checksum in that window ---
+    // Must run AFTER set_design_capacity() staged its write, so the checksum read
+    // here is the one that write already left behind and the two edits chain.
+    uint8_t cur_msb  = read_register_8(0x4A);
+    uint8_t cur_lsb  = read_register_8(0x4B);
+    uint8_t cur_csum = read_register_8(0x60);
+
+    printf("Current Terminate Voltage: %dmV (MSB=%02X LSB=%02X)\n",
+           (cur_msb << 8) | cur_lsb, cur_msb, cur_lsb);
+    printf("Current checksum: 0x%02X\n", cur_csum);
+
+    uint8_t new_msb = (mV >> 8) & 0xFF;
+    uint8_t new_lsb = mV & 0xFF;
+
+    if (cur_msb == new_msb && cur_lsb == new_lsb) {
+        printf("Terminate Voltage already set. Skipping write.\n");
+        return;
+    }
+
+    enter_config();
+
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x4A, new_msb}, 2, false);
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x4B, new_lsb}, 2, false);
+
+    // --- Incremental checksum (same TI method as set_design_capacity) ---
+    uint8_t new_csum =
+        255 - ((255 - cur_csum - cur_msb - cur_lsb + new_msb + new_lsb) & 0xFF);
+
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x60, new_csum}, 2, false);
+
+    printf("Wrote Terminate Voltage: %dmV (MSB=%02X LSB=%02X)\n", mV, new_msb, new_lsb);
+    printf("Wrote new checksum: 0x%02X\n", new_csum);
+
+    sleep_ms(10);
+    bq_needs_to_save = true;
+}
+
+void verify_terminate_voltage() {
+    uint8_t check_msb  = read_register_8(0x4A);
+    uint8_t check_lsb  = read_register_8(0x4B);
+    uint8_t check_csum = read_register_8(0x60);
+
+    printf("Confirm Terminate Voltage: %dmV (MSB=0x%02X LSB=0x%02X)\n",
+           (check_msb << 8) | check_lsb, check_msb, check_lsb);
+    printf("Confirm Checksum: 0x%02X\n", check_csum);
+}
+
+// Sleep Current is in Data Memory: State subclass (0x52), offset 23, type I2 (signed
+// 16-bit), units mA. TRM 7.4.2.3.11: range 0..1000, DEFAULT 10mA. It is the threshold
+// the gauge compares |AverageCurrent()| against to drop into SLEEP mode (2.4.5, only
+// if OpConfig [SLEEP] is set), where it idles and wakes every 48s to measure. The TRM's
+// guidance is that it "should be below any normal application currents" -- for this
+// board that means below the ~6mA step-app sleep floor, not below the active draw, so
+// 10mA is arguably already too HIGH here and would want lowering if this is ever used.
+//
+// Offset 23 is inside block 0 (offsets 0..31), so the bytes live at 0x40 + 23 = 0x57
+// and 0x58. BYTE ORDER: TI block data is big-endian -- MSB at the LISTED offset, LSB
+// at offset+1 -- so 0x57 is the MSB and 0x58 is the LSB, matching how
+// set_design_capacity() drives offset 6 as 0x46(MSB)/0x47(LSB). These two constants
+// were previously swapped, which would have written 10mA as 0x0A00 = 2560 (clamped to
+// the 1000 max) and misprinted every readback. Never fired, because nothing calls this.
 
 void set_sleep_current_mA(int16_t sleep_current_mA) {
     if (sleep_current_mA < 0) sleep_current_mA = -sleep_current_mA; // parameter is magnitude threshold
@@ -652,8 +807,8 @@ void set_sleep_current_mA(int16_t sleep_current_mA) {
                        (uint8_t[]){0x3F, 0x00}, 2, false);
 
     // Sleep Current @ offset 23 => 0x57/0x58
-    const uint8_t REG_LSB = 0x57;
-    const uint8_t REG_MSB = 0x58;
+    const uint8_t REG_MSB = 0x57;   // offset 23 -- big-endian, see note above
+    const uint8_t REG_LSB = 0x58;   // offset 24
 
     uint8_t old_lsb  = read_register_8(REG_LSB);
     uint8_t old_msb  = read_register_8(REG_MSB);
@@ -704,6 +859,8 @@ void config_battery_monitor() {
 
     set_design_capacity(1500);
     watchdog_update();
+    set_terminate_voltage(BQ_TERMINATE_VOLTAGE_mV);
+    watchdog_update();
     change_bat_chem_to_lipo();
     watchdog_update();
     fix_cc_gain_sign_positive();
@@ -715,6 +872,7 @@ void config_battery_monitor() {
         verify_cc_gain_sign();
         verify_chem();
         verify_design_capacity();
+        verify_terminate_voltage();
 #endif
         watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
     }
