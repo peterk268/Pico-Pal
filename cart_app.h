@@ -1766,7 +1766,7 @@ void run_cart_app(void) {
                         // keep this" measures 157 px -- it fits only by 3 px,
                         // where every other message on this screen clears 13+.
                         lv_label_set_text(ui.msg, "Repro cart - it may not stick");
-                        lv_obj_set_style_text_color(ui.msg, lv_color_hex(0xB26A00), 0);
+                        lv_obj_set_style_text_color(ui.msg, lv_color_hex(0x909090), 0);
                     } else {
                         // Only worth saying when there is something to move to.
                         lv_label_set_text(ui.msg, src_n > 1 ? "L/R: another save" : "");
@@ -1834,8 +1834,35 @@ void run_cart_app(void) {
                 lv_label_set_text(ui.sub, result);
                 break;
             default:
+                // WHAT THIS SCREEN MUST NOT IMPLY. "The cart verified every
+                // byte" is true -- restore_sav() reads every chunk back and
+                // fails on the first mismatch -- but it is an immediate
+                // read-back with the rail still up, so it proves the SRAM cells
+                // took the bytes and says NOTHING about whether they survive
+                // losing power. On a batteryless repro they do not, and this
+                // screen was the last thing the user saw before finding the
+                // save gone.
+                //
+                // A timed retention check lived here briefly and was removed:
+                // it power-cycled the slot and re-read, but the decay cannot be
+                // WATCHED (reading means powering back up, which stops it), so
+                // it was one shot at a duration picked in advance. At 500 ms it
+                // reported HELD on a cart whose save was gone 15 s later, and
+                // the only way to make it more honest was to wait longer, which
+                // is seconds added to every restore for an answer that still
+                // proves nothing. The deterministic replacement is to detect the
+                // batteryless MACHINERY in the ROM -- a cart carrying the boot
+                // copier has no battery by construction.
+                //
+                // Until that lands, carry the same caveat the confirm screen
+                // gives, on the same JEDEC evidence, so the warning is the last
+                // word rather than the first.
                 lv_label_set_text(ui.head, "Save restored");
-                lv_label_set_text(ui.sub, "The cart verified every byte");
+                if (info.is_flash == ESP_LINK_CART_FL_YES) {
+                    lv_label_set_text(ui.sub, "Repro cart - it may not stick");
+                } else {
+                    lv_label_set_text(ui.sub, "The cart verified every byte");
+                }
                 break;
             }
             // `result` is the dump's verdict, or for a restore the folder the
