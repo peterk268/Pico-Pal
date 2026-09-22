@@ -875,8 +875,11 @@ void config_battery_monitor() {
 
     set_design_capacity(1500);
     watchdog_update();
-    set_terminate_voltage(BQ_TERMINATE_VOLTAGE_mV);
-    watchdog_update();
+    // DISABLED 2026-09-22: this hung boot (reboot loop, PWR LED never lit) and
+    // even once that was worked around it cost ~2s of boot in a CFGUPDATE cycle
+    // every time. The 3300mV rationale above still stands if anyone revisits it.
+    // set_terminate_voltage(BQ_TERMINATE_VOLTAGE_mV);
+    // watchdog_update();
     change_bat_chem_to_lipo();
     watchdog_update();
     fix_cc_gain_sign_positive();
