@@ -350,15 +350,52 @@ def describe_handler(rom, off, tgt):
 # B and C are neutered rather than repaired: there is nothing to restore to,
 # because the patcher injected them into space the original ROM left empty.
 
-def find_boot_restore(rom):
-    """Locate the boot stub's call into WRAM -- failure mode B.
+def block_has_save_copier(blk):
+    """Does this block hold a ROM-window -> cart-SRAM copy trio?
 
-    Deliberately the same scan as repro_depatch_batteryless() in sd.h, which has
-    been validated on hardware. A ROM-bank select must come FIRST (the two
-    together make a trampoline; either alone is too common to patch a ROM on),
-    and the scan STOPS at the stub's terminating jp/ret -- without that bound a
+    The same shape scan_restore_stub() looks for, over a BOUNDED window rather
+    than the whole image, so it can be used to prove that a specific call target
+    is the boot copier. Mirrors repro_has_save_copier() in sd.h.
+    """
+    for off in range(max(0, len(blk) - 9)):
+        if (blk[off] == 0x21 and blk[off + 3] == 0x11 and blk[off + 4] == 0x00
+                and blk[off + 5] == 0xA0 and blk[off + 6] == 0x01):
+            src = blk[off + 1] | (blk[off + 2] << 8)
+            ln = blk[off + 7] | (blk[off + 8] << 8)
+            if src >= BANK and ln in (0x2000, 0x1000, 0x4000):
+                return True
+    return False
+
+
+def find_boot_restore(rom):
+    """Locate the boot stub's call to the save copier -- failure mode B.
+
+    TWO SHAPES, and only the first existed until the Pokemon Red repro was
+    re-examined on 2026-09-22.
+
+      1. The copier is installed in WRAM and called there ($C000-$DFFF). This is
+         the Yellow repro, and it is the shape that was validated on hardware.
+      2. THE COPIER IS NOT IN WRAM AT ALL. Red's runs straight out of ROM bank
+         0x30: the stub does `ld a,$30 / ld [$2000],a / call $7C00`. A rule that
+         only looked into WRAM walked past it, so a de-patched Red dump kept its
+         boot restore and copied the cart's blank flash save region over cart
+         SRAM on every launch, wiping the .sav the emulator had just loaded.
+         Saving looked like it worked and a relaunch showed no save -- the
+         failure mode flashcartdb describes, arrived at from the other end.
+
+    A ROM-bank select must come FIRST: the two together make a trampoline, and
+    either alone is too common to patch a ROM on. For shape 2 the bank select is
+    also what makes the target RESOLVABLE, and this is the only place in the
+    whole tool where a call from bank 0 into $4000-$7FFF may be resolved -- the
+    stub pages the bank in three bytes earlier, so which bank is mapped is a
+    static fact here and a runtime fact everywhere else (see depatch()'s guard).
+    Even then the target has to PROVE itself by holding a ROM->SRAM copy trio;
+    a bank select followed by a call is not, on its own, evidence of anything.
+
+    The scan STOPS at the stub's terminating jp/ret -- without that bound a
     fixed-size window runs off the end of the stub into whatever the patcher put
-    next, which on the Pokemon Yellow repro is the save mirror.
+    next, which on the Pokemon Yellow repro is the save mirror. That bound is
+    also what makes this idempotent.
     """
     if len(rom) < 0x8000 or rom[0x100] != 0x00 or rom[0x101] != 0xC3:
         return None
@@ -367,16 +404,40 @@ def find_boot_restore(rom):
         return None
     end = min(stub + 0x40, len(rom))
     banked = False
+    bank = None        # the bank `ld [$2000],a` last committed, if we saw it set
+    pending = None     # the operand of the last `ld a,n`
     i = stub
     while i + 2 < end:
         if rom[i] in (0xC3, 0xC9):
             break
+        if rom[i] == 0x3E:
+            pending = rom[i + 1]
+            i += 2                      # skip the operand: an immediate that
+            continue                    # reads as 0xCD is not a call
         if rom[i] == 0xEA and rom[i + 1] == 0x00 and rom[i + 2] in (0x20, 0x21):
             banked = True
+            if pending is not None:
+                bank = pending
         elif banked and rom[i] == 0xCD:
             tgt = rom[i + 1] | (rom[i + 2] << 8)
             if 0xC000 <= tgt < 0xE000:
-                return (i, tgt)
+                return (i, tgt)         # shape 1: the WRAM-resident copier
+            if bank is not None and BANK <= tgt < 0x8000:
+                dst = bank * BANK + (tgt - BANK)
+                # BOUND THE WINDOW AT THE ROUTINE'S OWN ret/jp. A flat 256 bytes
+                # runs off the end of the called routine into whatever the
+                # patcher put next in that bank -- and on the Yellow repro what
+                # comes next IS the real copier, so an unbounded window matched
+                # `call $7C00` (the harmless WRAM installer, 26 bytes ending in
+                # C9) instead of the `call $C000` three bytes later that is the
+                # actual boot restore. Patching that would have neutered the
+                # install and left the restore live. Exactly the overrun that
+                # bit the stub scan once already; same fix.
+                end2 = dst
+                while end2 < min(dst + 256, len(rom)) and rom[end2] not in (0xC9, 0xC3):
+                    end2 += 1
+                if dst < len(rom) and block_has_save_copier(rom[dst:end2]):
+                    return (i, tgt)     # shape 2: the copier in the paged bank
         i += 1
     return None
 
