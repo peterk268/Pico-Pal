@@ -40,11 +40,23 @@ see `docs/cart-dumping.md` §9.2 for the ladder and §9.3 for what remains.
   has never fired. Re-confirmed 2026-09-21: the Red repro still reports
   `CRC32 matches nothing in the table`.
 
-**Track 1 is DONE.** Everything electrical on the write side is proven, none of
-it needed the timing knobs moved off their defaults, and **P2 (`cart_app.h`)
-landed 2026-09-21** — built and building clean on both board configs, not yet
-exercised on hardware. See the P2 section below for what shipped and what the
-on-device checklist is.
+**TRACK 1 IS DONE, and P2 was exercised on hardware 2026-09-22.** Everything
+electrical on the write side is proven, none of it needed the timing knobs moved
+off their defaults, and the app has now driven a real dump, a real save write and
+a real save read end to end. The bugs that run turned up are listed under P2
+below; all are fixed and rebuilt.
+
+**One thing Track 1 proves that is easy to misread, so it is stated here.** The
+save write path works: `restore_sav()` reads every 4096-byte chunk straight back
+and fails on the first mismatch, and P1 planted different content and read it
+back against the source. What that does **not** establish is that the cartridge
+*keeps* the save — that is a property of the cart, not of the write path, and on
+a batteryless repro it is false. Measured on 2026-09-22: a save written to the
+Red repro and re-dumped in the next session came back statistically independent
+of what went in, i.e. the SRAM's power-on random state. Full evidence in
+`docs/cart-batteryless-saves.md` §5e. **A restore that reports success has
+written and verified the bytes; whether they survive losing power is a separate
+question that Track 1 never asked.**
 
 ## 1. Ordering principle
 
@@ -482,6 +494,41 @@ screen.
    names the `_BAK` folder (NOT a CRC mismatch — that was the fall-through).
 8. Settings → Hide Apps → Cart hides it, and survives a reboot (this is the row
    that proves the two-byte mask migration works end to end).
+
+### Hardware run, 2026-09-22 — what it found
+
+The checklist above was walked on the Red repro. Five defects, all fixed:
+
+1. **"Replace" on a ROM dump deleted the save folder** — `save.sav`, save states
+   and screenshots. It was load-bearing, not careless: the ESP's `unique_name()`
+   counted a surviving `Saves/<name>` as a taken name, so freeing the index for a
+   re-dump meant deleting the folder. Fixed on the other side — `unique_name()`
+   and `cart_name_taken_mask()` now test the **ROM file only**. A save folder
+   with no ROM is an orphan, not a collision, and re-adopting it on a re-dump is
+   the outcome anyone re-dumping a cart they are playing actually wants.
+2. **Dumps were named with the folder sanitiser** (`POKEMON_RED.gb`). A ROM
+   filename and a save folder are two different rules and are now two different
+   functions: `sd_pretty_name()` replaces only what FAT cannot store, so a cart
+   dumps as `POKEMON RED.gb`, and the folder stays `sd_sanitise_name()` of that
+   — `Saves/POKEMON_RED`. The pair is derived at the point of use on both chips,
+   so they cannot drift. `cart_existing_dump()` also checks the old underscored
+   name, so a card dumped by an earlier build still gets the "Already dumped"
+   prompt.
+3. **Checklist item 7 regressed as a consequence of item 2** — the restore source
+   list matched folder names against the ROM filename, so the cart's own save
+   stopped being offered first. It now matches on `sav_dest`, the same value
+   Dump Save writes to. **Anything pairing a ROM with its save must go through
+   `sav_dest`, never the base name.**
+4. **The progress bar started ~12% full.** `CART_OPEN_SPAN` gave the session open
+   the first slice so the whole operation read as one forward-only bar; the cost
+   was announcing "Dumping 0%" over a bar already a tenth along. Removed. The
+   open phase leaves the bar at zero under the job's own `"<tag>  0%"` label,
+   which is the same string `cart_job_tick()` prints — so the first frame reads
+   like every later frame instead of being interrupted by "Starting...".
+5. **The restore result screen overclaimed.** "Save restored / The cart verified
+   every byte" was true and misleading at once — see the note in §0. On a
+   cartridge the JEDEC probe identifies as a reproduction, the Write Save confirm
+   and the result screen now both carry a grey caveat.
 
 ---
 
