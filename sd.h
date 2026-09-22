@@ -333,6 +333,15 @@ extern uint32_t sd_wall_clock_unix(void);
  * Same forward-declaration pattern as sd_wall_clock_unix() above. */
 extern void gb_rtc_wall_invalidate(void);
 
+/* Ask gen2_clock.h to re-check the in-game clock on the next frame instead of
+ * on its lazy 5 s poll. A restored save state swaps BOTH the cartridge
+ * registers and WRAM at once, so the time the game shows can jump by however
+ * long ago the state was written -- the player should not watch a wrong clock
+ * for two poll intervals afterwards. No-op on anything that is not a Gen 2 ROM.
+ * Same forward-declaration pattern as the two above (gen2_clock.h is included
+ * after this file in main.c). */
+extern void gen2_clock_arm(void);
+
 /* Only cartridge types 0x0F (MBC3+TIMER+BATTERY, no RAM) and 0x10 (+RAM) have
  * a clock.
  *
@@ -1517,6 +1526,11 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
         audio_init();
     }
 #endif
+    // The state carried its own rtc_real/rtc_latched, so the in-game clock just
+    // moved back to whenever it was written. Re-check it now rather than on the
+    // next lazy poll.
+    gen2_clock_arm();
+
     // ---- END APPLY RESTORE ----
 
     success = true;

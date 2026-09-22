@@ -342,8 +342,80 @@ static bool gen2_clock_sync_calendar(struct gb_s *gb, const gen2_clock_t *blk) {
 static gen2_clock_t g_gen2_blk;
 static bool         g_gen2_ok = false;
 
+/* ---- Settling fast, instead of on the next lazy poll --------------------
+ *
+ * The steady-state poll below deliberately runs slowly (5 s, two readings).
+ * That is right for the case it exists for -- a save whose offset quietly went
+ * bad -- and wrong for the two moments where the offset becomes live all at
+ * once: a state load, and the player picking Continue. Both used to take up to
+ * three poll intervals to show the right time, which reads as "the clock takes
+ * a while to update" (it was instant back when sync_gb_rtc() jammed the wall
+ * clock straight into the cartridge registers -- the thing that broke Prism and
+ * Crystal, so it is not coming back).
+ *
+ * So the poll is ARMED at those moments and runs at GEN2_POLL_FAST_US until it
+ * has settled. Two triggers, because the two moments look different:
+ *
+ *   - gen2_clock_arm(): an explicit event we can see from outside -- ROM
+ *     launch, and a save state being restored (the state carries rtc_real, so
+ *     the displayed time can move without wStart* changing at all).
+ *   - the block watch: wStart* changing under us. The game itself never writes
+ *     it during play -- FixTime only writes wCur* -- so a change means the save
+ *     was just copied into WRAM (Continue) or the game re-based its own clock.
+ *     There is no other signal for that moment; this is what the comment on
+ *     gen2_clock_poll() means by "settles the moment the save is live".
+ *
+ * The watch is four WRAM byte reads (six on Prism) per frame, off an array
+ * already in SRAM. */
+#define GEN2_POLL_FAST_US 250000ull
+
+static uint8_t  g_gen2_snap[6];
+static bool     g_gen2_snap_ok = false;
+static bool     g_gen2_fast    = false;
+
+/* Snapshot the offset block so the watch has a baseline. Called after every
+ * deliberate write to it as well, so our own sync never re-triggers. */
+static void gen2_snap_take(struct gb_s *gb) {
+    const gen2_clock_t *b = &g_gen2_blk;
+    g_gen2_snap[0] = gen2_wram1_read(gb, b->day);
+    g_gen2_snap[1] = gen2_wram1_read(gb, b->hour);
+    g_gen2_snap[2] = gen2_wram1_read(gb, b->min);
+    g_gen2_snap[3] = gen2_wram1_read(gb, b->sec);
+    if (b->calendar) {
+        g_gen2_snap[4] = gen2_wram1_read(gb, b->year);
+        g_gen2_snap[5] = gen2_wram1_read(gb, b->month);
+    }
+    g_gen2_snap_ok = true;
+}
+
+static bool gen2_snap_changed(struct gb_s *gb) {
+    const gen2_clock_t *b = &g_gen2_blk;
+    if (!g_gen2_snap_ok) return true;
+    return g_gen2_snap[0] != gen2_wram1_read(gb, b->day)
+        || g_gen2_snap[1] != gen2_wram1_read(gb, b->hour)
+        || g_gen2_snap[2] != gen2_wram1_read(gb, b->min)
+        || g_gen2_snap[3] != gen2_wram1_read(gb, b->sec)
+        || (b->calendar && (g_gen2_snap[4] != gen2_wram1_read(gb, b->year)
+                         || g_gen2_snap[5] != gen2_wram1_read(gb, b->month)));
+}
+
+/* Poll on the next frame, and keep polling fast until the clock checks out.
+ *
+ * Safe to call when this is not a Gen 2 ROM -- the poll's own gates still hold
+ * -- which is why the save-state path can call it unconditionally. */
+static uint64_t g_gen2_next_us = 0;
+static uint8_t  g_gen2_strikes = 0;
+
+void gen2_clock_arm(void) {
+    g_gen2_fast    = true;
+    g_gen2_next_us = 0;   /* check on the next frame, not in 5 s */
+    g_gen2_strikes = 0;
+}
+
 void gen2_clock_init(struct gb_s *gb) {
-    g_gen2_ok = gen2_clock_locate(gb, &g_gen2_blk);
+    g_gen2_ok      = gen2_clock_locate(gb, &g_gen2_blk);
+    g_gen2_snap_ok = false;   /* new ROM: the old baseline means nothing */
+    gen2_clock_arm();
     if (g_gen2_ok) {
         printf("[gen2] clock block @$%04X%s\n", g_gen2_blk.day,
                g_gen2_blk.calendar ? " (calendar)" : "");
@@ -464,21 +536,41 @@ void gen2_clock_poll(struct gb_s *gb) {
      * clears the bit on boot, so this only covers the window before it does. */
     if (gb->rtc_real.reg.high & 0x40) return;
 
-    static uint64_t next_us = 0;
-    static uint8_t  strikes = 0;
+    /* The offset block changing is the one signal that the save just became
+     * live (Continue), so it is checked every frame rather than on the poll
+     * interval -- waiting 5 s to notice would defeat the point of reacting. */
+    if (gen2_snap_changed(gb)) {
+        gen2_snap_take(gb);
+        gen2_clock_arm();
+    }
 
     const uint64_t now_us = time_us_64();
-    if (now_us < next_us) return;
-    next_us = now_us + GEN2_POLL_INTERVAL_US;
+    if (now_us < g_gen2_next_us) return;
+    g_gen2_next_us = now_us + (g_gen2_fast ? GEN2_POLL_FAST_US
+                                           : GEN2_POLL_INTERVAL_US);
 
-    if (!gen2_clock_is_wrong(gb, &g_gen2_blk)) { strikes = 0; return; }
+    if (!gen2_clock_is_wrong(gb, &g_gen2_blk)) {
+        g_gen2_strikes = 0;
+        g_gen2_fast    = false;   /* settled: back to the lazy cadence */
+        return;
+    }
 
     /* Two readings apart before acting. FixDays re-bases wStartDay against the
-     * registers, and catching that mid-flight would read a half-updated pair. */
-    if (++strikes < 2u) return;
-    strikes = 0;
+     * registers, and catching that mid-flight would read a half-updated pair.
+     * Still two readings while armed -- only the gap between them shrinks, and
+     * 250 ms is ~15 frames, far longer than the routine takes to finish. */
+    if (++g_gen2_strikes < 2u) return;
+    g_gen2_strikes = 0;
 
-    gen2_clock_sync(gb);
+    /* Drop back to the lazy cadence whatever happened. A sync that FAILS (no
+     * wall clock, or Prism's year out of range) must not leave the fast poll
+     * spinning on a repair that cannot work. */
+    g_gen2_fast = false;
+    if (gen2_clock_sync(gb)) {
+        /* We just wrote the block; re-baseline so the watch does not read our
+         * own write as the game moving its clock. */
+        gen2_snap_take(gb);
+    }
 }
 
 #endif /* GEN2_CLOCK_H */
