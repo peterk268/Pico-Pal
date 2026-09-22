@@ -4,8 +4,11 @@ Why a repro cart's save works on a Game Boy and not in an emulator, what the
 patch inside one actually looks like, what this firmware does about it so far,
 and what everyone else has already tried.
 
-Status at 2026-09-18: **phase 1 implemented and hardware-tested, phase 2 open.**
-The boot-time save destroyer is fixed; saving still freezes.
+Status at 2026-09-22: **dumping and de-patching are DONE and hardware-confirmed
+on both bench carts.** A dump comes off this console already portable and saves
+in OpenEmu. Writing a save back ONTO a repro is a different matter: the write
+path works and is verified, but a batteryless cart cannot keep it — see §5e,
+which is the section to read if you only read one.
 
 ---
 
@@ -474,28 +477,190 @@ objective, and it is met.
 
 ---
 
-## 6. Open, for the next session
+## 5e. The Red cart, start to finish (2026-09-22)
 
-- **Phase 2 in `sd.h`, now with §5b's corrections:** there are **seven** driver
-  call sites to neuter, not five — six in bank 0 (`0x0639/0642/064B/0654/065D`
-  plus the second short mirror at `0x0689`) and **`0x102107` inside bank 0x40**,
-  which a bank 0 sweep cannot see and without which the cart still hangs. Use
-  the proven-target rule from §5b rather than a byte sweep; `--depatch` is the
-  working reference. Extend the harness first; the clean ROM must still come
-  back 0 bytes changed.
-- **Reconsider option B** in light of mGBA PR #2582. If the overlay lives in the
-  `.sav`, modelling the flash may be both more correct and not much more work
-  than chasing patch families — and it would cover the Red cart too.
-- **Patching the ROM on the card** (portability to OpenEmu et al.). Sound idea,
-  but: do not bake a patch in while the patch set is incomplete; the raw dump is
-  the artifact of record and on a repro its CRC32 is the cart's only identity,
-  so keep the original or store the original bytes + CRC32 in a reversible
-  sidecar; and dump time is the wrong *only* place, since dumps already exist —
-  expose it over any ROM from `cart_app.h` / the ROM menu too.
-- **`cart_app.h`:** label a batteryless cart. Its dumped save is meaningless and
-  a save restore to it will not stick (the boot copier overwrites SRAM from
-  flash on the next power-up), while ladder F will still report PASS because it
-  reads back what it wrote inside the same power session.
+Two separate bugs, found the same day, from one symptom: *"I save in game, exit,
+relaunch, and there is no Continue."* They are worth keeping apart, because the
+first is ours and the second is the cartridge's.
+
+### The de-patch missed Red's boot restore
+
+`POKEMON_RED.gb` (crc32 `443F7575`) came off this console already de-patched —
+every `call $DF00` neutered, the SRAM unlock at `0x073B6A` restored, no
+`nop/call/nop` shapes left. It still would not save, **in our emulator and in
+OpenEmu alike**, which ruled out our core and pointed at the file.
+
+Red's entry vector goes to an injected stub at `$00BE`:
+
+```
+F5           push af
+3E 30        ld a,$30
+E0 B8        ldh [$B8],a
+EA 00 20     ld [$2000],a      ; page in bank 0x30
+CD 00 7C     call $7C00        ; <-- THE BOOT COPIER, still live
+...
+C3 50 01     jp $0150          ; the real game
+```
+
+and `$7C00` in bank 0x30 (file `0x0C3C00`) is four blocks of
+
+```
+3E 0A / EA 00 00     ld a,$0A ; ld [$0000],a     ; SRAM enable
+21 00 60             ld hl,$6000                 ; source: ROM
+11 00 A0             ld de,$A000                 ; dest: SRAM
+01 00 20             ld bc,$2000                 ; 8192 bytes
+```
+
+one per SRAM bank, sourced from ROM banks `0x34-0x37`. **Every launch copied the
+cart's blank flash save region over SRAM before the game ran**, wiping whatever
+the front-end had loaded from the `.sav`. Silent, not a freeze — which is why it
+survived a "does it save?" test for three days.
+
+**Why the detector walked past it. `repro_find_boot_restore()` looked only for a
+call into `$C000-$DFFF`**, because on Yellow the stub installs a driver in WRAM
+and calls it there. Red's copier is not in WRAM at all — it runs straight out of
+a ROM bank. Worse, `repro_scan_patches()` deliberately skips any bank-0 call into
+`$4000-$7FFF`, on the sound general grounds that which bank is paged in is a
+runtime fact. Correct everywhere except this one site, where the stub pages the
+bank in three bytes earlier and it is therefore static.
+
+**Fixed in both implementations**, proven byte-identical by
+`tools/test_depatch.sh`. The detector now tracks `ld a,n` -> `ld [$2000|$2100],a`
+inside the stub and, on a call into the banked window, resolves it with that bank
+and requires the target to hold a ROM->SRAM copy trio. One edit: `0x0000C6`,
+`CD 00 7C -> 00 00 00`. Confirmed on hardware — a fresh dump reports 9 hooks
+including `boot restore neutered`, and the ROM saves and reloads.
+
+**"Both carts are the same patcher, relocated" was wrong in exactly this
+detail**, and the note saying so has been corrected.
+
+### The regression Yellow caught — bound every window
+
+Yellow's stub has BOTH shapes, three bytes apart:
+
+```
+$0606: CD 00 7C   call $7C00   ; bank 0x3F: a 26-byte WRAM installer, ends C9
+$0609: CD 00 C0   call $C000   ; THE ACTUAL BOOT RESTORE
+```
+
+A flat 256-byte window from `$7C00` ran off the end of that installer into the
+*real* copier further down bank 63, so the new rule matched at `$0606` — and
+since the scan returns the first hit, the de-patch would have neutered the
+harmless installer and **left Yellow's boot restore live**. Bounding the window
+at the routine's own first `C9`/`C3` fixes it, exactly as the stub scan is
+already bounded.
+
+**That is the third window-overrun bug in this engine.** Treat it as a rule:
+never scan a fixed span from a code address; stop at the terminating `ret`/`jp`.
+And re-run `test_depatch.sh` on BOTH dumps, because only Yellow exposed this.
+
+### The cart cannot keep a save, and here is the proof
+
+Separate question, separate answer. A `.sav` was written to the cart, the restore
+reported success, the game showed Continue — and a re-dump in the next session
+came back with no valid save. Comparing what went in against what came out:
+
+| | predicted if the two are unrelated | measured |
+|---|---|---|
+| legit bank 0 vs dumped bank 0 | 24.2% | 24.1% |
+| legit bank 1 vs dumped bank 0 | 48.3% | 48.5% |
+| legit bank 2 vs dumped bank 0 | 15.9% | 15.9% |
+
+The bit-error rate matches the product of the two bit densities **exactly**, at
+every bank. The dumped save is not degraded data — it is statistically
+independent of what was written, carrying no trace of it. Nor is it bus noise:
+all 2048 sixteen-byte blocks are distinct, with ~84% one-bits across the low
+16 KB and ~39% across the high 16 KB. Two halves of one SRAM die with different
+power-on bias. **That is the chip's power-on random state. There is no battery.**
+
+The write path is not at fault. `restore_sav()` reads every 4096-byte chunk
+straight back and fails on the first mismatch, and byte 0 is re-read some 4096
+bus cycles after it was written — far too long for bus capacitance to fake. The
+bytes really did land. `cart_power(OFF)` then drops `CART_EN`, and they are gone
+before the next session opens.
+
+**Where the cart actually keeps its save: ROM banks `0x34-0x37` at `$6000`** —
+file offsets `0xD2000 / 0xD6000 / 0xDA000 / 0xDE000`, decoded from the copier
+above. On this cartridge all four are **100% `0xFF`. Erased.** It has never
+committed a save.
+
+Note `repro_analyze.py --extract-save` **cannot locate this automatically on
+Red**: its resolver walks back for `ld a,<bank>` before `ld [$2000],a`, and Red
+banks via `ldh [$B8],a` and a helper at `$00E0`. The offsets above were decoded
+by hand. Fixing that resolver is the first piece of any flash-save work.
+
+### The retention check that was built and removed the same day
+
+Worth recording as a dead end others will be tempted by. The restore's in-session
+read-back cannot prove persistence, so the obvious fix is to power-cycle the slot
+mid-job and re-read. That was built (ESP 1.39/1.40) and removed (1.41).
+
+**It cannot work, and the reason is general: the decay cannot be watched.**
+Reading the sample requires powering the rail back up, which stops the decay. It
+is one shot at a duration chosen in advance. At 500 ms the Red cart reported
+HELD — and its save was still gone 15 s later, because a cart carries far more
+bulk capacitance than "0.1 uF against microamps" suggests and an SRAM retains
+down to about a volt. The only lever is to wait longer, which means seconds added
+to every restore for an answer that still proves nothing.
+
+**Do not rebuild it. Prove it structurally instead:** a cart carrying the boot
+copier and flash mirror has no battery *by construction* — the machinery exists
+because there is nothing to keep SRAM alive. `repro_has_save_copier()` already
+finds it, and cheapest is ESP-side during the probe (read the stub from bank 0,
+follow the trampoline into the bank it pages in, check 256 bytes for the
+`ld de,$A000` trio: ~320 local bus reads, roughly 5 ms). It is also the same
+decode that locates the save region for writing, so it is the first half of the
+flash-save work rather than a detour.
+
+Until that lands, the app warns on the JEDEC inference alone — grey
+`Repro cart - it may not stick` on the Write Save confirm, and grey
+`Repro cart - it may not keep it` on the result screen, so the caveat is the last
+word and not only the first. That is honest about its evidence: a mask ROM cannot
+answer a JEDEC unlock and a repro's flash can, which says "reproduction", not
+"no battery".
+
+### What the reference tools do
+
+- **FlashGBX** does exactly what writing to the flash region would do, and has
+  shipped it for over a year: batteryless SRAM backup/restore for GBA repros in
+  v3.23/3.24 (April 2023), extended to **Game Boy** repros in **v4.4 (May 2025)**,
+  GUI-only and "mostly requires manual configuration", CLI in v5.0 (June 2026).
+  Its own framing matches what we measured — the cart stores the save in the same
+  flash chip as the ROM, so "a full ROM backup will usually include the save
+  data". It does **not** locate the region by analysis; unknown carts need an
+  external config file supplying the flash command set. Our copier decoding is
+  ahead of it on that specific point.
+- **GB Operator** does not address this. Epilogue's own support pages say repro
+  carts "often have modified save mechanisms that differ from standard
+  behaviour, which can cause save issues during gameplay", and nothing documents
+  batteryless flash saves.
+
+---
+
+## 6. Open
+
+Everything on the 2026-09-18 list is closed. What remains:
+
+1. **Fix `repro_analyze.py --extract-save`'s bank resolver.** It assumes
+   `ld a,<bank>` immediately precedes `ld [$2000],a`; Red banks via
+   `ldh [$B8],a` and a helper, so the save region has to be decoded by hand.
+   Everything below depends on this pointing at the right banks.
+2. **Structural batteryless detection** (§5e). Replaces the JEDEC inference
+   behind the current warnings with a fact, and costs no waiting.
+3. **Write the save INTO the flash region**, so the cartridge keeps it and its
+   own boot copier reloads it at power-up. This is what FlashGBX does and the
+   flash program/erase path is already proven on this silicon. One wrinkle
+   measured: the `MX29LV320C` is bottom-boot with 64 KB sectors up there, so
+   `0xD0000-0xDFFFF` erases as a unit. That span is exactly banks `0x34-0x37`
+   and the save slots are the *upper* half of each, so it is a read-modify-write
+   of 64 KB — closer to `flash_rom` than to `restore_sav`.
+4. **Expose de-patching over any ROM**, not only at dump time. Dumps made before
+   the patcher existed, or made elsewhere, currently only get the in-memory pass.
+5. **n = 2, and that is where it stays.** Both bench carts are Pokémon repros
+   from the same patcher family. The proven-target rule carried across two flash
+   command families with no code change, and the gate refuses rather than
+   guesses, so an unknown cart fails as "does nothing" rather than "corrupts the
+   dump" — but nothing here is established as general.
 
 ---
 
@@ -508,3 +673,5 @@ objective, and it is met.
 - [acocalypso GBC patch notes](https://github.com/acocalypso/batteryless-patches/blob/main/patches/GBC/README.md)
 - [marcrobledo/game-boy-batteryless-patcher](https://github.com/marcrobledo/game-boy-batteryless-patcher)
 - [metroid-maniac/gba-auto-batteryless-patcher](https://github.com/metroid-maniac/gba-auto-batteryless-patcher)
+- [FlashGBX](https://github.com/Lesserkuma/FlashGBX) — the reference tool; batteryless SRAM backup/restore for GB repros since v4.4
+- [GB Operator cartridge support](https://www.epilogue.co/support/hardware/gb-cartridges) / [flashcart support](https://www.epilogue.co/support/hardware/flashcart-support)
