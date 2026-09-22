@@ -485,8 +485,25 @@ static void cart_candidate_name(const char *base, int i, char *out, size_t n) {
 }
 
 // Which candidate names are ALREADY taken, as a bitmask over i = 1..9. The test
-// is ROM file OR save folder because that is exactly what unique_name() skips
-// over -- the pair has to stay consistent or a dump's save is orphaned.
+// is the ROM FILE, and nothing else, because that is exactly what unique_name()
+// skips over.
+//
+// IT USED TO TEST THE SAVE FOLDER TOO, and that is what made "Replace" destroy a
+// save: an existing Saves/<base> counted as a collision, so freeing the name for
+// a re-dump meant deleting the folder. Two things make the folder test wrong now
+// and both are independent of that:
+//
+//  - A ROM filename is no longer the folder name. It is sd_pretty_name() of the
+//    header title ("POKEMON RED"), while the folder is sd_sanitise_name() of
+//    that ("POKEMON_RED"). Statting GBC/Saves/<filename> asks about a directory
+//    that will never exist.
+//  - A save folder with no ROM beside it is an orphan, not a collision. Landing
+//    a re-dump of the same cartridge back on that name REUNITES the game with
+//    its save, which is the outcome anyone re-dumping a cart wants.
+//
+// The consistency that the folder test was protecting still holds, and by
+// construction rather than by checking: the folder is derived from whatever name
+// the ROM ended up with, on both chips, at the point of use.
 //
 // Call this while the card is OURS and BEFORE the lease. It is the snapshot
 // cart_find_dumped() below needs to tell the file the ESP just wrote apart from
@@ -498,12 +515,7 @@ static uint16_t cart_name_taken_mask(const char *base, const char *ext) {
     for (int i = 1; i < 10; ++i) {
         cart_candidate_name(base, i, name, sizeof(name));
         snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
-        bool taken = (f_stat(path, &fno) == FR_OK);
-        if (!taken) {
-            snprintf(path, sizeof(path), "GBC/Saves/%s", name);
-            taken = (f_stat(path, &fno) == FR_OK);
-        }
-        if (taken) mask |= (uint16_t)(1u << i);
+        if (f_stat(path, &fno) == FR_OK) mask |= (uint16_t)(1u << i);
         watchdog_update();
     }
     return mask;

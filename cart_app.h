@@ -260,13 +260,20 @@ static void cart_title_text(const esp_link_cart_info_t *info, char *out, size_t 
     out[w] = '\0';
 }
 
-// The cart's title, sanitised into the name the dump will be written under.
+// The cart's title, turned into the FILENAME the dump will be written under.
 // The console owns this choice (esp_link_proto.h): it derives a save FOLDER
 // from the ROM's filename, so the side that knows that rule picks the name.
+//
+// sd_pretty_name(), NOT sd_sanitise_name(). The folder rule keeps only
+// [A-Za-z0-9_-] because two chips have to agree on that string byte for byte; a
+// filename has no such job, and applying the folder rule to it was what wrote
+// "POKEMON_RED.gb" for a cart whose label reads POKEMON RED. The save folder is
+// still the sanitised form -- of this name, derived at the point of use -- so
+// the pair stays consistent: "POKEMON RED.gb" <-> "Saves/POKEMON_RED".
 static void cart_base_name(const esp_link_cart_info_t *info, char *out, size_t n) {
     char title[17] = {0};
     memcpy(title, info->title, info->title_len < 16 ? info->title_len : 16);
-    sd_sanitise_name(title, out, n);
+    sd_pretty_name(title, out, n);
     if (out[0] == '\0') snprintf(out, n, "CART");
 }
 
@@ -318,33 +325,21 @@ static void cart_scan_saves(cart_saves_t *s) {
     }
 }
 
-// Delete every file in a save folder, then the folder. f_unlink refuses a
-// directory that is not empty, so the readdir pass is what makes the rmdir
-// work -- and getting that wrong is not cosmetic: the ESP's unique_name()
-// treats a surviving folder as a taken name, so a "Replace" that left one
-// behind would quietly dump to <base>_2 while the screen said it was
-// overwriting <base>.
-static void cart_rm_save_dir(const char *name) {
-    char path[224];
-    DIR dir;
-    snprintf(path, sizeof(path), "GBC/Saves/%s", name);
-    if (f_opendir(&dir, path) == FR_OK) {
-        FILINFO fno;
-        while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
-            if (fno.fattrib & AM_DIR) continue;   // nothing nests here today
-            snprintf(path, sizeof(path), "GBC/Saves/%s/%s", name, fno.fname);
-            f_unlink(path);
-            watchdog_update();
-        }
-        f_closedir(&dir);
-    }
-    snprintf(path, sizeof(path), "GBC/Saves/%s", name);
-    f_unlink(path);
-}
-
 // Remove a dump of this cart so the ESP's uniquifier lands back on that same
-// name. BOTH halves have to go -- the ROM and the save folder -- because
-// unique_name() skips an index if EITHER exists.
+// name. THE ROM FILE ONLY.
+//
+// THE SAVE FOLDER IS NOT TOUCHED, and that is the whole point. This used to
+// delete Saves/<name> as well -- every file in it, then the folder -- because
+// the ESP's unique_name() treated a surviving folder as a taken name and would
+// otherwise have bumped the fresh dump to <base>_2. So "Replace" on a ROM threw
+// away the save, the save states and the screenshots for a game the user was
+// re-dumping precisely BECAUSE they wanted to keep playing it. Destroying a save
+// was never what the word meant on that prompt, which names one .gb file.
+//
+// The fix is on the other side: unique_name() and cart_name_taken_mask() now
+// test the ROM FILE only. A save folder with no ROM is not a collision, it is an
+// orphan waiting for its game to come back -- and re-adopting it is right,
+// because a re-dump of a cartridge is the same cartridge.
 static void cart_rm_dump(const char *name, const char *ext) {
     char path[224], side[224];
     snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
@@ -354,7 +349,6 @@ static void cart_rm_dump(const char *name, const char *ext) {
     // build still has them. Sweeping one here is the only cleanup they get, and
     // it costs an FR_NO_FILE on every other dump.
     f_unlink(side);
-    cart_rm_save_dir(name);
 }
 
 // Has this cartridge been dumped to this card already, and under what name?
@@ -376,6 +370,23 @@ static bool cart_existing_dump(const char *base, const char *ext,
         snprintf(path, sizeof(path), "GBC/%s.%s", out, ext);
         if (f_stat(path, &fno) == FR_OK) return true;
         watchdog_update();
+    }
+    // Second pass under the OLD name, for a card dumped by a build that named
+    // ROM files with the folder rule ("POKEMON_RED.gb"). Without it, re-dumping
+    // a cart that is already on the card would find nothing, skip the "Already
+    // dumped" prompt entirely and leave a second copy beside the first -- and
+    // "Dump Save" would file the save next to a ROM that is not there. The name
+    // it returns is what the caller then removes or derives a folder from, so
+    // finding the legacy one is enough; nothing has to be renamed.
+    char legacy[ESP_LINK_CART_NAME_MAX];
+    sd_sanitise_name(base, legacy, sizeof(legacy));
+    if (strcmp(legacy, base) != 0) {
+        for (int i = 1; i < 10; i++) {
+            cart_candidate_name(legacy, i, out, n);
+            snprintf(path, sizeof(path), "GBC/%s.%s", out, ext);
+            if (f_stat(path, &fno) == FR_OK) return true;
+            watchdog_update();
+        }
     }
     out[0] = '\0';
     return false;

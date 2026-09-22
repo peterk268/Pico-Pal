@@ -822,25 +822,59 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
  * means "it is in your library", not "now go and file it".
  *
  *   ROM  -> /sd/GBC/<NAME>.gb|.gbc
- *   save -> /sd/GBC/Saves/<NAME>/save.sav
+ *   save -> /sd/GBC/Saves/<FOLDER>/save.sav
  *
- * <NAME> MUST be produced by the same rule as the RP2350's sd_build_save_path()
- * in sd.h: keep [A-Za-z0-9_-], turn everything else into '_'.  That is not a
- * stylistic choice -- the emulator derives the save FOLDER from the ROM
- * FILENAME, so if the two sanitisers ever disagree, dumped saves land in a
- * folder nothing ever opens. */
+ * TWO RULES, NOT ONE, and mixing them up is what put an underscore in the middle
+ * of POKEMON_RED.gb.
+ *
+ *   <NAME>   is a filename. Only what FAT genuinely cannot store is replaced, so
+ *            a cartridge labelled POKEMON RED dumps to "POKEMON RED.gb".
+ *   <FOLDER> is name_to_folder(<NAME>): keep [A-Za-z0-9_-], everything else
+ *            becomes '_'. This one MUST match the RP2350's sd_sanitise_name() in
+ *            sd.h byte for byte, because the emulator derives a save folder from
+ *            a ROM's filename with exactly that rule -- if the two sanitisers
+ *            disagree, dumped saves land in a folder nothing ever opens.
+ *
+ * The console normally supplies <NAME> (esp_link_proto.h says why), so
+ * title_to_name() is the fallback for a request that sent none; it follows the
+ * filename rule so that the fallback and the console agree. */
 static void title_to_name(const esp_link_cart_info_t *info, char *out, size_t n)
 {
     size_t o = 0;
     for (unsigned i = 0; i < info->title_len && o + 1 < n; ++i) {
-        char c = info->title[i];
-        bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '_' || c == '-';
-        out[o++] = keep ? c : '_';
+        const unsigned char c = (unsigned char)info->title[i];
+        const bool illegal = (c < 0x20) || c == 0x7F ||
+                             c == '"' || c == '*' || c == '/' || c == ':' ||
+                             c == '<' || c == '>' || c == '?' || c == '\\' ||
+                             c == '|' || c == '.';
+        out[o++] = illegal ? '_' : (char)c;
+    }
+    /* FAT cannot store a name ending in a space or a dot, and a 16-byte header
+     * title is padded with spaces. */
+    while (o > 0 && (out[o - 1] == ' ' || out[o - 1] == '.')) {
+        o--;
     }
     if (o == 0 && n > 4) {
         memcpy(out, "CART", 4);
         o = 4;
+    }
+    out[o] = '\0';
+}
+
+/* The save FOLDER for a ROM called `name`.  sd_sanitise_name() in sd.h, and it
+ * has to stay that way -- see the block above.
+ *
+ * Byte-wise, like the console's copy: a filename is UTF-8 at both ends, so a
+ * multi-byte character becomes that many underscores.  Ugly and deliberate; the
+ * only property that matters is that both chips compute the same string. */
+static void name_to_folder(const char *name, char *out, size_t n)
+{
+    size_t o = 0;
+    while (name && *name && o + 1 < n) {
+        const char c = *name++;
+        const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-';
+        out[o++] = keep ? c : '_';
     }
     out[o] = '\0';
 }
@@ -888,23 +922,33 @@ static const char *cart_ext(const esp_link_cart_info_t *info)
     return (info->cgb_flag == 0x80 || info->cgb_flag == 0xC0) ? "gbc" : "gb";
 }
 
-/* Find a name that is free for BOTH the ROM file and the save folder, and
- * rewrite `name` in place.
+/* Find a name whose ROM FILE is free, and rewrite `name` in place.
  *
- * This has to happen ONCE, before anything is written, because the two paths
- * must agree: the console derives a ROM's save folder from the ROM's filename
- * (build_save_path() in sd.h strips the extension and sanitises), so
- * `FOO_2.gbc` looks for `Saves/FOO_2`.  Uniquifying only the ROM -- which is
- * what this code did before -- gave the second dump of a cartridge a ROM at
- * `FOO_2.gbc` whose save went to `Saves/FOO`: the new ROM had no save at all,
- * AND it silently overwrote the first dump's.
+ * THE SAVE FOLDER IS NOT TESTED, and that changed for two reasons.
  *
- * Both are tested even though only one may be about to be written, so the pair
- * stays consistent no matter which half already exists (a ROM deleted but its
- * save kept, say). */
+ * The first is that it cannot be: the ROM filename is no longer the folder name.
+ * A ROM is "POKEMON RED.gbc" and its folder is "Saves/POKEMON_RED", so statting
+ * `Saves/<name>` asks about a directory that will never exist.
+ *
+ * The second is the bug it caused. A leftover save folder counted as a taken
+ * name, so the console's "Replace" had to DELETE `Saves/<name>` -- the save, the
+ * save states, the screenshots -- just to free the index for a re-dump of the
+ * same cartridge. Re-dumping a game you are playing threw away your save.
+ *
+ * What the folder test was protecting still holds, by construction instead of by
+ * checking. The pairing rule (`FOO_2.gbc` <-> `Saves/FOO_2`) is preserved
+ * because the folder is derived FROM THE SETTLED NAME at the point of use, on
+ * both chips -- dump_sav() and restore_sav() below call name_to_folder(), and
+ * the console's build_save_path() sanitises the ROM's filename. The failure this
+ * function was written for (a second dump landing at `FOO_2.gbc` with its save
+ * going to `Saves/FOO`) is therefore impossible regardless of what folders exist.
+ *
+ * A save folder with no ROM beside it is now simply an orphan, and a re-dump
+ * landing back on that name reunites the game with its save -- which is what
+ * anyone re-dumping a cartridge wants. */
 static void unique_name(char *name, size_t n, const char *ext)
 {
-    char rom[256], dir[256];
+    char rom[256];
     /* Deliberately NAME_MAX and not the caller's NAME_MAX+4: `base` is the part
      * the "_N" suffix gets appended TO, so it has to be the smaller of the two
      * or the concatenation cannot be shown to fit. The names that reach here
@@ -923,8 +967,7 @@ static void unique_name(char *name, size_t n, const char *ext)
             snprintf(name, n, "%s_%d", base, i);
         }
         snprintf(rom, sizeof(rom), ESP_LINK_SD_MOUNT "/GBC/%s.%s", name, ext);
-        snprintf(dir, sizeof(dir), ESP_LINK_SD_MOUNT "/GBC/Saves/%s", name);
-        if (!path_exists(rom) && !path_exists(dir)) {
+        if (!path_exists(rom)) {
             return;
         }
     }
@@ -1342,7 +1385,9 @@ static int32_t dump_sav(const esp_link_cart_info_t *info, const char *name,
     /* Cartridge type 0x0F is MBC3+TIMER+BATTERY with NO ram at all -- the save
      * is nothing but the clock.  Falling through on banks == 0 is deliberate. */
 
-    snprintf(dir,  sizeof(dir),  ESP_LINK_SD_MOUNT "/GBC/Saves/%s", name);
+    char folder[ESP_LINK_CART_NAME_MAX];
+    name_to_folder(name, folder, sizeof(folder));
+    snprintf(dir,  sizeof(dir),  ESP_LINK_SD_MOUNT "/GBC/Saves/%s", folder);
     mkdir(dir, 0777);
     snprintf(path, sizeof(path), "%s/save.sav", dir);
 
@@ -1413,8 +1458,10 @@ static int32_t restore_sav(const esp_link_cart_info_t *info, const char *name,
     if (banks == 0 && !info->has_rtc) {
         return ESP_LINK_CART_ERR_NO_SAVE;
     }
+    char folder[ESP_LINK_CART_NAME_MAX];
+    name_to_folder(name, folder, sizeof(folder));
     snprintf(path, sizeof(path),
-             ESP_LINK_SD_MOUNT "/GBC/Saves/%s/save.sav", name);
+             ESP_LINK_SD_MOUNT "/GBC/Saves/%s/save.sav", folder);
 
     FILE *f = fopen(path, "rb");
     if (!f) {
