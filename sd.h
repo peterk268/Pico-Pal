@@ -193,6 +193,45 @@ static void sd_sanitise_name(const char *in, char *out, size_t out_size) {
     out[o] = '\0';
 }
 
+/* THE ROM-FILENAME naming rule, which is NOT the folder rule above.
+ *
+ * A save FOLDER has to survive being compared byte-for-byte by two different
+ * chips, so it is deliberately reduced to [A-Za-z0-9_-]. A ROM FILE has no such
+ * requirement -- it is only ever opened by path -- so there is no reason to turn
+ * "POKEMON RED" into "POKEMON_RED" on the card. Spaces are perfectly legal in a
+ * FAT long filename, every other ROM on the card has them, and a dump that comes
+ * off looking like a filename nobody would have typed is the thing this fixes.
+ *
+ * What still gets replaced is only what a filesystem genuinely cannot take:
+ * control bytes and the nine characters FAT reserves. Bytes >= 0x80 pass through
+ * untouched -- both FatFs ends are UTF-8 (FF_LFN_UNICODE 2 / CONFIG_FATFS_API_
+ * ENCODING_UTF_8), so an accented release name survives the round trip.
+ *
+ * '.' is replaced even though FAT allows it: the extension is split with
+ * strrchr(), so an embedded dot in a base name is a hazard for no gain.
+ *
+ * Trailing spaces and dots are TRIMMED, not replaced -- FAT cannot store a name
+ * ending in either, and a cartridge header pads its 16-byte title with spaces.
+ *
+ * The pair is the contract: the ROM is named with THIS rule, its save folder is
+ * sd_sanitise_name() of that name. build_save_path() below is what enforces it,
+ * and the cartridge dumper mirrors both (docs/cart-dumping.md 8.2).
+ */
+static void sd_pretty_name(const char *in, char *out, size_t out_size) {
+    size_t o = 0;
+    if (!out || out_size == 0) return;
+    while (in && *in && o + 1 < out_size) {
+        const unsigned char c = (unsigned char)*in++;
+        const bool illegal = (c < 0x20) || c == 0x7F ||
+                             c == '"' || c == '*' || c == '/' || c == ':' ||
+                             c == '<' || c == '>' || c == '?' || c == '\\' ||
+                             c == '|' || c == '.';
+        out[o++] = illegal ? '_' : (char)c;
+    }
+    while (o > 0 && (out[o - 1] == ' ' || out[o - 1] == '.')) o--;
+    out[o] = '\0';
+}
+
 int build_save_path(const char *rom_filename, save_type_t type, int slot, char *out_path, size_t out_path_size) {
     static char folder[256];
     static char folder_name[256];
