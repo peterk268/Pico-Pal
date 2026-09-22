@@ -1522,6 +1522,8 @@ void run_cart_app(void) {
         // Dump Save writes to, and the two can never disagree again.
         const char *dext = (info.cgb_flag == 0x80 || info.cgb_flag == 0xC0)
                                ? "gbc" : "gb";
+        // The JEDEC verdict, kept where the confirm screen below can reach it.
+        const uint8_t probed_is_flash = info.is_flash;
         char had[ESP_LINK_CART_NAME_MAX + 8] = {0};
         const bool have_rom = cart_existing_dump(base, dext, had, sizeof(had));
         char sav_dest[ESP_LINK_CART_NAME_MAX + 8];
@@ -1737,8 +1739,39 @@ void run_cart_app(void) {
                              saves->name[src_idx[src_sel]]);
                     lv_label_set_text(ui.info, line);
                     lv_obj_set_style_text_color(ui.info, lv_color_hex(0x101010), 0);
-                    // Only worth saying when there is something to move to.
-                    lv_label_set_text(ui.msg, src_n > 1 ? "L/R: another save" : "");
+                    // A REPRODUCTION CART PROBABLY WILL NOT KEEP THIS, and
+                    // saying so is the whole point of the line. These carts have
+                    // no battery: the game's save is mirrored into the ROM
+                    // flash and copied back to SRAM at power-on, so a restore
+                    // into SRAM is gone the moment cart_power(OFF) drops the
+                    // rail -- measured, the read-back after a power cycle is
+                    // the chip's power-on random state with no statistical
+                    // trace of what was written (docs/cart-batteryless-saves.md).
+                    //
+                    // `is_flash == FL_YES` is the only pre-dump evidence there
+                    // is -- a mask ROM cannot answer a JEDEC unlock and a repro's
+                    // flash can -- so the wording says REPRODUCTION, which is
+                    // what was actually measured, and "may not", because a
+                    // flash cart with a working battery is uncommon but not
+                    // impossible. Claiming "this cart has no battery" would be
+                    // asserting more than the probe knows.
+                    //
+                    // It takes the L/R hint's line rather than adding a fifth:
+                    // the keys still work without being advertised, and a
+                    // warning the user has not seen before outranks a hint
+                    // about a control they can find by pressing it.
+                    if (probed_is_flash == ESP_LINK_CART_FL_YES) {
+                        // 135 px on the 160 px panel (tools/menu_width.py,
+                        // lv_font_nunito_medium_10). The clearer "it may not
+                        // keep this" measures 157 px -- it fits only by 3 px,
+                        // where every other message on this screen clears 13+.
+                        lv_label_set_text(ui.msg, "Repro cart - it may not stick");
+                        lv_obj_set_style_text_color(ui.msg, lv_color_hex(0xB26A00), 0);
+                    } else {
+                        // Only worth saying when there is something to move to.
+                        lv_label_set_text(ui.msg, src_n > 1 ? "L/R: another save" : "");
+                        lv_obj_set_style_text_color(ui.msg, lv_color_hex(0x101010), 0);
+                    }
                     cart_paint();
                 }
                 if (!gpio_read(GPIO_IOX_nINT)) {
