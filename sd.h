@@ -2564,20 +2564,22 @@ static bool repro_depatch_batteryless(uint8_t *img, uint32_t size) {
 // hook and writes 3-5 bytes. A 2 MB rewrite would need watchdog nursing, a temp
 // file and a rename dance; this needs none of that and finishes in milliseconds.
 //
-// THE SIDECAR IS WRITTEN FIRST, AND THAT ORDER IS THE WHOLE CRASH STRATEGY.
-// It records the original bytes and the original CRC32 -- which on a repro is
-// the cartridge's only identity, since the header's global checksum is a junk
-// constant (both bench carts report 0x04C7). Write it first and the worst a
-// power cut can do is leave a sidecar describing bytes that were never changed,
-// and reverting from that is a no-op. Patch first and a cut leaves a modified
-// dump with no way back.
+// THERE IS NO UNDO FILE, AND THAT IS DELIBERATE. This used to write a .rpx
+// sidecar next to every de-patched dump holding the original bytes and CRC32,
+// written BEFORE the patch so a power cut could only ever leave a record of a
+// change that had not happened. Nothing ever read it: the undo is to put the
+// cartridge back in with this switch off and dump it again, because the
+// patched original is still on the cart. Two files per dump for an undo nobody
+// performs is clutter, so only the log records what moved now.
 #ifndef REPRO_DEPATCH_ON_DUMP
 #define REPRO_DEPATCH_ON_DUMP 1
 #endif
 
-// Swap the extension for ".rpx". Deliberately a REPLACE, not an append: the ROM
-// picker globs "*.gb*", so "NAME.gbc.rpx" would match the glob and be rejected
-// only by the later extension check. Not worth relying on.
+// Where the old .rpx sidecars live, kept ONLY so the cart app can delete one it
+// finds beside a dump it is replacing (cart_rm_dump). Nothing writes them any
+// more. Swapping the extension rather than appending is why the stale files are
+// named "NAME.rpx" and not "NAME.gbc.rpx" -- the ROM picker globs "*.gb*", and
+// an appended form would have matched that glob.
 static void repro_sidecar_path(const char *rom_path, char *out, size_t out_size) {
     snprintf(out, out_size, "%s", rom_path);
     char *dot = strrchr(out, '.');
@@ -2633,71 +2635,17 @@ static bool repro_depatch_file(const char *rom_path, uint32_t orig_crc) {
         return false;
     }
 
-    // ---- the sidecar, FIRST (see the header comment) ----
-    char side[256];
-    repro_sidecar_path(rom_path, side, sizeof(side));
-    FIL sf;
-    if (f_open(&sf, side, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) {
-        printf("[repro] cannot write %s -- REFUSING to patch, because without "
-               "the sidecar the change would not be reversible\n", side);
-        return false;
-    }
-    // Every write is checked. An incomplete sidecar is worse than none at all:
-    // it would look like a valid record of how to undo a patch that it does not
-    // actually describe.
-    bool side_ok = true;
-    {
-        char line[192];
-        size_t len = 0;
-        UINT bw = 0;
-
-        // snprintf returns the length it WANTED, so advancing by it blindly can
-        // walk past the buffer and make the next `sizeof(line) - len` underflow.
-        // The inputs here are all bounded and short, but clamp anyway -- this
-        // path only ever runs on hardware, where a silent overrun is expensive
-        // to find.
-        #define RPX_PUT(...) do { \
-            if (len < sizeof(line)) { \
-                const int _r = snprintf(line + len, sizeof(line) - len, __VA_ARGS__); \
-                len = (_r < 0) ? len \
-                    : ((size_t)_r >= sizeof(line) - len) ? sizeof(line) - 1 \
-                    : len + (size_t)_r; \
-            } \
-        } while (0)
-        #define RPX_FLUSH() do { \
-            if (side_ok && (f_write(&sf, line, (UINT)len, &bw) != FR_OK || bw != len)) \
-                side_ok = false; \
-            len = 0; \
-        } while (0)
-
-        RPX_PUT("RPX1\ncrc32 %08lX\nsize %lu\npatches %d\n",
-                (unsigned long)orig_crc, (unsigned long)size, n);
-        RPX_FLUSH();
-
-        for (int i = 0; i < n && side_ok; i++) {
-            RPX_PUT("%08lX %u ", (unsigned long)p[i].off, p[i].len);
-            for (int b = 0; b < p[i].len; b++) RPX_PUT("%02X", p[i].was[b]);
-            RPX_PUT(" ");
-            for (int b = 0; b < p[i].len; b++) RPX_PUT("%02X", p[i].now[b]);
-            RPX_PUT(" %s\n", p[i].why);
-            RPX_FLUSH();
-        }
-        #undef RPX_PUT
-        #undef RPX_FLUSH
-    }
-    f_close(&sf);
-
-    if (!side_ok) {
-        printf("[repro] sidecar %s did not write completely -- REFUSING to "
-               "patch, the change would not be reversible\n", side);
-        f_unlink(side);
-        return false;
-    }
-
-    // ---- now the ROM itself ----
+    // NO SIDECAR. This used to write a .rpx next to the ROM holding the
+    // original bytes and CRC32, so the de-patch could be undone -- and refused
+    // to patch at all if that file could not be written. It is gone because it
+    // was clutter on the card for an undo nobody performs: the patched original
+    // is still on the CARTRIDGE, so "undo" is re-dumping it with
+    // REPRO_DEPATCH_ON_DUMP off, and the bytes and offsets are printed below
+    // anyway. Nothing reads .rpx -- there was never a reader.
+    // ---- the ROM itself ----
     if (f_open(&f, rom_path, FA_WRITE) != FR_OK) {
-        printf("[repro] sidecar written but %s could not be opened for writing "
-               "-- the dump is unchanged\n", rom_path);
+        printf("[repro] %s could not be opened for writing -- the dump is "
+               "unchanged\n", rom_path);
         return false;
     }
     int done = 0;
@@ -2711,15 +2659,19 @@ static bool repro_depatch_file(const char *rom_path, uint32_t orig_crc) {
     f_close(&f);
 
     if (done != n) {
-        printf("[repro] PARTIAL: %d of %d patches written to %s. Revert it with "
-               "%s before using this dump.\n", done, n, rom_path, side);
+        // The offsets and both byte strings are in the log above, which is the
+        // only record there is now -- but the dump is also reproducible: put
+        // the cart back in with REPRO_DEPATCH_ON_DUMP off.
+        printf("[repro] PARTIAL: %d of %d patches written to %s. Re-dump the "
+               "cartridge rather than using this file.\n", done, n, rom_path);
         return false;
     }
 
     printf("[repro] de-patched %s on the card: %d hook(s), original crc32 "
-           "%08lX recorded in %s\n", rom_path, n, (unsigned long)orig_crc, side);
+           "%08lX\n", rom_path, n, (unsigned long)orig_crc);
     for (int i = 0; i < n; i++) {
-        printf("[repro]   0x%06lX  %s\n", (unsigned long)p[i].off, p[i].why);
+        printf("[repro]   0x%06lX  %s  %02X..  ->  %02X..\n",
+               (unsigned long)p[i].off, p[i].why, p[i].was[0], p[i].now[0]);
     }
     printf("[repro] this ROM now saves to an ordinary .sav in any emulator. Do "
            "NOT flash it back to a batteryless cart -- with the mirror dead it "
@@ -3793,6 +3745,61 @@ static lv_obj_t *ui_menu_list_create(lv_obj_t *parent) {
     // first/last-item cue below.
     lv_obj_set_style_clip_corner(list, false, 0);
     return list;
+}
+
+// ---------------------------------------------------------- the marquee ----
+//
+// ONE set of numbers for every scrolling label on the device. The music track
+// list settled them and every list since has copied them by hand; they live
+// here now so a new screen inherits the feel instead of re-picking it.
+//
+// SPEED is px/s. PAUSE is held before the name starts moving AND between loops:
+// without it the text slides the moment a row is selected and the first
+// characters are gone before they can be read, which is what makes arrowing
+// through a list unreadable. 1000 ms was the first try and read as sluggish --
+// it gates the wrap as well as the start.
+#define UI_MARQUEE_SPEED    20
+#define UI_MARQUEE_PAUSE_MS 500
+
+// The animation TEMPLATE behind the pause. This is LVGL's supported way to
+// delay a scrolling label, and it fixes a second problem for free:
+// lv_label_refr_text() only takes its "keep the old position when the text is
+// updated mid-scroll" branch when NO template is set. With one, it seeds
+// act_time from the template (negative = start delay) and leaves early_apply
+// set, so every text change snaps the offset back to 0 and then waits. That is
+// exactly the restart a destroy/recreate gives, without the stale-offset flash
+// lv_anim_del() alone leaves behind.
+//
+// MUST be static: lv_obj_set_style_anim() stores a POINTER to it, not a copy.
+static lv_anim_t s_ui_marquee_tmpl;
+static bool      s_ui_marquee_tmpl_ready = false;
+
+static const lv_anim_t *ui_marquee_template(void) {
+    if (!s_ui_marquee_tmpl_ready) {
+        lv_anim_init(&s_ui_marquee_tmpl);
+        lv_anim_set_delay(&s_ui_marquee_tmpl, UI_MARQUEE_PAUSE_MS);
+        lv_anim_set_repeat_delay(&s_ui_marquee_tmpl, UI_MARQUEE_PAUSE_MS);
+        s_ui_marquee_tmpl_ready = true;
+    }
+    return &s_ui_marquee_tmpl;
+}
+
+// Turn a label's marquee on or off. `idle` is the long mode to fall back to
+// when it is off: CLIP for a left-aligned list row (the convention the track
+// list and the in-game menu use), LV_LABEL_LONG_DOT for CENTRED text, where
+// clipping eats both ends and an ellipsis is the only readable answer.
+//
+// The template has to be set BEFORE the long mode takes effect on later
+// refreshes -- it is read on every lv_label_refr_text().
+static void ui_label_marquee(lv_obj_t *label, bool on, lv_label_long_mode_t idle) {
+    if (!label) return;
+    if (on) {
+        lv_obj_set_style_anim_speed(label, UI_MARQUEE_SPEED, 0);
+        lv_obj_set_style_anim(label, ui_marquee_template(), LV_PART_MAIN);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    } else {
+        lv_label_set_long_mode(label, idle);
+    }
 }
 
 // Round the selected row's outer corners when it sits at an end of the list:
