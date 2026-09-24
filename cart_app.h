@@ -862,6 +862,20 @@ static bool cart_job_tick(const esp_link_cart_status_t *st) {
     return true;
 }
 
+// A headless job's tick (cart_run_job with no screen): a short wait and nothing
+// else. With no tick at all cart_job_wait() sleeps ESP_CART_DUMP_POLL_MS -- a
+// quarter of a second, right for a multi-minute dump on the serial harness and a
+// flat tax on a 32 KB save that is over in well under a second. The poll itself
+// is one short UART round trip, and cart_job_wait() feeds the dog on each.
+#ifndef CART_HEADLESS_POLL_MS
+#define CART_HEADLESS_POLL_MS 20u
+#endif
+static bool cart_job_tick_headless(const esp_link_cart_status_t *st) {
+    (void)st;
+    sleep_ms(CART_HEADLESS_POLL_MS);
+    return true;
+}
+
 // ------------------------------------------------------------- the operations
 
 // Tell the ESP to stop a job that did not reach DONE, before the rail drops.
@@ -1239,9 +1253,10 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     // and part new, which is worse than either. It is also over in a second or
     // two on a 32 KB cart, so there is nothing to escape from.
     s_cart_can_stop = (act != CART_ACT_RESTORE);
-    // No screen, no tick: the tick is the screen (and B), and it reaches both
-    // through s_cart_ui. Without one, cart_job_wait() just sleeps between polls.
-    const cart_tick_cb_t tick = ui ? cart_job_tick : NULL;
+    // No screen, no screen tick: the tick is the screen (and B), and it reaches
+    // both through s_cart_ui. A headless job gets one that only waits, and
+    // briefly -- see cart_job_tick_headless().
+    const cart_tick_cb_t tick = ui ? cart_job_tick : cart_job_tick_headless;
 
     // The title and summary are REDRAWN here, not inherited. Whatever screen
     // the user came through -- the sheet, the restore confirm, the
@@ -2282,6 +2297,10 @@ typedef struct {
     bool     one_off;       // "Run cart save on its own"
     bool     write_back;    // saves go back onto the cartridge
     bool     have_clock;    // `clock` is the session save's RTC block
+    bool     retains;       // its SRAM keeps what is written (not batteryless)
+    bool     have_cart_crc; // `cart_crc` is known
+    uint32_t cart_crc;      // CRC32 of the RAM the cartridge holds, as far as we
+                            // know: read at launch, then whatever was last written
     esp_link_cart_info_t info;              // the launch probe: WHICH cartridge
     uint8_t  clock[GB_RTC_TAIL_BYTES];
 } cart_play_t;
@@ -2777,6 +2796,38 @@ static int cart_play_prompt(cart_ui_t *ui, const esp_link_cart_info_t *info, boo
     }
 }
 
+// What is in the slot: slot to 5 V, read the header, slot off -- the calls the
+// Cart app's "Checking the slot" makes, WITHOUT its SD handover. The probe never
+// touches the card, and the handover is most of what a session costs (the card
+// is brought up once by each chip), so this is ~0.6 s off every launch. The same
+// three calls the bring-up ladder's step C made, which is where they were proven.
+// The rail comes straight back down on every path -- that is the SRAM lock --
+// and the jobs that follow open sessions of their own. `*answered` false = the
+// co-processor never got as far as the cartridge.
+static bool cart_play_probe(esp_link_cart_info_t *info, bool *answered) {
+    int32_t err = 0;
+    *answered = esp_link_cart_power(ESP_LINK_CART_PWR_CART, ESP_CART_CLOCK_HZ,
+                                    ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err) &&
+                err == 0;
+    const bool read = *answered && esp_link_cart_probe(info);
+    if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &err) || err != 0) {
+        printf("[cart_play] WARNING: slot power-off did not confirm (err=%ld)\n",
+               (long)err);
+    }
+    if (!read) {
+        *answered = false;
+        printf("[cart_play] the co-processor did not probe the slot\n");
+        return false;
+    }
+    if (!info->logo_ok) {
+        // logo_ok IS the cart-detect: an empty slot or an unseated cart.
+        printf("[cart_play] no cartridge (no Nintendo logo at 0x0104)\n");
+        return false;
+    }
+    esp_link_dump_cart_info(info);
+    return info->hdr_checksum == info->hdr_checksum_calc;
+}
+
 // ------------------------------------------------------------ the launch
 
 typedef struct {
@@ -2803,13 +2854,15 @@ bool cart_play_launch(const char **why_out) {
         return false;
     }
 
-    const char *why = NULL, *probe_why = NULL, *probe_detail = NULL;
+    const char *why = NULL;
     const char *ext = "gb";
     uint16_t taken = 0;
     uint8_t bl = CART_BL_UNKNOWN;
     bool opened = false, indexed = false, known = false, has_save = false, fits = false;
     bool read_save = false, ok = false, loaded = false, dumping = false;
     bool one_off = false, write_back = false, have_clock = false;
+    bool have_cart_crc = false;
+    uint32_t cart_crc = 0;          // CRC32 of the RAM on the cartridge (masked)
     int pick = CART_PICK_SAME;
     cart_job_result_t jr = CART_JOB_FAIL;
     uint32_t t_prompt = 0;          // ms spent waiting on the user, not on the work
@@ -2825,11 +2878,10 @@ bool cart_play_launch(const char **why_out) {
     const bool esp_was_on = bt_esp_is_powered();
     bt_esp_power_up_blocking();
 
-    // ---- what is in the slot: the Cart app's own "Checking the slot" ----
+    // ---- what is in the slot ----
     // Pressing A on this row is the user saying "use the slot", which is what
     // puts 5 V on the connector -- the thing the Cart app's gate screen asks for.
-    if (!cart_probe_session(&c->info, &probe_why, &probe_detail, &opened)) {
-        printf("[cart_play] %s %s\n", probe_why, probe_detail);
+    if (!cart_play_probe(&c->info, &opened)) {
         why = !opened            ? CART_PLAY_WHY_PORT
             : !c->info.logo_ok   ? CART_PLAY_WHY_NO_CART
                                  : CART_PLAY_WHY_RESEAT;
@@ -2843,7 +2895,7 @@ bool cart_play_launch(const char **why_out) {
     fits = (c->info.ram_bytes <= GB_CART_RAM_ALLOC);
     ext  = (c->info.cgb_flag == 0x80 || c->info.cgb_flag == 0xC0) ? "gbc" : "gb";
 
-    // ---- its ROM on the card (the probe session left the card mounted) ----
+    // ---- its ROM on the card (the probe never took it away) ----
     if (!sd_mount_retry("cart_play")) { why = CART_PLAY_WHY_SD; goto out; }
     known = cart_play_find_rom(&c->info, c->rom, sizeof(c->rom), &bl, &indexed);
     read_save = has_save && fits && !cart_play_skip_save(bl);
@@ -2952,6 +3004,9 @@ bool cart_play_launch(const char **why_out) {
             if (pick == CART_PICK_CANCEL) goto out;     // B: back to the picker, quietly
             shutdown_lcd(false, false);     // the SD black again, for the rest of the load
         }
+        // What the cartridge holds right now -- the save just read off it -- so a
+        // later write-back can tell whether it has anything new to give it.
+        have_cart_crc = cart_play_file_crc(CART_PLAY_STAGE_SAV, ram, mbc2, &cart_crc);
         printf("[cart_play] save: %s\n",
                pick == CART_PICK_SAME ? "cartridge and card agree" :
                pick == CART_PICK_CART ? (same < 0 ? "none on the card, taking the cartridge's"
@@ -3001,9 +3056,13 @@ bool cart_play_launch(const char **why_out) {
                                   c->note, sizeof(c->note));
                 if (jr != CART_JOB_OK) {
                     printf("[cart_play] write: %s\n", c->result);
+                    // A write that did not finish leaves the cartridge's RAM
+                    // unknown: the next write-back must not be skipped.
+                    have_cart_crc = false;
                 } else if (have_wcrc) {
                     printf("[cart_play] written to the cartridge: crc32=%08lX\n",
                            (unsigned long)wcrc);
+                    cart_crc = wcrc;
                 }
                 sd_mount_retry("cart_play");
             }
@@ -3047,6 +3106,11 @@ bool cart_play_launch(const char **why_out) {
     s_play.one_off    = one_off;
     s_play.write_back = write_back;
     s_play.have_clock = have_clock;
+    // A batteryless cartridge forgets whatever it is given, so "it already has
+    // this" is never true of one (that only arises under the test switch).
+    s_play.retains       = (bl != CART_BL_YES);
+    s_play.have_cart_crc = have_cart_crc;
+    s_play.cart_crc      = cart_crc;
     s_play.info       = c->info;
     memcpy(s_play.clock, c->clock, sizeof(s_play.clock));
     if (one_off) snprintf(g_save_dir_override, sizeof(g_save_dir_override), "%s", c->folder);
@@ -3124,10 +3188,28 @@ void cart_play_write_back(void) {
     bool have_wcrc = false;
     if (!src) return;
 
+    const bool mbc2 = (s_play.info.mbc == ESP_LINK_CART_MBC_MBC2);
+    bool skipped = false;
     if (sd_mount_retry("cart_play-save")) {
         // The file this session saves to: build_save_path() applies the one-off
         // folder when there is one.
-        if (build_save_path_from_flash(SAVE_BATTERY, src, PATH_MAX_LEN, -1) == 0) {
+        uint32_t now_crc = 0;
+        const bool have_src =
+            build_save_path_from_flash(SAVE_BATTERY, src, PATH_MAX_LEN, -1) == 0;
+        // RAM to compare, too: a clock-only cart (type 0x0F) has none, and its
+        // clock -- the one thing it has to write -- must not be skipped as
+        // "unchanged" on the strength of an empty CRC.
+        if (have_src && s_play.retains && s_play.have_cart_crc &&
+            s_play.info.ram_bytes > 0 &&
+            cart_play_file_crc(src, s_play.info.ram_bytes, mbc2, &now_crc) &&
+            now_crc == s_play.cart_crc) {
+            // NOTHING NEW FOR THE CARTRIDGE: the save is byte for byte what it
+            // already holds -- typical of a switch-off or a sleep straight after
+            // an in-game save, which is what made those feel slow. The clock is
+            // not written on its own either: it goes with the RAM whose offsets
+            // it matches, every time there IS a new save.
+            skipped = true;
+        } else if (have_src) {
             f_mkdir(CART_PLAY_STAGE_DIR);
             if (cart_play_save_compose(CART_PLAY_STAGE_SAV, src,
                                        CART_PLAY_WRITE_RTC ? src : NULL,
@@ -3141,12 +3223,26 @@ void cart_play_write_back(void) {
                                   NULL, NULL, result, sizeof(result), note, sizeof(note));
                 if (!esp_was_on) bt_esp_power_down();
                 sd_mount_retry("cart_play-save");
+                // What the cartridge holds now: this, if it took it; unknown if
+                // a write started and did not finish.
+                if (jr == CART_JOB_OK) {
+                    s_play.have_cart_crc = have_wcrc;
+                    s_play.cart_crc      = wcrc;
+                } else if (jr == CART_JOB_FAIL) {
+                    s_play.have_cart_crc = false;
+                }
             }
             cart_play_stage_clear();
         }
         f_unmount(sd_get_by_num(0)->pcName);
     }
     free(src);
+    if (skipped) {
+        printf("[cart_play] save unchanged since the cartridge got it (crc32=%08lX) "
+               "-- nothing to write (%lu ms)\n", (unsigned long)s_play.cart_crc,
+               (unsigned long)(to_ms_since_boot(get_absolute_time()) - t0));
+        return;
+    }
     printf("[cart_play] save %s the cartridge%s (%lu ms)\n",
            jr == CART_JOB_OK ? "written to" : "NOT written to",
            jr == CART_JOB_SWAPPED ? " -- it is not the one this game came from" : "",
