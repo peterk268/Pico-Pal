@@ -470,7 +470,7 @@ static bool cart_sess_open(cart_sess_t *s, const char **why) {
     s->unmounted = true;
     cart_step();
 
-    if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, 0)) {
+    if (!esp_link_sd_take_mode(ESP_LINK_SD_MODE_MOUNT, ESP_CART_SD_HZ)) {
         printf("[cart_app] MOUNT-mode take refused:\n");
         esp_link_dump_sd_status();
         *why = "Could not hand over the card";

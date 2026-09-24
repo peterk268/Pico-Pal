@@ -337,6 +337,17 @@
 #ifndef ESP_CART_CLOCK_HZ
 #define ESP_CART_CLOCK_HZ 0u    /* shift-register SPI clock                   */
 #endif
+
+/* The SD card's clock while the ESP holds it for a cart job (Cart app, Play
+ * Cartridge). 0 = the ESP's 8 MHz default. 16 MHz is what the WiFi app's lease
+ * runs at (FT_SESSION_HZ, HW-validated 2026-09-01) and it is the ceiling: the
+ * ESP clamps anything faster (docs/wifi-file-transfer.md 8c). Rides in SD_TAKE,
+ * so no ESP rebuild. It does NOT speed a ROM dump's reading -- 1.44's stall
+ * counter showed the card writes already hidden behind the cartridge -- only
+ * the card work around it: the ESP's mount, a restore's .sav read, the close. */
+#ifndef ESP_CART_SD_HZ
+#define ESP_CART_SD_HZ 16000000u
+#endif
 #if ESP_CART_SETTLE_US > 255 || ESP_CART_ACCESS_US > 255
 #error "ESP_CART_SETTLE_US / ESP_CART_ACCESS_US are uint8_t on the wire (max 255)"
 #endif
