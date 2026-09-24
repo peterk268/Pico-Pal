@@ -894,8 +894,11 @@ static void cart_abort_job(void) {
 //
 // `ok` false is the only hard failure: the ESP and the card disagree about bytes
 // the ESP itself just wrote, so the fault is on the WRITE side, not the cart.
+// `img` is the whole file already in memory, or NULL to read it again for the
+// halves check.
 static const char *cart_rom_verdict(const esp_link_cart_info_t *info,
-                                    const char *path, uint32_t size, uint32_t crc,
+                                    const char *path, const uint8_t *img,
+                                    uint32_t size, uint32_t crc,
                                     uint16_t cksum, uint32_t esp_crc,
                                     bool *ok, bool *repro) {
     *ok = true;
@@ -916,7 +919,10 @@ static const char *cart_rom_verdict(const esp_link_cart_info_t *info,
     }
     if (cart_name_lookup(crc))                  return "Verified against No-Intro";
     if (cksum == info->global_checksum)         return "Checksum matches the header";
-    if (cart_rom_halves_match(path, size))      return "Header over-declares the size";
+    const bool halves = img ? (size >= 2u && !(size & 1u) &&
+                               memcmp(img, img + size / 2u, size / 2u) == 0)
+                            : cart_rom_halves_match(path, size);
+    if (halves)                                 return "Header over-declares the size";
     // Everything independently checkable passed and the only dissenting evidence
     // is a header field a repro cart has already shown it cannot be trusted on.
     // Settled policy (docs/cart-dumping.md): this is a PASS that LABELS the
@@ -1088,6 +1094,67 @@ static void cart_index_put(const esp_link_cart_info_t *info, const char *rom,
     free(f);
 }
 
+// cart_rom_verify()'s pass -- size, CRC32, global checksum -- reading the file
+// ONCE and keeping it in memory (PSRAM at this size), so the halves check and
+// the de-patch that follow need no second and third pass over the card. Those
+// three reads were ~1.6 s of a 1 MB Dump ROM. The CRC is the ESP's nibble-table
+// form of the same IEEE CRC (checked against zlib there). *img_out is NULL when
+// there was no memory for the image: this is then cart_rom_verify() exactly and
+// the others read the file themselves, as before. noinline: its FIL stays off
+// cart_rom_finish()'s frame.
+static const uint32_t k_cart_crc_nib[16] = {
+    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+};
+
+static __attribute__((noinline)) bool cart_rom_load(const char *path, uint8_t **img_out,
+                                                    uint32_t *size_out, uint32_t *crc_out,
+                                                    uint16_t *cksum_out) {
+    *img_out = NULL;
+    FIL f;
+    if (f_open(&f, path, FA_READ) != FR_OK) {
+        printf("[cart_dump] FAIL: %s not found after the lease\n", path);
+        return false;
+    }
+    const uint32_t size = (uint32_t)f_size(&f);
+    uint8_t *img = size ? (uint8_t *)malloc(size) : NULL;
+    if (!img) {
+        f_close(&f);
+        return cart_rom_verify(path, size_out, crc_out, cksum_out);
+    }
+    uint32_t got = 0;
+    while (got < size) {
+        UINT br = 0;
+        const UINT want = (size - got > 32768u) ? 32768u : (UINT)(size - got);
+        if (f_read(&f, img + got, want, &br) != FR_OK || br == 0) break;
+        got += br;
+        watchdog_update();
+    }
+    f_close(&f);
+    if (got != size) {
+        printf("[cart_dump] FAIL: short read of %s (%lu/%lu)\n", path,
+               (unsigned long)got, (unsigned long)size);
+        free(img);
+        return false;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    uint16_t sum = 0;
+    for (uint32_t i = 0; i < size; i++) {
+        if (i != 0x014Eu && i != 0x014Fu) sum = (uint16_t)(sum + img[i]);
+        crc ^= img[i];
+        crc = (crc >> 4) ^ k_cart_crc_nib[crc & 0x0Fu];
+        crc = (crc >> 4) ^ k_cart_crc_nib[crc & 0x0Fu];
+        if ((i & 0xFFFFu) == 0) watchdog_update();
+    }
+    *img_out   = img;
+    *size_out  = size;
+    *crc_out   = ~crc;
+    *cksum_out = sum;
+    return true;
+}
+
 // Everything after a ROM dump's lease has been given back: find what the ESP
 // called it, prove it from OUR filesystem, give it its canonical name, make it
 // portable, record it in the index. Shared by the Cart app's Dump ROM and by
@@ -1124,8 +1191,9 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
     char path[224];
     uint32_t size = 0, crc = 0;
     uint16_t cksum = 0;
+    uint8_t *img = NULL;                 // the file, read once; freed below
     snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
-    if (!cart_rom_verify(path, &size, &crc, &cksum)) {
+    if (!cart_rom_load(path, &img, &size, &crc, &cksum)) {
         snprintf(result, result_sz, "Could not read the dump back");
         return false;
     }
@@ -1134,9 +1202,10 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
            cksum, info->global_checksum);
 
     bool verdict_ok = false, repro = false;
-    const char *verdict = cart_rom_verdict(info, path, size, crc, cksum,
+    const char *verdict = cart_rom_verdict(info, path, img, size, crc, cksum,
                                            esp_crc, &verdict_ok, &repro);
     if (!verdict_ok) {
+        free(img);
         snprintf(result, result_sz, "%s", verdict);
         return false;
     }
@@ -1172,7 +1241,10 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
     // caused once. It also has to be after the rename, so it edits the ROM
     // under its final name (cart_rename_to_canonical() is best-effort and
     // leaves the files under the old name when it fails -- hence `final_name`).
-    if (repro_depatch_file(path, crc)) {
+    // The image in memory is still the file's bytes: the rename moved the file,
+    // not its contents.
+    if (img ? repro_depatch_image(path, crc, img, size)
+            : repro_depatch_file(path, crc)) {
         // What actually happened, in the user's terms: the bootleg's injected
         // save hooks are gone and the file is the original game again.
         // "Save patches removed" described the edit, which only means anything
@@ -1180,6 +1252,7 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
         snprintf(note, note_sz, "Repro ROM repaired");
     }
 #endif
+    free(img);
 
     // No "(repro)" suffix any more: the probe's JEDEC answer already coloured
     // the pip beside the title, it said so BEFORE the dump rather than after,
@@ -1231,6 +1304,10 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     uint8_t what = 0;
     int32_t err = 0;
     note[0] = '\0';
+    // Phase timing, printed once at the end: which part of an operation is the
+    // cartridge and which is the SD handover around it.
+    const uint32_t t_start = to_ms_since_boot(get_absolute_time());
+    uint32_t t_open = t_start;
 
     // Name and extension come from the sheet's probe, not the job's, so that
     // both of the things below can happen while the card is still OURS. The
@@ -1298,6 +1375,7 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     s_cart_span = 0;
 
     if (!cart_sess_open(&s, &why)) goto finish;
+    t_open = to_ms_since_boot(get_absolute_time());
 
     // Re-probe. Cheap, and it catches a cartridge swapped while the sheet was up
     // — which would otherwise write one game's save onto another game's cart.
@@ -1395,7 +1473,8 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     }
     ok = true;
 
-finish:
+finish:;
+    const uint32_t t_job = to_ms_since_boot(get_absolute_time());
     s_cart_span = 0;
     if (ui) {
         lv_label_set_text(ui->bl, "");
@@ -1404,6 +1483,18 @@ finish:
     }
     cart_sess_close(&s);
     if (ui) cart_layout_sheet(ui);
+    {
+        // "job" is the re-probe + the ESP's job; KB/s is over the job. stall is
+        // the ESP's own count of the cartridge reader waiting on its SD writer
+        // (ROM dumps, fw 1.44+): ~0 means the cartridge bus is the limit.
+        const uint32_t t_closed = to_ms_since_boot(get_absolute_time());
+        const uint32_t job_ms = t_job - t_open;
+        printf("[cart_app] %s timing: open %lu ms, job %lu ms (%lu KB/s, "
+               "stall %u ms), close %lu ms\n", s_cart_tag,
+               (unsigned long)(t_open - t_start), (unsigned long)job_ms,
+               (unsigned long)(job_ms ? (uint64_t)st.done * 1000u / 1024u / job_ms : 0u),
+               (unsigned)st.wr_stall_ms, (unsigned long)(t_closed - t_job));
+    }
 
     if (swapped) return CART_JOB_SWAPPED;
 
@@ -1452,9 +1543,14 @@ finish:
     }
 
     char rom_path[CART_INDEX_ROM_MAX];
-    if (!cart_rom_finish(&info, base, ext, taken, st.crc32, name, sizeof(name),
-                         rom_path, sizeof(rom_path), result, result_sz,
-                         note, note_sz, NULL)) {
+    const uint32_t t_verify = to_ms_since_boot(get_absolute_time());
+    const bool finished = cart_rom_finish(&info, base, ext, taken, st.crc32, name,
+                                          sizeof(name), rom_path, sizeof(rom_path),
+                                          result, result_sz, note, note_sz, NULL);
+    const uint32_t t_end = to_ms_since_boot(get_absolute_time());
+    printf("[cart_app] dump checked on our side in %lu ms; %lu ms in all\n",
+           (unsigned long)(t_end - t_verify), (unsigned long)(t_end - t_start));
+    if (!finished) {
         return CART_JOB_FAIL;
     }
     if (ui) lv_label_set_text(ui->head, name);
