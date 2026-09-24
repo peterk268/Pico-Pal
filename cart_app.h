@@ -2241,6 +2241,20 @@ void run_cart_app(void) {
 #define CART_PLAY_WRITE_RTC 1
 #endif
 
+// TEST SWITCH -- put it back to 0 when done. Plays a batteryless repro as if it
+// had a battery: its SRAM is read, compared, offered in "Saves don't match" and
+// written back on every save, so the whole sync path can be exercised on the
+// repros before a battery cart is on the bench (the clock excepted -- neither
+// repro has one). Expect the prompt on EVERY launch: that SRAM is power-on noise
+// seconds after the slot powers down, so it never matches. The index keeps the
+// real verdict, so turning this off puts every repro straight back.
+//
+// "Keep cartridge save" would put that noise over the card's save, so under this
+// switch the card's save is copied to save.sav.bak beside it first.
+#ifndef CART_PLAY_TEST_REPRO_AS_BATTERY
+#define CART_PLAY_TEST_REPRO_AS_BATTERY 0
+#endif
+
 // "Run cart save on its own" keeps its battery save and states in the game's
 // save folder name plus this, so the card's own playthrough is never touched.
 #define CART_PLAY_ONE_OFF_SUFFIX "_CART"
@@ -2407,6 +2421,13 @@ static uint8_t cart_play_batteryless(const esp_link_cart_info_t *info,
         return CART_BL_YES;
     }
     return CART_BL_NO;
+}
+
+// Does this launch leave the cartridge's save alone? True for a batteryless
+// cartridge -- its SRAM holds nothing to read or keep -- unless the test switch
+// above says to play it as if it had a battery.
+static bool cart_play_skip_save(uint8_t bl) {
+    return bl == CART_BL_YES && !CART_PLAY_TEST_REPRO_AS_BATTERY;
 }
 
 // ------------------------------------------------------------ the save files
@@ -2616,6 +2637,34 @@ static void cart_play_clock_to_now(const char *path, uint32_t ram_bytes) {
 }
 #endif
 
+// CRC32 of the first `len` bytes of `path`, masked the way cart_play_save_same()
+// masks them -- so the number logged when a save goes ONTO the cartridge can be
+// matched against the "cartridge crc32" the next launch logs. Equal means the
+// cartridge kept what it was given, which is the whole question on a repro.
+static bool cart_play_file_crc(const char *path, uint32_t len, bool mbc2, uint32_t *crc_out) {
+    const uint8_t mask = mbc2 ? 0x0F : 0xFF;
+    FIL *f = (FIL *)malloc(sizeof(FIL));
+    uint8_t *buf = (uint8_t *)malloc(1024);
+    uint32_t crc = 0, off = 0;
+    bool ok = false;
+    if (f && buf && f_open(f, path, FA_READ) == FR_OK) {
+        while (off < len) {
+            const UINT n = (UINT)((len - off) > 1024u ? 1024u : (len - off));
+            UINT br = 0;
+            if (f_read(f, buf, n, &br) != FR_OK || br != n) break;
+            for (UINT i = 0; i < n; i++) buf[i] &= mask;
+            crc = crc32_update(crc, buf, n);
+            off += n;
+        }
+        f_close(f);
+        ok = (off == len);
+    }
+    free(buf);
+    free(f);
+    if (ok) *crc_out = crc;
+    return ok;
+}
+
 static void cart_play_stage_clear(void) {
     f_unlink(CART_PLAY_STAGE_SAV);
     f_unlink(CART_PLAY_STAGE_DIR);
@@ -2763,6 +2812,7 @@ bool cart_play_launch(const char **why_out) {
     bool one_off = false, write_back = false, have_clock = false;
     int pick = CART_PICK_SAME;
     cart_job_result_t jr = CART_JOB_FAIL;
+    uint32_t t_prompt = 0;          // ms spent waiting on the user, not on the work
 
     // No bar on anything below unless a screen asks for one.
     s_cart_ui   = NULL;
@@ -2796,7 +2846,7 @@ bool cart_play_launch(const char **why_out) {
     // ---- its ROM on the card (the probe session left the card mounted) ----
     if (!sd_mount_retry("cart_play")) { why = CART_PLAY_WHY_SD; goto out; }
     known = cart_play_find_rom(&c->info, c->rom, sizeof(c->rom), &bl, &indexed);
-    read_save = has_save && fits && bl != CART_BL_YES;
+    read_save = has_save && fits && !cart_play_skip_save(bl);
     printf("[cart_play] %s%s\n", known ? c->rom : "not on the card: dumping it",
            read_save ? ", reading its save" : "");
     // Every launch says what happens to the save, including when nothing does.
@@ -2806,9 +2856,13 @@ bool cart_play_launch(const char **why_out) {
         printf("[cart_play] compare: skipped -- a %lu KB save is more than the "
                "emulator's cart RAM, so the card's is played and nothing is "
                "written back\n", (unsigned long)(c->info.ram_bytes / 1024u));
-    } else if (bl == CART_BL_YES) {
+    } else if (cart_play_skip_save(bl)) {
         printf("[cart_play] compare: skipped -- batteryless cartridge (the index "
                "says so), so the card's save is the save\n");
+    } else if (bl == CART_BL_YES) {
+        printf("[cart_play] TEST: batteryless cartridge played as battery-backed "
+               "(CART_PLAY_TEST_REPRO_AS_BATTERY) -- its SRAM is noise, expect "
+               "\"Saves don't match\"\n");
     }
 
     // ---- first time: the Cart app's Dump ROM, progress screen and all ----
@@ -2866,7 +2920,7 @@ bool cart_play_launch(const char **why_out) {
             cart_index_put(&c->info, c->rom, bl);
         }
     }
-    if (read_save && bl == CART_BL_YES) {
+    if (read_save && cart_play_skip_save(bl)) {
         printf("[cart_play] compare: skipped -- batteryless cartridge (found by "
                "scanning the ROM just now): its SRAM keeps nothing, so the card's "
                "save is the save\n");
@@ -2892,7 +2946,9 @@ bool cart_play_launch(const char **why_out) {
             pick = CART_PICK_SAME;          // in step: nothing to do, nothing to ask
         } else {
             bool off = false;
+            const uint32_t tp = to_ms_since_boot(get_absolute_time());
             pick = cart_play_prompt(cart_play_ui(), &c->info, &off);
+            t_prompt = to_ms_since_boot(get_absolute_time()) - tp;
             if (pick == CART_PICK_CANCEL) goto out;     // B: back to the picker, quietly
             shutdown_lcd(false, false);     // the SD black again, for the rest of the load
         }
@@ -2905,6 +2961,19 @@ bool cart_play_launch(const char **why_out) {
 
         switch (pick) {
         case CART_PICK_CART:
+#if CART_PLAY_TEST_REPRO_AS_BATTERY
+            // Test switch only: a batteryless cartridge's "save" is noise, so
+            // keep the card's before it is replaced (see the switch).
+            // No copy, no overwrite.
+            if (bl == CART_BL_YES && same >= 0) {
+                snprintf(c->path, sizeof(c->path), "%s.bak", c->sd_sav);
+                if (!cart_play_save_compose(c->path, c->sd_sav, c->sd_sav, ram)) {
+                    why = CART_PLAY_WHY_SD;
+                    goto out;
+                }
+                printf("[cart_play] TEST: the card's save is in %s\n", c->path);
+            }
+#endif
             // Clock and all: registers go with the RAM the game measured them
             // against -- and from here on, our clock is what moves them.
             if (!cart_play_save_compose(c->sd_sav, CART_PLAY_STAGE_SAV,
@@ -2925,10 +2994,17 @@ bool cart_play_launch(const char **why_out) {
                 // cartridge gets it as of now, by our clock.
                 cart_play_clock_to_now(CART_PLAY_STAGE_SAV, ram);
 #endif
+                uint32_t wcrc = 0;
+                const bool have_wcrc = cart_play_file_crc(CART_PLAY_STAGE_SAV, ram, mbc2, &wcrc);
                 jr = cart_run_job(NULL, CART_ACT_RESTORE, &c->info, CART_PLAY_STAGE, NULL,
                                   NULL, c->result, sizeof(c->result),
                                   c->note, sizeof(c->note));
-                if (jr != CART_JOB_OK) printf("[cart_play] write: %s\n", c->result);
+                if (jr != CART_JOB_OK) {
+                    printf("[cart_play] write: %s\n", c->result);
+                } else if (have_wcrc) {
+                    printf("[cart_play] written to the cartridge: crc32=%08lX\n",
+                           (unsigned long)wcrc);
+                }
                 sd_mount_retry("cart_play");
             }
             break;
@@ -3013,8 +3089,15 @@ out:
         lv_refr_now(NULL);
     }
 
-    printf("[cart_play] %s after %lu ms\n", ok ? "launching" : "back to the picker",
-           (unsigned long)(to_ms_since_boot(get_absolute_time()) - t0));
+    const uint32_t t_all = to_ms_since_boot(get_absolute_time()) - t0;
+    if (t_prompt) {
+        printf("[cart_play] %s after %lu ms (%lu on the work, %lu waiting on the prompt)\n",
+               ok ? "launching" : "back to the picker", (unsigned long)t_all,
+               (unsigned long)(t_all - t_prompt), (unsigned long)t_prompt);
+    } else {
+        printf("[cart_play] %s after %lu ms\n", ok ? "launching" : "back to the picker",
+               (unsigned long)t_all);
+    }
     *why_out = why;
     free(c);
     return ok;
@@ -3037,6 +3120,8 @@ void cart_play_write_back(void) {
     char *src = (char *)malloc(PATH_MAX_LEN);
     char result[80] = {0}, note[48] = {0};
     cart_job_result_t jr = CART_JOB_FAIL;
+    uint32_t wcrc = 0;
+    bool have_wcrc = false;
     if (!src) return;
 
     if (sd_mount_retry("cart_play-save")) {
@@ -3047,6 +3132,9 @@ void cart_play_write_back(void) {
             if (cart_play_save_compose(CART_PLAY_STAGE_SAV, src,
                                        CART_PLAY_WRITE_RTC ? src : NULL,
                                        s_play.info.ram_bytes)) {
+                have_wcrc = cart_play_file_crc(CART_PLAY_STAGE_SAV, s_play.info.ram_bytes,
+                                               s_play.info.mbc == ESP_LINK_CART_MBC_MBC2,
+                                               &wcrc);
                 const bool esp_was_on = bt_esp_is_powered();
                 bt_esp_power_up_blocking();
                 jr = cart_run_job(NULL, CART_ACT_RESTORE, &s_play.info, CART_PLAY_STAGE,
@@ -3059,11 +3147,13 @@ void cart_play_write_back(void) {
         f_unmount(sd_get_by_num(0)->pcName);
     }
     free(src);
-    printf("[cart_play] save %s the cartridge%s%s (%lu ms)\n",
+    printf("[cart_play] save %s the cartridge%s (%lu ms)\n",
            jr == CART_JOB_OK ? "written to" : "NOT written to",
            jr == CART_JOB_SWAPPED ? " -- it is not the one this game came from" : "",
-           (jr == CART_JOB_FAIL && result[0]) ? " -- " : "",
            (unsigned long)(to_ms_since_boot(get_absolute_time()) - t0));
+    if (jr == CART_JOB_OK && have_wcrc) {
+        printf("[cart_play]   written to the cartridge: crc32=%08lX\n", (unsigned long)wcrc);
+    }
     if (jr == CART_JOB_FAIL && result[0]) printf("[cart_play]   %s\n", result);
 }
 
