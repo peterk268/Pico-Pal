@@ -73,6 +73,11 @@ void esp_link_init(void);
 
 /* Runtime link checks against the resident comms-stub / app. */
 bool esp_link_ping(void);
+
+/* After raising IOX_ESP_EN: PING until the ESP answers or `budget_ms` runs out.
+ * True = the link is up. Says nothing about Bluetooth, which (fw 1.43+) is
+ * still coming up on the ESP when this returns. */
+bool esp_link_wait_ready(uint32_t budget_ms);
 bool esp_link_get_info(esp_link_info_t *out);
 
 /* Ask the running ESP firmware to reboot into ROM UART download mode by

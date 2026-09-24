@@ -177,7 +177,17 @@ static bool esp_link_recv(uint8_t *cmd_out, uint8_t *payload, uint8_t max_payloa
     }
 }
 
-/* One request/response round trip. */
+/* One request/response round trip.
+ *
+ * A reply to some OTHER command is skipped rather than taken as this one's
+ * answer or failure. The ESP only ever speaks when spoken to, so such a frame
+ * is a LATE reply to an earlier call that already timed out -- and the reply to
+ * this call is still on its way behind it. It used to fail the call outright,
+ * which is the wrong verdict on a link that is working. It matters most right
+ * after power-up, where esp_link_wait_ready() may have a second PING in the
+ * ESP's queue when the first PONG arrives, and the first command after it is
+ * the one that would pay. A NACK still ends the call: it is the ESP refusing
+ * THIS command. */
 static bool esp_link_xfer(uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
                           uint8_t want_resp, uint8_t *rx, uint8_t rx_max,
                           uint8_t *rx_len, uint32_t timeout_ms)
@@ -186,12 +196,21 @@ static bool esp_link_xfer(uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
     if (!esp_link_send(cmd, tx, tx_len)) {
         return false;
     }
-    uint8_t rcmd = 0, rlen = 0;
-    if (!esp_link_recv(&rcmd, rx, rx_max, &rlen, timeout_ms)) {
-        return false;
+    const uint32_t deadline = now_ms() + timeout_ms;
+    for (;;) {
+        const uint32_t now = now_ms();
+        if (now > deadline) {
+            return false;
+        }
+        uint8_t rcmd = 0, rlen = 0;
+        if (!esp_link_recv(&rcmd, rx, rx_max, &rlen, deadline - now)) {
+            return false;
+        }
+        if (rcmd == want_resp || rcmd == ESP_LINK_RESP_NACK) {
+            if (rx_len) *rx_len = rlen;
+            return rcmd == want_resp;
+        }
     }
-    if (rx_len) *rx_len = rlen;
-    return rcmd == want_resp;
 }
 
 /* ------------------------------------------------------------ public API */
@@ -218,18 +237,42 @@ void esp_link_init(void)
     uart_drain_rx();
 }
 
-bool esp_link_ping(void)
+static bool esp_link_ping_ms(uint32_t timeout_ms)
 {
     uint8_t resp[8];
     uint8_t rlen = 0;
     if (!esp_link_xfer(ESP_LINK_CMD_PING, NULL, 0,
-                       ESP_LINK_RESP_PONG, resp, sizeof(resp), &rlen, 300)) {
+                       ESP_LINK_RESP_PONG, resp, sizeof(resp), &rlen, timeout_ms)) {
         return false;
     }
     return rlen >= 5 &&
            resp[0] == ESP_LINK_MAGIC0 && resp[1] == ESP_LINK_MAGIC1 &&
            resp[2] == ESP_LINK_MAGIC2 && resp[3] == ESP_LINK_MAGIC3 &&
            resp[4] == ESP_LINK_PROTO_VERSION;
+}
+
+bool esp_link_ping(void)
+{
+    return esp_link_ping_ms(300);
+}
+
+/* Poll a freshly powered ESP until its link answers, in place of sleeping a
+ * fixed guess at its boot. Safe to start the moment EN rises: bytes that reach
+ * the ESP before its UART driver is installed are thrown away by the
+ * peripheral reset in uart_driver_install(), so an early PING is lost rather
+ * than answered late. Paced by the reply timeout -- the same short probe the BT
+ * wake path uses, ESP_BT_COLD_PROBE_MS -- so the answer lands within one probe
+ * of the ESP app being up. Since fw 1.43 that is BEFORE Bluetooth is up;
+ * callers that need the stack wait for it separately. */
+bool esp_link_wait_ready(uint32_t budget_ms)
+{
+    const uint32_t start = now_ms();
+    do {
+        if (esp_link_ping_ms(ESP_BT_COLD_PROBE_MS)) {
+            return true;
+        }
+    } while (now_ms() - start < budget_ms);
+    return false;
 }
 
 bool esp_link_get_info(esp_link_info_t *out)

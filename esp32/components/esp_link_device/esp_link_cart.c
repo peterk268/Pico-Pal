@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"      /* dump_rom(): hand-over to the card writer  */
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
@@ -27,6 +28,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_sys.h"
+#include "esp_task.h"            /* ESP_TASK_MAIN_PRIO: the link task's level */
 #include "esp_timer.h"           /* flash_wait(): completion polling deadline */
 #include "hal/spi_ll.h"          /* bus_word(): the driver's own register ops */
 #include "soc/gpio_reg.h"
@@ -40,6 +42,7 @@
 
 #define CART_JOB_BUF        4096u   /* HEAP, never the stack                  */
 #define CART_JOB_STACK      6144u   /* FatFs + VFS underneath us              */
+#define CART_JOB_PRIO       4u      /* core 1, where nothing else needs to run */
 
 /* --------------------------------------------------------------- state -- */
 
@@ -1381,6 +1384,163 @@ static void job_fail(int32_t err)
     s_st.state    = ESP_LINK_CART_ST_ERROR;
 }
 
+/* ---------------------------------------------- overlapped card writes --
+ *
+ * A ROM dump used to alternate: read 4 KB off the cartridge, fwrite it, read
+ * the next. The fwrite -- FatFs, then SD blocks at the lease's 8 MHz -- was
+ * ~1.5-2 s of every MB, all of it with the cartridge bus standing idle. Now a
+ * second task on core 0 does the fwrite while the job (core 1) reads the next
+ * block into the other of two buffers, so a dump costs the slower of the two
+ * instead of their sum -- and the cartridge side is the slower one by several
+ * times, so the card's share disappears.
+ *
+ * Core 0 has the room: the link task there sleeps in uart_read_bytes between
+ * CART_STATUS polls, and the SD master is a POLLING device on SPI2 that shares
+ * nothing with the cartridge's SPI3. FatFs is still only ever in one task at a
+ * time -- the job opens the file and closes it, the writer only writes, and
+ * the two queues order them.
+ *
+ * The writer runs at the LINK TASK'S priority, not the job's, and that is the
+ * load-bearing choice. The console fails a whole dump on ONE CART_STATUS poll
+ * that goes unanswered for 500 ms, and an fwrite can run far longer than that
+ * without ever blocking -- a free-cluster search reading its way across the FAT
+ * polls the card and never sleeps. Above the link task it would starve it for
+ * exactly that long; level with it, the two share core 0 a tick at a time.
+ *
+ * CART_OVERLAP_WRITES 0, or a writer that cannot be set up (no heap), is the
+ * old inline fwrite exactly -- a dump never fails for want of the speed-up. */
+#ifndef CART_OVERLAP_WRITES
+#define CART_OVERLAP_WRITES 1
+#endif
+
+typedef struct {
+    FILE          *f;
+    const uint8_t *buf;            /* NULL = stop                             */
+    uint32_t       len;
+} wr_msg_t;
+
+typedef struct {
+    FILE     *f;
+    uint8_t  *buf[2];
+    bool      own1;                /* buf[1] was allocated here              */
+    bool      async;               /* the writer task is running             */
+    unsigned  next;                /* the buffer the next block goes into    */
+    unsigned  in_flight;           /* handed over, result not yet collected  */
+    int32_t   err;                 /* the first write failure                */
+} wr_t;
+
+/* Created once and kept. Deleting them per dump would race the writer's last
+ * xQueueSend, and there is only ever one job to share them. */
+static QueueHandle_t s_wr_todo;    /* job -> writer: a filled buffer          */
+static QueueHandle_t s_wr_done;    /* writer -> job: each result, in order    */
+
+static void wr_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        wr_msg_t m;
+        xQueueReceive(s_wr_todo, &m, portMAX_DELAY);
+        int32_t err = 0;
+        if (m.buf && fwrite(m.buf, 1, m.len, m.f) != m.len) {
+            err = ESP_LINK_CART_ERR_FILE;
+        }
+        /* For the stop message this is the "no longer touching the FILE" ack
+         * the job waits on before it closes it. */
+        xQueueSend(s_wr_done, &err, portMAX_DELAY);
+        if (!m.buf) {
+            break;
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static void wr_begin(wr_t *w, FILE *f, uint8_t *buf)
+{
+    memset(w, 0, sizeof(*w));
+    w->f      = f;
+    w->buf[0] = buf;
+    if (!CART_OVERLAP_WRITES) {
+        return;
+    }
+    if (!s_wr_todo) s_wr_todo = xQueueCreate(2, sizeof(wr_msg_t));
+    if (!s_wr_done) s_wr_done = xQueueCreate(2, sizeof(int32_t));
+    w->buf[1] = heap_caps_malloc(CART_JOB_BUF, MALLOC_CAP_8BIT);
+    if (w->buf[1] && s_wr_todo && s_wr_done &&
+        xTaskCreatePinnedToCore(wr_task, "cart_wr", CART_JOB_STACK, NULL,
+                                ESP_TASK_MAIN_PRIO, NULL, 0) == pdPASS) {
+        w->own1  = true;
+        w->async = true;
+        return;
+    }
+    free(w->buf[1]);
+    w->buf[1] = NULL;
+}
+
+/* Collect the oldest outstanding write's result. */
+static void wr_reap(wr_t *w)
+{
+    int32_t err = 0;
+    xQueueReceive(s_wr_done, &err, portMAX_DELAY);
+    w->in_flight--;
+    if (err && !w->err) {
+        w->err = err;
+    }
+}
+
+/* The buffer to read the next block into. With both out, the one wanted back
+ * is the OLDER of the two and the writer goes in order, so one reap frees it;
+ * with one out, it is the other buffer and this one is already free. */
+static uint8_t *wr_buffer(wr_t *w)
+{
+    if (!w->async) {
+        return w->buf[0];
+    }
+    if (w->in_flight == 2) {
+        wr_reap(w);
+    }
+    return w->buf[w->next];
+}
+
+/* Hand over the buffer wr_buffer() gave out, now holding `len` bytes. False
+ * once any write has failed -- an overlapped one is found out a block or two
+ * later than an inline one would have been, which only costs a read. */
+static bool wr_submit(wr_t *w, uint32_t len)
+{
+    if (!w->async) {
+        if (fwrite(w->buf[0], 1, len, w->f) != len && !w->err) {
+            w->err = ESP_LINK_CART_ERR_FILE;
+        }
+        return w->err == 0;
+    }
+    const wr_msg_t m = { w->f, w->buf[w->next], len };
+    xQueueSend(s_wr_todo, &m, portMAX_DELAY);
+    w->in_flight++;
+    w->next ^= 1u;
+    return w->err == 0;
+}
+
+/* Land every write, stop the writer, give the second buffer back. Returns the
+ * first write failure. Runs on every exit, and before the file is closed. */
+static int32_t wr_end(wr_t *w)
+{
+    if (w->async) {
+        while (w->in_flight) {
+            wr_reap(w);
+        }
+        const wr_msg_t stop = { NULL, NULL, 0 };
+        int32_t ack;
+        xQueueSend(s_wr_todo, &stop, portMAX_DELAY);
+        xQueueReceive(s_wr_done, &ack, portMAX_DELAY);
+        w->async = false;
+    }
+    if (w->own1) {
+        free(w->buf[1]);
+        w->buf[1] = NULL;
+        w->own1   = false;
+    }
+    return w->err;
+}
+
 static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
                         uint8_t *buf)
 {
@@ -1401,16 +1561,20 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
     const uint32_t banks = info->rom_bytes / 0x4000u;
     uint16_t sum = 0;
     uint32_t crc = 0xFFFFFFFFu;
+    int32_t  err = 0;
+    wr_t     w;
 
-    for (uint32_t bank = 0; bank < banks; ++bank) {
+    wr_begin(&w, f, buf);
+    for (uint32_t bank = 0; bank < banks && !err; ++bank) {
         const uint16_t base = rom_bank_window(bank);
 
         for (uint32_t off = 0; off < 0x4000u; off += CART_JOB_BUF) {
             if (s_job_abort) {
-                fclose(f);
-                return ESP_LINK_CART_ERR_ABORTED;
+                err = ESP_LINK_CART_ERR_ABORTED;
+                break;
             }
-            cart_read_block((uint16_t)(base + off), CART_JOB_BUF, buf, false);
+            uint8_t *b = wr_buffer(&w);
+            cart_read_block((uint16_t)(base + off), CART_JOB_BUF, b, false);
 
             /* The global checksum is the sum of every byte EXCEPT the two that
              * store it.  Getting this right is what turns "2 MB came out" into
@@ -1418,14 +1582,15 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
             for (uint32_t i = 0; i < CART_JOB_BUF; ++i) {
                 const uint32_t abs = bank * 0x4000u + off + i;
                 if (abs != 0x014Eu && abs != 0x014Fu) {
-                    sum = (uint16_t)(sum + buf[i]);
+                    sum = (uint16_t)(sum + b[i]);
                 }
             }
-            if (fwrite(buf, 1, CART_JOB_BUF, f) != CART_JOB_BUF) {
-                fclose(f);
-                return ESP_LINK_CART_ERR_FILE;
+            crc = crc32_update(crc, b, CART_JOB_BUF);
+            /* Written on core 0 while the next block is read on this one. */
+            if (!wr_submit(&w, CART_JOB_BUF)) {
+                err = ESP_LINK_CART_ERR_FILE;
+                break;
             }
-            crc = crc32_update(crc, buf, CART_JOB_BUF);
             s_st.done += CART_JOB_BUF;
             s_st.checksum_calc = sum;
             /* Published every block so a progress screen can show it settling,
@@ -1438,8 +1603,16 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
          * bank rather than per block keeps the cost near 4%. */
         vTaskDelay(1);
     }
-    if (fclose(f) != 0) {
-        return ESP_LINK_CART_ERR_FILE;
+    /* Every write lands before the close, whatever ended the loop. */
+    const int32_t werr = wr_end(&w);
+    if (!err) {
+        err = werr;
+    }
+    if (fclose(f) != 0 && !err) {
+        err = ESP_LINK_CART_ERR_FILE;
+    }
+    if (err) {
+        return err;
     }
     s_st.stage_flags |= ESP_LINK_CART_F_ROM_DONE;
     return 0;
@@ -2015,9 +2188,11 @@ static int32_t job_start(uint8_t kind, const esp_link_cart_dump_t *req)
     sram_flag_sync();
 
     /* Core 1 alongside the SPI slave, leaving core 0's link task free to keep
-     * answering CART_STATUS for the whole multi-minute job. */
+     * answering CART_STATUS for the whole multi-minute job. (A ROM dump's card
+     * writer does run on core 0, at the link task's own priority so the two
+     * time-slice -- see wr_task.) */
     if (xTaskCreatePinnedToCore(job_task, "cart_job", CART_JOB_STACK, NULL,
-                                4, &s_job, 1) != pdPASS) {
+                                CART_JOB_PRIO, &s_job, 1) != pdPASS) {
         s_job = NULL;
         s_st.state = ESP_LINK_CART_ST_ERROR;
         return ESP_LINK_CART_ERR_FILE;
