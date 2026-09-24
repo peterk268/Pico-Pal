@@ -28,6 +28,7 @@
 #include "esp_heap_caps.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"           /* flash_wait(): completion polling deadline */
+#include "hal/spi_ll.h"          /* bus_word(): the driver's own register ops */
 #include "soc/gpio_reg.h"
 
 #include "esp_link_cart.h"
@@ -55,6 +56,11 @@ static uint32_t s_settle_us = CART_DEFAULT_SETTLE_US;
 static uint32_t s_access_us = CART_DEFAULT_ACCESS_US;
 
 static spi_device_handle_t s_dev;
+#if CART_SPLIT_MISO
+/* False until the first transfer after bus_up() has gone through the driver
+ * and so configured the peripheral -- see bus_word(). */
+static bool s_bus_primed;
+#endif
 
 static TaskHandle_t      s_job;
 static volatile bool     s_job_abort;
@@ -179,6 +185,12 @@ static int32_t bus_up(uint32_t clock_hz)
         spi_bus_free(CART_SPI_HOST);
         return (int32_t)err;
     }
+#if CART_SPLIT_MISO
+    /* A new device (possibly a new clock): its configuration reaches the
+     * peripheral with the next driver transaction, so the next transfer must
+     * be one. */
+    s_bus_primed = false;
+#endif
     s_bus_up = true;
     return 0;
 }
@@ -194,6 +206,74 @@ static void bus_down(void)
     s_bus_up = false;
 }
 
+#if CART_SPLIT_MISO
+/* One full-duplex transfer of up to 32 bits, done on the SPI3 registers.
+ *
+ * WHY NOT THE DRIVER. spi_device_polling_transmit() cost ~21 us per call on
+ * hardware (bus lock, descriptor checks, buffer set-up -- at 160 MHz, -Os,
+ * driver in flash) around a transfer of 2-3 us, and the bus makes one or two
+ * calls per cartridge byte. That overhead WAS the 30 s a 1 MB dump took, and
+ * most of the 3.5 s a 32 KB save restore took. docs/cart-dumping.md 4.5 had
+ * this down as the first step once there was a real measurement.
+ *
+ * WHY THIS IS NOT A NEW WAY OF DRIVING THE BUS. The first transfer after
+ * bus_up() still goes through spi_device_polling_transmit(), and that is what
+ * loads the device configuration -- clock divider, mode 0, bit order, full
+ * duplex, no command/address/dummy phase, the MISO sampling point -- into the
+ * peripheral. Those registers then hold. Every later transfer rewrites only
+ * what the driver itself rewrites per transaction, with the same spi_ll_*
+ * calls it makes: both bit lengths, the data word, start, wait for
+ * trans_done. So the waveform on the pins is the one the driver produced and
+ * the hardware validated; what is gone is the ~20 us of dead time between
+ * transfers.
+ *
+ * Safe because SPI3 is this file's alone (the SD lease and the fat pipe are
+ * on SPI2) and it only ever runs POLLING transactions, which never enable the
+ * driver's interrupt -- nothing else touches these registers in between.
+ *
+ * Word layout is spi_ll_write_buffer()'s and spi_ll_read_buffer()'s: byte 0
+ * of the little-endian word goes out first (MSB first), and the first byte in
+ * comes back in byte 0. */
+static uint32_t bus_word(uint32_t tx, unsigned nbits)
+{
+    spi_dev_t *const hw = SPI_LL_GET_HW(CART_SPI_HOST);
+
+    if (!s_bus_primed) {
+        uint32_t rx = 0;
+        spi_transaction_t t = { 0 };
+        t.length    = nbits;
+        t.rxlength  = nbits;
+        t.tx_buffer = &tx;
+        t.rx_buffer = &rx;
+        if (spi_device_polling_transmit(s_dev, &t) == ESP_OK) {
+            s_bus_primed = true;
+        }
+        return rx;
+    }
+    spi_ll_set_mosi_bitlen(hw, nbits);
+    spi_ll_set_miso_bitlen(hw, nbits);   /* full duplex: always == mosi len */
+    spi_ll_clear_int_stat(hw);
+    hw->data_buf[0] = tx;
+    spi_ll_user_start(hw);
+    while (!spi_ll_usr_is_done(hw)) {
+    }
+    return hw->data_buf[0];
+}
+
+static void bus_write(const uint8_t *tx, int nbits)
+{
+    uint32_t w = 0;
+    memcpy(&w, tx, (size_t)(nbits + 7) / 8);
+    (void)bus_word(w, (unsigned)nbits);
+}
+
+/* Full duplex: clock out zeros, keep what comes back. */
+static void bus_read(uint8_t *rx, int nbits)
+{
+    const uint32_t w = bus_word(0, (unsigned)nbits);
+    memcpy(rx, &w, (size_t)(nbits + 7) / 8);
+}
+#else
 static void bus_write(const uint8_t *tx, int nbits)
 {
     spi_transaction_t t = { 0 };
@@ -202,29 +282,9 @@ static void bus_write(const uint8_t *tx, int nbits)
     spi_device_polling_transmit(s_dev, &t);
 }
 
-#if CART_SPLIT_MISO
-/* Full duplex: send and receive on the same clocks.  This is the whole reason
- * the split-MISO wiring is worth a pin -- see cart_read_block(). */
-static void bus_xfer(const uint8_t *tx, uint8_t *rx, int nbits)
-{
-    spi_transaction_t t = { 0 };
-    t.length    = (size_t)nbits;
-    t.rxlength  = (size_t)nbits;
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-    spi_device_polling_transmit(s_dev, &t);
-}
-#endif
-
 static void bus_read(uint8_t *rx, int nbits)
 {
     spi_transaction_t t = { 0 };
-#if CART_SPLIT_MISO
-    /* Full duplex: clock out zeros, keep what comes back. */
-    t.length    = (size_t)nbits;
-    t.rxlength  = (size_t)nbits;
-    t.rx_buffer = rx;
-#else
     /* Half duplex read-only phase: no write phase, MOSI released.
      *
      * FIRST THING TO CHECK AT BRING-UP: this leans on the IDF master accepting
@@ -235,9 +295,9 @@ static void bus_read(uint8_t *rx, int nbits)
     t.length    = 0;
     t.rxlength  = (size_t)nbits;
     t.rx_buffer = rx;
-#endif
     spi_device_polling_transmit(s_dev, &t);
 }
+#endif
 
 /* --------------------------------------------------- one bus transaction -- *
  *
@@ -291,15 +351,28 @@ static uint8_t cart_read(uint16_t addr, bool sram)
 /* Sequential read of `n` bytes from `base`.  This is where a dump spends its
  * life, so it is the one loop worth being clever in.
  *
- * With split MISO each byte is ONE full-duplex 24-bit transaction: the 8 bits
- * coming back are the byte U5 captured for the current address, while the 24
- * bits going out leave the NEXT address sitting in the '595 chain.  The address
- * chain is 16 stages, so after 24 clocks it holds the last 16 bits sent -- which
- * is why the junk byte goes FIRST and the address last.  One transaction and
- * one strobe per byte instead of two transactions and a strobe.
+ * With split MISO each byte is ONE full-duplex 16-bit transaction.  All four
+ * registers share the clock, so the 8 clocks that bring in the byte U5
+ * captured for the current address (QH, D7 first) are ALSO the first 8 clocks
+ * of the NEXT address going into the '595 chain (A15 first).  After 16 clocks
+ * the 16-stage chain holds exactly the 16 bits sent, and the second byte back
+ * is whatever U5's DS pin shifted in -- junk, dropped.  One transaction and one
+ * strobe per byte.
  *
- * (The read clocks are also what corrupt the address chain, which is why there
- * is no "increment the address" shortcut to be had here -- see doc 4.2.) */
+ * This was 24 clocks with a junk byte sent first, after doc 4.2's "24 clocks
+ * per byte, minimum" -- true of a read FOLLOWED by an address write, which is
+ * what 4.2 describes, but here the two overlap.  8 fewer clocks is 1 us a byte
+ * at 8 MHz.  CART_PIPE_BITS 24 puts the old framing back.
+ *
+ * (The read clocks still corrupt the address chain, which is why there is no
+ * "increment the address" shortcut to be had here -- see doc 4.2.) */
+#ifndef CART_PIPE_BITS
+#define CART_PIPE_BITS 16
+#endif
+#if CART_PIPE_BITS != 16 && CART_PIPE_BITS != 24
+#error "CART_PIPE_BITS must be 16 or 24"
+#endif
+
 static void cart_read_block(uint16_t base, uint32_t n, uint8_t *dst, bool sram)
 {
 #if CART_SPLIT_MISO
@@ -308,11 +381,15 @@ static void cart_read_block(uint16_t base, uint32_t n, uint8_t *dst, bool sram)
 
     for (uint32_t i = 0; i < n; ++i) {
         const uint16_t next = (uint16_t)(base + i + 1u);
-        const uint8_t  tx[3] = { 0x00u, (uint8_t)(next >> 8), (uint8_t)next };
-        uint8_t rx[3];
-
-        bus_xfer(tx, rx, 24);
-        dst[i] = rx[0];
+        /* Byte 0 on the wire = byte 0 of the word (see bus_word). */
+#if CART_PIPE_BITS == 16
+        const uint32_t tx = (uint32_t)(next >> 8) |
+                            ((uint32_t)(next & 0xFFu) << 8);
+#else
+        const uint32_t tx = ((uint32_t)(next >> 8) << 8) |
+                            ((uint32_t)(next & 0xFFu) << 16);
+#endif
+        dst[i] = (uint8_t)bus_word(tx, CART_PIPE_BITS);
 
         if (i + 1u < n) {
             PIN_HI(CART_PIN_LATCH_ADD);
@@ -460,10 +537,24 @@ static void mbc_ram_enable(bool on)
 #define RTC_REG_BASE 0x08u   /* S, M, H, DL, DH at 0x08..0x0C                 */
 #define RTC_HALT_BIT 0x40u   /* bit 6 of DH stops the counter                 */
 
+/* Pan Docs, MBC3: "When accessing the RTC Registers, it is recommended to
+ * execute a 4 us delay (4 Cycles in Normal Speed Mode) between the separate
+ * accesses."  The driver's per-transfer overhead used to space these ~50 us
+ * apart by accident; bus_word() packs bus cycles a few us apart, and closer
+ * still if the settle/access knobs are walked down, so the gap is now said
+ * out loud.  It is ~25 accesses per job, so it costs nothing. */
+#define RTC_ACCESS_GAP_US 4u
+
+static void rtc_wr(uint16_t addr, uint8_t val, bool sram)
+{
+    cart_write(addr, val, sram);
+    esp_rom_delay_us(RTC_ACCESS_GAP_US);
+}
+
 static void mbc3_rtc_latch(void)
 {
-    cart_write(0x6000, 0x00, false);
-    cart_write(0x6000, 0x01, false);
+    rtc_wr(0x6000, 0x00, false);
+    rtc_wr(0x6000, 0x01, false);
 }
 
 /* Caller must have SRAM enabled (mbc_ram_enable) -- the clock is behind the
@@ -472,8 +563,9 @@ static void mbc3_rtc_read(uint8_t out[5])
 {
     mbc3_rtc_latch();
     for (unsigned i = 0; i < 5; ++i) {
-        cart_write(0x4000, (uint8_t)(RTC_REG_BASE + i), false);
+        rtc_wr(0x4000, (uint8_t)(RTC_REG_BASE + i), false);
         out[i] = cart_read(0xA000, true);
+        esp_rom_delay_us(RTC_ACCESS_GAP_US);
     }
 }
 
@@ -482,16 +574,16 @@ static void mbc3_rtc_write(const uint8_t in[5])
     /* Halt before writing and release after: an un-halted counter can tick
      * between the seconds write and the minutes write, which is how a restore
      * lands a minute off (or, at a rollover, an hour). */
-    cart_write(0x4000, RTC_REG_BASE + 4u, false);
-    cart_write(0xA000, (uint8_t)(in[4] | RTC_HALT_BIT), true);
+    rtc_wr(0x4000, RTC_REG_BASE + 4u, false);
+    rtc_wr(0xA000, (uint8_t)(in[4] | RTC_HALT_BIT), true);
 
     for (unsigned i = 0; i < 4; ++i) {
-        cart_write(0x4000, (uint8_t)(RTC_REG_BASE + i), false);
-        cart_write(0xA000, in[i], true);
+        rtc_wr(0x4000, (uint8_t)(RTC_REG_BASE + i), false);
+        rtc_wr(0xA000, in[i], true);
     }
 
-    cart_write(0x4000, RTC_REG_BASE + 4u, false);
-    cart_write(0xA000, (uint8_t)(in[4] & (uint8_t)~RTC_HALT_BIT), true);
+    rtc_wr(0x4000, RTC_REG_BASE + 4u, false);
+    rtc_wr(0xA000, (uint8_t)(in[4] & (uint8_t)~RTC_HALT_BIT), true);
     mbc3_rtc_latch();
 }
 
