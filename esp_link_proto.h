@@ -640,7 +640,10 @@ typedef struct {
     uint32_t total;            /* bytes expected, 0 if not yet known          */
     int32_t  last_err;         /* 0 = OK, else esp_err_t or ESP_LINK_CART_ERR_*/
     uint16_t checksum_calc;    /* running global checksum of the ROM read     */
-    uint16_t reserved;
+    /* ROM dump only (fw 1.44+, was `reserved`, a 1.43 ESP reports 0): ms the
+     * cartridge reader spent WAITING for the card writer. ~0 = the dump is
+     * bound by the cartridge bus; large = by the SD card. Capped at 65535. */
+    uint16_t wr_stall_ms;
     /* CRC32 (IEEE, the one No-Intro publishes) of the ROM bytes read so far.
      * Final once state is DONE, and it is how the console puts a NAME to the
      * cartridge: 36% of releases share a header with another release, so the

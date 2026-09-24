@@ -32,6 +32,8 @@
 #include "esp_timer.h"           /* flash_wait(): completion polling deadline */
 #include "hal/spi_ll.h"          /* bus_word(): the driver's own register ops */
 #include "soc/gpio_reg.h"
+#include "soc/spi_reg.h"         /* SPI_USR: bus_word()'s start/done bit      */
+#include "esp_cpu.h"             /* bus_delay_us(): the cycle counter         */
 
 #include "esp_link_cart.h"
 #include "esp_link_sd_fat.h"
@@ -39,6 +41,12 @@
 #define CART_SPI_HOST   SPI3_HOST      /* VSPI. SPI2 is the fat-pipe slave.  */
 
 #define CART_RAIL_SETTLE_MS  10  /* TPS2116 soft start is ~1.3 ms; be lazy    */
+
+/* 1 (fw 1.45) = bus_word() without register reads, see there. 0 = the 1.43
+ * sequence, if a re-dump ever fails its CRC and this is suspected. */
+#ifndef CART_BUS_LEAN
+#define CART_BUS_LEAN 1
+#endif
 
 #define CART_JOB_BUF        4096u   /* HEAP, never the stack                  */
 #define CART_JOB_STACK      6144u   /* FatFs + VFS underneath us              */
@@ -63,7 +71,12 @@ static spi_device_handle_t s_dev;
 /* False until the first transfer after bus_up() has gone through the driver
  * and so configured the peripheral -- see bus_word(). */
 static bool s_bus_primed;
+/* The bit length the peripheral is currently set to (0 = unknown), kept so the
+ * per-byte path never has to rewrite it. See bus_word(). */
+static unsigned s_bus_bits;
 #endif
+/* CPU cycles per microsecond, for bus_delay_us(). */
+static uint32_t s_ticks_per_us;
 
 static TaskHandle_t      s_job;
 static volatile bool     s_job_abort;
@@ -75,6 +88,21 @@ static esp_link_cart_status_t s_st;
  * this loop runs a few million times per dump; REG_WRITE is ~40 ns. */
 #define PIN_HI(p) REG_WRITE(GPIO_OUT_W1TS_REG, 1u << (p))
 #define PIN_LO(p) REG_WRITE(GPIO_OUT_W1TC_REG, 1u << (p))
+
+/* esp_rom_delay_us()'s own wait -- the CPU cycle counter against ticks-per-us
+ * -- inlined, because the per-byte path pays it twice a byte and the call is a
+ * visible slice of a 1 us delay. Never shorter than asked. */
+static inline __attribute__((always_inline)) void bus_delay_us(uint32_t us)
+{
+    if (!s_ticks_per_us) {
+        esp_rom_delay_us(us);                /* before the first bus_up()    */
+        return;
+    }
+    const uint32_t t0 = esp_cpu_get_cycle_count();
+    const uint32_t n  = us * s_ticks_per_us;
+    while (esp_cpu_get_cycle_count() - t0 < n) {
+    }
+}
 
 #if CART_PIN_LATCH_IN >= 32 || CART_PIN_LATCH_ADD >= 32 || \
     CART_PIN_LATCH_OUT >= 32 || CART_PIN_nRD >= 32 || \
@@ -193,7 +221,9 @@ static int32_t bus_up(uint32_t clock_hz)
      * peripheral with the next driver transaction, so the next transfer must
      * be one. */
     s_bus_primed = false;
+    s_bus_bits   = 0;
 #endif
+    s_ticks_per_us = esp_rom_get_cpu_ticks_per_us();
     s_bus_up = true;
     return 0;
 }
@@ -237,22 +267,65 @@ static void bus_down(void)
  * Word layout is spi_ll_write_buffer()'s and spi_ll_read_buffer()'s: byte 0
  * of the little-endian word goes out first (MSB first), and the first byte in
  * comes back in byte 0. */
-static uint32_t bus_word(uint32_t tx, unsigned nbits)
+/* The first transfer after bus_up(), through the driver. Out of line so that
+ * bus_word() itself is small enough to inline into the per-byte loop. */
+static __attribute__((noinline)) uint32_t bus_word_prime(uint32_t tx,
+                                                         unsigned nbits)
+{
+    uint32_t rx = 0;
+    spi_transaction_t t = { 0 };
+    t.length    = nbits;
+    t.rxlength  = nbits;
+    t.tx_buffer = &tx;
+    t.rx_buffer = &rx;
+    if (spi_device_polling_transmit(s_dev, &t) == ESP_OK) {
+        s_bus_primed = true;
+    }
+    return rx;
+}
+
+/* always_inline, with bus_delay_us() and cart_strobe_capture(): at -Os all
+ * three were out-of-line calls on the windowed ABI, three per byte, deep enough
+ * in job_task's call chain to spill register windows. */
+static inline __attribute__((always_inline)) uint32_t bus_word(uint32_t tx,
+                                                               unsigned nbits)
 {
     spi_dev_t *const hw = SPI_LL_GET_HW(CART_SPI_HOST);
 
     if (!s_bus_primed) {
-        uint32_t rx = 0;
-        spi_transaction_t t = { 0 };
-        t.length    = nbits;
-        t.rxlength  = nbits;
-        t.tx_buffer = &tx;
-        t.rx_buffer = &rx;
-        if (spi_device_polling_transmit(s_dev, &t) == ESP_OK) {
-            s_bus_primed = true;
-        }
-        return rx;
+        return bus_word_prime(tx, nbits);
     }
+#if CART_BUS_LEAN
+    /* NO REGISTER READS BUT THE TWO THAT CARRY INFORMATION. Solved from 1.43's
+     * measured dump (7.3 us/byte) and restore (~24 us/byte) together: a
+     * transfer cost ~4.7 us against 2 us of clocks. The difference was the
+     * spi_ll_* calls, every one a bitfield read-modify-write of an APB
+     * register -- five reads per byte across a clock-domain crossing, before
+     * the transfer even starts. So:
+     *   - the bit lengths are only written when they CHANGE (a dump's block
+     *     loop is 16 bits every time, so never);
+     *   - start is a whole-register write of SPI_USR, not a set of the bit
+     *     (nothing else in SPI_CMD is ever set on a user-mode master);
+     *   - completion is SPI_USR clearing itself, which the TRM specifies for
+     *     this bit (and which IDF's own flash LL polls the same way, straight
+     *     after writing it), rather than trans_done -- which would need
+     *     clearing first.
+     *     trans_done is left set; its interrupt is allocated DISABLED by the
+     *     driver and only enabled for queued transactions, which this bus
+     *     never makes, and the driver clears it itself before any transfer
+     *     of its own (the priming one included).
+     * CART_BUS_LEAN 0 puts back the 1.43 sequence. */
+    if (nbits != s_bus_bits) {
+        spi_ll_set_mosi_bitlen(hw, nbits);
+        spi_ll_set_miso_bitlen(hw, nbits);   /* full duplex: always == mosi */
+        s_bus_bits = nbits;
+    }
+    hw->data_buf[0] = tx;
+    hw->cmd.val = SPI_USR;
+    while (hw->cmd.val & SPI_USR) {
+    }
+    return hw->data_buf[0];
+#else
     spi_ll_set_mosi_bitlen(hw, nbits);
     spi_ll_set_miso_bitlen(hw, nbits);   /* full duplex: always == mosi len */
     spi_ll_clear_int_stat(hw);
@@ -261,6 +334,7 @@ static uint32_t bus_word(uint32_t tx, unsigned nbits)
     while (!spi_ll_usr_is_done(hw)) {
     }
     return hw->data_buf[0];
+#endif
 }
 
 static void bus_write(const uint8_t *tx, int nbits)
@@ -320,15 +394,15 @@ static void addr_set(uint16_t addr)
 /* One read strobe against whatever address is currently LATCHED, leaving the
  * byte sitting in U5.  Split out from cart_read() because the pipelined block
  * reader interleaves it with the SPI transaction rather than following it. */
-static inline void cart_strobe_capture(bool sram)
+static inline __attribute__((always_inline)) void cart_strobe_capture(bool sram)
 {
     if (sram) {
         PIN_LO(CART_PIN_CS_SRAM);
     }
-    esp_rom_delay_us(s_settle_us);
+    bus_delay_us(s_settle_us);
 
     PIN_LO(CART_PIN_nRD);
-    esp_rom_delay_us(s_access_us);
+    bus_delay_us(s_access_us);
 
     /* Snapshot WHILE the read strobe is still asserted.  The bus is only valid
      * during the strobe; latching after nRD rises captures a floating bus. */
@@ -418,14 +492,14 @@ static void cart_write(uint16_t addr, uint8_t val, bool sram)
     if (sram) {
         PIN_LO(CART_PIN_CS_SRAM);
     }
-    esp_rom_delay_us(s_settle_us);
+    bus_delay_us(s_settle_us);
 
     /* nWR is U6's output enable as well as the cart's write strobe, so this one
      * edge both presents the data and asks the cart to take it.  The buffer
      * delay in front of the cart is what buys the (thin, ~7 ns) hold time on
      * the release -- see §4.4. */
     PIN_LO(CART_PIN_nWR);
-    esp_rom_delay_us(s_access_us);
+    bus_delay_us(s_access_us);
     PIN_HI(CART_PIN_nWR);
 
     if (sram) {
@@ -1562,6 +1636,7 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
     uint16_t sum = 0;
     uint32_t crc = 0xFFFFFFFFu;
     int32_t  err = 0;
+    int64_t  stall_us = 0;         /* waiting on the writer, not the cart     */
     wr_t     w;
 
     wr_begin(&w, f, buf);
@@ -1573,7 +1648,11 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
                 err = ESP_LINK_CART_ERR_ABORTED;
                 break;
             }
+            /* wr_buffer() only blocks when both buffers are still being
+             * written, so the time it takes IS the card holding the cart up. */
+            const int64_t t_wait = esp_timer_get_time();
             uint8_t *b = wr_buffer(&w);
+            stall_us += esp_timer_get_time() - t_wait;
             cart_read_block((uint16_t)(base + off), CART_JOB_BUF, b, false);
 
             /* The global checksum is the sum of every byte EXCEPT the two that
@@ -1596,6 +1675,8 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
             /* Published every block so a progress screen can show it settling,
              * but only MEANINGFUL once the state reaches DONE. */
             s_st.crc32 = ~crc;
+            s_st.wr_stall_ms = (stall_us / 1000 > 0xFFFF)
+                                   ? 0xFFFFu : (uint16_t)(stall_us / 1000);
         }
         /* Once per 16 KB bank, sleep for a tick.  Not for the link task -- that
          * runs on the other core -- but for THIS core's idle task, which has to
@@ -1604,7 +1685,11 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
         vTaskDelay(1);
     }
     /* Every write lands before the close, whatever ended the loop. */
+    const int64_t t_end = esp_timer_get_time();
     const int32_t werr = wr_end(&w);
+    stall_us += esp_timer_get_time() - t_end;
+    s_st.wr_stall_ms = (stall_us / 1000 > 0xFFFF)
+                           ? 0xFFFFu : (uint16_t)(stall_us / 1000);
     if (!err) {
         err = werr;
     }
@@ -2168,6 +2253,7 @@ static int32_t job_start(uint8_t kind, const esp_link_cart_dump_t *req)
     s_st.total    = 0;
     s_st.last_err = 0;
     s_st.checksum_calc = 0;
+    s_st.wr_stall_ms   = 0;
     s_st.crc32    = 0;
     s_st.stage_flags &= (uint8_t)(ESP_LINK_CART_F_POWERED |
                                   ESP_LINK_CART_F_PROBED);

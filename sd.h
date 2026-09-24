@@ -2848,6 +2848,12 @@ static void repro_sidecar_path(const char *rom_path, char *out, size_t out_size)
 
 // Returns true only if the file was actually patched. Assumes the card is
 // already mounted -- the dump flow calls this with the bus reclaimed.
+static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
+                                const uint8_t *img, uint32_t size);
+
+// Scan the ROM file for save hooks and neuter them in place. Loads the whole
+// image to do it; repro_depatch_image() is the same for a caller that already
+// holds the file in memory (cart_rom_finish reads it once for everything).
 static bool repro_depatch_file(const char *rom_path, uint32_t orig_crc) {
     FIL f;
     if (f_open(&f, rom_path, FA_READ) != FR_OK) {
@@ -2882,10 +2888,20 @@ static bool repro_depatch_file(const char *rom_path, uint32_t orig_crc) {
         free(img);
         return false;
     }
+    const bool done = repro_depatch_image(rom_path, orig_crc, img, size);
+    free(img);
+    return done;
+}
 
+// The de-patch proper, on an image of the file already in memory. `img` must
+// be the file's current bytes: the patches are found in it and then written to
+// the FILE at the same offsets.
+static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
+                                const uint8_t *img, uint32_t size) {
+    FIL f;
+    if (size < 0x8000u) return false;
     repro_patch_t p[REPRO_MAX_PATCHES];
     const int n = repro_scan_patches(img, size, p, REPRO_MAX_PATCHES);
-    free(img);                       // the patches carry their own bytes now
     if (n <= 0) {
         printf("[repro] %s needs no save patches (not a patched repro, or "
                "already done)\n", rom_path);
