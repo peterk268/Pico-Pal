@@ -31,6 +31,14 @@ static UINT fatfs_read_retry(FIL *f, void *dst, UINT len) {
 
 #define MAX_FILES 9
 
+// The ROM picker's "Play Cartridge" row (ENABLE_CART_PORT): row 0 of page 1,
+// ahead of every ROM. It travels through the page array like any other entry,
+// so paging, the cursor and the redraw need no second list -- the leading \x01
+// is what keeps it from ever being mistaken for a path (no filename starts with
+// a control byte), and what the label is drawn without.
+#define ROM_ROW_PLAY_CART "\x01" "Play Cartridge"
+static inline bool rom_row_is_cart(const char *row) { return row && row[0] == '\x01'; }
+
 static lv_obj_t *rom_list;
 static uint16_t num_page = 0;
 static uint16_t num_file = 0;
@@ -232,6 +240,20 @@ static void sd_pretty_name(const char *in, char *out, size_t out_size) {
     out[o] = '\0';
 }
 
+/* Save FOLDER to use instead of the one the ROM's filename names, for the
+ * battery save and save states only. Empty = the normal rule.
+ *
+ * Set by Play Cartridge's "Run cart save on its own" (cart_app.h), which plays
+ * the cartridge's save WITHOUT touching the SD playthrough of the same game. It
+ * has to cover the states as well as the .sav: a state carries its own copy of
+ * cart RAM, so one written into the SD folder would bring the cartridge's save
+ * back over the SD one the next time it is loaded. Screenshots are not
+ * playthrough state and stay with the game.
+ *
+ * Cleared at the top of every load_cart_rom_file(), so it can only ever apply
+ * to the session that set it. */
+static char g_save_dir_override[256] = "";
+
 int build_save_path(const char *rom_filename, save_type_t type, int slot, char *out_path, size_t out_path_size) {
     static char folder[256];
     static char folder_name[256];
@@ -253,7 +275,11 @@ int build_save_path(const char *rom_filename, save_type_t type, int slot, char *
     if(dot) *dot = 0;
 
 	static char safe_name[256];
-	sd_sanitise_name(folder_name, safe_name, sizeof(safe_name));
+	if ((type == SAVE_BATTERY || type == SAVE_STATE) && g_save_dir_override[0]) {
+		snprintf(safe_name, sizeof(safe_name), "%s", g_save_dir_override);
+	} else {
+		sd_sanitise_name(folder_name, safe_name, sizeof(safe_name));
+	}
 	printf("Creating folder: GBC/Saves/%s\n", safe_name);
 
 
@@ -386,12 +412,14 @@ static void gb_rtc_tail_build(struct gb_s *gb, uint8_t out[GB_RTC_TAIL_BYTES]) {
  * tick on real hardware either, and out-of-range fields (the MBC3 registers are
  * 6/6/5 bits, so a game can leave 60-63 in `sec`) mean the save is already in a
  * state this arithmetic would only make stranger. */
-static void gb_rtc_advance(struct gb_s *gb, uint32_t secs) {
-    union cart_rtc *r = &gb->rtc_real;
-
-    if (secs == 0)            return;
-    if (r->reg.high & 0x40)   return;   /* halt bit set: a real cart is stopped */
-    if (r->reg.sec  > 59 || r->reg.min > 59 || r->reg.hour > 23) return;
+/* The arithmetic, on a bare register set: gb_rtc_advance() below runs it on the
+ * emulator's live clock, and Play Cartridge (cart_app.h) on a save file's clock
+ * block, which it has to bring up to now before the cartridge is given it.
+ * Returns false where it deliberately leaves the registers alone. */
+static bool gb_rtc_regs_advance(union cart_rtc *r, uint32_t secs) {
+    if (secs == 0)            return false;
+    if (r->reg.high & 0x40)   return false;   /* halt bit set: a real cart is stopped */
+    if (r->reg.sec  > 59 || r->reg.min > 59 || r->reg.hour > 23) return false;
 
     uint32_t days = (uint32_t)r->reg.yday | ((uint32_t)(r->reg.high & 0x01) << 8);
     uint64_t total = ((((uint64_t)days * 24u + r->reg.hour) * 60u)
@@ -415,11 +443,14 @@ static void gb_rtc_advance(struct gb_s *gb, uint32_t secs) {
     }
     r->reg.yday = (uint8_t)(ndays & 0xFFu);
     r->reg.high = (uint8_t)((r->reg.high & ~0x01u) | ((ndays >> 8) & 0x01u));
+    return true;
+}
 
+static void gb_rtc_advance(struct gb_s *gb, uint32_t secs) {
     /* Keep the latched set in step. Games latch before every read, so this is
      * belt-and-braces -- but the alternative is that anything reading before
      * its first latch sees the pre-power-off time. */
-    gb->rtc_latched = *r;
+    if (gb_rtc_regs_advance(&gb->rtc_real, secs)) gb->rtc_latched = gb->rtc_real;
 }
 
 /* Restore the clock from a tail read off the card. */
@@ -940,9 +971,14 @@ void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 }
 
 /**
- * Write a save file to the SD card
+ * Write a save file to the SD card. The body of write_cart_ram_file() below,
+ * minus the panel restart; returns true only when the whole file landed.
+ *
+ * noinline so its FIL (~560 bytes with FF_FS_TINY 0) is off the stack before
+ * the cartridge write-back runs -- that is reached from inside the in-game menu,
+ * which is already deep on an 8 KB core stack.
  */
-void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
+static __attribute__((noinline)) bool write_cart_ram_file_sd(struct gb_s *gb) {
 	size_t save_size = 0;
 	UINT bw = 0;
 	FRESULT fr = FR_INT_ERR;
@@ -957,8 +993,7 @@ void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 	 * "no RAM" is not "nothing to save" (see read_cart_ram_file). */
 	const bool rtc_tail = gb_cart_has_rtc(gb);
 	if (save_size == 0 && !rtc_tail) {
-        if (!hold_sd_busy) start_lcd(false, false);
-        return;
+        return false;
     }
 
     shutdown_lcd(false, false);
@@ -1043,11 +1078,30 @@ cleanup:
         free(save_path);
     }
 
+    return success;
+}
+
+void write_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
+	const bool saved = write_cart_ram_file_sd(gb);
+
+#if ENABLE_CART_PORT
+	// Play Cartridge: in a cartridge session every save goes back onto the
+	// cartridge too. Hooked HERE rather than at the call sites because every
+	// path funnels through this function -- Save Game, Select+B, Exit Game &
+	// Save, Restart Game, sleep (menu, idle check-in, pocket), the switch-off
+	// and the low-battery shutdown -- and "wherever the game is saved" must not
+	// depend on each of them remembering to ask.
+	//
+	// Only once the card copy is down: the cartridge is written FROM that file.
+	// The panel is still off here, which the SD lease needs (it hands the SPI
+	// bus to the co-processor), and the card is left unmounted as before.
+	// A no-op outside a cartridge session.
+	if (saved) cart_play_write_back();
+#endif
+
     if (!hold_sd_busy) {
         start_lcd(false, false);
     }
-
-    (void)success;
 }
 
 // ============================================================
@@ -1549,6 +1603,99 @@ cleanup:
     if (!hold_sd_busy) start_lcd(false, false);
 
     return success;
+}
+
+// ============================================================
+// DOES A SAVE STATE CARRY THE SAVE IT WOULD BE LOADED OVER?
+//
+// A state is the whole machine INCLUDING its own copy of cart RAM, so loading
+// one replaces the battery save that the launch just resolved. Auto Load State
+// is safe on the premise that the two agree -- and they do whenever they were
+// written together (switch-off, Exit & Save, sleep).
+//
+// Play Cartridge adds a way for them not to: "Keep cartridge save" puts the
+// cartridge's save where the SD one was, while the auto-state beside it is still
+// the SD playthrough. Resuming that would quietly throw away the save the user
+// had just picked. So a cartridge launch resumes its auto-state only when this
+// returns true (main.c) -- the premise, checked instead of assumed.
+//
+// Reads the state's header and its `ram` field only, never the whole state.
+// Leaves the card unmounted and the panel off, the way the load that follows
+// expects to find them.
+// ============================================================
+bool save_state_matches_sav(struct gb_s *gb, int slot) {
+    if (!gb) return false;
+
+    size_t save_size = 0;
+    gb_get_save_size_s(gb, &save_size);
+    if (save_size > sizeof(((gb_save_state_t *)0)->ram))
+        save_size = sizeof(((gb_save_state_t *)0)->ram);
+    // MBC2 cells are four bits wide; the high nibble is whatever the bus held.
+    const uint8_t mask = (gb->mbc == 2) ? 0x0F : 0xFF;
+
+    shutdown_lcd(false, false);
+
+    bool same = false;
+    sd_card_t *pSD = sd_get_by_num(0);
+    // Two FILs (~560 bytes each) and two paths: heap, not an 8 KB stack.
+    FIL *f = (FIL *)malloc(2 * sizeof(FIL));
+    char *path = (char *)malloc(2 * PATH_MAX_LEN);
+    uint8_t *buf = (uint8_t *)malloc(2 * 1024);
+    char *st_path = NULL, *sv_path = NULL;
+    bool open_st = false, open_sv = false;
+    save_state_header_t hdr;
+    UINT br = 0;
+
+    if (!f || !path || !buf) goto done;
+    if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) goto done;
+
+    st_path = path;
+    sv_path = path + PATH_MAX_LEN;
+    if (build_save_path_from_flash(SAVE_STATE, st_path, PATH_MAX_LEN, slot) != 0 ||
+        build_save_path_from_flash(SAVE_BATTERY, sv_path, PATH_MAX_LEN, -1) != 0) goto unmount;
+
+    if (f_open(&f[0], st_path, FA_READ) != FR_OK) goto unmount;   // no state: nothing to resume
+    open_st = true;
+    // The same acceptance test read_cart_save_state() applies, so this never
+    // vouches for a file the loader would then refuse.
+    if (f_read(&f[0], &hdr, sizeof(hdr), &br) != FR_OK || br != sizeof(hdr) ||
+        hdr.magic != SAVE_STATE_MAGIC || hdr.version == 0 ||
+        hdr.version > SAVE_STATE_VERSION ||
+        hdr.payload_size != ((hdr.version >= 2u) ? (uint32_t)sizeof(gb_save_state_t)
+                                                 : GB_SAVE_STATE_V1_SIZE)) goto unmount;
+    // `ram` sits at the same offset in v1 and v2 -- v2 only appended the APU.
+    if (f_lseek(&f[0], (FSIZE_t)sizeof(hdr) + offsetof(gb_save_state_t, ram)) != FR_OK) goto unmount;
+
+    if (f_open(&f[1], sv_path, FA_READ) != FR_OK) goto unmount;
+    open_sv = true;
+
+    same = true;
+    for (size_t off = 0; same && off < save_size; ) {
+        const UINT n = (UINT)((save_size - off) > 1024 ? 1024 : (save_size - off));
+        UINT na = 0, nb = 0;
+        if (f_read(&f[0], buf, n, &na) != FR_OK || f_read(&f[1], buf + 1024, n, &nb) != FR_OK ||
+            na != n || nb != n) {
+            same = false;
+            break;
+        }
+        for (UINT i = 0; i < n; i++) {
+            if ((buf[i] ^ buf[1024 + i]) & mask) { same = false; break; }
+        }
+        off += n;
+        watchdog_update();
+    }
+    printf("I auto-state vs %s: %s\n", sv_path,
+           same ? "same save, resuming it" : "DIFFERENT save, booting from the .sav");
+
+unmount:
+    if (open_st) f_close(&f[0]);
+    if (open_sv) f_close(&f[1]);
+    f_unmount(pSD->pcName);
+done:
+    free(buf);
+    free(path);
+    free(f);
+    return same;
 }
 
 // ------------------------------------------------------------
@@ -2792,6 +2939,14 @@ static bool repro_depatch_file(const char *rom_path, uint32_t orig_crc) {
 bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
 
+    // A new ROM is a new session: whatever the last one redirected its saves to,
+    // or wrote them back to, stops here. Play Cartridge sets its session up
+    // AFTER this returns, so it is the only thing that can start one.
+    g_save_dir_override[0] = '\0';
+#if ENABLE_CART_PORT
+    cart_play_session_end();
+#endif
+
     // We're committed to this ROM now — the prefetched picker list (if any) is no
     // longer needed, so free its ~1 MB PSRAM block before the ROM malloc below.
     // `filename` is the caller's own buffer (page array / last_filename_raw), not
@@ -3374,18 +3529,37 @@ uint16_t rom_file_selector_display_page(char filename[MAX_FILES][256],uint16_t n
         watchdog_update();
     }
 
+    // Rows ahead of the ROMs: "Play Cartridge", on boards with a cartridge slot.
+    // Row numbers run across pages, so page 1 carries it plus eight ROMs and
+    // every later page is shifted by one -- the slice below does that and
+    // nothing else has to know.
+#if ENABLE_CART_PORT
+    const uint32_t lead = 1;
+#else
+    const uint32_t lead = 0;
+#endif
+
     // Empty card or build failure: no ROMs to show (caller routes to the
-    // friendly no-games dead-end). finalize already unmounted the card.
+    // friendly no-games dead-end). finalize already unmounted the card. With a
+    // cartridge slot the picker is never empty -- there is still the cartridge
+    // to play -- so it comes up holding just that row instead.
     if (!g_rom_list_prefetched || !g_rom_list) {
         for (uint8_t ifile = 0; ifile < MAX_FILES; ifile++) strcpy(names[ifile], "");
+        if (lead && num_page == 0) {
+            snprintf(names[0], 256, "%s", ROM_ROW_PLAY_CART);
+            return 1;
+        }
         return 0;
     }
 
     for (uint8_t ifile = 0; ifile < MAX_FILES; ifile++) strcpy(names[ifile], "");
     const uint32_t start = (uint32_t)num_page * MAX_FILES;
+    const uint32_t rows  = (uint32_t)g_rom_count + lead;
     uint16_t num_file = 0;
-    while (num_file < MAX_FILES && (start + num_file) < (uint32_t)g_rom_count) {
-        snprintf(names[num_file], 256, "%s", g_rom_list[start + num_file]);
+    while (num_file < MAX_FILES && (start + num_file) < rows) {
+        const uint32_t row = start + num_file;
+        snprintf(names[num_file], 256, "%s",
+                 (lead && row == 0) ? ROM_ROW_PLAY_CART : g_rom_list[row - lead]);
         num_file++;
     }
     // Per-page debug listing is OFF by default: stdio is blocking UART, so 9
@@ -3980,7 +4154,9 @@ void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uin
         return;
     }
     for (uint16_t i = 0; i < VISIBLE_ITEMS && (i + page_start) < num_file; i++) {
-        lv_obj_t *list_title = lv_list_add_text(list, basename_from_path(filenames[i + page_start]));
+        const char *row = filenames[i + page_start];
+        lv_obj_t *list_title = lv_list_add_text(list,
+            rom_row_is_cart(row) ? row + 1 : basename_from_path(row));
         lv_obj_set_style_text_font(list_title, LV_FONT_DEFAULT, 0); // &lv_font_dejavu_16_persian_hebrew
         lv_obj_set_style_text_color(list_title,
             g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_black(), 0);
@@ -5951,14 +6127,24 @@ void rom_file_selector() {
     // Page dots recessed into the separator above the hint bar. The ROM list is
     // fixed for this session, so the page count is too — LEFT/RIGHT just move
     // which dot is filled.
-    uint16_t rom_pages = (g_rom_count > 0)
-        ? (uint16_t)(((uint32_t)g_rom_count + MAX_FILES - 1) / MAX_FILES) : 0;
+#if ENABLE_CART_PORT
+    const uint32_t list_rows = (uint32_t)g_rom_count + 1u;   // + Play Cartridge
+#else
+    const uint32_t list_rows = (uint32_t)g_rom_count;
+#endif
+    uint16_t rom_pages = list_rows
+        ? (uint16_t)((list_rows + MAX_FILES - 1) / MAX_FILES) : 0;
 #if ROM_PAGE_DOTS_TEST
     rom_pages = ROM_PAGE_DOTS_TEST;   // see the strip at counts the card lacks
 #endif
     // Which dot is filled. Normally just num_page; under the test override it
     // runs ahead of the real ROM pages so the whole strip can be walked.
     uint16_t dots_page = 0;
+
+    // An error hint ("SD read failed", "No cartridge", ...) belongs to the row
+    // it was raised on: once the cursor is on any other row -- or a page turn
+    // has moved it -- the bar goes back to its normal hints. -1 = none showing.
+    int32_t hint_err_row = -1;
     ui_page_dots_t *page_dots = ui_page_dots_create(hint_bar, rom_pages);
     ui_page_dots_update(page_dots, dots_page, !show_settings);
 
@@ -6092,6 +6278,7 @@ void rom_file_selector() {
                         force_auto_load = false;   // don't force a state load later
                         lv_label_set_text(hint_left,  "SD read failed");
                         lv_label_set_text(hint_right, "A: Retry");
+                        hint_err_row = (int32_t)num_page * MAX_FILES + selected;
                         draw_rom_list(list, filename, num_file, selected, page_start);
                     }
                 }
@@ -6101,6 +6288,40 @@ void rom_file_selector() {
 		}
 		if (!a && prev_a) {
             if (!show_settings) {
+#if ENABLE_CART_PORT
+                if (rom_row_is_cart(filename[selected])) {
+                    // Play Cartridge. Same contract as the load below: true
+                    // means the ROM is in PSRAM and the session is set up, so
+                    // leave exactly as an SD pick does. Anything else comes back
+                    // here with the panel already on again.
+                    const char *why = NULL;
+                    if (cart_play_launch(&why)) break;
+                    if (why) {
+                        lv_label_set_text(hint_left,  why);
+                        lv_label_set_text(hint_right, "A: Retry");
+                        hint_err_row = (int32_t)num_page * MAX_FILES + selected;
+                    } else {
+                        // Backed out on purpose (B on the prompt or the dump):
+                        // nothing went wrong, so nothing to report.
+                        update_bottom_bar(hint_left, hint_right, show_settings);
+                    }
+                    draw_rom_list(list, filename, num_file, selected, page_start);
+                    // The flow ran button loops of its own, so these are stale:
+                    // re-read everything and make the live levels the edge
+                    // memory NOW, before the handlers below this one run -- a
+                    // press the flow consumed must not fire again here.
+                    read_io_expander_states(0);
+                    prev_up    = up    = gpio_read(IOX_B_UP);
+                    prev_down  = down  = gpio_read(IOX_B_DOWN);
+                    prev_left  = left  = gpio_read(IOX_B_LEFT);
+                    prev_right = right = gpio_read(IOX_B_RIGHT);
+                    prev_a     = a     = gpio_read(IOX_B_A);
+                    prev_b     = b     = gpio_read(IOX_B_B);
+                    prev_start = start = gpio_read(IOX_B_START);
+                    prev_select = select = gpio_read(GPIO_B_SELECT);
+                } else
+#endif
+                {
                 /* copy the rom from the SD card to flash and start the game */
                 printf("LOADING\n");
                 if (load_cart_rom_file(filename[selected], true)) break;
@@ -6108,7 +6329,9 @@ void rom_file_selector() {
                 // Stay in the picker and say so rather than booting a hole.
                 lv_label_set_text(hint_left,  "SD read failed");
                 lv_label_set_text(hint_right, "A: Retry");
+                hint_err_row = (int32_t)num_page * MAX_FILES + selected;
                 draw_rom_list(list, filename, num_file, selected, page_start);
+                }
             }
 		}
         if (!b && prev_b) {
@@ -6204,6 +6427,15 @@ void rom_file_selector() {
             draw_rom_list(list, filename, num_file, selected, page_start);
             update_bottom_bar(hint_left, hint_right, show_settings);
             ui_page_dots_update(page_dots, dots_page, !show_settings);
+        }
+
+        // An error hint the cursor has moved away from goes back to the normal
+        // ones. The settings view draws its own hints, so leaving for it just
+        // forgets the error.
+        if (hint_err_row >= 0 &&
+            (show_settings || (int32_t)num_page * MAX_FILES + selected != hint_err_row)) {
+            if (!show_settings) update_bottom_bar(hint_left, hint_right, show_settings);
+            hint_err_row = -1;
         }
 
 		// Save states for edge detection
