@@ -276,7 +276,9 @@ unaffected (`RCLK` isn't pulsed), so `CART_A0..A15` hold steady — but the
 *shift* register is now garbage, which means:
 
 > **Every byte read costs a fresh full 16-bit address write.** There is no
-> "increment the address" shortcut. 24 clocks per byte, minimum.
+> "increment the address" shortcut. 24 clocks per byte if the read and the
+> address write are done one after the other; 16 if they overlap, which the
+> pipelined read in §4.5 does.
 
 ### 4.3 The three primitives
 
@@ -330,11 +332,13 @@ firmware version bump on both chips.
 
 ### 4.5 Expected throughput
 
-With split MISO (§6 F1) a sequential read is **one full-duplex 24-bit
-transaction per byte**. The eight bits coming back are the byte U5 captured for
-the current address; the twenty-four going out leave the *next* address in the
-'595 chain. Since the chain is 16 stages deep, after 24 clocks it holds the last
-16 bits sent — which is why the junk byte goes **first** and the address last.
+With split MISO (§6 F1) a sequential read is **one full-duplex 16-bit
+transaction per byte** (24 until ESP fw 1.42). The first eight bits coming back
+are the byte U5 captured for the current address, and the same eight clocks
+carry the *next* address's high byte into the '595 chain; the second eight
+carry its low byte while U5 shifts out DS junk. After 16 clocks the 16-stage
+chain holds exactly the address sent. (The 24-bit framing sent a junk byte
+first; `CART_PIPE_BITS 24` in esp_link_cart.c restores it.)
 
 Per byte, then: one SPI transaction, one `RCLK` pulse, one read strobe, and the
 two software delays. Those delays dominate and are the only real knob:
@@ -355,6 +359,19 @@ If that is still not enough, in order of payoff: drop the IDF transaction
 machinery and drive the SPI registers directly in the block loop (~1–2 µs/byte),
 then shorten the delays below 1 µs, which needs cycle counting rather than
 `esp_rom_delay_us()`. Neither is worth doing before the first real measurement.
+
+**Measured, and the first step taken (ESP fw 1.42, 2026-09-24).** The estimate
+above was wrong by 5x on the overhead: a 1 MB dump took ~30 s, 28.6 µs/byte,
+of which ~20 µs was `spi_device_polling_transmit()` itself (160 MHz, `-Os`,
+driver in flash). A save restore paid it four times a byte (address + data on
+the write, address + data on the verify), so 32 KB took ~2–3 s. 1.42's
+`bus_word()` runs each transfer on the SPI3 registers with the driver's own
+`spi_ll_*` calls, after one driver transaction per `bus_up()` has loaded the
+configuration, so the pin waveform is the validated one and only the dead time
+between transfers is gone. Estimated ~7 µs/byte for a read (2 µs of clocks, 4 µs
+of settle/access, ~1 µs of register and GPIO work) and ~18 µs/byte for a
+write + verify. The settle/access delays are now most of what is left, and
+they are still the runtime knobs above.
 
 ---
 
