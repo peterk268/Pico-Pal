@@ -89,6 +89,15 @@
 #define CART_SAV_MAX 64
 #endif
 
+// Play Cartridge's transfer folder (see the Play Cartridge section at the end).
+// The ESP can only read or write a save as GBC/Saves/<folder>/save.sav, so every
+// save that crosses between the cartridge and the card passes through this one
+// folder -- and it never outlives the operation that made it. Defined up here
+// because the restore-source list below has to skip it.
+#ifndef CART_PLAY_STAGE
+#define CART_PLAY_STAGE "_CARTSYNC"
+#endif
+
 // ---------------------------------------------------------------------- state
 
 typedef enum {
@@ -306,6 +315,9 @@ static void cart_scan_saves(cart_saves_t *s) {
     while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
         if (!(fno.fattrib & AM_DIR)) continue;
         if (fno.fname[0] == '.') continue;
+        // Play Cartridge's transfer folder is empty between operations; one
+        // left behind by a power cut holds nothing anyone chose to keep.
+        if (strcmp(fno.fname, CART_PLAY_STAGE) == 0) continue;
         if (s->n >= CART_SAV_MAX) { s->truncated = true; break; }
         snprintf(s->name[s->n], ESP_LINK_CART_NAME_MAX, "%s", fno.fname);
         s->n++;
@@ -900,6 +912,275 @@ static const char *cart_rom_verdict(const esp_link_cart_info_t *info,
     return "Dumped (reproduction cart)";
 }
 
+// ------------------------------------------------------------ the cart index
+//
+// Which ROM on the card is the dump of which cartridge. Play Cartridge asks on
+// every launch, and the header TITLE cannot answer it alone: a dump whose CRC32
+// hit the No-Intro table was renamed to the release name ("Pocket Monsters -
+// Crystal Version (Japan).gbc"), and nothing short of reading the whole ROM
+// again ties that back to a header that says "PM_CRYSTAL". So both the Cart
+// app and Play Cartridge record every dump here under the cartridge's header
+// fingerprint. Dumps older than this file are still found by name
+// (cart_play_find_rom) and recorded the first time they are.
+//
+// It also remembers the one fact about a cartridge that costs a scan of the
+// whole ROM to learn -- whether its save lives in flash (batteryless) -- so that
+// scan runs once per cartridge rather than once per launch.
+//
+// A HINT, NEVER AN AUTHORITY. Every hit is re-checked against the file on the
+// card (size and header) before it is trusted: ROMs get renamed, replaced and
+// deleted on a PC, and nothing tells this file.
+#define CART_INDEX_PATH     SETTINGS_DIR "/carts.bin"
+#define CART_INDEX_MAGIC    0x58445243u     /* "CRDX" */
+#define CART_INDEX_VERSION  1u
+#define CART_INDEX_MAX      128u
+#define CART_INDEX_ROM_MAX  200             /* "GBC/" + a release name + ".gbc" */
+
+enum { CART_BL_UNKNOWN = 0, CART_BL_NO = 1, CART_BL_YES = 2 };
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t rec_size;      // sizeof(cart_index_rec_t) when written
+    uint32_t reserved;
+} cart_index_hdr_t;
+
+typedef struct {
+    // The fingerprint: every header field the probe carries. The header
+    // checksum at 0x014D covers 0x0134-0x014C, so together they pin the whole
+    // header down -- a title alone would confuse two revisions of one game.
+    uint8_t  title[16];
+    uint8_t  title_len;
+    uint8_t  cgb_flag;
+    uint8_t  cart_type;
+    uint8_t  rom_size_code;
+    uint8_t  ram_size_code;
+    uint8_t  hdr_checksum;
+    uint16_t global_checksum;
+    uint8_t  batteryless;               // CART_BL_*
+    uint8_t  reserved[3];
+    char     rom[CART_INDEX_ROM_MAX];   // from the card root: "GBC/NAME.gb"
+} cart_index_rec_t;
+
+static void cart_index_key(const esp_link_cart_info_t *info, cart_index_rec_t *r) {
+    memset(r, 0, sizeof(*r));
+    r->title_len       = info->title_len < 16 ? info->title_len : 16;
+    memcpy(r->title, info->title, r->title_len);
+    r->cgb_flag        = info->cgb_flag;
+    r->cart_type       = info->cart_type;
+    r->rom_size_code   = info->rom_size_code;
+    r->ram_size_code   = info->ram_size_code;
+    r->hdr_checksum    = info->hdr_checksum;
+    r->global_checksum = info->global_checksum;
+}
+
+static bool cart_index_same(const cart_index_rec_t *a, const cart_index_rec_t *b) {
+    return a->title_len == b->title_len &&
+           memcmp(a->title, b->title, a->title_len) == 0 &&
+           a->cgb_flag == b->cgb_flag && a->cart_type == b->cart_type &&
+           a->rom_size_code == b->rom_size_code &&
+           a->ram_size_code == b->ram_size_code &&
+           a->hdr_checksum == b->hdr_checksum &&
+           a->global_checksum == b->global_checksum;
+}
+
+static bool cart_index_hdr_ok(const cart_index_hdr_t *h) {
+    return h->magic == CART_INDEX_MAGIC && h->version == CART_INDEX_VERSION &&
+           h->rec_size == sizeof(cart_index_rec_t);
+}
+
+// This cartridge's record, if there is one. Card mounted.
+static bool cart_index_find(const esp_link_cart_info_t *info, cart_index_rec_t *out) {
+    cart_index_rec_t key;
+    cart_index_key(info, &key);
+    FIL *f = (FIL *)malloc(sizeof(FIL));        // ~560 bytes: not on the stack
+    if (!f) return false;
+    bool hit = false;
+    if (f_open(f, CART_INDEX_PATH, FA_READ) == FR_OK) {
+        cart_index_hdr_t h;
+        UINT br = 0;
+        if (f_read(f, &h, sizeof(h), &br) == FR_OK && br == sizeof(h) && cart_index_hdr_ok(&h)) {
+            while (f_read(f, out, sizeof(*out), &br) == FR_OK && br == sizeof(*out)) {
+                if (cart_index_same(out, &key)) {
+                    out->rom[sizeof(out->rom) - 1] = '\0';
+                    hit = true;
+                    break;
+                }
+                watchdog_update();
+            }
+        }
+        f_close(f);
+    }
+    free(f);
+    return hit;
+}
+
+// Record (or re-record) where this cartridge's dump is. Card mounted. An
+// UNKNOWN batteryless verdict never replaces a known one: re-dumping a cart
+// under a new name must not throw away the scan's answer about the same cart.
+static void cart_index_put(const esp_link_cart_info_t *info, const char *rom,
+                           uint8_t batteryless) {
+    cart_index_rec_t key, r;
+    cart_index_key(info, &key);
+    snprintf(key.rom, sizeof(key.rom), "%s", rom);
+    key.batteryless = batteryless;
+
+    if (!ensure_settings_dir()) return;
+    FIL *f = (FIL *)malloc(sizeof(FIL));
+    if (!f) return;
+    if (f_open(f, CART_INDEX_PATH, FA_OPEN_ALWAYS | FA_READ | FA_WRITE) != FR_OK) {
+        printf("[cart] index: cannot open %s\n", CART_INDEX_PATH);
+        free(f);
+        return;
+    }
+
+    cart_index_hdr_t h;
+    UINT br = 0, bw = 0;
+    if (f_read(f, &h, sizeof(h), &br) != FR_OK || br != sizeof(h) || !cart_index_hdr_ok(&h)) {
+        // Missing, empty, or another layout: start it over.
+        h.magic = CART_INDEX_MAGIC;
+        h.version = CART_INDEX_VERSION;
+        h.rec_size = sizeof(cart_index_rec_t);
+        h.reserved = 0;
+        f_lseek(f, 0);
+        f_truncate(f);
+        f_write(f, &h, sizeof(h), &bw);
+    }
+
+    // This cartridge's slot, or the end. A torn last record (power cut mid-write)
+    // reads short and ends the walk, so the new record lands on top of it.
+    FSIZE_t at = sizeof(h);
+    uint32_t n = 0;
+    bool found = false;
+    f_lseek(f, at);
+    while (f_read(f, &r, sizeof(r), &br) == FR_OK && br == sizeof(r)) {
+        if (cart_index_same(&r, &key)) { found = true; break; }
+        at += sizeof(r);
+        n++;
+        watchdog_update();
+    }
+    if (!found && n >= CART_INDEX_MAX) {
+        printf("[cart] index full (%u carts) -- %s not recorded\n", (unsigned)n, rom);
+    } else {
+        if (found && batteryless == CART_BL_UNKNOWN) key.batteryless = r.batteryless;
+        if (f_lseek(f, at) == FR_OK && f_write(f, &key, sizeof(key), &bw) == FR_OK &&
+            bw == sizeof(key)) {
+            printf("[cart] index: %s%s\n", key.rom,
+                   key.batteryless == CART_BL_YES ? " (batteryless)" :
+                   key.batteryless == CART_BL_NO  ? " (battery save)" : "");
+        }
+    }
+    f_close(f);
+    free(f);
+}
+
+// Everything after a ROM dump's lease has been given back: find what the ESP
+// called it, prove it from OUR filesystem, give it its canonical name, make it
+// portable, record it in the index. Shared by the Cart app's Dump ROM and by
+// Play Cartridge, because "what proves a dump" must exist once.
+//
+// `base`/`ext`/`taken` are what the caller settled while the card was still its
+// own (cart_name_taken_mask). On success `name` is what the ROM is called now
+// (shortened to fit, for display), `rom_path` the full path from the card root,
+// and `result` the verdict. On failure `result` says why, and `*landed` says
+// whether the dump the ESP wrote is sitting on the card under `name`.
+//
+// Verifying from the card rather than trusting status.crc32 is the point: the
+// ESP's number only proves it READ the cartridge, recomputing it proves the
+// bytes LANDED. It is also what produces the CRC32 the canonical rename needs.
+//
+// noinline, measured: inlined into cart_run_job() (with the rename, the verify
+// and the de-patch it calls) it made that frame ~2 KB for EVERY job, and Play
+// Cartridge's write-back runs a Write Save from inside the in-game menu. Only a
+// Dump ROM needs this, so only a Dump ROM pays for its stack.
+static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t *info, const char *base,
+                            const char *ext, uint16_t taken, uint32_t esp_crc,
+                            char *name, size_t name_sz,
+                            char *rom_path, size_t rom_path_sz,
+                            char *result, size_t result_sz,
+                            char *note, size_t note_sz, bool *landed) {
+    if (landed) *landed = false;
+    note[0] = '\0';
+    if (!cart_find_dumped(base, ext, taken, name, name_sz)) {
+        snprintf(result, result_sz, "Nothing landed on the card");
+        return false;
+    }
+    if (landed) *landed = true;
+
+    char path[224];
+    uint32_t size = 0, crc = 0;
+    uint16_t cksum = 0;
+    snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
+    if (!cart_rom_verify(path, &size, &crc, &cksum)) {
+        snprintf(result, result_sz, "Could not read the dump back");
+        return false;
+    }
+    printf("[cart_app] %lu bytes, crc32=%08lX, global checksum=%04X "
+           "(header says %04X)\n", (unsigned long)size, (unsigned long)crc,
+           cksum, info->global_checksum);
+
+    bool verdict_ok = false, repro = false;
+    const char *verdict = cart_rom_verdict(info, path, size, crc, cksum,
+                                           esp_crc, &verdict_ok, &repro);
+    if (!verdict_ok) {
+        snprintf(result, result_sz, "%s", verdict);
+        return false;
+    }
+
+    // The canonical rename is the console's job, not the harness's: it is the
+    // side holding a mounted card after sd_give(). On a repro this never fires —
+    // a patched header is what invalidates the CRC32 in the first place — so a
+    // dump keeping its header name is normal, not a miss.
+    const char *pretty = cart_name_lookup(crc);
+    const bool renamed = pretty && cart_rename_to_canonical(crc, name, ext);
+    // The file is called `final_name` from here on. `name` may be too short to hold
+    // a release name whole, which only matters for the screen; paths below use
+    // `final_name` itself.
+    const char *final_name = renamed ? pretty : name;
+    snprintf(path, sizeof(path), "GBC/%s.%s", final_name, ext);
+    if (renamed) {
+        snprintf(name, name_sz, "%.*s", (int)name_sz - 1, pretty);
+    }
+    snprintf(result, result_sz, "%s", verdict);
+
+#if REPRO_DEPATCH_ON_DUMP
+    // ---- make the dump portable ----
+    //
+    // A repro's dump is useless off this console until its injected save hooks
+    // are neutered, because nothing emulates the cartridge's flash
+    // (docs/cart-batteryless-saves.md §5). Normally a no-op; on a patched
+    // bootleg it rewrites ~20 bytes in place. It writes no second file -- the
+    // old .rpx undo sidecar is gone.
+    //
+    // STRICTLY AFTER cart_rom_verify(). It MODIFIES the file, so a dump patched
+    // before the compare would read back as "SD copy differs from the cart" --
+    // which is the mistake a stale depatched file from an earlier run already
+    // caused once. It also has to be after the rename, so it edits the ROM
+    // under its final name (cart_rename_to_canonical() is best-effort and
+    // leaves the files under the old name when it fails -- hence `final_name`).
+    if (repro_depatch_file(path, crc)) {
+        // What actually happened, in the user's terms: the bootleg's injected
+        // save hooks are gone and the file is the original game again.
+        // "Save patches removed" described the edit, which only means anything
+        // if you already know the cartridge had been tampered with.
+        snprintf(note, note_sz, "Repro ROM repaired");
+    }
+#endif
+
+    // No "(repro)" suffix any more: the probe's JEDEC answer already coloured
+    // the pip beside the title, it said so BEFORE the dump rather than after,
+    // and two markers for one fact is one too many. `repro` still matters --
+    // it is what makes a dump that no independent check confirmed a PASS
+    // instead of a warning (cart_rom_verdict) -- it just no longer prints.
+    (void)repro;
+
+    // Recorded under its FINAL name -- a canonical rename is exactly the case
+    // the index exists for, since the title can no longer find it.
+    snprintf(rom_path, rom_path_sz, "%s", path);
+    cart_index_put(info, path, CART_BL_UNKNOWN);
+    return true;
+}
+
 // Run one operation, start to finish: open a session, re-probe, do the job, close
 // the session, then verify/rename from OUR filesystem.
 //
@@ -909,6 +1190,10 @@ static const char *cart_rom_verdict(const esp_link_cart_info_t *info,
 // rename needs.
 //
 // `head`/`msg` are left holding the result.
+// `ui` NULL runs the same job WITHOUT a screen -- no label, no bar, no paint, no
+// B to stop it -- for Play Cartridge, which reads and writes saves behind the
+// ordinary SD black screen, where the panel is shut down and LVGL must not
+// paint (lvgl_flush_cb waits on a scanvideo vblank that never comes).
 // `save_dest` is where a CART_ACT_BACKUP writes: the save FOLDER, chosen by the
 // caller while the card was still ours, because that is the only side that can
 // see what is already there. It is normally the folder the emulator will load
@@ -954,17 +1239,15 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     // and part new, which is worse than either. It is also over in a second or
     // two on a 32 KB cart, so there is nothing to escape from.
     s_cart_can_stop = (act != CART_ACT_RESTORE);
+    // No screen, no tick: the tick is the screen (and B), and it reaches both
+    // through s_cart_ui. Without one, cart_job_wait() just sleeps between polls.
+    const cart_tick_cb_t tick = ui ? cart_job_tick : NULL;
 
     // The title and summary are REDRAWN here, not inherited. Whatever screen
     // the user came through -- the sheet, the restore confirm, the
     // already-dumped prompt -- this one is about the cartridge, so it says
     // which cartridge for the whole two minutes it is up.
-    cart_layout_progress(ui);
-    cart_draw_header(ui, probed, CART_PROG_HEAD_Y);
-    cart_bar_show(ui, true);
-    lv_bar_set_value(ui->bar, 0, LV_ANIM_OFF);
-    lv_label_set_text(ui->bl, s_cart_can_stop ? "B: Stop" : "");
-    lv_label_set_text(ui->br, "");
+    //
     // "<tag>  0%", NOT "Starting...". The job's label is decided here rather
     // than down in the branches below so the FIRST frame already reads the way
     // every later frame does -- cart_job_tick() prints this exact string with a
@@ -973,12 +1256,18 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     s_cart_tag = (act == CART_ACT_RESTORE) ? "Restoring"
                : (act == CART_ACT_DUMP)    ? "Dumping"
                                            : "Reading the save";
-    {
+    if (ui) {
+        cart_layout_progress(ui);
+        cart_draw_header(ui, probed, CART_PROG_HEAD_Y);
+        cart_bar_show(ui, true);
+        lv_bar_set_value(ui->bar, 0, LV_ANIM_OFF);
+        lv_label_set_text(ui->bl, s_cart_can_stop ? "B: Stop" : "");
+        lv_label_set_text(ui->br, "");
         char line[48];
         snprintf(line, sizeof(line), "%s  0%%", s_cart_tag);
         lv_label_set_text(ui->msg, line);
+        cart_paint();
     }
-    cart_paint();
 
     // THE BAR BELONGS TO THE JOB, AND ONLY TO THE JOB. Opening the session used
     // to own the first CART_OPEN_SPAN% of it, so that the whole operation read
@@ -1038,7 +1327,7 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
                                                      : "The cart refused the write";
             goto finish;
         }
-        if (!cart_job_wait(&st, "restore", cart_job_tick) ||
+        if (!cart_job_wait(&st, "restore", tick) ||
             st.state != ESP_LINK_CART_ST_DONE) {
             cart_abort_job();
             esp_link_dump_cart_status();
@@ -1082,7 +1371,7 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
                                                    : "The cart refused the read";
         goto finish;
     }
-    if (!cart_job_wait(&st, "dump", cart_job_tick) ||
+    if (!cart_job_wait(&st, "dump", tick) ||
         st.state != ESP_LINK_CART_ST_DONE) {
         cart_abort_job();
         esp_link_dump_cart_status();
@@ -1093,11 +1382,13 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
 
 finish:
     s_cart_span = 0;
-    lv_label_set_text(ui->bl, "");
-    lv_label_set_text(ui->msg, "Finishing...");
-    cart_paint();
+    if (ui) {
+        lv_label_set_text(ui->bl, "");
+        lv_label_set_text(ui->msg, "Finishing...");
+        cart_paint();
+    }
     cart_sess_close(&s);
-    cart_layout_sheet(ui);
+    if (ui) cart_layout_sheet(ui);
 
     if (swapped) return CART_JOB_SWAPPED;
 
@@ -1139,115 +1430,71 @@ finish:
     }
 
     // ---- a ROM dump: find what the ESP actually called it, then verify ----
-    lv_label_set_text(ui->msg, "Checking the dump...");
-    cart_bar_show(ui, false);
-    cart_paint();
+    if (ui) {
+        lv_label_set_text(ui->msg, "Checking the dump...");
+        cart_bar_show(ui, false);
+        cart_paint();
+    }
 
-    if (!cart_find_dumped(base, ext, taken, name, sizeof(name))) {
-        snprintf(result, result_sz, "Nothing landed on the card");
+    char rom_path[CART_INDEX_ROM_MAX];
+    if (!cart_rom_finish(&info, base, ext, taken, st.crc32, name, sizeof(name),
+                         rom_path, sizeof(rom_path), result, result_sz,
+                         note, note_sz, NULL)) {
         return CART_JOB_FAIL;
     }
-
-    char path[224];
-    uint32_t size = 0, crc = 0;
-    uint16_t cksum = 0;
-    snprintf(path, sizeof(path), "GBC/%s.%s", name, ext);
-    if (!cart_rom_verify(path, &size, &crc, &cksum)) {
-        snprintf(result, result_sz, "Could not read the dump back");
-        return CART_JOB_FAIL;
-    }
-    printf("[cart_app] %lu bytes, crc32=%08lX, global checksum=%04X "
-           "(header says %04X)\n", (unsigned long)size, (unsigned long)crc,
-           cksum, info.global_checksum);
-
-    bool verdict_ok = false, repro = false;
-    const char *verdict = cart_rom_verdict(&info, path, size, crc, cksum,
-                                           st.crc32, &verdict_ok, &repro);
-    if (!verdict_ok) {
-        snprintf(result, result_sz, "%s", verdict);
-        return CART_JOB_FAIL;
-    }
-
-    // The canonical rename is the app's job, not the harness's: it owns the
-    // session, so it is the side holding a mounted card after sd_give(). On a
-    // repro this never fires — a patched header is what invalidates the CRC32 in
-    // the first place — so a dump keeping its header name is normal, not a miss.
-    const char *pretty = cart_name_lookup(crc);
-    const bool renamed = pretty && cart_rename_to_canonical(crc, name, ext);
-    if (renamed) {
-        snprintf(name, sizeof(name), "%.*s", (int)sizeof(name) - 1, pretty);
-    }
-    snprintf(result, result_sz, "%s", verdict);
-
-#if REPRO_DEPATCH_ON_DUMP
-    // ---- make the dump portable ----
-    //
-    // A repro's dump is useless off this console until its injected save hooks
-    // are neutered, because nothing emulates the cartridge's flash
-    // (docs/cart-batteryless-saves.md §5). Normally a no-op; on a patched
-    // bootleg it rewrites ~20 bytes in place. It writes no second file -- the
-    // old .rpx undo sidecar is gone.
-    //
-    // STRICTLY AFTER cart_rom_verify(). It MODIFIES the file, so a dump patched
-    // before the compare would read back as "SD copy differs from the cart" --
-    // which is the mistake a stale depatched file from an earlier run already
-    // caused once. It also has to be after the rename, so it edits the ROM
-    // under its final name.
-    // Only when the rename really happened: cart_rename_to_canonical() is
-    // best-effort and leaves the files under the old name when it fails.
-    if (renamed) snprintf(path, sizeof(path), "GBC/%s.%s", pretty, ext);
-    if (repro_depatch_file(path, crc)) {
-        // What actually happened, in the user's terms: the bootleg's injected
-        // save hooks are gone and the file is the original game again.
-        // "Save patches removed" described the edit, which only means anything
-        // if you already know the cartridge had been tampered with.
-        snprintf(note, note_sz, "Repro ROM repaired");
-    }
-#endif
-
-    // No "(repro)" suffix any more: the probe's JEDEC answer already coloured
-    // the pip beside the title, it said so BEFORE the dump rather than after,
-    // and two markers for one fact is one too many. `repro` still matters --
-    // it is what makes a dump that no independent check confirmed a PASS
-    // instead of a warning (cart_rom_verdict) -- it just no longer prints.
-    (void)repro;
-    lv_label_set_text(ui->head, name);
+    if (ui) lv_label_set_text(ui->head, name);
     return CART_JOB_OK;
 }
 
-// ================================================================
-// Cart entry point — dispatched from main.c (APP_CART). Never returns.
-// ================================================================
-void run_cart_app(void) {
-    hold_power();                       // a switch flip mid-write must not cut Vcc
-    watchdog_enable(CART_APP_WATCHDOG_MS, true);
-    gpio_write(IOX_AUDIO_EN, 0);        // no audio this whole app
+// One probe session -- "Checking the slot": open a session (lease + 5 V), read
+// the header, close it again. One function for the Cart app and Play Cartridge,
+// so there is one way to ask what is in the slot. On false, `*why`/`*detail`
+// are the screen-ready reason and `*opened` says whether the session itself came
+// up -- which is what separates "nothing in the slot" from "could not look".
+static bool cart_probe_session(esp_link_cart_info_t *info, const char **why,
+                               const char **detail, bool *opened) {
+    cart_sess_t s;
+    bool probed = false;
+    *detail = "";
+    *opened = cart_sess_open(&s, why);
+    if (*opened) {
+        cart_step();
+        if (esp_link_cart_probe(info) && info->logo_ok) {
+            esp_link_dump_cart_info(info);
+            if (info->hdr_checksum == info->hdr_checksum_calc) {
+                probed = true;
+            } else {
+                // The header itself is not reading cleanly, so a multi-minute
+                // dump could only produce garbage. Bad contacts, almost
+                // always - say the thing the user can act on.
+                *why    = "Reseat the cartridge";
+                *detail = "It didn't read cleanly";
+            }
+        } else {
+            // logo_ok IS the cart-detect on this connector: there is no
+            // detect pin, so "no logo at 0x0104" covers both an empty slot
+            // and a cart that is not seated -- which is why this asks for the
+            // cart back rather than announcing there isn't one.
+            *why = "Reinsert the cartridge";
+        }
+    }
+    s_cart_span = 0;
+    if (s_cart_ui) cart_bar_show(s_cart_ui, false);
+    cart_sess_close(&s);
+    return probed;
+}
 
-    // --- LVGL bring-up (the launcher tore it down before dispatching us) ---
-    lv_init();
-    lvgl_free_buffers();
-    if (free_fb) { free(free_fb); free_fb = NULL; }
-    lvgl_fb = front_fb->data;
-    lv_buf1 = (lv_color_t *)write_fb->data;
-    for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t *)lvgl_fb)[i] = 0xFFFF;
-
-    static lv_disp_draw_buf_t draw_buf;
-    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
-    lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res  = DISP_HOR_RES;
-    disp_drv.ver_res  = DISP_VER_RES;
-    disp_drv.flush_cb = lvgl_flush_cb;
-    disp_drv.draw_buf = &draw_buf;
-    lv_disp_drv_register(&disp_drv);
-
-    g_rom_selector_has_bg = false;
-
+// The app's screen, empty: a white full-screen container holding the two bars
+// and the body, every label blank, the bar and the pip hidden. Built on the
+// ACTIVE screen and returned as that container, so it serves both the Cart app
+// (which brings LVGL up itself) and Play Cartridge (which draws it over the ROM
+// picker and deletes the container again when it is done).
+static lv_obj_t *cart_ui_build(cart_ui_t *ui) {
     lv_obj_t *cont = lv_obj_create(lv_scr_act());
     lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
     lv_obj_center(cont);
     lv_obj_set_style_bg_color(cont, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
 
     // ---- the body is EXACTLY the strip between the two bars ----
     //
@@ -1279,11 +1526,10 @@ void run_cart_app(void) {
     lv_obj_set_style_pad_all(body, 0, 0);
     lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
 
-    cart_ui_t ui;
-    create_top_bar(cont, &ui.status_right);
-    create_bottom_bar(cont, &ui.bl, &ui.br);
-    lv_label_set_text(ui.bl, "");
-    lv_label_set_text(ui.br, "");
+    create_top_bar(cont, &ui->status_right);
+    create_bottom_bar(cont, &ui->bl, &ui->br);
+    lv_label_set_text(ui->bl, "");
+    lv_label_set_text(ui->br, "");
 
     #define CART_ROW(var, y, colour)                                          \
         (var) = lv_label_create(body);                                        \
@@ -1295,41 +1541,75 @@ void run_cart_app(void) {
         lv_obj_align((var), LV_ALIGN_TOP_MID, 0, (y));                        \
         lv_label_set_text((var), "")
 
-    CART_ROW(ui.head, 0, 0x101010);
+    CART_ROW(ui->head, 0, 0x101010);
     // BLACK, not the brown it used to be. The brown is the app's ACCENT now --
     // it is the selected row's bar and the progress indicator -- and a line of
     // body text wearing the same colour reads as if it were selected too.
-    CART_ROW(ui.sub,  0, 0x101010);
-    CART_ROW(ui.info, 0, 0x909090);
+    CART_ROW(ui->sub,  0, 0x101010);
+    CART_ROW(ui->info, 0, 0x909090);
     // Braces are load-bearing: CART_ROW is a multi-statement macro with no
     // do/while wrapper, so an unbraced loop body would only run its first line.
-    for (int i = 0; i < CART_ACT_MAX; i++) { CART_ROW(ui.rows[i], 0, 0x101010); }
-    CART_ROW(ui.msg,  0, 0x00796B);
+    for (int i = 0; i < CART_ACT_MAX; i++) { CART_ROW(ui->rows[i], 0, 0x101010); }
+    CART_ROW(ui->msg,  0, 0x00796B);
     #undef CART_ROW
 
-    ui.bar = lv_bar_create(body);
-    lv_obj_set_size(ui.bar, DISP_HOR_RES - 44, 6);
-    lv_bar_set_range(ui.bar, 0, 100);
-    lv_bar_set_value(ui.bar, 0, LV_ANIM_OFF);
+    ui->bar = lv_bar_create(body);
+    lv_obj_set_size(ui->bar, DISP_HOR_RES - 44, 6);
+    lv_bar_set_range(ui->bar, 0, 100);
+    lv_bar_set_value(ui->bar, 0, LV_ANIM_OFF);
     // Styled rather than left to the theme: the default indicator is the theme
     // accent, which on this light theme is close enough to the track to read as
     // an empty bar at 8 px tall.
-    lv_obj_set_style_bg_color(ui.bar, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(ui.bar, lv_color_hex(0x8D6E63), LV_PART_INDICATOR);
-    lv_obj_set_style_radius(ui.bar, 4, LV_PART_MAIN);
-    lv_obj_set_style_radius(ui.bar, 4, LV_PART_INDICATOR);
-    lv_obj_add_flag(ui.bar, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(ui->bar, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ui->bar, lv_color_hex(0x8D6E63), LV_PART_INDICATOR);
+    lv_obj_set_style_radius(ui->bar, 4, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui->bar, 4, LV_PART_INDICATOR);
+    lv_obj_add_flag(ui->bar, LV_OBJ_FLAG_HIDDEN);
 
     // The genuine/reproduction pip. A plain round object rather than a glyph:
     // the UI font has no filled-circle character, and a coloured letter would
     // have to be a letter.
-    ui.dot = lv_obj_create(body);
-    lv_obj_set_size(ui.dot, CART_DOT_SZ, CART_DOT_SZ);
-    lv_obj_set_style_radius(ui.dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(ui.dot, 0, 0);
-    lv_obj_set_style_pad_all(ui.dot, 0, 0);
-    lv_obj_clear_flag(ui.dot, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(ui.dot, LV_OBJ_FLAG_HIDDEN);
+    ui->dot = lv_obj_create(body);
+    lv_obj_set_size(ui->dot, CART_DOT_SZ, CART_DOT_SZ);
+    lv_obj_set_style_radius(ui->dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(ui->dot, 0, 0);
+    lv_obj_set_style_pad_all(ui->dot, 0, 0);
+    lv_obj_clear_flag(ui->dot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ui->dot, LV_OBJ_FLAG_HIDDEN);
+
+    return cont;
+}
+
+// ================================================================
+// Cart entry point — dispatched from main.c (APP_CART). Never returns.
+// ================================================================
+void run_cart_app(void) {
+    hold_power();                       // a switch flip mid-write must not cut Vcc
+    watchdog_enable(CART_APP_WATCHDOG_MS, true);
+    gpio_write(IOX_AUDIO_EN, 0);        // no audio this whole app
+
+    // --- LVGL bring-up (the launcher tore it down before dispatching us) ---
+    lv_init();
+    lvgl_free_buffers();
+    if (free_fb) { free(free_fb); free_fb = NULL; }
+    lvgl_fb = front_fb->data;
+    lv_buf1 = (lv_color_t *)write_fb->data;
+    for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t *)lvgl_fb)[i] = 0xFFFF;
+
+    static lv_disp_draw_buf_t draw_buf;
+    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res  = DISP_HOR_RES;
+    disp_drv.ver_res  = DISP_VER_RES;
+    disp_drv.flush_cb = lvgl_flush_cb;
+    disp_drv.draw_buf = &draw_buf;
+    lv_disp_drv_register(&disp_drv);
+
+    g_rom_selector_has_bg = false;
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0xFFFFFF), 0);
+
+    cart_ui_t ui;
+    cart_ui_build(&ui);
 
     // Published before the first cart_housekeeping() can run: the top-bar clock
     // is reached through this pointer.
@@ -1388,7 +1668,6 @@ void run_cart_app(void) {
 
     // ---- the app loop: probe, offer, act, report, round again ----
     while (gate_go && !power_off) {
-        cart_sess_t s;
         const char *why = "Something went wrong";
         esp_link_cart_info_t info = {0};
         bool probed = false;
@@ -1432,30 +1711,9 @@ void run_cart_app(void) {
         if (saves && sd_mount_retry("cart_app-scan")) cart_scan_saves(saves);
 
         const char *detail = "";
-        if (cart_sess_open(&s, &why)) {
-            cart_step();
-            if (esp_link_cart_probe(&info) && info.logo_ok) {
-                esp_link_dump_cart_info(&info);
-                if (info.hdr_checksum == info.hdr_checksum_calc) {
-                    probed = true;
-                } else {
-                    // The header itself is not reading cleanly, so a multi-minute
-                    // dump could only produce garbage. Bad contacts, almost
-                    // always - say the thing the user can act on.
-                    why    = "Reseat the cartridge";
-                    detail = "It didn't read cleanly";
-                }
-            } else {
-                // logo_ok IS the cart-detect on this connector: there is no
-                // detect pin, so "no logo at 0x0104" covers both an empty slot
-                // and a cart that is not seated -- which is why this asks for the
-                // cart back rather than announcing there isn't one.
-                why = "Reinsert the cartridge";
-            }
-        }
-        s_cart_span = 0;
-        cart_bar_show(&ui, false);
-        cart_sess_close(&s);
+        bool opened = false;    // only Play Cartridge tells these apart
+        probed = cart_probe_session(&info, &why, &detail, &opened);
+        (void)opened;
 
         if (!probed) {
             // `why` IS the heading here, and each one is the thing to DO about
@@ -1917,6 +2175,896 @@ void run_cart_app(void) {
     sleep_ms(100);
     watchdog_reboot(0, 0, 0);
     while (1) tight_loop_contents();
+}
+
+// ============================================================================
+// Play Cartridge -- the ROM picker's first row
+// ============================================================================
+//
+// The Cart app's Dump ROM and Dump Save, then sd.h's load_cart_rom_file(), as
+// one press -- and every save after that written back with the Cart app's Write
+// Save. Nothing here talks to the ESP or the SD lease itself: the cartridge work
+// is cart_probe_session() and cart_run_job(), the same calls behind the Cart
+// app's rows, and the ROM comes off the card exactly as an SD pick's does.
+//
+// What the user sees:
+//   - A cartridge the card already holds a dump of launches like any ROM on the
+//     card: the ordinary SD black screen (shutdown_lcd, from the moment A goes
+//     down), then the game. Reading the cartridge's save is part of loading and
+//     has no screen of its own.
+//   - One it has not seen is dumped first, on the Cart app's own Dump ROM
+//     progress screen -- once, and it is how the user sees what is being read.
+//   - The session plays the CARTRIDGE'S save. With none for the game on the
+//     card it is simply taken; with both present and the same, nothing is asked;
+//     only when they differ does "Saves don't match" ask which to keep.
+//   - Every save of the session goes back onto the cartridge: every save path in
+//     the firmware ends in write_cart_ram_file(), which calls
+//     cart_play_write_back().
+//
+// THE SAVE CROSSES THE SLOT THROUGH ONE FOLDER, CART_PLAY_STAGE. Dump Save writes
+// it there rather than over the card's save, which is only touched once it has
+// been decided what goes where; Write Save reads it from there on the way back.
+// Nothing is left in it afterwards.
+//
+// BATTERYLESS REPROS PLAY FROM THE CARD'S SAVE ONLY. Their SRAM has no battery
+// behind it -- it reads back power-on noise and forgets what is written to it --
+// and their real save lives in flash, which cannot be written yet
+// (docs/cart-batteryless-saves.md, docs/cart-flashing.md). So after the one dump
+// they play exactly like an SD ROM: no save read, no prompt, no write-back.
+// Recognised from the ROM (the save copier plus a proven flash driver -- the
+// machinery exists BECAUSE there is no battery), once, and kept in the index.
+//
+// OUR RTC IS THE CLOCK. Time is counted by the console's clock and never by the
+// cartridge's crystal: the session starts from its save's own clock registers
+// brought up to now by OUR clock (cart_play_apply_clock), the console's clock is
+// what advances them while it runs (gb_rtc_wall_apply), and every write-back
+// puts them onto the cartridge's RTC chip too (CART_PLAY_WRITE_RTC). That is
+// also what keeps a clock game self-consistent: the offsets the game saves in
+// RAM (Gen 2's wStart*, which Game Clock Sync sets from our clock) are measured
+// against OUR registers, so ours are the ones that belong beside that RAM.
+// Registers are never SET from the wall clock -- that broke Prism and Crystal
+// ([[project_cart_rtc_wallclock]]); our clock only ever advances them.
+//
+// THE ONE RULE ABOUT THE PANEL: nothing is painted behind the SD black.
+// lvgl_flush_cb() waits for a scanvideo vblank and shutdown_lcd() stops
+// scanvideo, so a paint there blocks until the watchdog fires. That is why
+// cart_run_job() runs here with NO screen for the save work, and why the two
+// screens this flow does show come up through start_lcd() first -- the same
+// thing load_cart_rom_file()'s own failure path does before the picker repaints.
+
+// Write the clock registers onto the cartridge with every save (the 48-byte
+// block after the RAM; the ESP's restore_sav() hands it to mbc3_rtc_write()).
+// A switch for one reason only: mbc3_rtc_write() had never run on hardware when
+// this went in (docs/cart-saves-rtc.md P5) -- 0 writes RAM alone, leaving the
+// cartridge's clock chip to its own crystal.
+#ifndef CART_PLAY_WRITE_RTC
+#define CART_PLAY_WRITE_RTC 1
+#endif
+
+// "Run cart save on its own" keeps its battery save and states in the game's
+// save folder name plus this, so the card's own playthrough is never touched.
+#define CART_PLAY_ONE_OFF_SUFFIX "_CART"
+
+#define CART_PLAY_STAGE_DIR "GBC/Saves/" CART_PLAY_STAGE
+#define CART_PLAY_STAGE_SAV CART_PLAY_STAGE_DIR "/save.sav"
+
+// What the picker's hint bar says when a launch cannot go ahead -- the same
+// place "SD read failed" goes when an SD pick fails. Short on purpose: the same
+// bar carries "A: Retry" on its right.
+#define CART_PLAY_WHY_NO_CART "No cartridge"
+#define CART_PLAY_WHY_RESEAT  "Reseat the cart"
+#define CART_PLAY_WHY_UNSUP   "Cart not supported"
+#define CART_PLAY_WHY_PORT    "Cart port error"
+#define CART_PLAY_WHY_SWAP    "Cart changed"
+#define CART_PLAY_WHY_SD      "SD read failed"
+#define CART_PLAY_WHY_DUMP    "Dump failed"
+#define CART_PLAY_WHY_SAVE    "Save read failed"
+#define CART_PLAY_WHY_MEM     "Out of memory"
+
+// ------------------------------------------------------------ session state
+
+typedef struct {
+    bool     active;
+    bool     one_off;       // "Run cart save on its own"
+    bool     write_back;    // saves go back onto the cartridge
+    bool     have_clock;    // `clock` is the session save's RTC block
+    esp_link_cart_info_t info;              // the launch probe: WHICH cartridge
+    uint8_t  clock[GB_RTC_TAIL_BYTES];
+} cart_play_t;
+
+static cart_play_t s_play;
+
+bool cart_play_session_active(void) { return s_play.active; }
+bool cart_play_one_off(void)        { return s_play.active && s_play.one_off; }
+
+void cart_play_session_end(void) {
+    if (s_play.active) printf("[cart_play] session over\n");
+    memset(&s_play, 0, sizeof(s_play));
+    g_save_dir_override[0] = '\0';
+}
+
+// Start the session's clock from its save's clock block, brought up to now by
+// OUR clock -- gb_rtc_tail_load() adds the time since the block was written.
+// After a .sav load this is what the load already did; after an auto-state it
+// is the fix: a state's registers are as old as the state (it carries no
+// timestamp), and every save of this session writes them onto the cartridge,
+// so starting from them would set the cartridge's clock back by that much.
+void cart_play_apply_clock(struct gb_s *gb) {
+    if (!s_play.active || !s_play.have_clock) return;
+    gb_rtc_tail_load(gb, s_play.clock);
+    gen2_clock_arm();       // the registers just moved: re-check a Gen 2 clock now
+    printf("[cart_play] clock: the save's, brought up to now by the console's\n");
+}
+
+// ---------------------------------------------------------------- the ROM
+
+// Is the file at `path` a dump of the cartridge `info` describes? Its size must
+// be the header's ROM size -- which also turns away a dump that stopped part
+// way -- and its header must carry every field the probe read.
+static bool cart_play_rom_matches(const char *path, const esp_link_cart_info_t *info) {
+    FILINFO fno;
+    if (f_stat(path, &fno) != FR_OK || (uint32_t)fno.fsize != info->rom_bytes) return false;
+
+    FIL *f = (FIL *)malloc(sizeof(FIL));        // ~560 bytes: not on the stack
+    if (!f) return false;
+    uint8_t h[0x150 - 0x134];                   // 0x0134-0x014F
+    UINT br = 0;
+    bool ok = (f_open(f, path, FA_READ) == FR_OK);
+    if (ok) {
+        ok = f_lseek(f, 0x134) == FR_OK && f_read(f, h, sizeof(h), &br) == FR_OK &&
+             br == sizeof(h);
+        f_close(f);
+    }
+    free(f);
+    if (!ok) return false;
+
+    #define CART_H(a) h[(a) - 0x134]
+    const uint8_t tl = info->title_len < 16 ? info->title_len : 16;
+    return memcmp(h, info->title, tl) == 0 &&
+           CART_H(0x143) == info->cgb_flag &&
+           CART_H(0x147) == info->cart_type &&
+           CART_H(0x148) == info->rom_size_code &&
+           CART_H(0x149) == info->ram_size_code &&
+           CART_H(0x14D) == info->hdr_checksum &&
+           (uint16_t)((CART_H(0x14E) << 8) | CART_H(0x14F)) == info->global_checksum;
+    #undef CART_H
+}
+
+// This cartridge's ROM on the card: the index first, then every name a dump of
+// it would have been written under -- the header title, its _2.._9, and the
+// underscored names older builds used (cart_existing_dump walks the same list).
+// Card mounted. `*bl` is the index's batteryless verdict, UNKNOWN when the file
+// was found by name; `*indexed` whether the index already names this file.
+static bool cart_play_find_rom(const esp_link_cart_info_t *info, char *rom, size_t rom_sz,
+                               uint8_t *bl, bool *indexed) {
+    *bl = CART_BL_UNKNOWN;
+    *indexed = false;
+
+    cart_index_rec_t *r = (cart_index_rec_t *)malloc(sizeof(*r));
+    if (r && cart_index_find(info, r)) {
+        if (cart_play_rom_matches(r->rom, info)) {
+            snprintf(rom, rom_sz, "%s", r->rom);
+            *bl = r->batteryless;
+            *indexed = true;
+            free(r);
+            return true;
+        }
+        printf("[cart_play] index names %s, which is gone or not this cartridge\n", r->rom);
+    }
+    free(r);
+
+    char base[ESP_LINK_CART_NAME_MAX], legacy[ESP_LINK_CART_NAME_MAX];
+    char cand[ESP_LINK_CART_NAME_MAX + 8];
+    const char *ext = (info->cgb_flag == 0x80 || info->cgb_flag == 0xC0) ? "gbc" : "gb";
+    cart_base_name(info, base, sizeof(base));
+    sd_sanitise_name(base, legacy, sizeof(legacy));
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1 && strcmp(legacy, base) == 0) break;
+        for (int i = 1; i < 10; i++) {
+            cart_candidate_name(pass ? legacy : base, i, cand, sizeof(cand));
+            snprintf(rom, rom_sz, "GBC/%s.%s", cand, ext);
+            if (cart_play_rom_matches(rom, info)) return true;
+            watchdog_update();
+        }
+    }
+    rom[0] = '\0';
+    return false;
+}
+
+// The file a Dump ROM that just ran CREATED, if any: a candidate name that was
+// free before it (`taken`, snapshotted then) and exists now. Only for taking a
+// dump that failed off the card -- deliberately NOT cart_find_dumped(), whose
+// fallbacks hand back files that were already there, and deleting one of those
+// would throw away a ROM the user had.
+static bool cart_play_new_dump(const char *base, const char *ext, uint16_t taken,
+                               char *path, size_t path_sz) {
+    char cand[ESP_LINK_CART_NAME_MAX + 8];
+    FILINFO fno;
+    for (int i = 1; i < 10; i++) {
+        if (taken & (1u << i)) continue;
+        cart_candidate_name(base, i, cand, sizeof(cand));
+        snprintf(path, path_sz, "GBC/%s.%s", cand, ext);
+        if (f_stat(path, &fno) == FR_OK) return true;
+    }
+    return false;
+}
+
+// Does this cartridge keep its save in flash rather than battery-backed SRAM?
+// The evidence the de-patcher's own gate rests on (repro_scan_patches): a copy
+// from a ROM window into cart SRAM, AND a flash driver proven by what is
+// installed in WRAM or the boot stub's call into the copier. All of it survives
+// de-patching -- only the CALLS are neutered -- so a dump from this console is
+// recognised as readily as a raw one. A cartridge whose chip answered the JEDEC
+// probe as mask ROM cannot carry any of it, so the scan is skipped for those.
+static uint8_t cart_play_batteryless(const esp_link_cart_info_t *info,
+                                     const uint8_t *img, uint32_t size) {
+    if (info->is_flash == ESP_LINK_CART_FL_NO) return CART_BL_NO;
+    if (!img || !repro_has_save_copier(img, size)) return CART_BL_NO;
+    uint16_t drv[REPRO_MAX_DRIVERS];
+    uint32_t boot_off = 0;
+    if (repro_proven_drivers(img, size, drv, REPRO_MAX_DRIVERS) > 0 ||
+        repro_find_boot_restore(img, size, &boot_off)) {
+        return CART_BL_YES;
+    }
+    return CART_BL_NO;
+}
+
+// ------------------------------------------------------------ the save files
+
+// -1: the card holds no save for this game (missing or empty) -- nothing to
+// protect, so the cartridge's is simply taken. 1: the same save. 0: different.
+//
+// Only the RAM counts. A clock block is live registers plus a timestamp, so it
+// differs between any two reads by construction. MBC2 cells are four bits wide
+// and the high nibble is whatever the bus held, so only the low one counts there.
+//
+// LOGGED IN FULL, because this is the one decision in a launch nobody can see:
+// the serial log is where "why did it ask me" (or "why didn't it") gets
+// answered. Both files and their sizes, a CRC32 of each side's RAM (the zlib/
+// No-Intro one, so it can be checked on a PC), and on a mismatch how many bytes
+// differ and the first of them. It runs to the end rather than stopping at the
+// first difference for that reason -- 32 KB, a few milliseconds.
+static int cart_play_save_same(const char *sd, const char *cart, uint32_t ram_bytes,
+                               bool mbc2) {
+    FILINFO fno_sd, fno_cart;
+    const bool have_sd = (f_stat(sd, &fno_sd) == FR_OK);
+    if (!have_sd || fno_sd.fsize == 0) {
+        printf("[cart_play] compare: %s is %s -- nothing on the card to keep, "
+               "taking the cartridge's\n", sd, have_sd ? "empty" : "not there");
+        return -1;
+    }
+    if (f_stat(cart, &fno_cart) != FR_OK) fno_cart.fsize = 0;
+    printf("[cart_play] compare: card %s (%lu B) vs cartridge %s (%lu B), "
+           "first %lu B%s\n", sd, (unsigned long)fno_sd.fsize, cart,
+           (unsigned long)fno_cart.fsize, (unsigned long)ram_bytes,
+           mbc2 ? ", low nibbles only (MBC2)" : "");
+    if ((uint32_t)fno_sd.fsize < ram_bytes) {
+        printf("[cart_play] compare: the card's file is shorter than the "
+               "cartridge's RAM -- a different save\n");
+        return 0;                                   // cannot be this cart's save
+    }
+
+    const uint8_t mask = mbc2 ? 0x0F : 0xFF;
+    FIL *f = (FIL *)malloc(2 * sizeof(FIL));
+    uint8_t *buf = (uint8_t *)malloc(2 * 1024);
+    bool open_a = false, open_b = false;
+    uint32_t crc_sd = 0, crc_cart = 0, diffs = 0, first = 0;
+    uint8_t first_sd = 0, first_cart = 0;
+    int same = 0;
+    if (!f || !buf) goto done;
+    if (f_open(&f[0], sd, FA_READ) != FR_OK) goto done;
+    open_a = true;
+    if (f_open(&f[1], cart, FA_READ) != FR_OK) goto done;
+    open_b = true;
+
+    same = 1;
+    for (uint32_t off = 0; off < ram_bytes; ) {
+        const UINT n = (UINT)((ram_bytes - off) > 1024u ? 1024u : (ram_bytes - off));
+        UINT na = 0, nb = 0;
+        if (f_read(&f[0], buf, n, &na) != FR_OK || f_read(&f[1], buf + 1024, n, &nb) != FR_OK ||
+            na != n || nb != n) {
+            printf("[cart_play] compare: short read at 0x%05lX -- treating as different\n",
+                   (unsigned long)off);
+            same = 0;
+            goto done;
+        }
+        for (UINT i = 0; i < n; i++) {
+            buf[i] &= mask;                         // what is compared is what is hashed
+            buf[1024 + i] &= mask;
+            if (buf[i] != buf[1024 + i]) {
+                if (diffs == 0) {
+                    first = off + i;
+                    first_sd = buf[i];
+                    first_cart = buf[1024 + i];
+                }
+                diffs++;
+            }
+        }
+        crc_sd   = crc32_update(crc_sd, buf, n);
+        crc_cart = crc32_update(crc_cart, buf + 1024, n);
+        off += n;
+        watchdog_update();
+    }
+    same = (diffs == 0);
+    printf("[cart_play] compare: card crc32=%08lX  cartridge crc32=%08lX\n",
+           (unsigned long)crc_sd, (unsigned long)crc_cart);
+    if (same) {
+        printf("[cart_play] compare: the same save\n");
+    } else {
+        printf("[cart_play] compare: %lu of %lu bytes differ, first at 0x%05lX "
+               "(card %02X, cartridge %02X)\n", (unsigned long)diffs,
+               (unsigned long)ram_bytes, (unsigned long)first, first_sd, first_cart);
+    }
+done:
+    if (open_a) f_close(&f[0]);
+    if (open_b) f_close(&f[1]);
+    free(buf);
+    free(f);
+    return same;
+}
+
+// Write `dst` as the first `ram_bytes` of `ram_src`, followed -- when
+// `clock_src` is given and has one -- by the 48-byte clock block that follows
+// the RAM in `clock_src`. Everything is read before anything is written, so
+// `dst` may be `ram_src`. Card mounted, folder existing.
+static bool cart_play_save_compose(const char *dst, const char *ram_src,
+                                   const char *clock_src, uint32_t ram_bytes) {
+    uint8_t *img = (uint8_t *)malloc(ram_bytes + GB_RTC_TAIL_BYTES);
+    FIL *f = (FIL *)malloc(sizeof(FIL));
+    bool ok = false;
+    uint32_t len = 0;
+    UINT br = 0, bw = 0;
+    if (!img || !f) goto done;
+
+    if (ram_bytes) {
+        if (f_open(f, ram_src, FA_READ) != FR_OK) goto done;
+        while (len < ram_bytes) {
+            const UINT n = (UINT)((ram_bytes - len) > 4096u ? 4096u : (ram_bytes - len));
+            if (f_read(f, img + len, n, &br) != FR_OK || br != n) break;
+            len += br;
+            watchdog_update();
+        }
+        f_close(f);
+        if (len != ram_bytes) goto done;
+    }
+    if (clock_src && f_open(f, clock_src, FA_READ) == FR_OK) {
+        if (f_lseek(f, ram_bytes) == FR_OK &&
+            f_read(f, img + len, GB_RTC_TAIL_BYTES, &br) == FR_OK && br == GB_RTC_TAIL_BYTES) {
+            len += GB_RTC_TAIL_BYTES;
+        }
+        f_close(f);
+    }
+
+    if (f_open(f, dst, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) goto done;
+    ok = (len == 0) || (f_write(f, img, len, &bw) == FR_OK && bw == len);
+    if (f_close(f) != FR_OK) ok = false;
+done:
+    free(f);
+    free(img);
+    if (!ok) printf("[cart_play] could not write %s\n", dst);
+    return ok;
+}
+
+// The 48-byte clock block that follows the RAM in `path`.
+static bool cart_play_read_clock(const char *path, uint32_t ram_bytes,
+                                 uint8_t out[GB_RTC_TAIL_BYTES]) {
+    FIL *f = (FIL *)malloc(sizeof(FIL));
+    if (!f) return false;
+    UINT br = 0;
+    bool ok = false;
+    if (f_open(f, path, FA_READ) == FR_OK) {
+        ok = f_lseek(f, ram_bytes) == FR_OK &&
+             f_read(f, out, GB_RTC_TAIL_BYTES, &br) == FR_OK && br == GB_RTC_TAIL_BYTES;
+        f_close(f);
+    }
+    free(f);
+    return ok;
+}
+
+// One clock block, for the log: day counter, time, the halt and day-overflow
+// flags, and the Unix time it was stamped with.
+static void cart_play_log_clock(const char *who, const char *path, uint32_t ram_bytes) {
+    uint8_t t[GB_RTC_TAIL_BYTES];
+    if (!cart_play_read_clock(path, ram_bytes, t)) {
+        printf("[cart_play] clock: %-9s none in %s\n", who, path);
+        return;
+    }
+    const unsigned day = (unsigned)t[12] | ((unsigned)(t[16] & 0x01u) << 8);
+    const uint32_t ts = (uint32_t)t[40] | ((uint32_t)t[41] << 8) |
+                        ((uint32_t)t[42] << 16) | ((uint32_t)t[43] << 24);
+    printf("[cart_play] clock: %-9s day %3u %02u:%02u:%02u%s%s, stamped %lu\n",
+           who, day, t[8], t[4], t[0], (t[16] & 0x40u) ? " HALTED" : "",
+           (t[16] & 0x80u) ? " DAY-OVERFLOW" : "", (unsigned long)ts);
+}
+
+#if CART_PLAY_WRITE_RTC
+// Bring the clock block after the RAM in `path` up to NOW by our clock, in place.
+// The ESP writes a block's registers onto the cartridge exactly as it finds them
+// (rtc_tail_parse ignores the timestamp), so a block that is hours old would set
+// the cartridge's clock back by hours. The same arithmetic and the same rule --
+// forward only, both ends known -- as gb_rtc_tail_load() on the console's loads.
+// A file with no block is left alone and is not an error.
+static void cart_play_clock_to_now(const char *path, uint32_t ram_bytes) {
+    uint8_t t[GB_RTC_TAIL_BYTES];
+    if (!cart_play_read_clock(path, ram_bytes, t)) return;
+    const uint32_t saved = (uint32_t)t[40] | ((uint32_t)t[41] << 8) |
+                           ((uint32_t)t[42] << 16) | ((uint32_t)t[43] << 24);
+    const uint32_t now = sd_wall_clock_unix();
+    if (saved == 0 || now == 0 || now <= saved) return;
+    union cart_rtc r;
+    for (unsigned i = 0; i < 5; i++) r.bytes[i] = t[i * 4];
+    if (gb_rtc_regs_advance(&r, now - saved)) {
+        for (unsigned i = 0; i < 5; i++) {
+            t[i * 4]      = r.bytes[i];       // current
+            t[20 + i * 4] = r.bytes[i];       // latched, in step (gb_rtc_advance)
+        }
+    }
+    t[40] = (uint8_t)now;          t[41] = (uint8_t)(now >> 8);
+    t[42] = (uint8_t)(now >> 16);  t[43] = (uint8_t)(now >> 24);
+
+    FIL *f = (FIL *)malloc(sizeof(FIL));
+    if (!f) return;
+    UINT bw = 0;
+    if (f_open(f, path, FA_WRITE) == FR_OK) {
+        if (f_lseek(f, ram_bytes) != FR_OK || f_write(f, t, sizeof(t), &bw) != FR_OK ||
+            bw != sizeof(t)) {
+            printf("[cart_play] could not bring the clock in %s up to now\n", path);
+        }
+        f_close(f);
+    }
+    free(f);
+}
+#endif
+
+static void cart_play_stage_clear(void) {
+    f_unlink(CART_PLAY_STAGE_SAV);
+    f_unlink(CART_PLAY_STAGE_DIR);
+}
+
+// ------------------------------------------------------------ the screens
+
+static lv_obj_t *s_play_cont = NULL;
+static cart_ui_t s_play_ui;
+
+// The Cart app's screen, over the ROM picker's. Built on first use; deleted by
+// cart_play_ui_drop(), which leaves the picker's own objects as they were.
+static cart_ui_t *cart_play_ui(void) {
+    if (!s_play_cont) {
+        // The bars take the picker's backdrop styling when they are created;
+        // this is the Cart app's plain white screen.
+        const bool had_bg = g_rom_selector_has_bg;
+        g_rom_selector_has_bg = false;
+        s_play_cont = cart_ui_build(&s_play_ui);
+        g_rom_selector_has_bg = had_bg;
+    }
+    // cart_housekeeping() and cart_job_tick() reach the screen through this.
+    s_cart_ui = &s_play_ui;
+    return &s_play_ui;
+}
+
+static void cart_play_ui_drop(void) {
+    if (s_play_cont) {
+        lv_obj_del(s_play_cont);
+        s_play_cont = NULL;
+    }
+    s_cart_ui = NULL;
+}
+
+// Put this flow's screen up. The panel is shut down behind the SD black, and
+// LVGL must not paint there (see the section comment), so it comes back first
+// -- onto a frame cleared to the screen's white, the clean frame run_cart_app()
+// starts from too, rather than onto whatever the picker left in it -- and the
+// screen is painted over that. Just a paint when the panel is already up.
+//
+// The clear goes behind LVGL's back, and LVGL repaints only what it knows is
+// dirty -- so the whole screen is invalidated with it, or a screen LVGL had
+// already drawn would come back as white holes around its changed labels.
+static void cart_play_show(void) {
+    if (!lcd_is_on()) {
+        for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t *)lvgl_fb)[i] = 0xFFFF;
+        lv_obj_invalidate(lv_scr_act());
+        start_lcd(false, false);
+    }
+    cart_paint();
+}
+
+enum { CART_PICK_CANCEL = 0, CART_PICK_CART, CART_PICK_SD, CART_PICK_ONE_OFF, CART_PICK_SAME };
+
+// "Saves don't match": the one question this flow asks, and only when BOTH saves
+// exist and differ. The slot is off while it is up, so nothing is waiting on
+// it. Same loop as cart_exists_prompt(), one row longer. `*off`: the switch was
+// flipped or the battery gave up, which the picker then handles.
+//
+// Centred as one block by the sheet's arithmetic (cart_layout_sheet) with three
+// rows: head 13 + 2 + sub 13 + 6 + rows (2 * 15 + 13) = 77 of 104, from y 13.
+#define CART_PLAY_PROMPT_Y 13
+static int cart_play_prompt(cart_ui_t *ui, const esp_link_cart_info_t *info, bool *off) {
+    static const char *const rows[3] = {
+        "Keep cartridge save", "Keep SD card save", "Run cart save on its own",
+    };
+    *off = false;
+
+    cart_clear_sheet(ui);
+    lv_obj_align(ui->head, LV_ALIGN_TOP_MID, 0, CART_PLAY_PROMPT_Y);
+    lv_obj_align(ui->sub,  LV_ALIGN_TOP_MID, 0, CART_PLAY_PROMPT_Y + 15);
+    for (int i = 0; i < 3; i++) {
+        lv_obj_align(ui->rows[i], LV_ALIGN_TOP_MID, 0, CART_PLAY_PROMPT_Y + 34 + i * 15);
+        lv_label_set_text(ui->rows[i], rows[i]);
+    }
+    // Which cartridge, pip and all, from the one place that draws it.
+    cart_draw_header(ui, info, CART_PLAY_PROMPT_Y);
+    lv_label_set_text(ui->sub, "Saves don't match");
+    cart_rows_show(ui, 3);
+    lv_label_set_text(ui->bl, "B: Back");
+    lv_label_set_text(ui->br, "A: Choose");
+
+    // The cursor starts on the cartridge: it is what the user sat down to play.
+    int sel = 0;
+    bool redraw = true;
+    read_io_expander_states(0);
+    // Seeded from what is held RIGHT NOW ([[project_button_handoff_gate]]).
+    bool pa = !gpio_read(IOX_B_A),  pb = !gpio_read(IOX_B_B);
+    bool pu = !gpio_read(IOX_B_UP), pd = !gpio_read(IOX_B_DOWN);
+    for (;;) {
+        watchdog_update();
+        if (cart_housekeeping()) { *off = true; return CART_PICK_CANCEL; }
+        if (redraw) {
+            redraw = false;
+            for (int i = 0; i < 3; i++) cart_row_style(ui->rows[i], i == sel, true);
+            cart_play_show();
+        }
+        if (!gpio_read(GPIO_IOX_nINT)) {
+            read_io_expander_states(0);
+            const bool a = !gpio_read(IOX_B_A),  b = !gpio_read(IOX_B_B);
+            const bool u = !gpio_read(IOX_B_UP), d = !gpio_read(IOX_B_DOWN);
+            if (u && !pu) { sel = (sel + 2) % 3; redraw = true; }
+            if (d && !pd) { sel = (sel + 1) % 3; redraw = true; }
+            if (a && !pa) return CART_PICK_CART + sel;
+            if (b && !pb) return CART_PICK_CANCEL;
+            pa = a; pb = b; pu = u; pd = d;
+        }
+        cart_pump();
+        sleep_ms(CART_APP_LOOP_MS);
+    }
+}
+
+// ------------------------------------------------------------ the launch
+
+typedef struct {
+    esp_link_cart_info_t info;
+    char    rom[CART_INDEX_ROM_MAX];            // "GBC/NAME.ext", from the card root
+    char    base[ESP_LINK_CART_NAME_MAX];       // what a first dump is written as
+    char    sd_sav[256];                        // the game's save on the card
+    char    folder[200];                        // a one-off session's save folder
+    char    path[256];
+    char    result[80];
+    char    note[48];
+    uint8_t clock[GB_RTC_TAIL_BYTES];
+} cart_play_ctx_t;
+
+bool cart_play_launch(const char **why_out) {
+    const uint32_t t0 = to_ms_since_boot(get_absolute_time());
+    *why_out = NULL;
+
+    // Paths and the probe on the HEAP: this runs inside the ROM picker's frame,
+    // on an 8 KB stack ([[feedback_big_buffers_heap]]).
+    cart_play_ctx_t *c = (cart_play_ctx_t *)calloc(1, sizeof(*c));
+    if (!c) {
+        *why_out = CART_PLAY_WHY_MEM;
+        return false;
+    }
+
+    const char *why = NULL, *probe_why = NULL, *probe_detail = NULL;
+    const char *ext = "gb";
+    uint16_t taken = 0;
+    uint8_t bl = CART_BL_UNKNOWN;
+    bool opened = false, indexed = false, known = false, has_save = false, fits = false;
+    bool read_save = false, ok = false, loaded = false, dumping = false;
+    bool one_off = false, write_back = false, have_clock = false;
+    int pick = CART_PICK_SAME;
+    cart_job_result_t jr = CART_JOB_FAIL;
+
+    // No bar on anything below unless a screen asks for one.
+    s_cart_ui   = NULL;
+    s_cart_span = 0;
+
+    // ---- the SD black screen, from the moment A goes down, as for any ROM ----
+    shutdown_lcd(false, false);
+
+    // ---- the co-processor, as the Cart app wakes it ----
+    const bool esp_was_on = bt_esp_is_powered();
+    bt_esp_power_up_blocking();
+
+    // ---- what is in the slot: the Cart app's own "Checking the slot" ----
+    // Pressing A on this row is the user saying "use the slot", which is what
+    // puts 5 V on the connector -- the thing the Cart app's gate screen asks for.
+    if (!cart_probe_session(&c->info, &probe_why, &probe_detail, &opened)) {
+        printf("[cart_play] %s %s\n", probe_why, probe_detail);
+        why = !opened            ? CART_PLAY_WHY_PORT
+            : !c->info.logo_ok   ? CART_PLAY_WHY_NO_CART
+                                 : CART_PLAY_WHY_RESEAT;
+        goto out;
+    }
+    if (c->info.mbc == ESP_LINK_CART_MBC_UNKNOWN) { why = CART_PLAY_WHY_UNSUP; goto out; }
+
+    has_save = (c->info.ram_bytes > 0 || c->info.has_rtc);
+    // The emulator's cart RAM is one 32 KB block (GB_CART_RAM_ALLOC): a bigger
+    // save can be neither loaded whole nor written back whole.
+    fits = (c->info.ram_bytes <= GB_CART_RAM_ALLOC);
+    ext  = (c->info.cgb_flag == 0x80 || c->info.cgb_flag == 0xC0) ? "gbc" : "gb";
+
+    // ---- its ROM on the card (the probe session left the card mounted) ----
+    if (!sd_mount_retry("cart_play")) { why = CART_PLAY_WHY_SD; goto out; }
+    known = cart_play_find_rom(&c->info, c->rom, sizeof(c->rom), &bl, &indexed);
+    read_save = has_save && fits && bl != CART_BL_YES;
+    printf("[cart_play] %s%s\n", known ? c->rom : "not on the card: dumping it",
+           read_save ? ", reading its save" : "");
+    // Every launch says what happens to the save, including when nothing does.
+    if (!has_save) {
+        printf("[cart_play] compare: skipped -- this cartridge has no save RAM\n");
+    } else if (!fits) {
+        printf("[cart_play] compare: skipped -- a %lu KB save is more than the "
+               "emulator's cart RAM, so the card's is played and nothing is "
+               "written back\n", (unsigned long)(c->info.ram_bytes / 1024u));
+    } else if (bl == CART_BL_YES) {
+        printf("[cart_play] compare: skipped -- batteryless cartridge (the index "
+               "says so), so the card's save is the save\n");
+    }
+
+    // ---- first time: the Cart app's Dump ROM, progress screen and all ----
+    if (!known) {
+        cart_base_name(&c->info, c->base, sizeof(c->base));
+        // The same snapshot cart_run_job() takes inside, so a dump that fails
+        // can be told apart from files that were already on the card.
+        taken = cart_name_taken_mask(c->base, ext);
+        cart_play_ui();
+        cart_play_show();
+        dumping = true;
+        jr = cart_run_job(&s_play_ui, CART_ACT_DUMP, &c->info, "", NULL, NULL,
+                          c->result, sizeof(c->result), c->note, sizeof(c->note));
+        if (jr != CART_JOB_OK) {
+            printf("[cart_play] dump: %s\n", c->result);
+            // Stopped on purpose (B, or the switch) is not a failure to report.
+            why = (jr == CART_JOB_SWAPPED) ? CART_PLAY_WHY_SWAP
+                : (s_cart_stop || s_cart_power_off) ? NULL : CART_PLAY_WHY_DUMP;
+            goto out;
+        }
+        dumping = false;                    // a verified dump: it stays
+        // cart_run_job() recorded it in the index under its final name.
+        if (!sd_mount_retry("cart_play") ||
+            !cart_play_find_rom(&c->info, c->rom, sizeof(c->rom), &bl, &indexed)) {
+            why = CART_PLAY_WHY_SD;
+            goto out;
+        }
+    } else if (!indexed) {
+        cart_index_put(&c->info, c->rom, bl);   // a dump from before the index
+    }
+
+    // ---- the cartridge's save: the Cart app's Dump Save, into the transfer
+    // folder, with no screen (it is part of loading) ----
+    if (read_save) {
+        jr = cart_run_job(NULL, CART_ACT_BACKUP, &c->info, "", CART_PLAY_STAGE, NULL,
+                          c->result, sizeof(c->result), c->note, sizeof(c->note));
+        if (jr != CART_JOB_OK) {
+            printf("[cart_play] save: %s\n", c->result);
+            why = (jr == CART_JOB_SWAPPED) ? CART_PLAY_WHY_SWAP : CART_PLAY_WHY_SAVE;
+            goto out;
+        }
+    }
+
+    // ---- the ROM into PSRAM: sd.h's load, exactly as for an SD pick ----
+    if (!load_cart_rom_file(c->rom, true)) { why = CART_PLAY_WHY_SD; goto out; }
+    loaded = true;
+
+    // ---- which save this session plays ----
+    if (read_save) {
+        if (!sd_mount_retry("cart_play")) { why = CART_PLAY_WHY_SD; goto out; }
+        if (bl == CART_BL_UNKNOWN) {
+            // Once per cartridge -- the ROM is in PSRAM now -- and then the
+            // index remembers, so later launches skip reading the save at all.
+            bl = cart_play_batteryless(&c->info, rom, c->info.rom_bytes);
+            cart_index_put(&c->info, c->rom, bl);
+        }
+    }
+    if (read_save && bl == CART_BL_YES) {
+        printf("[cart_play] compare: skipped -- batteryless cartridge (found by "
+               "scanning the ROM just now): its SRAM keeps nothing, so the card's "
+               "save is the save\n");
+    } else if (read_save) {
+        const uint32_t ram = c->info.ram_bytes;
+        const bool mbc2 = (c->info.mbc == ESP_LINK_CART_MBC_MBC2);
+        // The game's own save on the card: load_cart_rom_file() cleared any
+        // one-off folder, so this is the ROM's own.
+        if (build_save_path(c->rom, SAVE_BATTERY, 0, c->sd_sav, sizeof(c->sd_sav)) != 0) {
+            why = CART_PLAY_WHY_SD;
+            goto out;
+        }
+        const int same = cart_play_save_same(c->sd_sav, CART_PLAY_STAGE_SAV, ram, mbc2);
+        if (c->info.has_rtc) {
+            // Never part of the verdict (see cart_play_save_same), but the two
+            // clocks side by side are what any clock question starts from.
+            if (same >= 0) cart_play_log_clock("card", c->sd_sav, ram);
+            cart_play_log_clock("cartridge", CART_PLAY_STAGE_SAV, ram);
+        }
+        if (same < 0) {
+            pick = CART_PICK_CART;          // no save on the card: the cartridge's, unasked
+        } else if (same > 0) {
+            pick = CART_PICK_SAME;          // in step: nothing to do, nothing to ask
+        } else {
+            bool off = false;
+            pick = cart_play_prompt(cart_play_ui(), &c->info, &off);
+            if (pick == CART_PICK_CANCEL) goto out;     // B: back to the picker, quietly
+            shutdown_lcd(false, false);     // the SD black again, for the rest of the load
+        }
+        printf("[cart_play] save: %s\n",
+               pick == CART_PICK_SAME ? "cartridge and card agree" :
+               pick == CART_PICK_CART ? (same < 0 ? "none on the card, taking the cartridge's"
+                                                  : "keeping the cartridge's") :
+               pick == CART_PICK_SD   ? "keeping the card's, writing it to the cartridge" :
+                                        "the cartridge's, on its own");
+
+        switch (pick) {
+        case CART_PICK_CART:
+            // Clock and all: registers go with the RAM the game measured them
+            // against -- and from here on, our clock is what moves them.
+            if (!cart_play_save_compose(c->sd_sav, CART_PLAY_STAGE_SAV,
+                                        c->info.has_rtc ? CART_PLAY_STAGE_SAV : NULL, ram)) {
+                why = CART_PLAY_WHY_SD;
+                goto out;
+            }
+            break;
+        case CART_PICK_SD:
+            // "Keep" means the cartridge takes it NOW, with the Cart app's Write
+            // Save: the two then agree and the next launch is a quick one. A
+            // write that fails does not stop the launch -- the card's save is the
+            // one chosen, and every save in the session writes it again.
+            if (cart_play_save_compose(CART_PLAY_STAGE_SAV, c->sd_sav,
+                                       CART_PLAY_WRITE_RTC ? c->sd_sav : NULL, ram)) {
+#if CART_PLAY_WRITE_RTC
+                // The card's clock block is as old as the card's save; the
+                // cartridge gets it as of now, by our clock.
+                cart_play_clock_to_now(CART_PLAY_STAGE_SAV, ram);
+#endif
+                jr = cart_run_job(NULL, CART_ACT_RESTORE, &c->info, CART_PLAY_STAGE, NULL,
+                                  NULL, c->result, sizeof(c->result),
+                                  c->note, sizeof(c->note));
+                if (jr != CART_JOB_OK) printf("[cart_play] write: %s\n", c->result);
+                sd_mount_retry("cart_play");
+            }
+            break;
+        case CART_PICK_ONE_OFF: {
+            // Its own folder, so nothing the session saves lands on the card's
+            // playthrough (g_save_dir_override says why the states too).
+            snprintf(c->path, sizeof(c->path), "%s", basename_from_path(c->rom));
+            char *dot = strrchr(c->path, '.');
+            if (dot) *dot = '\0';
+            sd_sanitise_name(c->path, c->folder,
+                             sizeof(c->folder) - sizeof(CART_PLAY_ONE_OFF_SUFFIX));
+            strcat(c->folder, CART_PLAY_ONE_OFF_SUFFIX);
+            snprintf(c->path, sizeof(c->path), "GBC/Saves/%s", c->folder);
+            f_mkdir(c->path);
+            snprintf(c->path, sizeof(c->path), "GBC/Saves/%s/save.sav", c->folder);
+            if (!cart_play_save_compose(c->path, CART_PLAY_STAGE_SAV,
+                                        c->info.has_rtc ? CART_PLAY_STAGE_SAV : NULL, ram)) {
+                why = CART_PLAY_WHY_SD;
+                goto out;
+            }
+            one_off = true;
+            break;
+        }
+        default:
+            break;                          // CART_PICK_SAME
+        }
+        // The clock the session starts from: the one in the save it is about
+        // to load, whichever that turned out to be (cart_play_apply_clock).
+        if (c->info.has_rtc) {
+            have_clock = cart_play_read_clock(one_off ? c->path : c->sd_sav, ram, c->clock);
+        }
+        // An RTC-only cart (type 0x0F) has no RAM, so with the clock not written
+        // back there would be nothing to write -- a lease for nothing.
+        write_back = (ram > 0) || CART_PLAY_WRITE_RTC;
+    }
+
+    // ---- the session ----
+    memset(&s_play, 0, sizeof(s_play));
+    s_play.active     = true;
+    s_play.one_off    = one_off;
+    s_play.write_back = write_back;
+    s_play.have_clock = have_clock;
+    s_play.info       = c->info;
+    memcpy(s_play.clock, c->clock, sizeof(s_play.clock));
+    if (one_off) snprintf(g_save_dir_override, sizeof(g_save_dir_override), "%s", c->folder);
+    ok = true;
+
+out:
+    if (sd_mount_retry("cart_play-tidy")) {
+        if (dumping && c->base[0] &&
+            cart_play_new_dump(c->base, ext, taken, c->path, sizeof(c->path))) {
+            // A dump that did not finish, or did not prove itself, is not a ROM:
+            // left there it would sit in the library as a game that cannot run.
+            f_unlink(c->path);
+            printf("[cart_play] removed the unfinished dump %s\n", c->path);
+        }
+        cart_play_stage_clear();            // the transfer folder never outlives this
+        f_unmount(sd_get_by_num(0)->pcName);
+    }
+#if ENABLE_PSRAM && !ROM_FLASH
+    if (!ok && loaded) {
+        free(rom);                          // staying in the picker: the PSRAM goes back
+        rom = NULL;
+    }
+#else
+    (void)loaded;
+#endif
+    // The ESP goes back to how it was found: the power only, so a Bluetooth
+    // job that had it up carries on, and one that had it down stays that way.
+    if (!esp_was_on) bt_esp_power_down();
+
+    // The panel. A launch leaves it shut down, as load_cart_rom_file() leaves
+    // it for an SD pick -- main.c's first save read brings it back. Staying in
+    // the picker puts the picker back up, the way a failed SD load does, and
+    // repaints it over whatever this flow left in the frame.
+    cart_play_ui_drop();
+    if (ok) {
+        if (lcd_is_on()) shutdown_lcd(false, false);
+    } else {
+        lv_obj_invalidate(lv_scr_act());
+        if (!lcd_is_on()) start_lcd(false, false);
+        lv_refr_now(NULL);
+    }
+
+    printf("[cart_play] %s after %lu ms\n", ok ? "launching" : "back to the picker",
+           (unsigned long)(to_ms_since_boot(get_absolute_time()) - t0));
+    *why_out = why;
+    free(c);
+    return ok;
+}
+
+// ------------------------------------------------------------ the write-back
+
+// Called by write_cart_ram_file() once a save is safely on the card, which is
+// where every save path in the firmware ends up. Stages that file -- the game's
+// save, or a one-off session's -- and puts it on the cartridge with the Cart
+// app's Write Save, whose re-probe refuses (SWAPPED) if the slot no longer holds
+// the cartridge the session started from. No screen: the panel is shut down
+// here, and the card is left unmounted, as write_cart_ram_file() leaves it.
+//
+// Low-battery shutdowns write back too, at the user's call: the gauge holds a
+// reserve below its 0% ([[project_battery_cutoff_zero]]) and the write is short.
+void cart_play_write_back(void) {
+    if (!s_play.active || !s_play.write_back) return;
+    const uint32_t t0 = to_ms_since_boot(get_absolute_time());
+    char *src = (char *)malloc(PATH_MAX_LEN);
+    char result[80] = {0}, note[48] = {0};
+    cart_job_result_t jr = CART_JOB_FAIL;
+    if (!src) return;
+
+    if (sd_mount_retry("cart_play-save")) {
+        // The file this session saves to: build_save_path() applies the one-off
+        // folder when there is one.
+        if (build_save_path_from_flash(SAVE_BATTERY, src, PATH_MAX_LEN, -1) == 0) {
+            f_mkdir(CART_PLAY_STAGE_DIR);
+            if (cart_play_save_compose(CART_PLAY_STAGE_SAV, src,
+                                       CART_PLAY_WRITE_RTC ? src : NULL,
+                                       s_play.info.ram_bytes)) {
+                const bool esp_was_on = bt_esp_is_powered();
+                bt_esp_power_up_blocking();
+                jr = cart_run_job(NULL, CART_ACT_RESTORE, &s_play.info, CART_PLAY_STAGE,
+                                  NULL, NULL, result, sizeof(result), note, sizeof(note));
+                if (!esp_was_on) bt_esp_power_down();
+                sd_mount_retry("cart_play-save");
+            }
+            cart_play_stage_clear();
+        }
+        f_unmount(sd_get_by_num(0)->pcName);
+    }
+    free(src);
+    printf("[cart_play] save %s the cartridge%s%s (%lu ms)\n",
+           jr == CART_JOB_OK ? "written to" : "NOT written to",
+           jr == CART_JOB_SWAPPED ? " -- it is not the one this game came from" : "",
+           (jr == CART_JOB_FAIL && result[0]) ? " -- " : "",
+           (unsigned long)(to_ms_since_boot(get_absolute_time()) - t0));
+    if (jr == CART_JOB_FAIL && result[0]) printf("[cart_play]   %s\n", result);
 }
 
 #endif /* ENABLE_CART_PORT */

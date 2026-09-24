@@ -68,6 +68,22 @@ bool rom_prefetch_done(void);
 void rom_prefetch_discard(void);
 void rom_prefetch_finalize_for_games(void);
 
+#if ENABLE_CART_PORT
+// Play Cartridge (defined in cart_app.h, included last). Declared here because
+// its callers come first: the ROM picker and write_cart_ram_file() in sd.h, and
+// in_game_save_auto_state() in in_game_menu.h.
+//
+// cart_play_launch(): the picker's "Play Cartridge" row. true = ROM in PSRAM and
+// a cartridge session set up (leave the picker exactly as after an SD pick);
+// false = still in the picker with the panel back on, `*why` a short hint-bar
+// message or NULL when the user backed out.
+bool cart_play_launch(const char **why);
+bool cart_play_session_active(void);
+bool cart_play_one_off(void);        // "Run cart save on its own": keeps nothing
+void cart_play_session_end(void);
+void cart_play_write_back(void);     // no-op outside a cartridge session
+#endif
+
 // Step counter (defined in step_counter.h, included late). The menu power-off
 // paths (launcher / ROM picker in sd.h) latch power for their whole session and
 // persist ONLY the step total at switch-off ("light" power-off — menus change

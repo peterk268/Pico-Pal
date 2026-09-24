@@ -904,8 +904,19 @@ restart_rom:
 	// the game straight back where it was (the opposite of restarting), and the
 	// battery save on the card is older than the cart RAM we just kept.
 	if (!rom_restarting) {
+#if ENABLE_CART_PORT
+		// Play Cartridge resolved which save this session plays before we got
+		// here. Its auto-state is resumed like any other -- but only when the
+		// state carries that same save (see save_state_matches_sav): after
+		// "Keep cartridge save" the state beside it is still the SD playthrough.
+		const bool cart_session = cart_play_session_active();
+#else
+		const bool cart_session = false;
+#endif
 		if (auto_load_state || force_auto_load) {
-			bool load_success = read_cart_save_state(&gb, 0, false);
+			bool load_success = false;
+			if (!cart_session || save_state_matches_sav(&gb, 0))
+				load_success = read_cart_save_state(&gb, 0, false);
 
 			// If auto-load fails, fall back to battery save
 			if (!load_success) {
@@ -917,6 +928,12 @@ restart_rom:
 			// Auto-load disabled -> battery save only
 			read_cart_ram_file(&gb, false);
 		}
+#if ENABLE_CART_PORT
+		// Clock carts: whichever of the two just loaded, its clock registers
+		// are only as fresh as when that file was written. The cartridge's own
+		// clock kept running, so the session starts from that.
+		if (cart_session) cart_play_apply_clock(&gb);
+#endif
 	}
 #if ENABLE_SRAM_AUTOSAVE
 	// Resolve the .sav path now (~41ms of flash read + f_mkdir walks) so the
@@ -1525,6 +1542,12 @@ restart_rom:
     // MARK: - Ending Emulation
     out:
         printf("\nEmulation Ended");
+
+#if ENABLE_CART_PORT
+		// Back to the picker: whatever this game saved from here on is not a
+		// cartridge session's any more (its exit save already went to the cart).
+		cart_play_session_end();
+#endif
 
 		// reset emulation mode back to normal
 		if (run_mode == MODE_POWERSAVE) ig_toggle_battery_save();

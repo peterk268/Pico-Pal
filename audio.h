@@ -1353,6 +1353,37 @@ static uint32_t s_bt_wake_hard_us    = 0;      // ceiling on the progress extens
 // (bt_request_connect_ex). Reset to the default by every plain resume.
 static uint32_t s_bt_wake_window_ms  = ESP_BT_RESUME_WINDOW_MS;
 
+// Cut the ESP's power -- and ONLY that: no link teardown, no BT bookkeeping, so a
+// sink remembered across battery-save stays remembered. The tail of
+// bt_link_suspend_full() below, which calls it, and on its own the way back down
+// for a caller that raised the ESP just for its link (Play Cartridge, in
+// cart_app.h). A no-op when already down, or on a build that never cuts it.
+static inline void bt_esp_power_down(void)
+{
+#if ESP_SLEEP_POWER_DOWN
+    if (s_bt_esp_powered_off) return;
+    // Cut the ESP's power, then take IOX P16 back from the event line and return
+    // it to its other role: the ESP's GPIO0 BOOT STRAP, an OUTPUT driven high.
+    // Both halves are mandatory --
+    //   - an unpowered ESP stops driving the pin, and a floating IOX INPUT
+    //     chatters. A Port1 input change latches nINT, and NOTHING in the sleep
+    //     loop clears a Port1-sourced latch (it only ever reads Port0), so the
+    //     line would stay low forever: no further falling edge, no button wake.
+    //   - the strap must read HIGH when EN rises again or the ESP boots into the
+    //     ROM UART download loader instead of its app.
+    // Order matters: EN first, so we are never driving the pin against a live ESP
+    // still driving GPIO0. That leaves it floating for the two I2C writes in
+    // between, which is exactly what the latch clear at the end is for.
+    g_esp_event_pending      = false;       // an unread doorbell dies with it
+    g_esp_event_line_enabled = false;       // esp_event_poll() no-ops while down
+    gpio_write(IOX_ESP_EN, 0);              // ESP32 off
+    gpio_write(IOX_ESP_BOOT, 1);            // strap level into the output register
+    config_iox_port(1, IOX_PORT1_CONFIG);   // ...then bit6 back to OUTPUT
+    iox_clear_port1_latch();                // drop any nINT the float just latched
+    s_bt_esp_powered_off = true;
+#endif
+}
+
 // Tear the BT link down and (by default) power the ESP32 off. Safe to call from
 // any sleep/power-save entry, including when BT was never connected or the ESP is
 // already down -- it is a no-op then bar the power cut.
@@ -1446,26 +1477,7 @@ static inline void bt_link_suspend_full(bool remember_sink, bool graceful)
 
     bt_session_reset();   // stop both tees; the DAC is re-inited by the wake path
 
-#if ESP_SLEEP_POWER_DOWN
-    // Cut the ESP's power, then take IOX P16 back from the event line and return
-    // it to its other role: the ESP's GPIO0 BOOT STRAP, an OUTPUT driven high.
-    // Both halves are mandatory --
-    //   - an unpowered ESP stops driving the pin, and a floating IOX INPUT
-    //     chatters. A Port1 input change latches nINT, and NOTHING in the sleep
-    //     loop clears a Port1-sourced latch (it only ever reads Port0), so the
-    //     line would stay low forever: no further falling edge, no button wake.
-    //   - the strap must read HIGH when EN rises again or the ESP boots into the
-    //     ROM UART download loader instead of its app.
-    // Order matters: EN first, so we are never driving the pin against a live ESP
-    // still driving GPIO0. That leaves it floating for the two I2C writes in
-    // between, which is exactly what the latch clear at the end is for.
-    g_esp_event_line_enabled = false;       // esp_event_poll() no-ops while down
-    gpio_write(IOX_ESP_EN, 0);              // ESP32 off
-    gpio_write(IOX_ESP_BOOT, 1);            // strap level into the output register
-    config_iox_port(1, IOX_PORT1_CONFIG);   // ...then bit6 back to OUTPUT
-    iox_clear_port1_latch();                // drop any nINT the float just latched
-    s_bt_esp_powered_off = true;
-#endif
+    bt_esp_power_down();
 }
 
 // Sleep / power-save / alarm: the link ends but the device keeps running, so the

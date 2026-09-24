@@ -73,6 +73,14 @@ void in_game_load_state() {
 
 // since this happens on power down we need to hold sd busy
 void in_game_save_auto_state(bool hold_sd_busy) {
+#if ENABLE_CART_PORT
+    // "Run cart save on its own" is a one-off: the cartridge's playthrough runs
+    // beside the SD one without becoming anything the SD side resumes. So no
+    // auto-state, no resume pointer and no picker backdrop -- Start = Resume
+    // keeps meaning the SD game it meant before. The battery save still goes
+    // out (write_cart_ram_file), and with it the write-back to the cartridge.
+    if (cart_play_one_off()) return;
+#endif
     write_cart_save_state(&gb, true, 0);
     // Advance the resume pointer to the ROM we just wrote an auto-state for.
     // This is the only place last_filename_raw moves, so "Start = Resume"
