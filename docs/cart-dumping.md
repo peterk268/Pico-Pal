@@ -373,6 +373,37 @@ of settle/access, ~1 µs of register and GPIO work) and ~18 µs/byte for a
 write + verify. The settle/access delays are now most of what is left, and
 they are still the runtime knobs above.
 
+**Measured 1.42 on hardware: ~9 s per MB**, as estimated. **ESP fw 1.43 +
+console, same day, not yet on hardware:**
+
+- **Delays 1/1 µs** (`ESP_CART_SETTLE_US`/`ACCESS_US` in `settings_esp_link.h`,
+  console-side). 1 is the floor: 0 on the wire means "ESP default".
+- **Card writes overlap cartridge reads.** `dump_rom()` hands each 4 KB block
+  to a writer task on core 0 and reads the next on core 1 meanwhile, so the
+  ~1.5–2 s/MB the ESP spent writing the card at 8 MHz is hidden behind the
+  (slower) cartridge side. The writer runs at the *link task's* priority, not
+  the job's: the console fails a dump on one CART_STATUS poll unanswered for
+  500 ms, and an fwrite that walks the FAT can run longer than that without
+  blocking. `CART_OVERLAP_WRITES 0` (or no heap for the writer) is the old
+  inline path. Save dumps and restores are 32 KB and stay inline.
+- **The link answers before Bluetooth is up.** The ESP used to finish its
+  ~0.8 s BT bring-up before opening the UART, so every cold wake paid it. BT
+  now starts on a background task and reads OFF until it is ready; cart paths
+  wait for the link only (`bt_esp_power_up_link_blocking()`), BT paths wait for
+  the stack as well (`bt_esp_wait_stack()`).
+- **The first CMD0 after every lease is no longer lost** (console SD driver):
+  `sd_spi_send_initializing_sequence()` restored the chip select with the SDK's
+  `gpio_get()`, but `IOX_SD_CS` is an IO-expander pin, so it read the QSPI
+  clock bit, got 0, and left the card deselected until `sd_go_idle_state()`'s
+  100 ms retry re-selected it. It now uses `gpio_read()`. This saves 100 ms on
+  every SD init, boot included.
+
+Estimated: ~5–6 s per MB (≈5 µs/byte of cartridge time, SD hidden). A 32 KB
+restore is ~0.4 s of cartridge time. A write-back is ~1.2 s with the ESP
+already on and ~1.7 s with it asleep. **Gate:** re-dump the Red repro and check crc32 is still 709214AE. The
+next knob, if more is wanted, is `ESP_CART_CLOCK_HZ`: 16 clocks a byte at 8 MHz
+is 2 µs of the ~5.
+
 ---
 
 ## 5. Rules the firmware must never break

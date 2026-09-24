@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -458,6 +459,12 @@ void esp_link_bt_disconnect(void)
 
 bool esp_link_bt_forget(const uint8_t mac[6])
 {
+    /* Same gate as connect: the stack may still be coming up (see
+     * esp_link_bt_start_async), and OFF is the one state guaranteed to mean
+     * "no Bluedroid call is safe yet". */
+    if (s_bt_state == ESP_LINK_BT_OFF) {
+        return false;
+    }
     return esp_bt_gap_remove_bond_device((uint8_t *)mac) == ESP_OK;
 }
 
@@ -476,9 +483,45 @@ void esp_link_bt_copy_status(esp_link_bt_status_t *out)
 
 /* ---------------------------------------------------------- bring-up */
 
-void esp_link_bt_start(void)
+/* Start and stop are serialised. Since fw 1.43 the start normally runs on its
+ * own task (esp_link_bt_start_async) while the link is already answering, so an
+ * XFER_WIFI_START -- which stops Bluetooth to make room for the AP -- can arrive
+ * in the middle of it; tearing down a stack that is half-way up is how you get
+ * a crash nobody can see. A BINARY semaphore rather than a mutex because the
+ * async start takes it on the caller's task and gives it back on its own, which
+ * a mutex's owner tracking does not allow. Given = free. */
+static SemaphoreHandle_t s_bt_lock;
+
+static void bt_lock(void)
 {
-    s_bt_state = ESP_LINK_BT_READY;   /* provisional; set OFF again on failure */
+    /* Only lazily created when the async start never ran (an image built with
+     * ESP_LINK_BT_ENABLE=0), and then every caller is the link task -- so the
+     * creation cannot race. No semaphore at all (no heap) degrades to the
+     * unserialised behaviour this replaced, rather than to a crash. */
+    if (!s_bt_lock) {
+        s_bt_lock = xSemaphoreCreateBinary();
+        if (!s_bt_lock) {
+            return;
+        }
+        xSemaphoreGive(s_bt_lock);
+    }
+    xSemaphoreTake(s_bt_lock, portMAX_DELAY);
+}
+
+static void bt_unlock(void)
+{
+    if (s_bt_lock) {
+        xSemaphoreGive(s_bt_lock);
+    }
+}
+
+static void bt_start_locked(void)
+{
+    /* Idempotent. A second start on a live stack used to fail at
+     * esp_bt_controller_init() and mark it OFF -- while it was still up. */
+    if (s_bt_state != ESP_LINK_BT_OFF) {
+        return;
+    }
 
     if (!s_ring) {
         s_ring = malloc(sizeof(int16_t) * BT_RING_FRAMES * 2);
@@ -543,8 +586,56 @@ void esp_link_bt_start(void)
 
     bt_app_task_start_up();
 
+    /* Only now, and deliberately without bt_set_state()'s doorbell. Every
+     * handler reads OFF as "no Bluedroid call yet" and the console waits for
+     * this transition itself (bt_esp_wait_stack) -- and a doorbell here could
+     * drive GPIO0 before the console has handed P16 over as the event line. */
     s_bt_state = ESP_LINK_BT_READY;
     ESP_LOGI(TAG, "A2DP source ready (idle), name '%s'", LOCAL_DEVICE_NAME);
+}
+
+void esp_link_bt_start(void)
+{
+    bt_lock();
+    bt_start_locked();
+    bt_unlock();
+}
+
+static void bt_start_task(void *arg)
+{
+    (void)arg;
+    bt_start_locked();          /* the lock was taken for us by start_async */
+    bt_unlock();
+    vTaskDelete(NULL);
+}
+
+/* Bring Bluetooth up WITHOUT holding up the link.
+ *
+ * The start is ~0.8 s of controller, RF calibration and Bluedroid, and it used
+ * to run in app_main ahead of esp_link_device_run() -- so the UART did not
+ * answer until it finished, and every cold wake paid it (~1.3 s of the console
+ * waiting), including the ones that only wanted the cartridge port and never
+ * touch Bluetooth at all. Now the link answers as soon as the app is up and
+ * the stack comes up behind it.
+ *
+ * Same core and same priority the start always ran at -- the caller's, i.e.
+ * app_main's -- so it time-slices with the link task exactly as before rather
+ * than jumping ahead of it. The lock is taken HERE, before the task exists, so
+ * a stop that arrives before the task has even been scheduled still waits for
+ * the start instead of beating it. */
+void esp_link_bt_start_async(void)
+{
+    /* Created EMPTY, i.e. already held -- on the start task's behalf. */
+    s_bt_lock = xSemaphoreCreateBinary();
+    if (!s_bt_lock ||
+        xTaskCreatePinnedToCore(bt_start_task, "bt_start", 4096, NULL,
+                                uxTaskPriorityGet(NULL), NULL,
+                                xPortGetCoreID()) != pdPASS) {
+        /* No task: start in line, the pre-1.43 way. Still app_main, still
+         * ahead of the link loop, so there is nothing to race. */
+        bt_start_locked();
+        bt_unlock();
+    }
 }
 
 /* Shut the whole Bluetooth stack down and give its memory back.
@@ -558,9 +649,14 @@ void esp_link_bt_start(void)
  *
  * Teardown order is the documented reverse of bring-up. Each step is allowed to
  * fail: a stack that was never up, or is already half down, must still end with
- * the ring freed and the state OFF. */
+ * the ring freed and the state OFF.
+ *
+ * Takes the start/stop lock, so a stop that lands while the background start is
+ * still running waits for it to finish and then takes the whole stack down,
+ * rather than racing it. */
 void esp_link_bt_stop(void)
 {
+    bt_lock();
     esp_a2d_source_deinit();
     esp_bluedroid_disable();
     esp_bluedroid_deinit();
@@ -576,4 +672,5 @@ void esp_link_bt_stop(void)
     s_ring_r = 0;
     s_bt_state = ESP_LINK_BT_OFF;
     ESP_LOGI(TAG, "Bluetooth stopped, RAM released");
+    bt_unlock();
 }

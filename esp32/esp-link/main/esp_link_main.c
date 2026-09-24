@@ -52,7 +52,10 @@ void app_main(void)
 #endif
 
 #if ESP_LINK_BT_ENABLE
-    esp_link_bt_start();
+    /* In the background (fw 1.43): the link loop below answers straight away
+     * and Bluetooth comes up behind it, reading OFF until it has. The cart port
+     * never needs it, and made every cold wake wait ~0.8 s for it. */
+    esp_link_bt_start_async();
 #endif
 
     esp_link_device_run(&cfg);   /* never returns */

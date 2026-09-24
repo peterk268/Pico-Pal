@@ -27,17 +27,25 @@ extern "C" {
 #endif
 
 /* Bring up controller + Bluedroid + A2DP source and sit idle (no discovery, no
- * connect). Non-blocking. Call once from app_main. */
+ * connect). Blocks for the whole bring-up (~0.8 s). A no-op if the stack is
+ * already up. Used to restore Bluetooth after a WiFi session. */
 void esp_link_bt_start(void);
+
+/* The same bring-up on a task of its own, so app_main can go straight on to the
+ * link loop and the UART answers without waiting for Bluetooth (fw 1.43+).
+ * State reads ESP_LINK_BT_OFF until the stack is fully up. Call once, from
+ * app_main, before esp_link_device_run(). */
+void esp_link_bt_start_async(void);
 
 /* Tear the Bluetooth stack down and release its RAM (including the 48 KB audio
  * ring). Used by the WiFi file-transfer session, which cannot share the chip's
  * internal memory with the Bluetooth host and controller -- and does not need
  * to, since a session has no audio. Reversible: call esp_link_bt_start() again
- * afterwards. Idempotent. */
+ * afterwards. Idempotent. Waits out a background start still in progress. */
 void esp_link_bt_stop(void);
 
-/* Current coarse state (ESP_LINK_BT_*). ESP_LINK_BT_OFF until start(). */
+/* Current coarse state (ESP_LINK_BT_*). ESP_LINK_BT_OFF until the bring-up has
+ * FINISHED -- every control call below treats OFF as "not yet". */
 uint8_t esp_link_bt_state(void);
 
 /* Start (start=true) or stop (false) an inquiry scan for A2DP sinks. Starting

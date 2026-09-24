@@ -1711,8 +1711,10 @@ void run_cart_app(void) {
         // Waking the ESP is just the first notch on that bar. Once only: the
         // co-processor stays up for the rest of the app, and there is no
         // matching power-down because every exit here is a watchdog_reboot().
+        // The LINK only: nothing here uses Bluetooth, which finishes coming up
+        // on the ESP ~0.8 s after the link answers.
         if (!esp_up) {
-            bt_esp_power_up_blocking();
+            bt_esp_power_up_link_blocking();
             esp_up = true;
             cart_step();
         }
@@ -2874,9 +2876,9 @@ bool cart_play_launch(const char **why_out) {
     // ---- the SD black screen, from the moment A goes down, as for any ROM ----
     shutdown_lcd(false, false);
 
-    // ---- the co-processor, as the Cart app wakes it ----
+    // ---- the co-processor, as the Cart app wakes it: the link, not BT ----
     const bool esp_was_on = bt_esp_is_powered();
-    bt_esp_power_up_blocking();
+    bt_esp_power_up_link_blocking();
 
     // ---- what is in the slot ----
     // Pressing A on this row is the user saying "use the slot", which is what
@@ -3218,7 +3220,7 @@ void cart_play_write_back(void) {
                                                s_play.info.mbc == ESP_LINK_CART_MBC_MBC2,
                                                &wcrc);
                 const bool esp_was_on = bt_esp_is_powered();
-                bt_esp_power_up_blocking();
+                bt_esp_power_up_link_blocking();
                 jr = cart_run_job(NULL, CART_ACT_RESTORE, &s_play.info, CART_PLAY_STAGE,
                                   NULL, NULL, result, sizeof(result), note, sizeof(note));
                 if (!esp_was_on) bt_esp_power_down();

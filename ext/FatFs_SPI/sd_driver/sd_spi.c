@@ -141,7 +141,18 @@ uint8_t sd_spi_write(sd_card_t *pSD, const uint8_t value) {
 }
 
 void sd_spi_send_initializing_sequence(sd_card_t * pSD) {
-    bool old_ss = gpio_get(pSD->ss_gpio);
+    // LOCAL CHANGE RP2350-GBC: was gpio_get(), the SDK's read of an RP2350 pad.
+    // ss_gpio here is IOX_SD_CS = 58, an IO-EXPANDER pin, and gpio_get(58) reads
+    // bit 26 of SIO GPIO_HI_IN -- the QSPI flash clock, not this pin at all, and
+    // idle low. So old_ss came back 0 (DESELECTED on this active-high select)
+    // and the restore below left the card deselected: the CMD0 that follows
+    // went nowhere, all three of sd_cmd()'s tries at it, and sd_go_idle_state()
+    // only reached the card after its 100 ms retry re-selected it. That is the
+    // "first CMD0 is always lost" measured on every card init -- boot, and every
+    // remount after an ESP lease. gpio_read() is the project's read-back for
+    // expander pins (the state gpio_write() caches), and both callers run with
+    // the card selected, so this now restores SELECTED.
+    bool old_ss = gpio_read(pSD->ss_gpio);
     // Set DI and CS high and apply 74 or more clock pulses to SCLK:
     gpio_write(pSD->ss_gpio, 0);
     uint8_t ones[10];

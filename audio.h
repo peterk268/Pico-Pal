@@ -1658,38 +1658,71 @@ static inline bool bt_link_busy(void) { return s_bt_wake_phase != BT_WAKE_IDLE; 
 // callers MUST gate their status polls on this.
 static inline bool bt_esp_is_powered(void) { return !s_bt_esp_powered_off; }
 
-// Bring the ESP's power back up and wait out its cold boot, synchronously. Only
-// for the menu paths that need to talk to it RIGHT NOW (the pair scan): the
-// connect job below waits asynchronously instead. Safe/no-op if already powered.
-static inline void bt_esp_power_up_blocking(void)
+// Bring the ESP's power back up and wait until its LINK answers -- and no
+// further. Since ESP fw 1.43 the link is up ~0.8 s before the Bluetooth stack
+// (the ESP brings BT up in the background), so a caller that never touches BT --
+// the cart port: the Cart app and Play Cartridge -- starts that much sooner than
+// it did behind bt_esp_power_up_blocking(). Safe/no-op if already powered. False
+// if a cold ESP never answered; its first real command fails the same way.
+static inline bool bt_esp_power_up_link_blocking(void)
 {
     if (!s_bt_esp_powered_off) {
         if (!g_esp_event_line_enabled) esp_event_line_enable();
-        return;
+        return true;
     }
     gpio_write(IOX_ESP_EN, 1);              // strap (P16) already high, driven
     s_bt_esp_powered_off = false;
-    for (uint32_t waited = 0; waited < ESP_BT_BOOT_MS; waited += 50) {
-        sleep_ms(50);
-        watchdog_update();
-    }
+    // Polled rather than a fixed ESP_BT_BOOT_MS sleep: a PING the ESP gets
+    // before its UART is up is simply lost, and the first answer means the app
+    // is running -- which is also what makes the P16 handover below safe.
+    const bool up = esp_link_wait_ready(ESP_LINK_READY_MS);
     // Only now hand P16 back to the ESP as the doorbell: it configures GPIO0 as
     // an output lazily (first signal), so there is no bus fight against the strap.
     if (!g_esp_event_line_enabled) esp_event_line_enable();
     g_esp_event_pending = false;
+    return up;
+}
 
-    // ESP_BT_BOOT_MS only covers the ESP APP booting far enough to answer UART.
-    // The BT stack (controller + Bluedroid + A2DP) finishes coming up AFTER that,
-    // and reports OFF until it does -- an inquiry issued into that window is
-    // simply dropped, which on screen is indistinguishable from "nothing found".
-    // The reconnect path never tripped over this because it re-issues its connect
-    // every few seconds; a scan gets ONE shot, so wait for the stack here.
-    for (uint32_t waited = 0; waited < ESP_BT_STACK_READY_MS; waited += 100) {
+// Wait for the ESP's Bluetooth stack (controller + Bluedroid + A2DP) to leave
+// ESP_LINK_BT_OFF, polled every 100 ms up to `budget_ms`. Since fw 1.43 the link
+// answers before the stack is up, so anything that needs BT itself waits here.
+// A stack that is already up costs one round trip. Callers have already seen the
+// link answer, so NO answer is a link that went away, not a stack still
+// starting: three of those in a row end the wait instead of sitting out the
+// whole budget one reply timeout at a time.
+static inline bool bt_esp_wait_stack(uint32_t budget_ms)
+{
+    uint8_t silent = 0;
+    for (uint32_t waited = 0; waited < budget_ms; waited += 100) {
         esp_link_bt_status_t st;
-        if (esp_link_bt_get_status(&st) && st.state != ESP_LINK_BT_OFF) break;
+        if (esp_link_bt_get_status(&st)) {
+            if (st.state != ESP_LINK_BT_OFF) return true;
+            silent = 0;
+        } else if (++silent >= 3) {
+            return false;
+        }
         sleep_ms(100);
         watchdog_update();
     }
+    return false;
+}
+
+// Bring the ESP's power back up and wait until its Bluetooth stack is ready,
+// synchronously. Only for the paths that need BT RIGHT NOW (the pair scan): the
+// connect job below waits asynchronously instead. Safe/no-op if already powered.
+static inline void bt_esp_power_up_blocking(void)
+{
+    const bool was_off = s_bt_esp_powered_off;
+    const bool up = bt_esp_power_up_link_blocking();
+    if (!was_off || !up) return;            // already up, or nothing to wait for
+
+    // The link answering says nothing about the BT stack, which finishes coming
+    // up AFTER it and reports OFF until it does -- an inquiry issued into that
+    // window is simply dropped, which on screen is indistinguishable from
+    // "nothing found". The reconnect path never tripped over this because it
+    // re-issues its connect every few seconds; a scan gets ONE shot, so wait for
+    // the stack here.
+    bt_esp_wait_stack(ESP_BT_STACK_READY_MS);
 }
 
 // Start a connect attempt at `mac`, powering the ESP up first if it is off.

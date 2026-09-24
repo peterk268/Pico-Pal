@@ -615,15 +615,17 @@ int main(void)
 	// be in a case on the other side of the room.
 	bt_devices_load();
 
-	// Only sweep if the ESP actually has a BT stack (one round trip). Without
-	// this a non-BT ESP image would burn the full per-candidate window on every
-	// paired device before giving up.
+	// Only sweep if the ESP actually has a BT stack. Without this a non-BT ESP
+	// image would burn the full per-candidate window on every paired device
+	// before giving up. It WAITS for the stack (bounded) rather than asking once:
+	// since ESP fw 1.43 the link answers ~0.8 s before Bluetooth is up -- the
+	// ESP brings it up in the background -- so a single early ask reads OFF on a
+	// perfectly good image. The boot work above has usually covered most of
+	// that already. Only when there is a sweep to run, so a boot with
+	// auto-connect off or nothing paired never waits at all.
 	bool bt_stack_up = false;
-	{
-		esp_link_bt_status_t st0;
-		if (esp_link_bt_get_status(&st0) && st0.state != ESP_LINK_BT_OFF)
-			bt_stack_up = true;
-	}
+	if (bt_auto_connect_enabled() && bt_slot_count_used() > 0)
+		bt_stack_up = bt_esp_wait_stack(ESP_BT_STACK_READY_MS);
 	if (bt_stack_up) bt_auto_connect_start();
 
 	// THE INVARIANT: the ESP is powered only while it has something to do. If no
