@@ -845,7 +845,15 @@ static bool cart_job_tick(const esp_link_cart_status_t *st) {
     // frame.
     lv_bar_set_value(s_cart_ui->bar, (int32_t)pct, LV_ANIM_OFF);
 
-    const absolute_time_t deadline = make_timeout_time_ms(CART_APP_POLL_MS);
+    // Poll every frame once the job is nearly done. The whole-quarter-second
+    // cadence noticed the finish up to 250 ms late (125 on average) -- a flat
+    // tax on every dump, and one big enough to hide real ESP-side gains from
+    // the "job" timing. The last 10% of a 1 MB dump is ~0.35 s, so this costs
+    // about a dozen extra status round trips.
+    const bool near_end = st->total &&
+                          (uint64_t)st->done * 10u >= (uint64_t)st->total * 9u;
+    const absolute_time_t deadline =
+        make_timeout_time_ms(near_end ? CART_APP_LOOP_MS : CART_APP_POLL_MS);
     do {
         watchdog_update();
         if (cart_housekeeping()) { s_cart_power_off = true; return false; }
@@ -1543,6 +1551,21 @@ finish:;
                (unsigned long)(t_open - t_start), (unsigned long)job_ms,
                (unsigned long)(job_ms ? (uint64_t)st.done * 1000u / 1024u / job_ms : 0u),
                (unsigned)st.wr_stall_ms, (unsigned long)(t_closed - t_job));
+        if (did_rom) {
+            // The ESP's own split of its reader (fw 1.47+). xfer is the SPI
+            // clock floor; the rest is what a faster ESP could win back.
+            printf("[cart_app] ESP reader: xfer %u, other %u, crc+sum %u, "
+                   "yield %u ms\n", (unsigned)st.rd_xfer_ms,
+                   (unsigned)st.rd_other_ms, (unsigned)st.sum_ms,
+                   (unsigned)st.yield_ms);
+            // The bus the ESP settled on at power-up (fw 1.49+). pass is a
+            // bitmap, bit0 = 10 MHz ... bit4 = 20 MHz.
+            printf("[cart_app] ESP bus: %u kHz, ladder pass 0x%02X flags 0x%02X; "
+                   "xfer8 %u ns, xfer32 %u ns, reg read %u ns\n",
+                   (unsigned)st.clk_khz, (unsigned)st.tune_pass,
+                   (unsigned)st.tune_flags, (unsigned)st.xfer8_ns,
+                   (unsigned)st.xfer32_ns, (unsigned)st.reg_ns);
+        }
     }
 
     if (swapped) return CART_JOB_SWAPPED;

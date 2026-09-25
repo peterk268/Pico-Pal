@@ -48,6 +48,17 @@
 #define CART_BUS_LEAN 1
 #endif
 
+/* 1 (fw 1.49) = force the late MISO sample at every clock, see
+ * bus_word_prime(). 0 = whatever the driver picks for the clock. */
+#ifndef CART_MISO_HALFCLK
+#define CART_MISO_HALFCLK 1
+#endif
+
+/* 1 (fw 1.49) = walk the clock up at cart power-up, see bus_tune(). */
+#ifndef CART_BUS_TUNE
+#define CART_BUS_TUNE 1
+#endif
+
 #define CART_JOB_BUF        4096u   /* HEAP, never the stack                  */
 #define CART_JOB_STACK      6144u   /* FatFs + VFS underneath us              */
 #define CART_JOB_PRIO       4u      /* core 1, where nothing else needs to run */
@@ -280,6 +291,18 @@ static __attribute__((noinline)) uint32_t bus_word_prime(uint32_t tx,
     t.rx_buffer = &rx;
     if (spi_device_polling_transmit(s_dev, &t) == ESP_OK) {
         s_bus_primed = true;
+#if CART_MISO_HALFCLK
+        /* Sample MISO half a clock LATE, at every clock. The driver only does
+         * this below ~13 MHz (spi_hal_cal_timing: it assumes the input path is
+         * the GPIO matrix's ~25 ns and nothing else), and drops it above --
+         * which is exactly where 13.33 MHz failed on hardware (2026-09-25).
+         * The '165 read-back round trip measured > 75 ns: SCLK out through the
+         * matrix, the '165's clk->QH, the mux, MISO back through the matrix.
+         * Sampling half a clock late accepts a round trip of up to 1.5 bit
+         * times. Mode 2 is the late edge for SPI mode 0 (spi_hal_setup_trans). */
+        SPI_LL_GET_HW(CART_SPI_HOST)->ctrl2.miso_delay_mode = 2;
+        SPI_LL_GET_HW(CART_SPI_HOST)->ctrl2.miso_delay_num  = 0;
+#endif
     }
     return rx;
 }
@@ -480,8 +503,13 @@ static uint8_t cart_read(uint16_t addr, bool sram)
  *
  * The last transfer shifts in an address that is never latched, so nothing
  * outside [base, base+n) is ever driven onto the cartridge. */
+/* CPU cycles cart_read_rom_stream() spent inside bus_word(), summed across a
+ * dump for the status profile (esp_link_cart_status_t.rd_xfer_ms). */
+static uint64_t s_prof_xfer_cyc;
+
 static void cart_read_rom_stream(uint16_t base, uint32_t n, uint8_t *dst)
 {
+    uint32_t xfer = 0;
 #define ROM_STREAM_TX(a) ((uint32_t)((uint16_t)(a) >> 8) | \
                           ((uint32_t)((a) & 0xFFu) << 8))
     addr_set(base);                              /* addr 0 on the pins        */
@@ -495,10 +523,13 @@ static void cart_read_rom_stream(uint16_t base, uint32_t n, uint8_t *dst)
             PIN_HI(CART_PIN_LATCH_ADD);          /* addr i+1 on the pins      */
             PIN_LO(CART_PIN_LATCH_ADD);
         }
+        const uint32_t c0 = esp_cpu_get_cycle_count();
         dst[i] = (uint8_t)bus_word(ROM_STREAM_TX(base + i + 2u), 16);
+        xfer += esp_cpu_get_cycle_count() - c0;
     }
 
     PIN_HI(CART_PIN_nRD);
+    s_prof_xfer_cyc += xfer;
 #undef ROM_STREAM_TX
 }
 #endif
@@ -788,6 +819,10 @@ static uint16_t rom_bank_window(uint32_t bank)
 
 /* --------------------------------------------------------------- power -- */
 
+#if CART_SPLIT_MISO && CART_BUS_TUNE
+static void bus_tune(uint32_t max_hz);
+#endif
+
 int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 {
     if (!req || req->mode > ESP_LINK_CART_PWR_CART) {
@@ -855,6 +890,11 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
      * (docs/cart-dumping.md F3) -- this just makes "not part of the contract"
      * mean a defined level rather than a leftover one. */
     addr_set(0x0000);
+#if CART_SPLIT_MISO && CART_BUS_TUNE
+    if (req->mode == ESP_LINK_CART_PWR_CART) {
+        bus_tune(s_clock_hz);
+    }
+#endif
     s_st.power_mode = req->mode;
     s_st.stage_flags |= ESP_LINK_CART_F_POWERED;
     return 0;
@@ -920,6 +960,121 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
  * absent, not seated, or not being read correctly -- and since there is no
  * detect pin, this IS the presence test. */
 static const uint8_t k_logo[48] = { 0 /* the logo's bytes are not published */ };
+
+/* ------------------------------------------------------------ bus tune -- *
+ *
+ * The fastest shift-register clock is a property of THIS board -- bodge wire,
+ * mux, the '165's supply, temperature -- so it is measured at every cart
+ * power-up instead of being a number in a header. `max_hz` (CART_POWER's
+ * clock_hz) becomes a ceiling. Starting at the HW-validated 10 MHz, each step
+ * up the APB divider ladder (80 MHz / 8, 7, 6, 5, 4) reads the Nintendo logo
+ * CART_TUNE_PASSES times; the walk stops at the first step that misreads.
+ *
+ * MARGIN: the clock kept is one step BELOW the fastest that passed. The step
+ * that passed is proof the one below it has at least a ladder step of timing
+ * slack -- a clock that merely passed 4 logo reads has proven nothing about
+ * the millionth byte. At the bottom of the ladder, 10 MHz stays 10 MHz: it has
+ * the hardware validation (Red repro, crc32 709214AE) instead.
+ *
+ * The logo read exercises the whole path -- address out through the '595s,
+ * the strobe, the '165 back -- so a clock too fast for EITHER direction fails
+ * it. Nothing passing (no cart, dirty contacts) keeps 10 MHz and says so; the
+ * probe that follows then fails exactly as it always did. */
+#if CART_SPLIT_MISO && CART_BUS_TUNE
+#define CART_TUNE_PASSES   4u
+#define CART_TUNE_DIV_SLOW 8u            /* 10 MHz: validated, the floor     */
+#define CART_TUNE_DIV_FAST 4u            /* 20 MHz: the ladder's top         */
+
+static uint32_t tune_div_hz(unsigned n)
+{
+    return (80000000u + n - 1u) / n;     /* round UP so the driver takes /n  */
+}
+
+static bool tune_logo_reads(void)
+{
+    uint8_t buf[sizeof(k_logo)];
+    for (unsigned pass = 0; pass < CART_TUNE_PASSES; ++pass) {
+        cart_read_block(0x0104, sizeof(buf), buf, false);
+        if (memcmp(buf, k_logo, sizeof(buf)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A new device at `hz`, primed and parked -- the same sequence power-up runs. */
+static bool tune_bus_at(uint32_t hz)
+{
+    bus_down();
+    if (bus_up(hz) != 0) {
+        return false;
+    }
+    addr_set(0x0000);                    /* the driver transfer that primes  */
+    return true;
+}
+
+static uint16_t tune_ns(uint32_t cyc, unsigned n)
+{
+    const uint32_t ns = s_ticks_per_us ? cyc * 1000u / s_ticks_per_us / n : 0u;
+    return ns > 0xFFFFu ? 0xFFFFu : (uint16_t)ns;
+}
+
+/* One 8-bit transfer, one 32-bit transfer, one register read -- each averaged
+ * over 64. Shifts junk into the address chain (storage untouched), so the
+ * address is re-parked after. */
+static void tune_measure(void)
+{
+    spi_dev_t *const hw = SPI_LL_GET_HW(CART_SPI_HOST);
+    uint32_t c0 = esp_cpu_get_cycle_count();
+    for (unsigned i = 0; i < 64; ++i) (void)bus_word(0, 8);
+    s_st.xfer8_ns = tune_ns(esp_cpu_get_cycle_count() - c0, 64);
+    c0 = esp_cpu_get_cycle_count();
+    for (unsigned i = 0; i < 64; ++i) (void)bus_word(0, 32);
+    s_st.xfer32_ns = tune_ns(esp_cpu_get_cycle_count() - c0, 64);
+    volatile uint32_t sink = 0;
+    c0 = esp_cpu_get_cycle_count();
+    for (unsigned i = 0; i < 64; ++i) sink = hw->cmd.val;
+    (void)sink;
+    s_st.reg_ns = tune_ns(esp_cpu_get_cycle_count() - c0, 64);
+    s_st.tune_flags |= (hw->user.cs_hold ? ESP_LINK_CART_TUNE_CS_HOLD : 0u) |
+                       (hw->ctrl2.miso_delay_mode == 2 ? ESP_LINK_CART_TUNE_HALFCLK : 0u);
+    addr_set(0x0000);
+}
+
+static void bus_tune(uint32_t max_hz)
+{
+    s_st.tune_pass  = 0;
+    s_st.tune_flags = 0;
+    unsigned n_top = (80000000u + max_hz - 1u) / max_hz;   /* fastest allowed */
+    if (n_top < CART_TUNE_DIV_FAST) n_top = CART_TUNE_DIV_FAST;
+
+    if (n_top < CART_TUNE_DIV_SLOW) {
+        s_st.tune_flags |= ESP_LINK_CART_TUNE_RAN;
+        unsigned best = 0;                         /* fastest divisor passing */
+        for (unsigned n = CART_TUNE_DIV_SLOW; n >= n_top; --n) {
+            if (!tune_bus_at(tune_div_hz(n)) || !tune_logo_reads()) {
+                break;
+            }
+            s_st.tune_pass |= (uint8_t)(1u << (CART_TUNE_DIV_SLOW - n));
+            best = n;
+        }
+        unsigned keep = CART_TUNE_DIV_SLOW;
+        if (!best) {
+            s_st.tune_flags |= ESP_LINK_CART_TUNE_NONE;
+        } else if (best < CART_TUNE_DIV_SLOW) {
+            keep = best + 1u;                      /* one step of margin      */
+        }
+        tune_bus_at(tune_div_hz(keep));
+    }
+    /* else: asked for 10 MHz or less -- the bus power-up set is the one used. */
+
+    int khz = 0;
+    if (s_dev && spi_device_get_actual_freq(s_dev, &khz) == ESP_OK) {
+        s_st.clk_khz = (uint16_t)khz;
+    }
+    tune_measure();
+}
+#endif
 
 static uint8_t mbc_from_type(uint8_t type)
 {
@@ -1546,13 +1701,17 @@ static void job_fail(int32_t err)
 #define CART_OVERLAP_WRITES 1
 #endif
 
+typedef struct wr wr_t;
+
 typedef struct {
     FILE          *f;
     const uint8_t *buf;            /* NULL = stop                             */
     uint32_t       len;
+    uint32_t       abs;            /* ROM offset of buf[0], for the digest    */
+    wr_t          *w;              /* whose digest to fold the block into     */
 } wr_msg_t;
 
-typedef struct {
+struct wr {
     FILE     *f;
     uint8_t  *buf[2];
     bool      own1;                /* buf[1] was allocated here              */
@@ -1560,7 +1719,40 @@ typedef struct {
     unsigned  next;                /* the buffer the next block goes into    */
     unsigned  in_flight;           /* handed over, result not yet collected  */
     int32_t   err;                 /* the first write failure                */
-} wr_t;
+    /* The ROM's global checksum and CRC32, folded in block by block by
+     * whichever side writes the block -- the writer task when overlapped. It
+     * used to run on the READER's core between blocks: 191 ms/MB of the
+     * cartridge's critical path (fw 1.47 profile), while the writer, which
+     * waits on the card, had the time spare. Blocks are digested in order
+     * because the writer takes them in order. */
+    uint16_t  sum;
+    uint32_t  crc;
+    uint64_t  digest_cyc;          /* for the status profile (sum_ms)        */
+};
+
+/* Fold one block into the digest and publish it. `abs` is the block's offset in
+ * the ROM: the global checksum is the sum of every byte EXCEPT the two that
+ * store it. Getting this right is what turns "2 MB came out" into "2 MB came
+ * out correctly", with no PC involved. */
+static void wr_digest(wr_t *w, const uint8_t *b, uint32_t len, uint32_t abs)
+{
+    const uint32_t c0 = esp_cpu_get_cycle_count();
+    uint16_t sum = w->sum;
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint32_t at = abs + i;
+        if (at != 0x014Eu && at != 0x014Fu) {
+            sum = (uint16_t)(sum + b[i]);
+        }
+    }
+    w->sum = sum;
+    w->crc = crc32_update(w->crc, b, len);
+    s_st.checksum_calc = w->sum;
+    /* Published every block so a progress screen can show it settling, but
+     * only MEANINGFUL once the state reaches DONE -- by which time wr_end()
+     * has waited for the writer to digest the last block. */
+    s_st.crc32 = ~w->crc;
+    w->digest_cyc += esp_cpu_get_cycle_count() - c0;
+}
 
 /* Created once and kept. Deleting them per dump would race the writer's last
  * xQueueSend, and there is only ever one job to share them. */
@@ -1574,6 +1766,9 @@ static void wr_task(void *arg)
         wr_msg_t m;
         xQueueReceive(s_wr_todo, &m, portMAX_DELAY);
         int32_t err = 0;
+        if (m.buf) {
+            wr_digest(m.w, m.buf, m.len, m.abs);
+        }
         if (m.buf && fwrite(m.buf, 1, m.len, m.f) != m.len) {
             err = ESP_LINK_CART_ERR_FILE;
         }
@@ -1592,6 +1787,7 @@ static void wr_begin(wr_t *w, FILE *f, uint8_t *buf)
     memset(w, 0, sizeof(*w));
     w->f      = f;
     w->buf[0] = buf;
+    w->crc    = 0xFFFFFFFFu;
     if (!CART_OVERLAP_WRITES) {
         return;
     }
@@ -1634,18 +1830,20 @@ static uint8_t *wr_buffer(wr_t *w)
     return w->buf[w->next];
 }
 
-/* Hand over the buffer wr_buffer() gave out, now holding `len` bytes. False
- * once any write has failed -- an overlapped one is found out a block or two
- * later than an inline one would have been, which only costs a read. */
-static bool wr_submit(wr_t *w, uint32_t len)
+/* Hand over the buffer wr_buffer() gave out, now holding `len` bytes of the
+ * ROM from offset `abs`. False once any write has failed -- an overlapped one
+ * is found out a block or two later than an inline one would have been, which
+ * only costs a read. */
+static bool wr_submit(wr_t *w, uint32_t len, uint32_t abs)
 {
     if (!w->async) {
+        wr_digest(w, w->buf[0], len, abs);
         if (fwrite(w->buf[0], 1, len, w->f) != len && !w->err) {
             w->err = ESP_LINK_CART_ERR_FILE;
         }
         return w->err == 0;
     }
-    const wr_msg_t m = { w->f, w->buf[w->next], len };
+    const wr_msg_t m = { w->f, w->buf[w->next], len, abs, w };
     xQueueSend(s_wr_todo, &m, portMAX_DELAY);
     w->in_flight++;
     w->next ^= 1u;
@@ -1660,7 +1858,7 @@ static int32_t wr_end(wr_t *w)
         while (w->in_flight) {
             wr_reap(w);
         }
-        const wr_msg_t stop = { NULL, NULL, 0 };
+        const wr_msg_t stop = { NULL, NULL, 0, 0, NULL };
         int32_t ack;
         xQueueSend(s_wr_todo, &stop, portMAX_DELAY);
         xQueueReceive(s_wr_done, &ack, portMAX_DELAY);
@@ -1672,6 +1870,26 @@ static int32_t wr_end(wr_t *w)
         w->own1   = false;
     }
     return w->err;
+}
+
+/* Cycles -> ms, capped for a uint16_t status field. */
+static uint16_t prof_ms(uint64_t cyc)
+{
+    const uint64_t ms = s_ticks_per_us ? cyc / s_ticks_per_us / 1000u : 0u;
+    return ms > 0xFFFFu ? 0xFFFFu : (uint16_t)ms;
+}
+
+static void prof_publish(uint64_t rd_cyc, uint64_t sum_cyc, uint64_t yield_cyc)
+{
+#if CART_SPLIT_MISO && CART_PIPE_BITS == 16 && CART_ROM_STREAM
+    const uint64_t xfer = s_prof_xfer_cyc < rd_cyc ? s_prof_xfer_cyc : rd_cyc;
+#else
+    const uint64_t xfer = 0;
+#endif
+    s_st.rd_xfer_ms  = prof_ms(xfer);
+    s_st.rd_other_ms = prof_ms(rd_cyc - xfer);
+    s_st.sum_ms      = prof_ms(sum_cyc);
+    s_st.yield_ms    = prof_ms(yield_cyc);
 }
 
 static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
@@ -1692,11 +1910,14 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
     s_st.stage_flags |= ESP_LINK_CART_F_FILE_OPEN;
 
     const uint32_t banks = info->rom_bytes / 0x4000u;
-    uint16_t sum = 0;
-    uint32_t crc = 0xFFFFFFFFu;
     int32_t  err = 0;
     int64_t  stall_us = 0;         /* waiting on the writer, not the cart     */
+    uint64_t rd_cyc = 0, yield_cyc = 0;                /* status profile     */
     wr_t     w;
+
+#if CART_SPLIT_MISO && CART_PIPE_BITS == 16 && CART_ROM_STREAM
+    s_prof_xfer_cyc = 0;
+#endif
 
     wr_begin(&w, f, buf);
     for (uint32_t bank = 0; bank < banks && !err; ++bank) {
@@ -1712,40 +1933,35 @@ static int32_t dump_rom(const esp_link_cart_info_t *info, const char *name,
             const int64_t t_wait = esp_timer_get_time();
             uint8_t *b = wr_buffer(&w);
             stall_us += esp_timer_get_time() - t_wait;
+            const uint32_t c_rd = esp_cpu_get_cycle_count();
             cart_read_block((uint16_t)(base + off), CART_JOB_BUF, b, false);
+            rd_cyc += esp_cpu_get_cycle_count() - c_rd;
 
-            /* The global checksum is the sum of every byte EXCEPT the two that
-             * store it.  Getting this right is what turns "2 MB came out" into
-             * "2 MB came out correctly", with no PC involved. */
-            for (uint32_t i = 0; i < CART_JOB_BUF; ++i) {
-                const uint32_t abs = bank * 0x4000u + off + i;
-                if (abs != 0x014Eu && abs != 0x014Fu) {
-                    sum = (uint16_t)(sum + b[i]);
-                }
-            }
-            crc = crc32_update(crc, b, CART_JOB_BUF);
-            /* Written on core 0 while the next block is read on this one. */
-            if (!wr_submit(&w, CART_JOB_BUF)) {
+            /* Written -- and checksummed, see wr_digest() -- on core 0 while
+             * the next block is read on this one. */
+            if (!wr_submit(&w, CART_JOB_BUF, bank * 0x4000u + off)) {
                 err = ESP_LINK_CART_ERR_FILE;
                 break;
             }
             s_st.done += CART_JOB_BUF;
-            s_st.checksum_calc = sum;
-            /* Published every block so a progress screen can show it settling,
-             * but only MEANINGFUL once the state reaches DONE. */
-            s_st.crc32 = ~crc;
             s_st.wr_stall_ms = (stall_us / 1000 > 0xFFFF)
                                    ? 0xFFFFu : (uint16_t)(stall_us / 1000);
+            prof_publish(rd_cyc, w.digest_cyc, yield_cyc);
         }
         /* Once per 16 KB bank, sleep for a tick.  Not for the link task -- that
          * runs on the other core -- but for THIS core's idle task, which has to
          * be scheduled or the task watchdog fires partway through a dump.  Per
          * bank rather than per block keeps the cost near 4%. */
+        /* Timed on esp_timer, not the cycle counter: the core idles while
+         * this task sleeps. */
+        const int64_t t_y = esp_timer_get_time();
         vTaskDelay(1);
+        yield_cyc += (uint64_t)(esp_timer_get_time() - t_y) * s_ticks_per_us;
     }
     /* Every write lands before the close, whatever ended the loop. */
     const int64_t t_end = esp_timer_get_time();
     const int32_t werr = wr_end(&w);
+    prof_publish(rd_cyc, w.digest_cyc, yield_cyc);
     stall_us += esp_timer_get_time() - t_end;
     s_st.wr_stall_ms = (stall_us / 1000 > 0xFFFF)
                            ? 0xFFFFu : (uint16_t)(stall_us / 1000);
@@ -2313,6 +2529,10 @@ static int32_t job_start(uint8_t kind, const esp_link_cart_dump_t *req)
     s_st.last_err = 0;
     s_st.checksum_calc = 0;
     s_st.wr_stall_ms   = 0;
+    s_st.rd_xfer_ms    = 0;
+    s_st.rd_other_ms   = 0;
+    s_st.sum_ms        = 0;
+    s_st.yield_ms      = 0;
     s_st.crc32    = 0;
     s_st.stage_flags &= (uint8_t)(ESP_LINK_CART_F_POWERED |
                                   ESP_LINK_CART_F_PROBED);

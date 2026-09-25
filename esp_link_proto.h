@@ -630,7 +630,8 @@ enum {
 #define ESP_LINK_CART_F_ERASED    0x40u  /* target sectors erased to 0xFF     */
 #define ESP_LINK_CART_F_VERIFIED  0x80u  /* read back and CRC32 matched       */
 
-/* CART_STATUS response (20 bytes). Polled ~4x/second during a dump. */
+/* CART_STATUS response (44 bytes since fw 1.49). Polled ~4x/second during a
+ * dump. The console accepts any reply AT LEAST its own size. */
 typedef struct {
     uint8_t  state;            /* ESP_LINK_CART_ST_*                          */
     uint8_t  what;             /* what the running/last job covered           */
@@ -651,7 +652,45 @@ typedef struct {
      * A match against the table also proves the dump is byte-identical to the
      * canonical release -- much stronger than the header's own checksum. */
     uint32_t crc32;
+    /* ROM dump only (fw 1.47+): where the cartridge reader's time went, in ms,
+     * so the next speed-up is picked from a measurement. Each capped at 65535.
+     *   rd_xfer_ms  -- inside the per-byte SPI transfers (the clock floor)
+     *   rd_other_ms -- the rest of cart_read_block(): latches, strobes, loop
+     *   sum_ms      -- global checksum + CRC32 over each block. Since fw 1.48
+ *                  this runs on the card WRITER's core, off the reader's
+ *                  critical path, so it no longer adds to `job`
+     *   yield_ms    -- the once-per-bank vTaskDelay for the idle task
+     * Bank switching and the status publish are what is left of `job`. */
+    uint16_t rd_xfer_ms;
+    uint16_t rd_other_ms;
+    uint16_t sum_ms;
+    uint16_t yield_ms;
+    /* The shift-register bus as the last cart power-up left it (fw 1.49+).
+     * Power-up walks the clock up from 10 MHz, reading the Nintendo logo at
+     * each step, and settles one step BELOW the fastest that read cleanly
+     * (esp_link_cart.c bus_tune). The rest is a microbenchmark of that bus, to
+     * tell a transfer's clocks apart from its fixed cost:
+     *   clk_khz    -- the clock actually in use (driver's own figure)
+     *   tune_pass  -- bit k set: 80 MHz / (8 - k) read the logo cleanly, i.e.
+     *                 bit0 10, bit1 11.43, bit2 13.33, bit3 16, bit4 20 MHz
+     *   tune_flags -- ESP_LINK_CART_TUNE_*
+     *   xfer8_ns / xfer32_ns -- one 8- / 32-bit transfer, start to done.
+     *                 (xfer32 - xfer8) / 24 is the real bit time; xfer8 minus
+     *                 8 bit times is the fixed per-transfer cost
+     *   reg_ns     -- one read of an SPI register (the done-poll's unit) */
+    uint16_t clk_khz;
+    uint8_t  tune_pass;
+    uint8_t  tune_flags;
+    uint16_t xfer8_ns;
+    uint16_t xfer32_ns;
+    uint16_t reg_ns;
+    uint16_t reserved2;
 } esp_link_cart_status_t;
+
+#define ESP_LINK_CART_TUNE_RAN       0x01u  /* the ladder ran (max clock > 10 MHz) */
+#define ESP_LINK_CART_TUNE_NONE      0x02u  /* nothing read the logo: 10 MHz fallback */
+#define ESP_LINK_CART_TUNE_HALFCLK   0x04u  /* MISO sampled half a clock late (forced) */
+#define ESP_LINK_CART_TUNE_CS_HOLD   0x08u  /* the peripheral's cs_hold phase is on    */
 
 /* CART_SELFTEST response (16 bytes).
  *
