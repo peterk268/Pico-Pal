@@ -296,6 +296,10 @@ uint16_t g_hidden_apps = 0;
 // value, fresh cards get this default. imu_twist_ensure_ready() gates the poll,
 // so defaulting on is a no-op on a board with no working IMU.
 bool g_imu_menu_gesture = true;
+// "Tilt Left+A to SS" camera screenshot gesture (imu_cam_* in imu.h; game only).
+// Default ON, so it is persisted INVERTED in system.bin's idle_flags byte
+// (SETTINGS_CAMSS_DISABLED) — existing files zeroed that bit and read back ON.
+bool g_cam_screenshot = true;
 // Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
 #define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
 

@@ -329,6 +329,15 @@ static void ig_toggle_twistmenu(void) {
     g_imu_menu_gesture = !g_imu_menu_gesture;
 }
 
+static void ig_get_cam_screenshot_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_cam_screenshot ? "ON" : "OFF");
+}
+// Tilt Left+A to SS (game only): turn the device from portrait to landscape-left
+// and press A within 1s for a screenshot (imu_cam_* in imu.h). Persisted in system.bin.
+static void ig_toggle_cam_screenshot(void) {
+    g_cam_screenshot = !g_cam_screenshot;
+}
+
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
 #if ENABLE_CRT_PHOSPHOR
     const char *names[] = { "Off", "Scanlines", "BFI", "Scanlines+BFI", "Phosphor" };
@@ -654,7 +663,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 26
+#define IG_MENU_MAX 27
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -709,6 +718,12 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Twist to Menu   ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
         ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
+#if ENABLE_CAMERA_GESTURE
+    // Tilt Left+A to SS (game only, so FULL + PREFS): portrait -> landscape-left + A = screenshot.
+    IG_PUT(((ig_menu_item_t){
+        "Tilt Left+A to SS", IG_ITEM_TOGGLE, ig_get_cam_screenshot_text,
+        ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, IG_ACT_NONE }));
+#endif
     IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
