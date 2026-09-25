@@ -2968,7 +2968,10 @@ static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
     FIL f;
     if (size < 0x8000u) return false;
     repro_patch_t p[REPRO_MAX_PATCHES];
+    const uint32_t t_scan = to_ms_since_boot(get_absolute_time());
     const int n = repro_scan_patches(img, size, p, REPRO_MAX_PATCHES);
+    printf("[repro] scan %lu ms\n",
+           (unsigned long)(to_ms_since_boot(get_absolute_time()) - t_scan));
     if (n <= 0) {
         printf("[repro] %s needs no save patches (not a patched repro, or "
                "already done)\n", rom_path);

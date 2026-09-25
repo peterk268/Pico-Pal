@@ -428,6 +428,37 @@ overhead is the next target — measure it with the cycle counter before
 touching it (IRAM for the loop, 240 MHz CPU are the candidates). **Gate:** Red
 repro crc32 709214AE, at each clock step.
 
+**Where it ended up (ESP fw 1.49, 2026-09-25, measured on hardware): Dump ROM
+3.66 s per MB in all — ESP job 2.47 s (414 KB/s), console check 0.94 s.**
+Red repro crc32 709214AE throughout. The steps after 1.46, each measured:
+
+- **1.47–1.48:** a profile in `CART_STATUS` (`rd_xfer_ms`/`rd_other_ms`/
+  `sum_ms`/`yield_ms`), then the ROM checksum + CRC32 moved onto the card
+  writer's core (−190 ms/MB off the reader). The Cart app also polls every
+  frame once a job is 90% done; the 250 ms cadence noticed the finish up to
+  250 ms late and hid ESP-side gains from the `job` timing.
+- **1.49: the clock limit was the IDF driver, not the '165.** At ≤ ~13 MHz the
+  driver samples MISO half a clock late (`spi_hal_cal_timing` assumes a 25 ns
+  input path); above that it stops, and the read-back round trip is > 75 ns. So
+  `bus_word_prime()` now forces the late sample at every clock, and
+  `bus_tune()` walks 10 → 11.43 → 13.33 → 16 → 20 MHz at each cart power-up,
+  reading the logo 4× per step, keeping **one step below** the fastest that
+  passed. On this board all five pass → 16 MHz.
+- **The per-transfer floor, measured by the 1.49 microbenchmark:** 8-bit
+  transfer 1416 ns, 32-bit 2940 ns → 63.5 ns/bit (the clock is real) and
+  **~0.92 µs fixed per transfer**. One SPI register read is 162 ns, so the
+  done-poll + data read explain ~0.4 µs of it; the rest is the peripheral's own
+  start/finish (it runs a 1-clock cs_hold phase). Waiting a computed time
+  instead of polling, and dropping cs_hold, might recover 0.2–0.3 s/MB. That
+  was judged not worth it: the bus is at its design floor, and the next real
+  step is fewer transfers per byte, which is a board change.
+
+Console side: `repro_scan_patches()` became one fused sweep (429 → 274 ms incl.
+writes; diff-tested identical to the 4-sweep engine on 3000 synthetic images),
+and `cart_rom_load()` checksums each 16 KB chunk in SRAM (132 → 64 ms). The
+remaining 544 ms is reading 1 MB back at the video-live SD rate; the ROM
+loader's direct-to-PSRAM DMA is not usable under the live Cart UI.
+
 ---
 
 ## 5. Rules the firmware must never break
