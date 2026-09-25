@@ -33,7 +33,9 @@ SECTIONS
         __flash_binary_start = .;
     } > FLASH
 
-    .text : {
+    /* The boot header stays at the very start of flash: the bootrom looks for
+     * the IMAGE_DEF (.embedded_block) in the first 4 KB. */
+    .flash_head : {
         __logical_binary_start = .;
         KEEP (*(.vectors))
         KEEP (*(.binary_info_header))
@@ -41,6 +43,30 @@ SECTIONS
         KEEP (*(.embedded_block))
         __embedded_block_end = .;
         KEEP (*(.reset))
+    } > FLASH
+
+    /* Big, rarely-changing const data pinned right after the boot header, BEFORE
+     * the code. Sizes of everything above are fixed, so these land at the same
+     * 4 KB-aligned flash address every build, and `picotool load -u` skips their
+     * sectors instead of rewriting ~3.5 MB whenever the code grows or shrinks.
+     * Match by exact array name only -- a broad pattern like .rodata.launcher_*
+     * would also catch per-function string sections (.rodata.<fn>.str1.4) that
+     * change with the code. Most-stable first; ESP images last because they are
+     * the ones that change when esp32/esp-link is rebuilt. */
+    .flash_assets : {
+        . = ALIGN(4096);
+        __flash_assets_start = .;
+        *lv_font_*.c.o(.rodata.glyph_* .rodata.cmaps .rodata.unicode_list_* .rodata.kern_*)
+        *(.rodata.cart_name_blob .rodata.cart_name_index)
+        *(.rodata.vinyl_disc_* .rodata.cd_disc_* .rodata.cassette_cog_* .rodata.cassette_shell_img*)
+        *(.rodata.launcher_*_png)
+        *(.rodata.startup_chime_pcm)
+        *(.rodata.esp_link_*_bin)
+        . = ALIGN(4096);
+        __flash_assets_end = .;
+    } > FLASH
+
+    .text : {
         *(.init)
         *libgcc.a:cmse_nonsecure_call.o
         *(EXCLUDE_FILE(*libgcc.a: *libc.a:*lib_a-mem*.o *libm.a:) .text*)
