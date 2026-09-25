@@ -891,6 +891,160 @@ static inline bool imu_poll_menu_gesture(void) {
 }
 
 /* ============================================================
+ * "Camera" screenshot gesture, POLLED (accel only).
+ *
+ * Like raising a phone for a photo: hold the device portrait as you play, turn
+ * it sideways to landscape, press A = shutter. Orientation comes from which way
+ * gravity lies in the SCREEN PLANE (IMU X = in-screen vertical, IMU Y = in-screen
+ * horizontal, Z = screen normal — same axes the twist/pocket code uses).
+ *
+ * What counts is the TRANSITION, never the pose:
+ *   1. ARM:   portrait held steady for IMU_CAM_ARM_US.
+ *   2. TURN:  reach landscape within IMU_CAM_TURN_MAX_US of the last portrait
+ *             sample. Arming is spent here, hit or miss.
+ *   3. SHOOT: the shutter is open for IMU_CAM_WINDOW_US; one bare A press takes
+ *             ONE screenshot and closes it. Turning back to portrait also
+ *             closes it.
+ * So someone playing on their side in bed (landscape the whole time) never
+ * arms, and a shot needs a fresh portrait -> landscape turn every time. A device
+ * held flat has no in-plane gravity and is neither pose, so it never arms either.
+ *
+ * Signs are never needed: portrait/landscape are compared by squared magnitude,
+ * so upside-down portrait also arms and the turn works to either side unless
+ * IMU_CAM_SIDE picks one. Accel range doesn't matter either (ratios only).
+ * ============================================================ */
+
+/* Portrait must be held this long before a turn counts — a settled play grip,
+ * not a pass through portrait while fidgeting. */
+#ifndef IMU_CAM_ARM_US
+#define IMU_CAM_ARM_US            300000ULL
+#endif
+/* Max time from the last portrait sample to the first landscape one. A deliberate
+ * turn crosses the dead band in ~100-300ms; a slow slump onto your side doesn't. */
+#ifndef IMU_CAM_TURN_MAX_US
+#define IMU_CAM_TURN_MAX_US       700000ULL
+#endif
+/* How long after reaching landscape the A "shutter" stays live. */
+#ifndef IMU_CAM_WINDOW_US
+#define IMU_CAM_WINDOW_US         1000000ULL
+#endif
+/* tan^2 of the pose cone: 0.49 = 35°. Portrait = within 35° of upright, landscape =
+ * within 35° of sideways; the 35-55° band between them is the dead band. */
+#ifndef IMU_CAM_TAN2
+#define IMU_CAM_TAN2              0.49f
+#endif
+/* Minimum in-plane share of gravity (squared): 0.16 = 0.4 g, i.e. the screen is
+ * at most ~66° from vertical. Flatter than that, roll is meaningless. */
+#ifndef IMU_CAM_INPLANE2
+#define IMU_CAM_INPLANE2          0.16f
+#endif
+/* Which way to turn: 0 = either side; +1 / -1 = only when landscape has IMU Y
+ * positive / negative. Set from the IMU_CAM_DEBUG "LANDSCAPE y=" sign if only the
+ * left-hand turn should count. */
+#ifndef IMU_CAM_SIDE
+#define IMU_CAM_SIDE              (+1)   /* tilt LEFT: HW-verified, landscape y>0 */
+#endif
+/* Serial debug: prints pose changes, arm, shutter open/expire with raw accel. */
+#ifndef IMU_CAM_DEBUG
+#define IMU_CAM_DEBUG             0
+#endif
+
+typedef enum { IMU_CAM_POSE_OTHER = 0, IMU_CAM_POSE_PORTRAIT, IMU_CAM_POSE_LANDSCAPE } imu_cam_pose_t;
+
+static bool     s_imu_cam_ready          = false;
+static bool     s_imu_cam_armed          = false;
+static uint64_t s_imu_cam_portrait_since = 0;   // 0 = not currently portrait
+static uint64_t s_imu_cam_last_portrait  = 0;   // last portrait sample while armed
+static uint64_t s_imu_cam_open_until     = 0;   // 0 = shutter closed
+
+/* Lazy one-time config: just needs the accel running. Like pocket, only power it
+ * up if it's off — never change an ODR/range another feature chose. */
+static inline bool imu_cam_ensure_ready(void) {
+    if (s_imu_cam_ready) return true;
+    if (!imu_check_whoami()) return false;
+    uint8_t v = 0;
+    imu_read_reg(IMU_REG_CTRL3_C, &v);
+    imu_write_reg(IMU_REG_CTRL3_C, (uint8_t)(v | 0b01000100));   // BDU + auto-inc
+    { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
+      if ((xl >> 4) == 0)
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
+    s_imu_cam_ready = true;
+    return true;
+}
+
+static inline imu_cam_pose_t imu_cam_classify(int16_t ax, int16_t ay, int16_t az) {
+    float x2 = (float)ax * ax, y2 = (float)ay * ay, z2 = (float)az * az;
+    float inplane2 = x2 + y2;
+    if (inplane2 < IMU_CAM_INPLANE2 * (inplane2 + z2)) return IMU_CAM_POSE_OTHER;
+    if (y2 <= IMU_CAM_TAN2 * x2) return IMU_CAM_POSE_PORTRAIT;
+    if (x2 <= IMU_CAM_TAN2 * y2) {
+#if IMU_CAM_SIDE
+        if ((IMU_CAM_SIDE > 0) != (ay > 0)) return IMU_CAM_POSE_OTHER;
+#endif
+        return IMU_CAM_POSE_LANDSCAPE;
+    }
+    return IMU_CAM_POSE_OTHER;
+}
+
+/* Sample the accel and advance the arm/turn state. Poll ~40ms. */
+static inline void imu_cam_poll(void) {
+    int16_t ax, ay, az;
+    imu_read_accel_raw(&ax, &ay, &az);
+    imu_cam_pose_t pose = imu_cam_classify(ax, ay, az);
+    uint64_t now = time_us_64();
+
+#if IMU_CAM_DEBUG
+    static imu_cam_pose_t last_pose = IMU_CAM_POSE_OTHER;
+    if (pose != last_pose) {
+        static const char *names[] = { "OTHER", "PORTRAIT", "LANDSCAPE" };
+        printf("[CAM] %s x=%d y=%d z=%d armed=%d\n", names[pose], ax, ay, az, s_imu_cam_armed);
+        last_pose = pose;
+    }
+    if (s_imu_cam_open_until && now >= s_imu_cam_open_until)
+        printf("[CAM] shutter expired\n");
+#endif
+    if (s_imu_cam_open_until && now >= s_imu_cam_open_until) s_imu_cam_open_until = 0;
+
+    if (pose == IMU_CAM_POSE_PORTRAIT) {
+        s_imu_cam_open_until = 0;                       // back to portrait = put the camera away
+        if (!s_imu_cam_portrait_since) s_imu_cam_portrait_since = now;
+        if (now - s_imu_cam_portrait_since >= IMU_CAM_ARM_US) {
+#if IMU_CAM_DEBUG
+            if (!s_imu_cam_armed) printf("[CAM] armed\n");
+#endif
+            s_imu_cam_armed = true;
+            s_imu_cam_last_portrait = now;
+        }
+        return;
+    }
+    s_imu_cam_portrait_since = 0;
+    if (!s_imu_cam_armed) return;
+
+    uint64_t turn_us = now - s_imu_cam_last_portrait;
+    if (pose == IMU_CAM_POSE_LANDSCAPE) {
+        s_imu_cam_armed = false;                        // one turn per arm, hit or miss
+        if (turn_us <= IMU_CAM_TURN_MAX_US) s_imu_cam_open_until = now + IMU_CAM_WINDOW_US;
+#if IMU_CAM_DEBUG
+        printf("[CAM] turn %llums -> %s\n", (unsigned long long)(turn_us / 1000),
+               s_imu_cam_open_until ? "SHUTTER OPEN" : "too slow");
+#endif
+    } else if (turn_us > IMU_CAM_TURN_MAX_US) {
+        s_imu_cam_armed = false;                        // lingered in the dead band / flat
+    }
+}
+
+/* True while a bare A press should take the screenshot. */
+static inline bool imu_cam_shutter_open(void) {
+    return s_imu_cam_open_until && time_us_64() < s_imu_cam_open_until;
+}
+
+/* Shutter fired: close it. Arming was already spent on the turn, so the next
+ * shot needs portrait again. */
+static inline void imu_cam_shutter_used(void) {
+    s_imu_cam_open_until = 0;
+}
+
+/* ============================================================
  * Step counter (hardware pedometer), POLLED.
  *
  * The LSM6DSO counts steps itself in its embedded-function block; the MCU just

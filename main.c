@@ -1320,6 +1320,29 @@ restart_rom:
 					}
 				}
 			}
+
+#if ENABLE_CAMERA_GESTURE
+			// MARK: - Camera screenshot gesture
+			// Portrait -> landscape turn opens a 1s shutter; a bare A press in it
+			// takes one screenshot. The A is swallowed so the game never sees it
+			// (same edge invalidation as the menu paths).
+			if (g_cam_screenshot) {
+				static uint64_t last_cam_poll_us = 0;
+				if (ig_now - last_cam_poll_us >= IMU_MENU_GESTURE_POLL_US) {
+					last_cam_poll_us = ig_now;
+					if (imu_cam_ensure_ready()) imu_cam_poll();
+				}
+				if (!gb.direct.joypad_bits.a && prev_joypad_bits.a &&
+				    gb.direct.joypad_bits.select && gb.direct.joypad_bits.start &&
+				    imu_cam_shutter_open()) {
+					imu_cam_shutter_used();
+					in_game_screenshot();
+					gb.direct.joypad_bits.a = true;
+					prev_joypad_bits.a      = true;
+					last_input_us = time_us_64();
+				}
+			}
+#endif
 		}
 
 		// MARK: - Hotkeys

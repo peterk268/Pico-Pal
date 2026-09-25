@@ -26,6 +26,9 @@
 // real files and just stops at its own end). 0 = off, use the real count.
 // Worth a look at 2, 12 (the widest strip) and 13+ (the strip starts sliding).
 #define ROM_PAGE_DOTS_TEST 0
+// In-game "camera" screenshot: turn the device from portrait to landscape and
+// press A within 1s. Transition-armed, one shot per turn (see imu.h).
+#define ENABLE_CAMERA_GESTURE 1
 #define ENABLE_SAVE_ON_POWER_OFF 1
 #define ENABLE_AUTO_SAVE 0
 #define ENABLE_BOOTROM 0
