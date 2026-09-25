@@ -404,6 +404,30 @@ already on and ~1.7 s with it asleep. **Gate:** re-dump the Red repro and check 
 next knob, if more is wanted, is `ESP_CART_CLOCK_HZ`: 16 clocks a byte at 8 MHz
 is 2 µs of the ~5.
 
+**Measured 1.45: ~7 s per MB** (~6.7 µs/byte: 2 µs of clocks, 2 µs of
+settle/access, ~2.7 µs of register, GPIO and checksum work). **ESP fw 1.46,
+2026-09-25 — measured on hardware: 3.58 s per MB (286 KB/s, 3.4 µs/byte),
+Red repro crc32 709214AE:**
+
+- **The ROM's access time is hidden inside the transfer.** The '595 storage
+  register holds its outputs while the shift stages fill, so each transfer can
+  carry the address *after next*: capture byte *i* → latch addr *i+1* →
+  transfer (byte *i* out, addr *i+2* in). The cartridge answers for addr *i+1*
+  during those 16 clocks (≥1.6 µs, against ~200 ns needed), so ROM block reads
+  stop paying `settle_us`/`access_us`. `nRD` stays low for the whole block, as
+  a real DMG holds it on every non-write cycle. SRAM reads, writes and single
+  reads keep the per-byte strobe. `CART_ROM_STREAM 0` restores the 1.45 loop.
+- **SPI clock 8 → 10 MHz** (`ESP_CART_CLOCK_HZ`, console-side). The ceiling is
+  the '165 read-back: MISO (GPIO39) goes through the GPIO matrix and is sampled
+  on the edge that shifts the '165, so the whole round trip must fit in one
+  period. **10 MHz is the ceiling:** 13.33 MHz failed on hardware (the probe
+  could not read the header), so the round trip is between 75 and 100 ns.
+
+Estimated ~4.5 s per MB (1.6 µs of clocks + the same ~2.7 µs of overhead). The
+overhead is the next target — measure it with the cycle counter before
+touching it (IRAM for the loop, 240 MHz CPU are the candidates). **Gate:** Red
+repro crc32 709214AE, at each clock step.
+
 ---
 
 ## 5. Rules the firmware must never break

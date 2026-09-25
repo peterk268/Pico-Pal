@@ -1109,6 +1109,9 @@ static const uint32_t k_cart_crc_nib[16] = {
     0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
 };
 
+// Phase times of the last cart_rom_load(), for cart_rom_finish()'s timing line.
+static uint32_t s_cart_load_read_ms, s_cart_load_crc_ms;
+
 static __attribute__((noinline)) bool cart_rom_load(const char *path, uint8_t **img_out,
                                                     uint32_t *size_out, uint32_t *crc_out,
                                                     uint16_t *cksum_out) {
@@ -1124,30 +1127,61 @@ static __attribute__((noinline)) bool cart_rom_load(const char *path, uint8_t **
         f_close(&f);
         return cart_rom_verify(path, size_out, crc_out, cksum_out);
     }
+    // Read through an SRAM chunk and checksum it THERE, then copy it on to the
+    // image. Summing the image afterwards was a second full pass over PSRAM --
+    // 132 ms of cache misses per MB, measured -- where the chunk is in SRAM
+    // already. The copy costs what the driver's own SRAM staging did (a PSRAM
+    // destination is staged per sector; an SRAM one is not), so it is free.
+    // No chunk (heap tight) = read straight into the image and sum it after.
+    // Not the ROM loader's direct-to-PSRAM DMA: that is only safe with video
+    // down, and this runs under the live Cart app UI.
+    enum { CART_LOAD_CHUNK = 16384u };
+    uint8_t *chunk = (uint8_t *)malloc(CART_LOAD_CHUNK);
+    const bool chunked = (chunk != NULL);
+    uint32_t crc = 0xFFFFFFFFu;
+    uint16_t sum = 0;
+    uint32_t crc_ms = 0;
+    const uint32_t t_read = to_ms_since_boot(get_absolute_time());
     uint32_t got = 0;
     while (got < size) {
         UINT br = 0;
-        const UINT want = (size - got > 32768u) ? 32768u : (UINT)(size - got);
-        if (f_read(&f, img + got, want, &br) != FR_OK || br == 0) break;
+        const uint32_t cap = chunk ? CART_LOAD_CHUNK : 32768u;
+        const UINT want = (size - got > cap) ? (UINT)cap : (UINT)(size - got);
+        uint8_t *dst = chunk ? chunk : img + got;
+        if (f_read(&f, dst, want, &br) != FR_OK || br == 0) break;
+        if (chunk) {
+            const uint32_t t_c = to_ms_since_boot(get_absolute_time());
+            for (UINT i = 0; i < br; i++) {
+                const uint32_t at = got + i;
+                if (at != 0x014Eu && at != 0x014Fu) sum = (uint16_t)(sum + chunk[i]);
+                crc ^= chunk[i];
+                crc = (crc >> 4) ^ k_cart_crc_nib[crc & 0x0Fu];
+                crc = (crc >> 4) ^ k_cart_crc_nib[crc & 0x0Fu];
+            }
+            crc_ms += to_ms_since_boot(get_absolute_time()) - t_c;
+            memcpy(img + got, chunk, br);
+        }
         got += br;
         watchdog_update();
     }
     f_close(&f);
+    free(chunk);
+    const uint32_t t_crc = to_ms_since_boot(get_absolute_time());
+    s_cart_load_read_ms = t_crc - t_read - crc_ms;
     if (got != size) {
         printf("[cart_dump] FAIL: short read of %s (%lu/%lu)\n", path,
                (unsigned long)got, (unsigned long)size);
         free(img);
         return false;
     }
-    uint32_t crc = 0xFFFFFFFFu;
-    uint16_t sum = 0;
-    for (uint32_t i = 0; i < size; i++) {
+    for (uint32_t i = 0; !chunked && i < size; i++) {
         if (i != 0x014Eu && i != 0x014Fu) sum = (uint16_t)(sum + img[i]);
         crc ^= img[i];
         crc = (crc >> 4) ^ k_cart_crc_nib[crc & 0x0Fu];
         crc = (crc >> 4) ^ k_cart_crc_nib[crc & 0x0Fu];
         if ((i & 0xFFFFu) == 0) watchdog_update();
     }
+    s_cart_load_crc_ms = crc_ms + (to_ms_since_boot(get_absolute_time()) - t_crc);
     *img_out   = img;
     *size_out  = size;
     *crc_out   = ~crc;
@@ -1182,11 +1216,17 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
                             char *note, size_t note_sz, bool *landed) {
     if (landed) *landed = false;
     note[0] = '\0';
+    // Phase timing, printed once at the end: the check is ~1.1 s of a ~4.9 s
+    // Dump ROM and only a split says which part of it is worth attacking.
+    const uint32_t t0 = to_ms_since_boot(get_absolute_time());
+    uint32_t t_found = t0, t_loaded = t0, t_named = t0, t_patched = t0;
+    s_cart_load_read_ms = s_cart_load_crc_ms = 0;
     if (!cart_find_dumped(base, ext, taken, name, name_sz)) {
         snprintf(result, result_sz, "Nothing landed on the card");
         return false;
     }
     if (landed) *landed = true;
+    t_found = to_ms_since_boot(get_absolute_time());
 
     char path[224];
     uint32_t size = 0, crc = 0;
@@ -1197,6 +1237,7 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
         snprintf(result, result_sz, "Could not read the dump back");
         return false;
     }
+    t_loaded = to_ms_since_boot(get_absolute_time());
     printf("[cart_app] %lu bytes, crc32=%08lX, global checksum=%04X "
            "(header says %04X)\n", (unsigned long)size, (unsigned long)crc,
            cksum, info->global_checksum);
@@ -1225,6 +1266,7 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
         snprintf(name, name_sz, "%.*s", (int)name_sz - 1, pretty);
     }
     snprintf(result, result_sz, "%s", verdict);
+    t_named = to_ms_since_boot(get_absolute_time());
 
 #if REPRO_DEPATCH_ON_DUMP
     // ---- make the dump portable ----
@@ -1253,6 +1295,7 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
     }
 #endif
     free(img);
+    t_patched = to_ms_since_boot(get_absolute_time());
 
     // No "(repro)" suffix any more: the probe's JEDEC answer already coloured
     // the pip beside the title, it said so BEFORE the dump rather than after,
@@ -1265,6 +1308,12 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
     // the index exists for, since the title can no longer find it.
     snprintf(rom_path, rom_path_sz, "%s", path);
     cart_index_put(info, path, CART_BL_UNKNOWN);
+    printf("[cart_app] check phases: find %lu, read %lu, crc %lu, verdict+rename "
+           "%lu, de-patch %lu, index %lu ms\n",
+           (unsigned long)(t_found - t0), (unsigned long)s_cart_load_read_ms,
+           (unsigned long)s_cart_load_crc_ms, (unsigned long)(t_named - t_loaded),
+           (unsigned long)(t_patched - t_named),
+           (unsigned long)(to_ms_since_boot(get_absolute_time()) - t_patched));
     return true;
 }
 

@@ -2539,30 +2539,43 @@ static bool repro_block_is_flashy(const uint8_t *blk, uint32_t len) {
 // being programmed, which is the whole reason these carts have a WRAM driver --
 // so follow the copy to its source and ask whether those bytes drive flash.
 // Measured: 6 hits on the Yellow repro, all $DF20, and ZERO on the clean ROM.
+//
+// The sweeps below are split into a per-offset test plus a loop, so that
+// repro_scan_patches() can run every test in ONE pass over the image. That is
+// the whole reason for the split: the image lives in PSRAM, each full sweep of
+// a 1 MB dump cost ~100 ms of cache misses on hardware (measured 2026-09-25),
+// and the scan used to make four of them. The rules themselves are unchanged.
+
+// One offset of repro_proven_drivers(). Caller guarantees off + 9 < size.
+static inline void repro_driver_at(const uint8_t *img, uint32_t size, uint32_t off,
+                                   uint16_t *out, int *n, int max) {
+    if (img[off] != 0x21 || img[off + 3] != 0x11 || img[off + 6] != 0x01) return;
+    const uint16_t hl = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
+    const uint16_t de = (uint16_t)(img[off + 4] | (img[off + 5] << 8));
+    const uint16_t ln = (uint16_t)(img[off + 7] | (img[off + 8] << 8));
+    if (ln == 0 || ln > 0x2000) return;
+
+    // Either register can hold the destination; both orders appear.
+    for (int k = 0; k < 2; k++) {
+        const uint16_t dst = k ? de : hl;
+        const uint16_t src = k ? hl : de;
+        if (dst < 0xC000u || dst >= 0xE000u) continue;
+        if (src < REPRO_BANK || src >= 0x8000u) continue;
+        const uint32_t src_off = repro_bank_of(off) * REPRO_BANK + (src - REPRO_BANK);
+        if ((uint64_t)src_off + ln > (uint64_t)size) continue;
+        if (!repro_block_is_flashy(img + src_off, ln)) continue;
+        bool dup = false;
+        for (int j = 0; j < *n; j++) if (out[j] == dst) dup = true;
+        if (!dup && *n < max) out[(*n)++] = dst;
+    }
+}
+
 static int repro_proven_drivers(const uint8_t *img, uint32_t size,
                                 uint16_t *out, int max) {
     int n = 0;
     if (size < 10) return 0;
     for (uint32_t off = 0; off + 9 < size; off++) {
-        if (img[off] != 0x21 || img[off + 3] != 0x11 || img[off + 6] != 0x01) continue;
-        const uint16_t hl = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
-        const uint16_t de = (uint16_t)(img[off + 4] | (img[off + 5] << 8));
-        const uint16_t ln = (uint16_t)(img[off + 7] | (img[off + 8] << 8));
-        if (ln == 0 || ln > 0x2000) continue;
-
-        // Either register can hold the destination; both orders appear.
-        for (int k = 0; k < 2; k++) {
-            const uint16_t dst = k ? de : hl;
-            const uint16_t src = k ? hl : de;
-            if (dst < 0xC000u || dst >= 0xE000u) continue;
-            if (src < REPRO_BANK || src >= 0x8000u) continue;
-            const uint32_t src_off = repro_bank_of(off) * REPRO_BANK + (src - REPRO_BANK);
-            if ((uint64_t)src_off + ln > (uint64_t)size) continue;
-            if (!repro_block_is_flashy(img + src_off, ln)) continue;
-            bool dup = false;
-            for (int j = 0; j < n; j++) if (out[j] == dst) dup = true;
-            if (!dup && n < max) out[n++] = dst;
-        }
+        repro_driver_at(img, size, off, out, &n, max);
         if ((off & 0xFFFFu) == 0) watchdog_update();   // a 2 MB sweep outlasts the dog
     }
     return n;
@@ -2570,14 +2583,19 @@ static int repro_proven_drivers(const uint8_t *img, uint32_t size,
 
 // Does anything here copy a ROM window into cart SRAM? That is the batteryless
 // boot copier, and it is half of the identification gate.
+// One offset of repro_has_save_copier(). Caller guarantees off + 9 < size.
+static inline bool repro_copier_at(const uint8_t *img, uint32_t off) {
+    if (img[off] != 0x21 || img[off + 3] != 0x11 ||
+        img[off + 4] != 0x00 || img[off + 5] != 0xA0 || img[off + 6] != 0x01) return false;
+    const uint16_t src = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
+    const uint16_t ln  = (uint16_t)(img[off + 7] | (img[off + 8] << 8));
+    return src >= REPRO_BANK && (ln == 0x2000 || ln == 0x1000 || ln == 0x4000);
+}
+
 static bool repro_has_save_copier(const uint8_t *img, uint32_t size) {
     if (size < 10) return false;
     for (uint32_t off = 0; off + 9 < size; off++) {
-        if (img[off] != 0x21 || img[off + 3] != 0x11 ||
-            img[off + 4] != 0x00 || img[off + 5] != 0xA0 || img[off + 6] != 0x01) continue;
-        const uint16_t src = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
-        const uint16_t ln  = (uint16_t)(img[off + 7] | (img[off + 8] << 8));
-        if (src >= REPRO_BANK && (ln == 0x2000 || ln == 0x1000 || ln == 0x4000)) return true;
+        if (repro_copier_at(img, off)) return true;
         if ((off & 0xFFFFu) == 0) watchdog_update();
     }
     return false;
@@ -2674,63 +2692,117 @@ static bool repro_find_boot_restore(const uint8_t *img, uint32_t size, uint32_t 
     return false;
 }
 
+// Family A at one offset: nop / call nn / nop over a handler that performs the
+// SRAM unlock it displaced. Fills *p and returns true on a hit. Caller
+// guarantees off + 5 < size.
+static inline bool repro_unlock_at(const uint8_t *img, uint32_t size, uint32_t off,
+                                   repro_patch_t *p) {
+    if (img[off] != 0x00 || img[off + 1] != 0xCD || img[off + 4] != 0x00) return false;
+    const uint16_t tgt = (uint16_t)(img[off + 2] | (img[off + 3] << 8));
+    if (tgt >= 0x8000u) return false;
+
+    // A call FROM bank 0 INTO the banked window is unresolvable -- which
+    // bank is paged in is a runtime fact, so resolving it against the call
+    // site's own bank lands somewhere unrelated in $0000-$3FFF. Never patch
+    // on a guess.
+    //
+    // Not hypothetical: de-patching writes `00 00 00` over the mirror's
+    // calls, and on the Red repro those NOPs abut `CD 19 00 / CD 00 6n`,
+    // MANUFACTURING six `00 CD 00 6n 00` shapes in bank 0 that were not in
+    // the dump. One, $6500, mis-resolved onto a real SRAM unlock at
+    // 0x002500, and a second pass "restored" 4 bytes over live game code.
+    if (repro_bank_of(off) == 0 && tgt >= REPRO_BANK) return false;
+
+    const uint32_t dst = (tgt < REPRO_BANK)
+                       ? (uint32_t)tgt
+                       : repro_bank_of(off) * REPRO_BANK + (tgt - REPRO_BANK);
+    if ((uint64_t)dst + 256 > (uint64_t)size) return false;
+
+    // The giveaway, and on the Red repro the ONLY signal that fires: the
+    // handler performs the very SRAM unlock it displaced. It has to -- the
+    // patch overwrote the game's copy, so the handler is the only place
+    // left to do it. Red's handler drives flash INDIRECTLY, through a bank 0
+    // mirror, so its first 256 bytes hold no flash address and no command
+    // byte at all. Measured: 1 hit on the Red repro, 0 on clean Red, 0 on
+    // both Yellows.
+    bool has_unlock = false;
+    for (uint32_t i = dst; i + 5 <= dst + 256 && !has_unlock; i++) {
+        if (memcmp(img + i, REPRO_SRAM_ENABLE, 5) == 0) has_unlock = true;
+    }
+    if (!has_unlock) return false;
+
+    p->off = off;
+    p->len = 5;
+    memcpy(p->was, img + off, 5);
+    memcpy(p->now, REPRO_SRAM_ENABLE, 5);
+    p->why = "SRAM unlock restored";
+    return true;
+}
+
+// Families B/C at one offset: a call to a proven flash driver. Caller
+// guarantees off + 2 < size.
+static inline bool repro_drv_call_at(const uint8_t *img, uint32_t off,
+                                     const uint16_t *drv, int ndrv,
+                                     bool boot, uint32_t boot_off, repro_patch_t *p) {
+    if (img[off] != 0xCD) return false;
+    const uint16_t tgt = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
+    bool is_drv = false;
+    for (int j = 0; j < ndrv; j++) if (drv[j] == tgt) is_drv = true;
+    if (!is_drv) return false;
+    p->off = off;
+    p->len = 3;
+    memcpy(p->was, img + off, 3);
+    p->now[0] = p->now[1] = p->now[2] = 0x00;
+    p->why = (boot && off == boot_off) ? "boot restore neutered"
+           : (off < REPRO_BANK)        ? "save mirror neutered"
+                                       : "firmware flash step neutered";
+    return true;
+}
+
+// Calls into WRAM ($C000-$DFFF) remembered by the single sweep, so families B/C
+// -- which need the driver list the SAME sweep is still building -- do not
+// have to read the image a second time. Every proven driver is in WRAM
+// (repro_driver_at), so this is a superset of their call sites. A few dozen
+// per ROM in practice; past this many, B/C fall back to their own sweep.
+#define REPRO_MAX_WRAM_CALLS 1024u
+
 // Build the full patch list. Returns the number of patches, 0 if this image is
 // not an identifiable patched repro (or is one that has already been done).
+//
+// ONE sweep of the image (see repro_driver_at) runs the driver proof, the
+// copier test, family A and the WRAM-call census together; the results are
+// identical to running them one after another, which tools/test_depatch.sh
+// checks against the Python reference.
 static int repro_scan_patches(const uint8_t *img, uint32_t size,
                               repro_patch_t *out, int max) {
     if (!img || size < 0x8000 || max <= 0) return 0;
 
     uint16_t drv[REPRO_MAX_DRIVERS];
-    const int ndrv   = repro_proven_drivers(img, size, drv, REPRO_MAX_DRIVERS);
-    const bool copier = repro_has_save_copier(img, size);
+    int      ndrv   = 0;
+    bool     copier = false;
     uint32_t boot_off = 0;
     const bool boot   = repro_find_boot_restore(img, size, &boot_off);
+
+    uint32_t *wcall  = (uint32_t *)malloc(REPRO_MAX_WRAM_CALLS * sizeof(uint32_t));
+    uint32_t  nwcall = 0;
+    bool      wcall_all = (wcall != NULL);   // false = census incomplete
 
     int n = 0;
 
     // ---- family A: restore the SRAM unlock the patcher overwrote ------------
     // The replacement is byte-for-byte the same length: nop / call nn / nop.
-    for (uint32_t off = 0; off + 5 < size && n < max; off++) {
-        if (img[off] != 0x00 || img[off + 1] != 0xCD || img[off + 4] != 0x00) continue;
-        const uint16_t tgt = (uint16_t)(img[off + 2] | (img[off + 3] << 8));
-        if (tgt >= 0x8000u) continue;
-
-        // A call FROM bank 0 INTO the banked window is unresolvable -- which
-        // bank is paged in is a runtime fact, so resolving it against the call
-        // site's own bank lands somewhere unrelated in $0000-$3FFF. Never patch
-        // on a guess.
-        //
-        // Not hypothetical: de-patching writes `00 00 00` over the mirror's
-        // calls, and on the Red repro those NOPs abut `CD 19 00 / CD 00 6n`,
-        // MANUFACTURING six `00 CD 00 6n 00` shapes in bank 0 that were not in
-        // the dump. One, $6500, mis-resolved onto a real SRAM unlock at
-        // 0x002500, and a second pass "restored" 4 bytes over live game code.
-        if (repro_bank_of(off) == 0 && tgt >= REPRO_BANK) continue;
-
-        const uint32_t dst = (tgt < REPRO_BANK)
-                           ? (uint32_t)tgt
-                           : repro_bank_of(off) * REPRO_BANK + (tgt - REPRO_BANK);
-        if ((uint64_t)dst + 256 > (uint64_t)size) continue;
-
-        // The giveaway, and on the Red repro the ONLY signal that fires: the
-        // handler performs the very SRAM unlock it displaced. It has to -- the
-        // patch overwrote the game's copy, so the handler is the only place
-        // left to do it. Red's handler drives flash INDIRECTLY, through a bank 0
-        // mirror, so its first 256 bytes hold no flash address and no command
-        // byte at all. Measured: 1 hit on the Red repro, 0 on clean Red, 0 on
-        // both Yellows.
-        bool has_unlock = false;
-        for (uint32_t i = dst; i + 5 <= dst + 256 && !has_unlock; i++) {
-            if (memcmp(img + i, REPRO_SRAM_ENABLE, 5) == 0) has_unlock = true;
+    // Family A patches land in out[] in offset order ahead of B/C, as before.
+    for (uint32_t off = 0; off + 2 < size; off++) {
+        if (off + 9 < size) {
+            repro_driver_at(img, size, off, drv, &ndrv, REPRO_MAX_DRIVERS);
+            if (!copier && repro_copier_at(img, off)) copier = true;
         }
-        if (!has_unlock) continue;
-
-        out[n].off = off;
-        out[n].len = 5;
-        memcpy(out[n].was, img + off, 5);
-        memcpy(out[n].now, REPRO_SRAM_ENABLE, 5);
-        out[n].why = "SRAM unlock restored";
-        n++;
+        if (off + 5 < size && n < max && repro_unlock_at(img, size, off, &out[n])) n++;
+        if (wcall_all && img[off] == 0xCD && img[off + 2] >= 0xC0 && img[off + 2] < 0xE0) {
+            if (nwcall < REPRO_MAX_WRAM_CALLS) wcall[nwcall++] = off;
+            else wcall_all = false;
+        }
+        if ((off & 0xFFFFu) == 0) watchdog_update();   // a 2 MB sweep outlasts the dog
     }
     const int family_a = n;
 
@@ -2741,23 +2813,18 @@ static int repro_scan_patches(const uint8_t *img, uint32_t size,
     // 0x102107, Red 0x0C2107). Sweeping bank 0 alone leaves that reachable and
     // the cart still hangs on save.
     if (ndrv > 0) {
-        for (uint32_t off = 0; off + 2 < size && n < max; off++) {
-            if (img[off] != 0xCD) continue;
-            const uint16_t tgt = (uint16_t)(img[off + 1] | (img[off + 2] << 8));
-            bool is_drv = false;
-            for (int j = 0; j < ndrv; j++) if (drv[j] == tgt) is_drv = true;
-            if (!is_drv) continue;
-            out[n].off = off;
-            out[n].len = 3;
-            memcpy(out[n].was, img + off, 3);
-            out[n].now[0] = out[n].now[1] = out[n].now[2] = 0x00;
-            out[n].why = (boot && off == boot_off) ? "boot restore neutered"
-                       : (off < REPRO_BANK)        ? "save mirror neutered"
-                                                   : "firmware flash step neutered";
-            n++;
-            if ((off & 0xFFFFu) == 0) watchdog_update();
+        if (wcall_all) {
+            for (uint32_t i = 0; i < nwcall && n < max; i++) {
+                if (repro_drv_call_at(img, wcall[i], drv, ndrv, boot, boot_off, &out[n])) n++;
+            }
+        } else {
+            for (uint32_t off = 0; off + 2 < size && n < max; off++) {
+                if (repro_drv_call_at(img, off, drv, ndrv, boot, boot_off, &out[n])) n++;
+                if ((off & 0xFFFFu) == 0) watchdog_update();
+            }
         }
     }
+    free(wcall);
 
     // The bounded stub scan is the authority on the boot call and is the half of
     // this that has been proven on hardware. If the driver rule missed it (its
