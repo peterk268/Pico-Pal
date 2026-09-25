@@ -7319,23 +7319,15 @@ typedef struct {
 // Raising SPACING opens gaps; lowering it (or raising SIDE_ZOOM) makes them
 // overlap, which would need per-frame reordering to look right.
 
-// Glide durations by input type. A deliberate press gets the unhurried one; a
-// spammed tap something short; a hold something shorter still, so the strip
-// scrolls continuously (it lands inside the repeat period below).
+// Glide durations by input type. Every press gets the unhurried one, however
+// fast it follows the last; a hold gets a short one so the strip scrolls
+// continuously (it lands inside the repeat period below). Holding is THE way
+// to travel quickly -- rapid taps deliberately don't speed the glide up.
 #ifndef LAUNCHER_CF_GLIDE_MS
 #define LAUNCHER_CF_GLIDE_MS       220
 #endif
-#ifndef LAUNCHER_CF_GLIDE_TAP_MS
-#define LAUNCHER_CF_GLIDE_TAP_MS   140
-#endif
 #ifndef LAUNCHER_CF_GLIDE_HOLD_MS
 #define LAUNCHER_CF_GLIDE_HOLD_MS   90
-#endif
-
-// Two tapped direction presses closer together than this mean the user is
-// travelling, not admiring the transition, and get the shorter glide.
-#ifndef LAUNCHER_NAV_SNAP_MS
-#define LAUNCHER_NAV_SNAP_MS       400
 #endif
 
 // Hold left/right (or up/down) to keep moving: the first repeat waits
@@ -8343,14 +8335,12 @@ launcher_app_t run_launcher(void) {
     // Coverflow glide state, advanced by the loop below from elapsed time:
     // cf_pos is where the strip currently sits (app units, 8.8 fixed point),
     // cf_from where the running glide started, and sel is always its target.
-    // The strip starts settled on the pre-selected app. last_nav_us separates
-    // deliberate presses from spammed ones (they get different durations).
+    // The strip starts settled on the pre-selected app.
     int32_t  cf_pos     = (int32_t)sel << 8;
     int32_t  cf_from    = cf_pos;
     uint32_t cf_dur_ms  = LAUNCHER_CF_GLIDE_MS;
     uint64_t cf_start_us = 0;
     bool     cf_moving  = false;
-    uint64_t last_nav_us = 0;
 
     // Hold-to-repeat state for the direction buttons: which way is currently
     // held (0 = none), when that hold started or last repeated, and whether the
@@ -8508,10 +8498,7 @@ launcher_app_t run_launcher(void) {
 
         if (nav) {
             sel += nav;
-            bool holding  = nav_repeating;   // a hold is travelling by definition
-            bool spamming = !holding &&
-                            (now_nav - last_nav_us) < (LAUNCHER_NAV_SNAP_MS * 1000ULL);
-            last_nav_us = now_nav;
+            bool holding = nav_repeating;    // a hold is travelling by definition
 
             // The slot contents update NOW: the strip is what animates, and
             // it glides from wherever it currently is toward the new selection,
@@ -8519,8 +8506,7 @@ launcher_app_t run_launcher(void) {
             launcher_select(st, sel, slot, name_lbl, hint_left);
             cf_from     = cf_pos;
             cf_start_us = now_nav;
-            cf_dur_ms   = holding  ? LAUNCHER_CF_GLIDE_HOLD_MS :
-                          spamming ? LAUNCHER_CF_GLIDE_TAP_MS  : LAUNCHER_CF_GLIDE_MS;
+            cf_dur_ms   = holding ? LAUNCHER_CF_GLIDE_HOLD_MS : LAUNCHER_CF_GLIDE_MS;
             cf_moving   = true;
             // Re-place immediately: the slots now point at different apps, so
             // their positions must follow in the same pass or the strip renders
