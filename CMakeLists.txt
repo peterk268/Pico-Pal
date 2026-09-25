@@ -262,6 +262,15 @@ target_compile_options(RP2350_GBC PRIVATE
     -fno-strict-aliasing
 )
 
+# -g1 = line tables only. addr2line on crash PCs and the .dis source interleave
+# still work; what goes is gdb seeing locals/types. Worth ~4 s of main.c's ~18 s
+# unity compile (var-tracking + DWARF output). Turn OFF (-DDEBUG_LINE_TABLES_ONLY=OFF)
+# for a gdb session. Comes after CMAKE_C_FLAGS_RELEASE's -g, so it wins.
+option(DEBUG_LINE_TABLES_ONLY "Release: emit line-table-only debug info (-g1) for faster builds" ON)
+if(DEBUG_LINE_TABLES_ONLY)
+    target_compile_options(RP2350_GBC PRIVATE $<$<CONFIG:Release>:-g1>)
+endif()
+
 option(ENABLE_APP_LTO "Enable app-only link-time optimization in Release builds" ON)
 if(ENABLE_APP_LTO)
     set_source_files_properties(${RP2350_GBC_APP_SOURCES} PROPERTIES
