@@ -450,8 +450,67 @@ static uint8_t cart_read(uint16_t addr, bool sram)
 #error "CART_PIPE_BITS must be 16 or 24"
 #endif
 
+/* 1 (fw 1.46) = ROM block reads run one address AHEAD with nRD held low, see
+ * cart_read_rom_stream(). 0 = the 1.45 per-byte strobe, if a re-dump ever fails
+ * its CRC and this is suspected. */
+#ifndef CART_ROM_STREAM
+#define CART_ROM_STREAM 1
+#endif
+
+#if CART_SPLIT_MISO && CART_PIPE_BITS == 16 && CART_ROM_STREAM
+/* The ROM-side block read with the access time HIDDEN inside the transfer.
+ *
+ * 1.45 paid settle + access (2 us) AFTER each transfer, because the address a
+ * byte is read from only reached the '595 outputs once the transfer carrying it
+ * had finished. But the '595 storage register holds its outputs while the shift
+ * stages fill behind it, so the transfer can carry the address AFTER next:
+ *
+ *     capture byte i -> latch addr i+1 -> transfer (out: byte i, in: addr i+2)
+ *
+ * and the cartridge gets the whole transfer (16 clocks, >= 1.6 us at any clock
+ * this bus runs) to answer for addr i+1 before byte i+1 is captured. A mask ROM
+ * or repro flash needs ~150-200 ns. So settle_us/access_us are NOT paid here;
+ * the prime transfer below covers the first byte the same way.
+ *
+ * nRD stays LOW for the whole block, which is what a real DMG does for every
+ * non-write cycle -- the address changes under an asserted read strobe and ROM
+ * outputs simply follow it. Capture still happens WITH nRD low, as 4.3 requires.
+ * ROM only: SRAM keeps the per-byte CS/nRD strobe in cart_read_block(), and
+ * single reads (NOR status polling, which needs OE toggles) use cart_read().
+ *
+ * The last transfer shifts in an address that is never latched, so nothing
+ * outside [base, base+n) is ever driven onto the cartridge. */
+static void cart_read_rom_stream(uint16_t base, uint32_t n, uint8_t *dst)
+{
+#define ROM_STREAM_TX(a) ((uint32_t)((uint16_t)(a) >> 8) | \
+                          ((uint32_t)((a) & 0xFFu) << 8))
+    addr_set(base);                              /* addr 0 on the pins        */
+    PIN_LO(CART_PIN_nRD);
+    (void)bus_word(ROM_STREAM_TX(base + 1u), 16); /* addr 1 in; addr 0's access */
+
+    for (uint32_t i = 0; i < n; ++i) {
+        PIN_LO(CART_PIN_LATCH_IN);               /* snapshot byte i into U5   */
+        PIN_HI(CART_PIN_LATCH_IN);
+        if (i + 1u < n) {
+            PIN_HI(CART_PIN_LATCH_ADD);          /* addr i+1 on the pins      */
+            PIN_LO(CART_PIN_LATCH_ADD);
+        }
+        dst[i] = (uint8_t)bus_word(ROM_STREAM_TX(base + i + 2u), 16);
+    }
+
+    PIN_HI(CART_PIN_nRD);
+#undef ROM_STREAM_TX
+}
+#endif
+
 static void cart_read_block(uint16_t base, uint32_t n, uint8_t *dst, bool sram)
 {
+#if CART_SPLIT_MISO && CART_PIPE_BITS == 16 && CART_ROM_STREAM
+    if (!sram) {
+        cart_read_rom_stream(base, n, dst);
+        return;
+    }
+#endif
 #if CART_SPLIT_MISO
     addr_set(base);
     cart_strobe_capture(sram);
