@@ -592,6 +592,7 @@ void print_memory_usage() {
 
 void hardfault_handler_c(uint32_t *sp); // fwd decl (referenced from asm)
 void release_power(void);               // defined in gpio.h (included later)
+void rtc_wake_drop_latch(void);         // defined in rtc.h (included later)
 
 void __attribute__((naked)) isr_hardfault(void) {
     __asm volatile

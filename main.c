@@ -145,6 +145,13 @@ int main(void)
 	// MARK: - I2C INIT
 	init_i2c();
 
+#if BOARD_HAS_RTC_WAKE
+	// Did the RTC alarm power us up? Recorded this early because the switch is
+	// OFF on such a boot; the RTC itself keeps the rail up until the alarm
+	// session is done, so nothing below needs to race to raise PWR_HOLD.
+	rtc_wake_boot_check();
+#endif
+
 #if ENABLE_RTC
 	initialize_rtc(RTC_DEFAULT_VALUE);
 #endif
@@ -160,7 +167,8 @@ int main(void)
 	config_battery_monitor();
 
 	// Makes LED blink on power up with the phase in, I like it.
-	config_led(GPIO_PWR_LED, MAX_BRIGHTNESS / 2, false);
+	// (Not on an RTC alarm wake: that boot happens in the dark.)
+	config_led(GPIO_PWR_LED, g_rtc_woke ? 0 : MAX_BRIGHTNESS / 2, false);
 
 	// Boot cause: wdt_reboot=1 => the previous run died on a WATCHDOG timeout (a
 	// silent HANG/deadlock — no fault taken). =0 is a clean power-on/reset. Pairs
@@ -356,6 +364,17 @@ int main(void)
 #endif
 
     // MARK: - PWM Set up
+#if BOARD_HAS_RTC_WAKE
+	if (g_rtc_woke) {
+		// Woken for an alarm, most likely in a dark bedroom a minute before
+		// the dawn window: configure the PWM but don't ramp anything up. The
+		// sunrise drives every LED itself.
+		lcd_led_duty_cycle = MIN_BRIGHTNESS;
+		pwr_led_duty_cycle = MIN_BRIGHTNESS;
+		button_led_duty_cycle = MIN_BRIGHTNESS;
+		config_leds();
+	} else
+#endif
 	fade_in_leds_startup();
 
 #if ENABLE_SDCARD
@@ -645,6 +664,8 @@ int main(void)
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
 	// (a clean switch-off disarms it), pick up where we left off — gated by the
 	// wall clock and an on-screen cancel prompt. Never returns if it resumes.
+	// With BOARD_HAS_RTC_WAKE this is also where an RTC power-up becomes the
+	// sunrise, and where an early switch-on is offered the chance to cancel.
 	alarm_resume_if_pending();
 
 	// Held-button fast-boot shortcuts BYPASS the home screen entirely:

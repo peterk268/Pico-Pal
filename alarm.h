@@ -26,6 +26,8 @@
 //   Sound is a BACKSTOP, not the alarm - see alarm_sound_mode_t.
 //   Any button dismisses the sound (the light ramp continues); the
 //   whole thing powers off 20 min after the alarm time regardless.
+//   Holding any button for 2s turns the alarm off: a real power-off after
+//   an RTC wake (BOARD_HAS_RTC_WAKE, switch still OFF), else the system sleep.
 // ================================================================
 
 // ── Constants ───────────────────────────────────────────────────
@@ -138,6 +140,8 @@ static alarm_sound_mode_t g_alarm_sound_mode = ALARM_SOUND_AT_WAKE;
 // Everything powers off this long after the alarm time if no button is ever
 // pressed. Without it, light-only mode holds a lit panel until the pack is flat.
 #define ALARM_AUTO_OFF_S        (20 * 60)
+// Holding any button this long turns the alarm off (a tap only silences it).
+#define ALARM_HOLD_OFF_US       2000000ull
 
 // Colour keeps drifting cooler for this long past the alarm time. Short
 // wavelengths are the alerting ones but the closed eyelid is a red-pass filter
@@ -744,6 +748,7 @@ static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t a
 #define ALARM_ARM_MAGIC          0x5Bu   // bumped: struct gained the 3 fields below
 #define ALARM_ARM_SRAM_OFFSET    0u
 #define ALARM_RESUME_GRACE_MIN   30  // still resume up to this many min past target
+#define ALARM_RTC_WAKE_LEAD_S    60u // RTC powers us up this long before the dawn window
 #define ALARM_RESUME_MAX_RETRIES 2   // cap crash/brownout re-fires so a dying battery
                                      // (or a recurring fault) can't reset-loop forever
 
@@ -811,6 +816,13 @@ static void alarm_arm_clear(void) {
     mcp7940n_sram_write(RTC_I2C_PORT,
                         ALARM_ARM_SRAM_OFFSET + (uint8_t)offsetof(alarm_arm_state_t, armed),
                         &zero, 1);
+#if BOARD_HAS_RTC_WAKE
+    // The alarm is over or cancelled, so the RTC must not wake us for it -- and
+    // if it already has, this lets go of the rail so the power-off can land.
+    // Every path that calls this holds PWR_HOLD, so there is time for it.
+    rtc_wake_disarm();
+    g_rtc_woke = false;
+#endif
 }
 
 static bool alarm_arm_load(alarm_arm_state_t *out) {
@@ -863,12 +875,39 @@ static void alarm_sw_off_cb(uint gpio, uint32_t events) {
     if (gpio == GPIO_SW_OUT) g_alarm_sw_off = true;
 }
 
-// Clean shutdown for an intentional switch-off during the alarm sleep: disarm
-// (so we don't auto-resume), then drop the latch. No SD settle needed — the
-// alarm sleep never touches the card. Never returns.
-static void alarm_disarm_and_poweroff(void) {
+// A session the RTC powered up (BOARD_HAS_RTC_WAKE) starts with the switch
+// already OFF, so there "the switch is off" cannot mean "the user just turned it
+// off". A switch-off therefore counts only once the switch has been seen ON in
+// this session: on a switched-on board that is the same as a plain level check,
+// and on an RTC wake it means an on-then-off flip.
+static bool s_alarm_sw_seen_on = true;
+
+static bool alarm_switch_turned_off(void) {
+    if (gpio_read(GPIO_SW_OUT)) {
+        s_alarm_sw_seen_on = true;
+        return false;
+    }
+    return s_alarm_sw_seen_on;
+}
+
+// Clean shutdown for an intentional switch-off during the alarm sleep. No SD
+// settle needed — the alarm sleep never touches the card. Never returns.
+//
+// With BOARD_HAS_RTC_WAKE and a wake the RTC is holding but hasn't fired yet,
+// switch-off is the "go to deep sleep" gesture: the alarm stays armed (RTC SRAM
+// + the RTC's alarm registers), power drops to the ~20 uA off floor, and the RTC
+// powers us back up for the dawn. Otherwise — a board without the wire, a wake
+// that couldn't be armed, or one that already fired — switch-off means what it
+// always has: disarm, so we don't auto-resume.
+static void alarm_switch_off_poweroff(void) {
     watchdog_disable();          // we're shutting down — must not reset before the
-    alarm_arm_clear();           // disarm write lands (else we'd resume on reboot)
+                                 // disarm write lands (else we'd resume on reboot)
+#if BOARD_HAS_RTC_WAKE
+    if (rtc_wake_state() == RTC_WAKE_ARMED) {
+        printf("Alarm: switch off -> RTC holds the wake, powering down\n");
+    } else
+#endif
+    alarm_arm_clear();
     gpio_set_irq_enabled(GPIO_SW_OUT, GPIO_IRQ_EDGE_FALL, false);
     alarm_tick_stop();
     release_power();
@@ -899,7 +938,7 @@ static void alarm_sleep_loop(uint8_t alarm_h, uint8_t alarm_m,
     while (true) {
         // Checked at the top (incl. first pass) so an already-low switch is caught
         // without waiting a full tick. Never returns.
-        if (g_alarm_sw_off || !gpio_read(GPIO_SW_OUT)) alarm_disarm_and_poweroff();
+        if (g_alarm_sw_off || alarm_switch_turned_off()) alarm_switch_off_poweroff();
 
         __wfi();
         tight_loop_contents();
@@ -1288,6 +1327,8 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     bool dismissed     = false;
     bool btn_seeded    = false;
     bool prev_released = true;
+    uint64_t held_since_us = 0;    // start of the current press; 0 = none
+    bool held_off      = false;    // a long hold ended the alarm
 
     // Ratchet: emitted light may never step down. alarm_dawn_point is monotone
     // in exact arithmetic, but the RGB565 lattice it has to land on is not, and
@@ -1324,8 +1365,9 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
 
         // User flipped the power switch off. We hold power for the whole sunrise,
         // so Vcc is still up — break out, disarm, and tear down cleanly before
-        // releasing the latch (power-switch shutdown path below).
-        if (!gpio_read(GPIO_SW_OUT)) {
+        // releasing the latch (power-switch shutdown path below). On an RTC
+        // wake the switch starts off, so that takes an on-then-off flip.
+        if (alarm_switch_turned_off()) {
             break;
         }
 
@@ -1358,11 +1400,44 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                            !gpio_read(IOX_B_RIGHT) || !gpio_read(GPIO_B_SELECT);
             if (!btn_seeded) {
                 btn_seeded = true;              // whatever is held now doesn't count
-            } else if (pressed && prev_released && !dismissed) {
-                dismissed = true;               // falling edge only
-                printf("Alarm: dismissed at %ds (window %ds)\n", cur_s, window_s);
+            } else if (pressed && prev_released) {
+                held_since_us = time_us_64();   // a fresh press starts the hold
+                if (!dismissed) {
+                    dismissed = true;           // falling edge only
+                    printf("Alarm: dismissed at %ds (window %ds)\n", cur_s, window_s);
+                }
             }
+            if (!pressed) held_since_us = 0;
             prev_released = !pressed;
+
+            // Keep holding = alarm OFF. A tap only silences the sound, since the
+            // light is meant to keep going; the hold is the deliberate "I'm up".
+            // Ends like auto-off: a real power-off when the switch is off (RTC
+            // wake), the system sleep when it is on.
+            if (held_since_us && (time_us_64() - held_since_us) >= ALARM_HOLD_OFF_US) {
+                printf("Alarm: turned off by a button hold at %ds\n", cur_s);
+                held_off = true;
+                // Go dark and quiet NOW so the hold visibly worked, then wait
+                // for the release: with the switch on this ends in the system
+                // sleep, and a still-held button would wake it straight into
+                // a reboot -- and on into that button's fast-boot shortcut.
+                set_volume(0, 0);
+                current_volume_level = 0;
+                lcd_led_duty_cycle = 0;
+                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+                button_led_duty_cycle = 0;
+                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+                for (int i = 0; i < 500; i++) {   // <= 10s, then carry on regardless
+                    watchdog_update();
+                    if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+                    if (gpio_read(IOX_B_START) && gpio_read(IOX_B_A)    &&
+                        gpio_read(IOX_B_B)     && gpio_read(IOX_B_UP)   &&
+                        gpio_read(IOX_B_DOWN)  && gpio_read(IOX_B_LEFT) &&
+                        gpio_read(IOX_B_RIGHT) && gpio_read(GPIO_B_SELECT)) break;
+                    sleep_ms(20);
+                }
+                break;
+            }
         }
 
         // ── Wall clock for the on-screen readout ──────────────────
@@ -1718,7 +1793,10 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     if (audio_available) f_mount(NULL, pSD->pcName, 0);
 #endif
 
-    if (auto_off) {
+    // After an RTC wake the switch can still be OFF at auto-off. Then only our
+    // hold (and the RTC latch alarm_arm_clear() just dropped) keeps the rail up,
+    // so the switch-off ending below really is a power-off -- take it.
+    if ((auto_off || held_off) && gpio_read(GPIO_SW_OUT)) {
         // Our LEDs, our job to put them out: the sleep parks core0 with whatever
         // was left lit still lit.
         lcd_led_duty_cycle = 0;
@@ -1872,6 +1950,15 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     hold_power();
     power_held = true;
 
+    // With the RTC holding the wake, a switch-off during the sleep sound means
+    // "I'm dozing off", not "stop": keep playing on the power hold, and power
+    // down to the off floor when the sound ends (the ending below). Without it,
+    // a switch-off stops the sound and cancels the alarm, as it always has.
+    bool play_through_off = false;
+#if BOARD_HAS_RTC_WAKE
+    play_through_off = (rtc_wake_state() == RTC_WAKE_ARMED);
+#endif
+
     uint64_t start_us    = time_us_64();
     uint64_t duration_us = (uint64_t)duration_min * 60ULL * 1000000ULL;
 
@@ -1895,8 +1982,9 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 
         // User flipped the power switch off during playback. We've been
         // holding power since the SD mount, so Vcc is still up — break out
-        // and unmount cleanly before releasing the latch.
-        if (power_held && !gpio_read(GPIO_SW_OUT)) break;
+        // and unmount cleanly before releasing the latch. (Unless the RTC can
+        // wake us: then the sound plays out and the switch-off lands after.)
+        if (power_held && !play_through_off && !gpio_read(GPIO_SW_OUT)) break;
 
         // Time check
         uint64_t elapsed_us = time_us_64() - start_us;
@@ -2024,16 +2112,22 @@ unmount_and_return:
     f_mount(NULL, pSD->pcName, 0);
     free(fs);
 
-    // If the user flipped GPIO_SW_OUT off during playback, Vcc has been
-    // held up by us — finish the shutdown here so the SD card gets its
-    // settle window before the rail drops. Otherwise just drop the latch
-    // and return to the alarm-set flow, which handles its own power-down.
+    // If the switch is off now (flipped during playback, or played through
+    // with an RTC wake), Vcc has been held up by us — finish the shutdown here
+    // so the SD card gets its settle window before the rail drops. Otherwise
+    // just drop the latch and return to the alarm-set flow, which handles its
+    // own power-down.
     if (power_held) {
         if (!gpio_read(GPIO_SW_OUT)) {
             // Intentional switch-off during the sleep sound → disarm so we don't
             // auto-resume the alarm on the next power-up. Stop the watchdog first
-            // so it can't reset us before the disarm write lands.
+            // so it can't reset us before the disarm write lands. With an RTC
+            // wake armed it is the deep-sleep gesture instead: keep the alarm
+            // and let the RTC power us up (see alarm_switch_off_poweroff).
             watchdog_disable();
+#if BOARD_HAS_RTC_WAKE
+            if (rtc_wake_state() != RTC_WAKE_ARMED)
+#endif
             alarm_arm_clear();
             sd_settle_for_power_off();
             release_power();
@@ -2330,15 +2424,38 @@ void run_alarm_clock(void) {
             // ── Sleep screen ─────────────────────────────────────
             lv_obj_clean(lv_scr_act());
             lv_obj_t *sleep_lbl = lv_label_create(lv_scr_act());
-            lv_label_set_text(sleep_lbl, "Good night,\nsleep well...\n\nzzz");
+            uint64_t sleep_screen_us = 2500000ULL;
+            const char *sleep_txt = "Good night,\nsleep well...\n\nzzz";
+#if BOARD_HAS_RTC_WAKE
+            // Only suggest the switch-off when there is room to arm the RTC
+            // wake (the same margin the arming below needs); rtc_now is the
+            // clock this screen was just showing.
+            bool switch_hint = rtc_ok &&
+                alarm_minutes_until(&rtc_now, alarm.hour, alarm.minute) > (int)g_alarm_window_min + 3;
+            if (switch_hint) {
+                sleep_txt = "Good night,\nsleep well...";
+                sleep_screen_us = 4000000ULL;
+            }
+#endif
+            lv_label_set_text(sleep_lbl, sleep_txt);
             lv_obj_set_style_text_color(sleep_lbl, lv_color_hex(ALARM_COLOR_AMBER), 0);
             lv_obj_align(sleep_lbl, LV_ALIGN_CENTER, 0, 0);
+#if BOARD_HAS_RTC_WAKE
+            if (switch_hint) {
+                // Styled like the alarm screen's own control hints: dim, on
+                // the bottom hint row, so the greeting stays the main thing.
+                lv_obj_t *hint = lv_label_create(lv_scr_act());
+                lv_label_set_text(hint, "Switch OFF to save battery.");
+                lv_obj_set_style_text_color(hint, lv_color_hex(ALARM_COLOR_DIM), 0);
+                lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT2);
+            }
+#endif
             lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x000000), 0);
             __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
-            // Pump LVGL for the full 2.5s so the refresh timer (60ms period) actually fires.
+            // Pump LVGL for the whole screen time so the refresh timer (60ms period) actually fires.
             uint64_t sleep_start_us = time_us_64();
             uint64_t last_tick_us   = sleep_start_us;
-            while ((time_us_64() - sleep_start_us) < 2500000ULL) {
+            while ((time_us_64() - sleep_start_us) < sleep_screen_us) {
                 uint64_t now_us = time_us_64();
                 lv_tick_inc((uint32_t)((now_us - last_tick_us) / 1000u));
                 last_tick_us = now_us;
@@ -2380,8 +2497,20 @@ void run_alarm_clock(void) {
                     mins_until_arm = alarm_minutes_until(&arm_now, alarm.hour, alarm.minute);
                     // Mirror the armed alarm into battery-backed RTC SRAM so a
                     // brownout/reset overnight can be resumed on the next boot.
-                    alarm_arm_persist(alarm.hour, alarm.minute,
-                                      alarm_compute_target_epoch(&arm_now, alarm.hour, alarm.minute));
+                    uint32_t target = alarm_compute_target_epoch(&arm_now, alarm.hour, alarm.minute);
+                    alarm_arm_persist(alarm.hour, alarm.minute, target);
+#if BOARD_HAS_RTC_WAKE
+                    // Give the RTC a wake one lead ahead of the dawn window, so a
+                    // switch-off from here on sleeps at the ~20 uA floor instead
+                    // of holding the board up at ~13 mA all night; the boot resume
+                    // sleeps off the lead and starts the sunrise on time. Too
+                    // close to the window, or an RTC that won't take it, leaves
+                    // it unarmed and a switch-off cancels, as on older boards.
+                    if (!rtc_wake_arm(target - (uint32_t)g_alarm_window_min * 60u
+                                             - ALARM_RTC_WAKE_LEAD_S)) {
+                        printf("Alarm: RTC wake not armed; switch-off will cancel\n");
+                    }
+#endif
                 }
             }
             absolute_time_t armed_at = get_absolute_time();
@@ -2532,9 +2661,87 @@ static bool alarm_resume_prompt_cancelled(const alarm_arm_state_t *s) {
     return false;
 }
 
+#if BOARD_HAS_RTC_WAKE
+// Switched on before the dawn while the RTC still holds the wake: the user woke
+// early, or is checking on it. Returns true if they cancelled the alarm.
+// Keeping it is the default -- A, a timeout, or flipping the switch straight back
+// off -- so a groggy on/off never loses an alarm. B acts on RELEASE (and a B
+// already held at switch-on doesn't count), so a cancel can't carry a held B
+// into the reboot's fast-boot shortcuts.
+#define ALARM_EARLY_PROMPT_US 15000000ULL
+
+static bool alarm_early_prompt_cancelled(const alarm_arm_state_t *s) {
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_clean(scr);
+
+    lv_obj_t *lbl = lv_label_create(scr);
+    lv_label_set_text_fmt(lbl, "Alarm set for %02u:%02u %s\n\nB: cancel alarm\nA: keep it\n\n"
+                               "Switch OFF to save battery.",
+        to_12h(s->hour), s->minute, is_pm(s->hour) ? "PM" : "AM");
+    lv_obj_set_style_text_color(lbl, lv_color_hex(ALARM_COLOR_AMBER), 0);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+
+    lv_tick_inc(1);
+    lv_timer_handler();
+    __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
+
+    lcd_led_duty_cycle = lcd_target_brightness ? lcd_target_brightness : ALARM_MAX_BRIGHTNESS;
+    adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+
+    // Drain any stale IOX interrupt so we don't read a phantom press on entry.
+    if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+    bool b_was_up = gpio_read(IOX_B_B);
+    bool b_down   = false;
+
+    uint64_t start = time_us_64();
+    uint64_t last  = start;
+    while ((time_us_64() - start) < ALARM_EARLY_PROMPT_US) {
+        if (!gpio_read(GPIO_SW_OUT)) return false;          // straight back off = keep
+        if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+        bool b_up = gpio_read(IOX_B_B);
+        if (!b_up && b_was_up) b_down = true;               // a fresh press
+        if (b_up && b_down) return true;                    // ...released: cancel
+        b_was_up = b_up;
+        if (!gpio_read(IOX_B_A) || !gpio_read(IOX_B_START)) return false;
+
+        uint64_t now_us = time_us_64();
+        lv_tick_inc((uint32_t)((now_us - last) / 1000u));
+        last = now_us;
+        lv_timer_handler();
+        sleep_ms(20);
+    }
+    return false;
+}
+#endif
+
+// Drop the armed alarm and carry on with a normal boot -- unless the RTC powered
+// us up with the switch OFF. Then there is no normal boot to go to (the switch
+// says off), so let go of the rail and power down.
+static void alarm_discard(void) {
+    bool rtc_woke = g_rtc_woke;   // alarm_arm_clear() resets it
+    alarm_arm_clear();
+    if (rtc_woke && !gpio_read(GPIO_SW_OUT)) {
+#if ENABLE_SDCARD
+        sd_settle_for_power_off();   // sd_boot_gate mounted the card on the way here
+#endif
+        release_power();
+        sleep_ms(100);
+        watchdog_reboot(0, 0, 0);    // fallback if Vcc somehow didn't drop
+        while (1) tight_loop_contents();
+    }
+}
+
 void alarm_resume_if_pending(void) {
     alarm_arm_state_t s;
-    if (!alarm_arm_load(&s)) return;   // nothing armed → normal boot
+    if (!alarm_arm_load(&s)) {
+        // Nothing armed → normal boot. An RTC wake with nothing armed (a lost
+        // SRAM, a wake nothing recorded) has no alarm to run: let it go.
+        if (g_rtc_woke) alarm_discard();
+        return;
+    }
 
     // Restore the settings this alarm was ARMED with. The SD card isn't mounted
     // on this path, so battery-backed RTC SRAM is the only source; without this
@@ -2543,22 +2750,36 @@ void alarm_resume_if_pending(void) {
     g_alarm_sound_mode        = (alarm_sound_mode_t)s.sound_mode;
     g_alarm_brightness_preset = (alarm_brightness_preset_t)s.brightness_preset;
 
+    int mins_until = 0;
+    int decision;
     rtc_time_t now;
-    if (!mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
+    if (mcp7940n_get_time_to(RTC_I2C_PORT, &now, 50000u)) {
+        decision = alarm_resume_decide(&s, &now, &mins_until);
+    } else if (g_rtc_woke) {
+        // The clock won't read, but the RTC's own alarm match just powered us
+        // up, which says it is one lead before the dawn window. Trust that.
+        decision   = 0;
+        mins_until = (int)s.window_min + (int)((ALARM_RTC_WAKE_LEAD_S + 59u) / 60u);
+    } else {
         // RTC unreadable right now — can't gate safely. Leave the flag set and try
         // again on the next boot rather than risk a wrong-time resume.
         return;
     }
-
-    int mins_until = 0;
-    int decision = alarm_resume_decide(&s, &now, &mins_until);
-    if (decision < 0) { alarm_arm_clear(); return; }   // stale/missed → discard, normal boot
+    if (decision < 0) { alarm_discard(); return; }   // stale/missed → discard, normal boot
 
     // Retry budget: bound how many times a crash/brownout can re-fire the alarm, so
     // a dying battery (or a recurring fault) can't reset-loop the device forever.
     // (Battery monitoring also catches this in production via ENABLE_BAT_MONITORING;
     // this is the always-on backstop.)
-    if (s.retries >= ALARM_RESUME_MAX_RETRIES) { alarm_arm_clear(); return; }
+    if (s.retries >= ALARM_RESUME_MAX_RETRIES) { alarm_discard(); return; }
+
+    // Switched on early, with the wake still sitting in the RTC (not fired, so
+    // not g_rtc_woke): offer a cancel rather than silently re-entering the sleep.
+    bool early_on = false;
+#if BOARD_HAS_RTC_WAKE
+    s_alarm_sw_seen_on = gpio_read(GPIO_SW_OUT);   // off here = an RTC wake
+    early_on = !g_rtc_woke && decision == 0 && rtc_wake_state() == RTC_WAKE_ARMED;
+#endif
 
     // Committed to resuming — keep the PWR LED dark for the session (see
     // run_alarm_clock). Done after the early-return gates so a normal boot keeps
@@ -2568,17 +2789,34 @@ void alarm_resume_if_pending(void) {
 
     last_used_app = APP_ALARM;
 
-    // Bring LVGL up (also needed by the sunrise) and offer a cancel.
+    // Bring LVGL up (also needed by the sunrise) and offer a cancel. Not on an
+    // RTC wake: nobody asked for it, and lighting the panel a minute before a
+    // dawn simulation is the one thing it mustn't do.
     alarm_lvgl_init();
-    if (alarm_resume_prompt_cancelled(&s)) {
+#if BOARD_HAS_RTC_WAKE
+    if (early_on) {
+        if (alarm_early_prompt_cancelled(&s)) {
+            alarm_arm_clear();
+            watchdog_reboot(0, 0, 0);   // clean restart straight into a normal boot
+            while (1) tight_loop_contents();
+        }
+        // Kept, and the switch went back off: sleep at the off floor, and the
+        // RTC wakes us as planned. Kept with the switch on: fall through into
+        // the dark alarm sleep below, exactly as if it had never been touched.
+        if (!gpio_read(GPIO_SW_OUT)) alarm_switch_off_poweroff();
+    } else
+#endif
+    if (!g_rtc_woke && alarm_resume_prompt_cancelled(&s)) {
         alarm_arm_clear();
         watchdog_reboot(0, 0, 0);   // clean restart straight into a normal boot
         while (1) tight_loop_contents();
     }
 
     // Count this attempt BEFORE (re)entering the alarm, so a crash during it is
-    // recorded and ultimately bounded by the cap above.
-    alarm_arm_set_retries(&s, (uint8_t)(s.retries + 1));
+    // recorded and ultimately bounded by the cap above. An early switch-on isn't
+    // an attempt -- nothing crashed -- and counting it would let two sleepy
+    // on/off checks in a night discard the alarm.
+    if (!early_on) alarm_arm_set_retries(&s, (uint8_t)(s.retries + 1));
 
 #if ENABLE_SOUND
     // Alarm audio decodes PCM_FRAME_COUNT frames/chunk; the boot DMA was sized for
