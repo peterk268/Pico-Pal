@@ -668,6 +668,7 @@ bool minimal_battery_monitoring_cb() {
 		was_task_flagged = true;
 	}
 	if (low_power_shutdown) {
+		rtc_wake_drop_latch(); // an RTC-woken alarm holds the rail too
 		release_power(); // Cut power hold
 		sleep_ms(1);
 		watchdog_disable();

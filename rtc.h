@@ -204,7 +204,7 @@ void tm_to_rtc(const struct tm *tm_val, rtc_time_t *rtc) {
     rtc->date    = tm_val->tm_mday;
     rtc->month   = tm_val->tm_mon + 1;      // tm_mon: 0-11
     rtc->year    = tm_val->tm_year - 100;   // tm_year: since 1900, RTC uses 0-99
-    rtc->weekday = (tm_val->tm_wday == 0) ? 1 : tm_val->tm_wday; // RTC: 1=Sun
+    rtc->weekday = (rtc_weekday_t)(tm_val->tm_wday + 1);   // tm 0..6 (Sun..Sat) -> RTC 1..7
 }
 
 bool mcp7940n_set_tm(i2c_inst_t *i2c, struct tm *in_tm) {
@@ -290,7 +290,7 @@ void rtc_to_tm(const rtc_time_t *rtc, struct tm *out_tm) {
     out_tm->tm_mday = rtc->date;
     out_tm->tm_mon  = rtc->month - 1;       // tm_mon: 0-11
     out_tm->tm_year = rtc->year + 100;      // tm_year: years since 1900
-    out_tm->tm_wday = rtc->weekday % 7;     // tm_wday: 0=Sunday, 6=Saturday
+    out_tm->tm_wday = rtc->weekday - 1;     // RTC 1..7 -> tm 0..6 (mktime recomputes it anyway)
     /* Callers pass a bare stack struct, so this field arrives as garbage and
      * mktime() reads it: a positive value shifts the result by an hour. The
      * MCP7940N holds local time already, so there is no DST to apply. */
@@ -515,4 +515,181 @@ bool sync_aon_from_mcp7940n(void) {
 		return aon_timer_set_time_calendar(&t);
 	}
 	return aon_timer_start_calendar(&t);
+}
+
+/* ===========================================================================
+ * Alarm wake from fully off (BOARD_HAS_RTC_WAKE, board_rev.h)
+ *
+ * MFP -> NMOS inverter -> 3V3-enable OR gate, alongside PWR_HOLD and the switch.
+ * Alarm 0 runs with ALMPOL = 0: MFP is released (pulled high) while idle and is
+ * pulled LOW once ALM0IF sets; the inverter turns that low into a high OR input
+ * and the rail comes up.
+ *
+ * ALM0IF is sticky until software writes ALM0WKDAY, so the RTC keeps the rail
+ * up on its own until firmware clears it. That is used as a LATCH: a woken
+ * session never clears it until the alarm is finished, so a crash or watchdog
+ * reset mid-alarm keeps power and the boot path resumes -- exactly like a
+ * switched-on board. The flip side is that every exit from a woken session must
+ * drop the latch (rtc_wake_disarm) or the board cannot switch off.
+ *
+ * CONTROL.OUT must stay 1. With both alarms disabled the MFP is a general
+ * purpose output driven by OUT, and OUT = 0 pulls MFP low = rail permanently on.
+ * Its POR value is 1 and every CONTROL write here keeps it set.
+ * =========================================================================== */
+#define MCP7940N_REG_ALM0SEC   0x0A   /* ALM0MIN .. ALM0MTH follow at 0x0B..0x0F */
+#define MCP7940N_REG_ALM0WKDAY 0x0D
+
+#define MCP7940N_CTRL_OUT    (1u << 7)
+#define MCP7940N_CTRL_SQWEN  (1u << 6)
+#define MCP7940N_CTRL_ALM1EN (1u << 5)
+#define MCP7940N_CTRL_ALM0EN (1u << 4)
+
+#define MCP7940N_ALM_MSK_ALL (7u << 4)  /* match sec, min, hour, weekday, date, month */
+#define MCP7940N_ALM_IF      (1u << 3)  /* ALMPOL (bit 7) stays 0 = assert LOW */
+
+#define RTC_WAKE_ARMED  (1 << 0)        /* rtc_wake_state(): ALM0EN set */
+#define RTC_WAKE_FIRED  (1 << 1)        /* rtc_wake_state(): ALM0IF set = MFP holding the rail */
+
+#define RTC_WAKE_I2C_TO_US  50000u
+#define RTC_WAKE_MIN_LEAD_S 120         /* refuse a wake closer than this: it could pass unseen */
+
+/* This boot was powered up by the RTC alarm, and the RTC is still latching the
+ * rail. Set once at boot by rtc_wake_boot_check(), cleared when the latch drops. */
+bool g_rtc_woke = false;
+
+static bool rtc_wake_read(uint8_t reg, uint8_t *buf, size_t n) {
+	if (i2c_write_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, &reg, 1, true, RTC_WAKE_I2C_TO_US) != 1) return false;
+	return i2c_read_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, buf, (int)n, false, RTC_WAKE_I2C_TO_US) == (int)n;
+}
+
+static bool rtc_wake_write(uint8_t reg, const uint8_t *data, size_t n) {
+	uint8_t buf[1 + 6];
+	if (n > 6) return false;
+	buf[0] = reg;
+	for (size_t i = 0; i < n; i++) buf[1 + i] = data[i];
+	return i2c_write_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, buf, (int)(n + 1), false,
+	                            RTC_WAKE_I2C_TO_US) == (int)(n + 1);
+}
+
+/* RTC_WAKE_* bits, or -1 if the RTC could not be read. */
+int rtc_wake_state(void) {
+	uint8_t ctrl, wk;
+	if (!rtc_wake_read(MCP7940N_REG_CONTROL, &ctrl, 1)) return -1;
+	if (!rtc_wake_read(MCP7940N_REG_ALM0WKDAY, &wk, 1)) return -1;
+	return ((ctrl & MCP7940N_CTRL_ALM0EN) ? RTC_WAKE_ARMED : 0) |
+	       ((wk & MCP7940N_ALM_IF) ? RTC_WAKE_FIRED : 0);
+}
+
+/* Disable alarm 0 and clear its flag, which releases MFP and so drops the RTC's
+ * hold on the rail. Retried, because a failure here leaves a board that cannot
+ * power off. */
+bool rtc_wake_disarm(void) {
+	for (int attempt = 0; attempt < 3; attempt++) {
+		uint8_t ctrl;
+		if (!rtc_wake_read(MCP7940N_REG_CONTROL, &ctrl, 1)) continue;
+		ctrl = (uint8_t)((ctrl & ~(MCP7940N_CTRL_ALM0EN | MCP7940N_CTRL_ALM1EN | MCP7940N_CTRL_SQWEN))
+		                 | MCP7940N_CTRL_OUT);
+		if (!rtc_wake_write(MCP7940N_REG_CONTROL, &ctrl, 1)) continue;
+		const uint8_t wk = 0x01;   /* any write to ALM0WKDAY clears ALM0IF */
+		if (!rtc_wake_write(MCP7940N_REG_ALM0WKDAY, &wk, 1)) continue;
+		return true;
+	}
+	return false;
+}
+
+/* Whole days from a to b, by calendar date. Both go through the same mktime()
+ * at noon, so any TZ offset cancels. */
+static long rtc_wake_days_between(const struct tm *a, const struct tm *b) {
+	struct tm da = {0}, db = {0};
+	da.tm_year = a->tm_year; da.tm_mon = a->tm_mon; da.tm_mday = a->tm_mday; da.tm_hour = 12;
+	db.tm_year = b->tm_year; db.tm_mon = b->tm_mon; db.tm_mday = b->tm_mday; db.tm_hour = 12;
+	return (long)((mktime(&db) - mktime(&da)) / 86400);
+}
+
+/* Program alarm 0 to power the board up at wake_epoch (same epoch scale as
+ * rtc_to_tm + mktime). Returns true only if the registers read back as written
+ * and the alarm is enabled -- a wake that silently didn't take would drop the
+ * alarm on the floor, so callers treat false as "the RTC cannot wake us". */
+bool rtc_wake_arm(uint32_t wake_epoch) {
+	rtc_time_t now;
+	if (!mcp7940n_get_time_to(RTC_I2C_PORT, &now, RTC_WAKE_I2C_TO_US)) return false;
+	if (now.weekday < 1 || now.weekday > 7) return false;
+
+	struct tm tm_now;
+	rtc_to_tm(&now, &tm_now);
+	const time_t now_epoch = mktime(&tm_now);
+	if ((int64_t)wake_epoch - (int64_t)now_epoch < RTC_WAKE_MIN_LEAD_S) return false;
+
+	const time_t w = (time_t)wake_epoch;
+	struct tm tw;
+	localtime_r(&w, &tw);   /* inverse of the mktime() that produced the epoch */
+
+	/* The full-match mask includes the weekday, and RTCWKDAY is a free-running
+	 * 1..7 counter whose meaning is ours to define. So derive the alarm weekday
+	 * from the counter's CURRENT value plus the days until the wake, rather than
+	 * from tm_wday -- whatever the counter means, this lands on the right day. */
+	const long days = rtc_wake_days_between(&tm_now, &tw);
+	if (days < 0 || days > 6) return false;
+	const uint8_t wkday = (uint8_t)(((now.weekday - 1 + days) % 7) + 1);
+
+	uint8_t regs[6];
+	regs[0] = dec_to_bcd((uint8_t)tw.tm_sec);
+	regs[1] = dec_to_bcd((uint8_t)tw.tm_min);
+	regs[2] = dec_to_bcd((uint8_t)tw.tm_hour);            /* bit 6 clear = 24-hour, like RTCHOUR */
+	regs[3] = (uint8_t)(MCP7940N_ALM_MSK_ALL | wkday);    /* ALMPOL 0; the write clears ALM0IF */
+	regs[4] = dec_to_bcd((uint8_t)tw.tm_mday);
+	regs[5] = dec_to_bcd((uint8_t)(tw.tm_mon + 1));
+
+	/* Datasheet 5.4.1 order: alarm off, flag clear, match values, then enable. */
+	if (!rtc_wake_disarm()) return false;
+	if (!rtc_wake_write(MCP7940N_REG_ALM0SEC, regs, sizeof(regs))) return false;
+
+	uint8_t ctrl;
+	if (!rtc_wake_read(MCP7940N_REG_CONTROL, &ctrl, 1)) return false;
+	ctrl = (uint8_t)((ctrl & ~(MCP7940N_CTRL_SQWEN | MCP7940N_CTRL_ALM1EN))
+	                 | MCP7940N_CTRL_OUT | MCP7940N_CTRL_ALM0EN);
+	if (!rtc_wake_write(MCP7940N_REG_CONTROL, &ctrl, 1)) return false;
+
+	uint8_t chk[6], ctrl_chk;
+	if (!rtc_wake_read(MCP7940N_REG_ALM0SEC, chk, sizeof(chk)) ||
+	    !rtc_wake_read(MCP7940N_REG_CONTROL, &ctrl_chk, 1)) {
+		rtc_wake_disarm();
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(regs); i++) {
+		if (chk[i] != regs[i] || !(ctrl_chk & MCP7940N_CTRL_ALM0EN)) {
+			rtc_wake_disarm();
+			return false;
+		}
+	}
+	printf("RTC wake armed: %04d-%02d-%02d %02d:%02d:%02d (wkday %u)\n",
+	       tw.tm_year + 1900, tw.tm_mon + 1, tw.tm_mday, tw.tm_hour, tw.tm_min, tw.tm_sec, wkday);
+	return true;
+}
+
+/* Early boot, right after I2C is up: did the RTC power us on? Only records it --
+ * the latch is deliberately left holding the rail (see the block comment) until
+ * the alarm session finishes. Also re-asserts the OUT invariant. */
+void rtc_wake_boot_check(void) {
+	uint8_t ctrl, wk;
+	if (!rtc_wake_read(MCP7940N_REG_CONTROL, &ctrl, 1)) return;
+	if (!(ctrl & MCP7940N_CTRL_OUT) || (ctrl & (MCP7940N_CTRL_SQWEN | MCP7940N_CTRL_ALM1EN))) {
+		ctrl = (uint8_t)((ctrl & ~(MCP7940N_CTRL_SQWEN | MCP7940N_CTRL_ALM1EN)) | MCP7940N_CTRL_OUT);
+		rtc_wake_write(MCP7940N_REG_CONTROL, &ctrl, 1);
+	}
+	if (!(ctrl & MCP7940N_CTRL_ALM0EN)) return;
+	if (!rtc_wake_read(MCP7940N_REG_ALM0WKDAY, &wk, 1)) return;
+	g_rtc_woke = (wk & MCP7940N_ALM_IF) != 0;
+	if (g_rtc_woke) printf("=== BOOT: powered up by the RTC alarm ===\n");
+}
+
+/* For shutdown paths that are not alarm-aware (critical battery, the SD gate):
+ * if the RTC is latching the rail, let go, or dropping PWR_HOLD cannot cut power.
+ * Leaves an armed-but-not-yet-fired alarm alone. */
+void rtc_wake_drop_latch(void) {
+#if BOARD_HAS_RTC_WAKE
+	const int st = rtc_wake_state();
+	if (st > 0 && (st & RTC_WAKE_FIRED)) rtc_wake_disarm();
+	g_rtc_woke = false;
+#endif
 }

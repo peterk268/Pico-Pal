@@ -259,6 +259,7 @@ void sd_boot_gate(void) {
         // the hardware cut already happened; this is just a belt-and-suspenders
         // reboot in case a transient read got us here.
         if (!gpio_read(GPIO_SW_OUT)) {
+            rtc_wake_drop_latch();   // an RTC wake latches the rail with the switch off
             release_power();
             sleep_ms(50);
             watchdog_reboot(0, 0, 0);

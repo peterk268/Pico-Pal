@@ -55,6 +55,12 @@
 #define ENABLE_CART_PORT 1
 #endif
 
+/* The RTC's MFP pin powers the board up for alarms (see below). A v6 board
+ * built before the MFP rework must override this with -DBOARD_HAS_RTC_WAKE=0. */
+#ifndef BOARD_HAS_RTC_WAKE
+#define BOARD_HAS_RTC_WAKE 1
+#endif
+
 #endif /* BOARD_REV_6 */
 
 /* ---------------------------------------------------- defaults, every board
@@ -94,6 +100,16 @@
  * dumper's link wrappers and UI are built. */
 #ifndef ENABLE_CART_PORT
 #define ENABLE_CART_PORT 0
+#endif
+
+/* 1 = the MCP7940N's MFP pin is wired into the 3V3-enable OR gate (through the
+ * NMOS inverter) alongside PWR_HOLD and the power switch, so an RTC alarm can
+ * power the board up from fully off. The alarm app then hands an armed alarm to
+ * the RTC on switch-off and sleeps at the ~20 uA off floor instead of ~13 mA.
+ * On a board WITHOUT the wire this must be 0: a switch-off would hand the alarm
+ * to an RTC that cannot power anything up, and the alarm would never ring. */
+#ifndef BOARD_HAS_RTC_WAKE
+#define BOARD_HAS_RTC_WAKE 0
 #endif
 
 /* ------------------------------------------------------------ sanity checks
