@@ -521,6 +521,7 @@ static void gb_rtc_tail_load(struct gb_s *gb, const uint8_t in[GB_RTC_TAIL_BYTES
 static char     g_sav_path[PATH_MAX_LEN];
 static bool     g_sav_path_valid = false;
 static uint8_t *g_sav_shadow = NULL;        // copy of what is ON THE CARD
+static uint32_t g_sav_shadow_size = 0;      // bytes g_sav_shadow holds
 static bool     g_sav_shadow_valid = false; // true = shadow provably matches the file
 static bool     g_sav_shadow_tried = false; // don't retry a failed alloc every tick
 static uint32_t g_sram_flush_ms = 0;        // last flush (ms since boot)
@@ -533,12 +534,22 @@ static bool     g_sram_ready = false;
 static uint32_t g_sram_first_ms = 0;        // when the current dirty run started
 static bool     g_sram_pending = false;     // unsaved writes outstanding
 
-// One-time lazy allocation (32KB PSRAM). If it fails we simply run without
-// dedupe: correctness is unaffected, only the flush count.
+// Lazy allocation (PSRAM), as big as the cart-RAM block. Regrown when a later
+// game has a bigger block (a 64 KB cart after a 32 KB one, same boot). If it
+// fails we simply run without dedupe: correctness is unaffected, only the
+// flush count.
 static inline void sram_shadow_alloc_once(void) {
-    if (g_sav_shadow || g_sav_shadow_tried) return;
+    if (g_sav_shadow && g_sav_shadow_size >= g_cart_ram_size) return;
+    if (g_sav_shadow) {
+        psram_free(g_sav_shadow);
+        g_sav_shadow = NULL;
+        g_sav_shadow_size = 0;
+        g_sav_shadow_tried = false;
+    }
+    if (g_sav_shadow_tried) return;
     g_sav_shadow_tried = true;
-    g_sav_shadow = (uint8_t *)psram_malloc(SRAM_MAX_BYTES);
+    g_sav_shadow = (uint8_t *)psram_malloc(g_cart_ram_size);
+    if (g_sav_shadow) g_sav_shadow_size = g_cart_ram_size;
 }
 
 // Assert "shadow == what is on the card". Only legal right after the WHOLE file
@@ -546,7 +557,7 @@ static inline void sram_shadow_alloc_once(void) {
 static inline void sram_shadow_sync_all(void) {
     sram_shadow_alloc_once();
     if (!g_sav_shadow) { g_sav_shadow_valid = false; return; }
-    memcpy(g_sav_shadow, ram, SRAM_MAX_BYTES);
+    memcpy(g_sav_shadow, ram, g_cart_ram_size);
     g_sav_shadow_valid = true;
 }
 
@@ -600,8 +611,9 @@ static bool sram_autosave_flush(struct gb_s *gb) {
     // A type-0x0F cart has no RAM and a save that is nothing but the clock.
     const bool rtc_tail = gb_cart_has_rtc(gb);
     if (save_size == 0 && !rtc_tail) return true;
-    // `ram` is a fixed 32KB block; carts declaring 64/128KB would run off it.
-    if (save_size > SRAM_MAX_BYTES) save_size = SRAM_MAX_BYTES;
+    // A block smaller than the save (its big alloc failed) must not write a
+    // truncated file over a whole one.
+    if (save_size > g_cart_ram_size) return false;
 
 #if SRAM_AUTOSAVE_LCD_TEARDOWN
     shutdown_lcd(false, false);
@@ -771,7 +783,7 @@ static void sram_autosave_tick(struct gb_s *gb, bool allowed) {
     // are never written by the game and never reach the file.
     size_t cmp_size = 0;
     gb_get_save_size_s(gb, &cmp_size);
-    if (cmp_size > SRAM_MAX_BYTES) cmp_size = SRAM_MAX_BYTES;
+    if (cmp_size > g_cart_ram_size) cmp_size = g_cart_ram_size;
     if (g_sav_shadow && g_sav_shadow_valid && cmp_size &&
         memcmp((const uint8_t *)ram, g_sav_shadow, cmp_size) == 0) {
 #if SRAM_AUTOSAVE_DEBUG
@@ -927,13 +939,13 @@ void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 			/* Read the FILE size, not the CART size, and a .sav is allowed to be
 			 * bigger than the cart RAM: an MBC3 save carries a 48-byte RTC block
 			 * after the RAM (docs/cart-dumping.md 7.3), and other tools append
-			 * their own tails. Unclamped this wrote past `ram`, which is one
-			 * fixed 32 KB block (gb_alloc_ram) -- a heap smash 48 bytes long on
-			 * any 32 KB-SRAM game with an RTC. Clamp to both the cart's save
-			 * size and the buffer we actually own. */
+			 * their own tails. Unclamped this wrote past `ram` -- a heap smash
+			 * 48 bytes long on any 32 KB-SRAM game with an RTC. Clamp to both
+			 * the cart's save size and the block we actually own
+			 * (g_cart_ram_size, from gb_alloc_ram). */
 			FSIZE_t fsz = f_size(&fil);
 			UINT to_read = (fsz > (FSIZE_t)save_size) ? (UINT)save_size : (UINT)fsz;
-			if (to_read > GB_CART_RAM_ALLOC) to_read = GB_CART_RAM_ALLOC;
+			if (to_read > g_cart_ram_size) to_read = g_cart_ram_size;
 			if (to_read) f_read(&fil,ram,to_read,&br);
 
 			/* The clock sits AFTER the RAM. Seek explicitly rather than reading
@@ -995,6 +1007,16 @@ static __attribute__((noinline)) bool write_cart_ram_file_sd(struct gb_s *gb) {
 	if (save_size == 0 && !rtc_tail) {
         return false;
     }
+	/* The file is written straight out of `ram`, so a save bigger than the
+	 * block would send whatever memory follows it -- the Japanese Crystal
+	 * (64 KB) bug, which wedged the card mid multi-block write. Only reachable
+	 * now if the big block's alloc failed; refuse rather than truncate a whole
+	 * .sav on the card. */
+	if (save_size > g_cart_ram_size) {
+		printf("E write_cart_ram_file: %lu KB save, only %lu KB of cart RAM -- not written\n",
+		       (unsigned long)(save_size / 1024u), (unsigned long)(g_cart_ram_size / 1024u));
+		return false;
+	}
 
     shutdown_lcd(false, false);
 
@@ -1351,6 +1373,28 @@ void write_cart_save_state(struct gb_s *gb, bool hold_sd_busy, int override_slot
         goto cleanup;
     }
 
+    // 64/128 KB carts: the struct holds the first 32 KB of cart RAM and the
+    // rest follows the payload. Appended, so the payload and its version are
+    // unchanged and a reader that stops at the payload never sees it.
+    if (g_cart_ram_size > sizeof(s->ram)) {
+        const size_t extra = g_cart_ram_size - sizeof(s->ram);
+        written = 0;
+        while (written < extra) {
+            UINT chunk = (UINT)(((extra - written) > 4096) ? 4096 : (extra - written));
+            fr = f_write(&fil, ram + sizeof(s->ram) + written, chunk, &bw);
+            if (fr != FR_OK || bw != chunk) {
+                break;
+            }
+            written += bw;
+            watchdog_update();
+        }
+        if (fr != FR_OK || written != extra) {
+            printf("E f_write(state upper cart RAM) error: %s (%d), bw=%u\n",
+                   FRESULT_str(fr), fr, (unsigned)bw);
+            goto cleanup;
+        }
+    }
+
     fr = f_close(&fil);
     file_opened = false;
     if (fr != FR_OK) {
@@ -1382,6 +1426,26 @@ cleanup:
 
 
     if (!hold_sd_busy) start_lcd(false, false);
+}
+
+// Cart RAM past the first 32 KB, from the .sav: for a state written before a
+// 64/128 KB cart had its whole block, which carries only the first 32 KB. The
+// card is already mounted. A missing or short .sav leaves the rest as it was.
+static void sav_upper_cart_ram_read(void) {
+    char *path = (char *)malloc(PATH_MAX_LEN);
+    FIL *f = (FIL *)malloc(sizeof(FIL));   // the caller's FIL is still open
+    UINT br = 0;
+    if (path && f &&
+        build_save_path_from_flash(SAVE_BATTERY, path, PATH_MAX_LEN, -1) == 0 &&
+        f_open(f, path, FA_READ) == FR_OK) {
+        if (f_lseek(f, GB_CART_RAM_ALLOC) == FR_OK)
+            f_read(f, ram + GB_CART_RAM_ALLOC, g_cart_ram_size - GB_CART_RAM_ALLOC, &br);
+        f_close(f);
+    }
+    printf("I save state has no upper cart RAM -- %u bytes of it from the .sav\n",
+           (unsigned)br);
+    free(f);
+    free(path);
 }
 
 // ============================================================
@@ -1501,6 +1565,14 @@ bool read_cart_save_state(struct gb_s *gb, int override_slot, bool hold_sd_busy)
     memcpy(gb->hram_io, s->hram_io, HRAM_IO_SIZE);
 
     memcpy(ram, s->ram, sizeof(s->ram));
+    // 64/128 KB carts: the rest of cart RAM follows the payload (see the
+    // write). A state from before that has none, so take it from the .sav.
+    if (g_cart_ram_size > sizeof(s->ram)) {
+        const UINT extra = (UINT)(g_cart_ram_size - sizeof(s->ram));
+        UINT got = 0;
+        fr = f_read(&fil, ram + sizeof(s->ram), extra, &got);
+        if (fr != FR_OK || got != extra) sav_upper_cart_ram_read();
+    }
 
     gb->cpu_reg = s->cpu_reg;
     gb->counter = s->counter;

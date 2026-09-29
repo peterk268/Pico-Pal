@@ -804,11 +804,12 @@ restart_rom:
 
 
 	// MARK: - Initialise GB context
-	// On a restart the existing 32KB cart-RAM block is kept: it holds the live
-	// battery save (a power cycle doesn't clear cart RAM on real hardware), and
-	// re-allocating here would leak the old block since nothing freed it.
+	// On a restart the existing cart-RAM block is kept: it holds the live
+	// battery save (a power cycle doesn't clear cart RAM on real hardware).
+	// Sized from the header -- 32KB SRAM normally, 64/128KB in PSRAM for the
+	// carts that ask for it (global.h).
 	if (!rom_restarting)
-		gb_alloc_ram();
+		gb_alloc_ram(gb_cart_ram_need(rom));
 	else {
 		// Restart = cold boot: wipe the console's own memories so a game that
 		// sniffs stale WRAM can't take this for a soft reset. gb_reset() only
@@ -1607,10 +1608,7 @@ restart_rom:
 			free(rom);
 			rom = NULL;
 		}
-		if (ram) {
-			free(ram);
-			ram = NULL;
-		}
+		gb_free_ram();   // SRAM or PSRAM block, whichever this game got
 		if (filename) {
 			free(filename);
 			filename = NULL;

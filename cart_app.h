@@ -3060,9 +3060,11 @@ bool cart_play_launch(const char **why_out) {
     if (c->info.mbc == ESP_LINK_CART_MBC_UNKNOWN) { why = CART_PLAY_WHY_UNSUP; goto out; }
 
     has_save = (c->info.ram_bytes > 0 || c->info.has_rtc);
-    // The emulator's cart RAM is one 32 KB block (GB_CART_RAM_ALLOC): a bigger
-    // save can be neither loaded whole nor written back whole.
-    fits = (c->info.ram_bytes <= GB_CART_RAM_ALLOC);
+    // The emulator's cart RAM is sized from the header, up to GB_CART_RAM_MAX
+    // (global.h), so every legal header size fits -- 64 KB MBC30 included. The
+    // ESP's mbc_set_ram_bank() masks MBC3 banks with 0x0F, so banks 4-7 reach
+    // the cartridge on the way back too.
+    fits = (c->info.ram_bytes <= GB_CART_RAM_MAX);
     ext  = (c->info.cgb_flag == 0x80 || c->info.cgb_flag == 0xC0) ? "gbc" : "gb";
 
     // ---- its ROM on the card (the probe never took it away) ----

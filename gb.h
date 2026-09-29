@@ -28,6 +28,9 @@ uint32_t __not_in_flash_func(gb_rom_read32)(struct gb_s *gb, const uint_fast32_t
 uint8_t gb_cart_ram_read(struct gb_s *gb, const uint_fast32_t addr)
 {
 	(void) gb;
+	// Bounded: the core allows any bank the header claims, and `ram` is only
+	// as big as gb_alloc_ram() managed. Past it reads as an open bus.
+	if (addr >= g_cart_ram_size) return 0xFF;
 	return ram[addr];
 }
 
@@ -37,6 +40,7 @@ uint8_t gb_cart_ram_read(struct gb_s *gb, const uint_fast32_t addr)
 void gb_cart_ram_write(struct gb_s *gb, const uint_fast32_t addr,
 		       const uint8_t val)
 {
+	if (addr >= g_cart_ram_size) return;   // see gb_cart_ram_read
 	ram[addr] = val;
 	ram_changed = true;
 #if ENABLE_SRAM_AUTOSAVE
