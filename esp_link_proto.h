@@ -540,7 +540,24 @@ typedef struct {
     uint8_t  flash_dev;        /* JEDEC device id, same condition             */
     uint8_t  reserved0;        /* pads the struct to 40; keeps the wire size
                                 * equal to sizeof() on both sides            */
+    /* --- fw 1.50+. Header 0x013F-0x0142 RAW: on a CGB-era cart the 4-char
+     * product code ("BXTJ" = Pocket Monsters Crystal, Japan) that `title`
+     * deliberately stops short of; on an older cart, the tail of its 16-byte
+     * title or padding. The ESP does not judge which -- the console only
+     * trusts it when it names a release in its serial table (cart_name_db.h)
+     * with the same ROM size. All zero from an older ESP. --- */
+    char     code[4];
+    uint8_t  dest;             /* ESP_LINK_CART_DEST_*: header 0x014A, for the
+                                * console's title match (MARIOLAND2 is "6 Golden
+                                * Coins" overseas, "6-tsu no Kinka" in Japan) */
+    uint8_t  reserved1[3];     /* pads to 48 */
 } esp_link_cart_info_t;
+
+/* 0 is "nobody said" -- an ESP older than 1.50 -- so it cannot also mean Japan,
+ * which is what the header's own 0x00 means. */
+#define ESP_LINK_CART_DEST_UNKNOWN   0u
+#define ESP_LINK_CART_DEST_JAPAN     1u   /* header 0x014A == 0x00 */
+#define ESP_LINK_CART_DEST_OVERSEAS  2u   /* header 0x014A == 0x01 */
 
 /* Mask ROM or NOR flash, from the JEDEC autoselect probe the flasher already
  * uses (esp_link_cart.c flash_probe). This is the ONLY real-vs-reproduction

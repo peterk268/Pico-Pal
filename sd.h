@@ -873,7 +873,17 @@ static bool cart_rename_to_canonical(uint32_t crc, const char *cur_name,
         FRESULT fr = f_rename(from, to);
         /* FR_NO_FILE just means this cart had no save to dump. */
         moved_dir = (fr == FR_OK);
-        if (fr != FR_OK && fr != FR_NO_FILE && fr != FR_NO_PATH) {
+        if (fr == FR_EXIST) {
+            /* The release name already HAS a save folder: the game has been
+             * played under it (Play Cartridge, an earlier dump). That folder is
+             * the playthrough, so it stays, and the header-named one is left
+             * exactly where it is -- nothing merged, nothing deleted. Treating
+             * this as a failure blocked the ROM rename for good: once both
+             * folders existed, every later dump of the cart stayed under its
+             * header name ("PM_CRYSTAL") and the index followed it there. */
+            printf("I cart rename: %s already exists -- keeping it; %s is left "
+                   "as it is\n", to, from);
+        } else if (fr != FR_OK && fr != FR_NO_FILE && fr != FR_NO_PATH) {
             printf("E cart rename saves %s -> %s: %s (%d)\n",
                    from, to, FRESULT_str(fr), fr);
             return false;

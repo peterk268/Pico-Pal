@@ -283,6 +283,305 @@ static void cart_base_name(const esp_link_cart_info_t *info, char *out, size_t n
     if (out[0] == '\0') snprintf(out, n, "CART");
 }
 
+// The release name this cartridge's dump was renamed to, for the header.
+//
+// A dump whose CRC32 hit the No-Intro table lives on the card as "Pocket
+// Monsters - Crystal Version (Japan).gbc", and only the cart index can tie that
+// back to a header that says "PM_CRYSTAL". Play Cartridge always asked the
+// index; the Cart app went by the header title alone, so the same cartridge
+// showed under two different names depending on which door it came in by.
+//
+// Keyed to the header fingerprint (the index's own key, cart_index_key) rather
+// than just held, because cart_draw_header() is reached from the sheet, the
+// progress screen and Play Cartridge's prompt -- and a name left over from the
+// previous cartridge must never be drawn above the next one. Set by the two
+// places that look the cartridge up (the sheet, cart_play_find_rom).
+//
+// The same fingerprinted slot holds the header's own guess at a name
+// (s_cart_guess, below), so one type serves both.
+typedef struct {
+    bool     ok;
+    uint8_t  title[16];
+    uint8_t  title_len;
+    uint8_t  cgb_flag, cart_type, rom_size_code, ram_size_code, hdr_checksum;
+    uint16_t global_checksum;
+    char     name[64];      // a release name; display only, so a longer one is cut
+} cart_label_t;
+
+static cart_label_t s_cart_named;   // what the card calls this cart's dump
+static cart_label_t s_cart_guess;   // what its header says it is ("" = no idea)
+
+static bool cart_label_is(const cart_label_t *l, const esp_link_cart_info_t *info) {
+    const uint8_t tl = info->title_len < 16 ? info->title_len : 16;
+    return l->ok && l->title_len == tl &&
+           memcmp(l->title, info->title, tl) == 0 &&
+           l->cgb_flag == info->cgb_flag &&
+           l->cart_type == info->cart_type &&
+           l->rom_size_code == info->rom_size_code &&
+           l->ram_size_code == info->ram_size_code &&
+           l->hdr_checksum == info->hdr_checksum &&
+           l->global_checksum == info->global_checksum;
+}
+
+static void cart_label_keep(cart_label_t *l, const esp_link_cart_info_t *info,
+                            const char *name) {
+    const uint8_t tl = info->title_len < 16 ? info->title_len : 16;
+    memset(l->title, 0, sizeof(l->title));
+    memcpy(l->title, info->title, tl);
+    l->title_len       = tl;
+    l->cgb_flag        = info->cgb_flag;
+    l->cart_type       = info->cart_type;
+    l->rom_size_code   = info->rom_size_code;
+    l->ram_size_code   = info->ram_size_code;
+    l->hdr_checksum    = info->hdr_checksum;
+    l->global_checksum = info->global_checksum;
+    snprintf(l->name, sizeof(l->name), "%s", name);
+    l->ok = true;
+}
+
+static bool cart_named_is(const esp_link_cart_info_t *info) {
+    return cart_label_is(&s_cart_named, info);
+}
+
+// `name` is the dump's bare filename (no "GBC/", no extension), or NULL to
+// forget. A name that is just the header's own -- "POKEMON RED", its _2, the
+// old underscored form -- is NOT kept: the header title already says that, and
+// says it without a _2 tacked on.
+static void cart_named_set(const esp_link_cart_info_t *info, const char *name) {
+    s_cart_named.ok = false;
+    if (!name || !*name) return;
+    char base[ESP_LINK_CART_NAME_MAX], legacy[ESP_LINK_CART_NAME_MAX];
+    cart_base_name(info, base, sizeof(base));
+    sd_sanitise_name(base, legacy, sizeof(legacy));
+    if (strncmp(name, base, strlen(base)) == 0 ||
+        strncmp(name, legacy, strlen(legacy)) == 0) return;
+    cart_label_keep(&s_cart_named, info, name);
+}
+
+// ------------------------------------------------ naming it from the header
+//
+// A cartridge that has never been dumped to this card has no CRC32 yet, so the
+// only name there was to show was the header's: "PM_CRYSTAL". Two lookups do
+// better, both against tables generated beside the CRC32 one (cart_name_db.h,
+// tools/gen_cart_name_db.py). DISPLAY ONLY -- the dump is still named by its
+// CRC32 once it has been read, which is the only thing that can tell Rev 0
+// from Rev 1.
+//
+//   1. The product code a CGB-era header carries at 0x013F ("BXTJ"), from No-
+//      Intro's serials. Exact, region and all -- but the serial DATs cover
+//      ~42% of GBC releases, and not Gold/Silver/Crystal USA.
+//   2. The header TITLE against every release title, both squashed to lower-
+//      case letters and digits: "MARIOLAND2" inside "Super Mario Land 2 - 6
+//      Golden Coins". Only a match that is UNIQUE at its tier (equal, then
+//      prefix, then anywhere) among releases of the same ROM size and region
+//      counts; anything else keeps the header name, because no name beats a
+//      wrong one. Abbreviations ("POKEMON_GLD") stay unmatched.
+
+// One Latin-1 letter as UTF-8 (0xC3 then `b`), folded to plain ASCII, or 0.
+static char cart_fold_latin1(unsigned char b) {
+    b |= 0x20;                                  // 0x80-0x9F capitals -> 0xA0-0xBF
+    if (b >= 0xA0 && b <= 0xA5) return 'a';
+    if (b == 0xA7)              return 'c';
+    if (b >= 0xA8 && b <= 0xAB) return 'e';
+    if (b >= 0xAC && b <= 0xAF) return 'i';
+    if (b == 0xB1)              return 'n';
+    if (b >= 0xB2 && b <= 0xB6) return 'o';
+    if (b >= 0xB9 && b <= 0xBC) return 'u';
+    return 0;
+}
+
+// `len` bytes of UTF-8 as lower-case letters and digits only, word by word:
+// accents folded ("Pokémon" -> pokemon), a possessive 's dropped ("Kirby's
+// Dream Land" -> kirbydreamland, as its header spells it), and a Roman II, III
+// or IV standing alone as a digit ("Wario Land II" -> warioland2, as its header
+// spells it). Returns the length written; `out` is NUL-terminated. `starts`,
+// when given, receives where each word begins in `out` (up to `max_starts`),
+// for the abbreviation match; `*nstarts` how many.
+static size_t cart_squash(const char *s, size_t len, char *out, size_t n,
+                          uint8_t *starts, int max_starts, int *nstarts) {
+    size_t o = 0, i = 0;
+    int ns = 0;
+    if (nstarts) *nstarts = 0;
+    if (n == 0) return 0;
+    while (i < len) {
+        char w[24];
+        size_t wl = 0;
+        while (i < len) {                       // one word
+            const unsigned char c = (unsigned char)s[i];
+            char f = 0;
+            size_t adv = 1;
+            if (c < 0x80) {
+                if (isalnum(c)) f = (char)tolower(c);
+            } else if (c == 0xC3 && i + 1 < len) {
+                f = cart_fold_latin1((unsigned char)s[i + 1]);
+                adv = 2;
+            } else {
+                while (i + adv < len && ((unsigned char)s[i + adv] & 0xC0) == 0x80) adv++;
+            }
+            if (f) {
+                if (wl + 1 < sizeof(w)) w[wl++] = f;
+                i += adv;
+                continue;
+            }
+            if (c == '\'' && i + 1 < len && (s[i + 1] == 's' || s[i + 1] == 'S') &&
+                (i + 2 >= len || !isalnum((unsigned char)s[i + 2]))) {
+                adv = 2;                        // the 's goes with the word it ends
+            }
+            i += adv;
+            break;
+        }
+        const char *put = w;
+        if      (wl == 2 && w[0] == 'i' && w[1] == 'i')                 { put = "2"; wl = 1; }
+        else if (wl == 3 && w[0] == 'i' && w[1] == 'i' && w[2] == 'i') { put = "3"; wl = 1; }
+        else if (wl == 2 && w[0] == 'i' && w[1] == 'v')                 { put = "4"; wl = 1; }
+        if (wl && starts && ns < max_starts && o <= 0xFF && o + 1 < n) starts[ns++] = (uint8_t)o;
+        for (size_t k = 0; k < wl && o + 1 < n; k++) out[o++] = put[k];
+    }
+    out[o] = '\0';
+    if (nstarts) *nstarts = ns;
+    return o;
+}
+
+// Is the header an ABBREVIATION of this release title? Each header word must
+// begin where a title word begins, and the rest of its letters follow in order
+// -- across later words too, for an acronym. "POKEMON_GLD" is "Pokémon - Gold
+// Version" (gld inside Gold), "PM_CRYSTAL" is "Pocket Monsters - Crystal
+// Version" (P-ocket M-onsters). Anchoring on word starts is what keeps it from
+// finding "gld" in any title that merely contains those letters somewhere:
+// "SMB DX" is not "Supermarket Spree DX".
+//
+// Returns -1 for no, else how many letters the header LEFT OUT of the title
+// words it used -- the tie-break when two titles both fit. "GLD" leaves one
+// letter of "Gold" and four of "Goldene", so the English release wins over
+// "Pokémon - Goldene Edition" rather than the two cancelling out.
+static int cart_abbrev_of(const char *q, size_t ql, const uint8_t *qs, int qn,
+                          const char *h, size_t hl, const uint8_t *hs, int hn) {
+    size_t pos = 0;
+    int w = 0, left = 0;
+    for (int t = 0; t < hn; t++) {
+        const size_t a = hs[t], b = (t + 1 < hn) ? hs[t + 1] : hl;
+        while (w < qn && (qs[w] < pos || q[qs[w]] != h[a])) w++;
+        if (w >= qn) return -1;
+        const size_t from = qs[w];
+        size_t j = from + 1, k = a + 1;
+        for (; j < ql && k < b; j++) {
+            if (q[j] == h[k]) k++;
+        }
+        if (k < b) return -1;
+        pos = j;
+        // To the end of the title word the last matched letter sits in.
+        while (w < qn && qs[w] < pos) w++;
+        const size_t end = (w < qn) ? qs[w] : ql;
+        left += (int)(end - from) - (int)(b - a);
+    }
+    return left;
+}
+
+// 1. The product code. Binary search on (code, ROM size code).
+static bool cart_code_lookup(const esp_link_cart_info_t *info, char *out, size_t n) {
+    if (info->rom_size_code > 8) return false;
+    for (int k = 0; k < 4; k++) {
+        const char c = info->code[k];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+    }
+    uint32_t lo = 0, hi = CART_CODE_DB_COUNT;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const cart_code_entry_t *e = &cart_code_index[mid];
+        int d = memcmp(e->code, info->code, 4);
+        if (d == 0) d = (int)e->rom_size_code - (int)info->rom_size_code;
+        if (d == 0) {
+            snprintf(out, n, "%s", cart_name_blob + e->off);
+            return true;
+        }
+        if (d < 0) lo = mid + 1u;
+        else       hi = mid;
+    }
+    return false;
+}
+
+// 2. The title. The whole list is walked (3,261 short titles, well under a
+// millisecond) -- once per cartridge, since cart_guess_name() keeps the answer.
+//
+// Tiers, strongest first: 4 equal, 3 prefix, 2 anywhere inside, 1 abbreviation
+// (cart_abbrev_of). Only the strongest tier anything reached is looked at, and
+// it has to hold exactly one title.
+static bool cart_title_lookup(const esp_link_cart_info_t *info, char *out, size_t n) {
+    char h[40], q[160];
+    uint8_t hs[16], qs[32];
+    int hn = 0, qn = 0;
+    const uint8_t tl = info->title_len < 16 ? info->title_len : 16;
+    const size_t hl = cart_squash(info->title, tl, h, sizeof(h), hs, 16, &hn);
+    if (hl < 4 || info->rom_size_code > 8) return false;    // "F1" names nothing
+    const uint16_t size_bit = (uint16_t)(1u << info->rom_size_code);
+    // An ESP older than 1.50 does not send the region: then either will do.
+    const uint8_t region = info->dest == ESP_LINK_CART_DEST_JAPAN    ? 1u
+                         : info->dest == ESP_LINK_CART_DEST_OVERSEAS ? 2u : 3u;
+
+    // `score` only separates tier-1 hits (fewest letters left out wins); every
+    // other tier scores 0, so a tie there stays a tie.
+    int best = 0, best_score = 0, hits = 0;
+    const cart_title_entry_t *pick = NULL;
+    for (uint32_t i = 0; i < CART_TITLE_DB_COUNT; i++) {
+        const cart_title_entry_t *e = &cart_title_list[i];
+        if (!(e->size_mask & size_bit) || !(e->region & region)) continue;
+        const size_t ql = cart_squash(cart_name_blob + e->off, e->len, q, sizeof(q),
+                                      qs, 32, &qn);
+        int tier = 0, score = 0;
+        if (ql >= hl && memcmp(q, h, hl) == 0) {
+            tier = (ql == hl) ? 4 : 3;
+        } else {
+            for (size_t k = 1; k + hl <= ql; k++) {
+                if (memcmp(q + k, h, hl) == 0) { tier = 2; break; }
+            }
+        }
+        // Five letters at least: a short header is an abbreviation of far too
+        // many titles to single one out.
+        if (!tier && best <= 1 && hl >= 5) {
+            score = cart_abbrev_of(q, ql, qs, qn, h, hl, hs, hn);
+            if (score >= 0) tier = 1;
+        }
+        if (!tier) continue;
+        if (tier > best || (tier == best && score < best_score)) {
+            best = tier; best_score = score; hits = 1; pick = e;
+        } else if (tier == best && score == best_score) {
+            hits++;
+        }
+    }
+    if (!pick || hits != 1) return false;
+    snprintf(out, n, "%.*s", (int)pick->len, cart_name_blob + pick->off);
+    return true;
+}
+
+// The header's name for this cartridge, or NULL when it has none worth
+// showing. Worked out once per cartridge and kept (fingerprinted like
+// s_cart_named), so a redraw never repeats the walk.
+static const char *cart_guess_name(const esp_link_cart_info_t *info) {
+    if (!cart_label_is(&s_cart_guess, info)) {
+        char name[sizeof(s_cart_guess.name)];
+        const char *how = "product code";
+        if (!cart_code_lookup(info, name, sizeof(name))) {
+            how = "title match";
+            if (!cart_title_lookup(info, name, sizeof(name))) name[0] = '\0';
+        }
+        if (name[0]) printf("[cart] header names it \"%s\" (%s)\n", name, how);
+        cart_label_keep(&s_cart_guess, info, name);
+    }
+    return s_cart_guess.name[0] ? s_cart_guess.name : NULL;
+}
+
+// The name a screen shows for this cartridge: what the card calls its dump,
+// else what its header says it is, else the header title itself. `title` is
+// the caller's 17-byte scratch for that last case.
+static const char *cart_shown_name(const esp_link_cart_info_t *info, char *title,
+                                   size_t title_sz) {
+    if (cart_named_is(info)) return s_cart_named.name;
+    const char *guess = cart_guess_name(info);
+    if (guess) return guess;
+    cart_title_text(info, title, title_sz);
+    return title[0] ? title : "CART";
+}
+
 // --------------------------------------------------------------- the SD scan
 
 static cart_saves_t *cart_saves_alloc(void) {
@@ -366,10 +665,11 @@ static void cart_rm_dump(const char *name, const char *ext) {
 //
 // It only sees dumps that kept their HEADER name: a dump whose CRC32 matched
 // the No-Intro table was renamed to the release title (ROM and save folder
-// together), and nothing short of the CRC -- which costs the whole dump -- can
-// tie that back to the cartridge in the slot. So this under-reports rather than
-// over-reports, which is the right way round: the cost of a miss is a second
-// copy on the card, not a lost one.
+// together), and only the cart index can tie that back to the cartridge in the
+// slot -- which is why the sheet asks cart_index_dump_name() FIRST and falls
+// back to this for dumps the index has never seen. Without an index hit this
+// under-reports rather than over-reports, which is the right way round: the
+// cost of a miss is a second copy on the card, not a lost one.
 static bool cart_existing_dump(const char *base, const char *ext,
                                char *out, size_t n) {
     FILINFO fno;
@@ -624,6 +924,32 @@ static void cart_dot_set(cart_ui_t *ui, const char *text, uint8_t is_flash,
     lv_obj_clear_flag(ui->dot, LV_OBJ_FLAG_HIDDEN);
 }
 
+// A cart name too long for the heading SCROLLS rather than ellipsising -- a
+// release name ("Pocket Monsters - Crystal Version (Japan)") loses exactly the
+// part that tells two releases apart. Same marquee as every other long name in
+// the UI ([[feedback_ui_match_existing_apps]]).
+//
+// The label is narrowed to the room cart_dot_set() already clamps the pip to,
+// so scrolling text runs up to the pip and never underneath it. A title that
+// fits keeps the full width and the plain centred label, so short names look
+// exactly as they did. The way to put a cart name in `head`; cart_clear_sheet()
+// puts it back for the screens that head with a sentence instead.
+//
+// MEASURES `text`, NEVER lv_label_get_text(). In LONG_DOT mode LVGL writes the
+// ellipsis INTO the label's own buffer and cuts it short there, so reading the
+// label back gives "Pocket Monsters - Crystal..." -- which fits, so the name
+// never scrolled. The mode is set before the text for the same reason: the
+// text then lands in the mode it will be shown in and is never dotted at all.
+#define CART_HEAD_W      (DISP_HOR_RES - 8)
+#define CART_HEAD_DOT_W  (CART_HEAD_W - 18)
+static void cart_head_set(cart_ui_t *ui, const char *text) {
+    const bool scroll = lv_txt_get_width(text, (uint32_t)strlen(text), UI_FONT_10, 0,
+                                         LV_TEXT_FLAG_NONE) > CART_HEAD_DOT_W;
+    lv_obj_set_width(ui->head, scroll ? CART_HEAD_DOT_W : CART_HEAD_W);
+    ui_label_marquee(ui->head, scroll, LV_LABEL_LONG_DOT);
+    lv_label_set_text(ui->head, text);
+}
+
 // Title + summary + pip, from the probe. ONE place, because it is drawn on two
 // screens that are not adjacent: the sheet, and the progress screen a job runs
 // behind.
@@ -638,27 +964,36 @@ static void cart_dot_set(cart_ui_t *ui, const char *text, uint8_t is_flash,
 // order to sit on the same line as it.
 static void cart_draw_header(cart_ui_t *ui, const esp_link_cart_info_t *info,
                              lv_coord_t head_y) {
-    char title[17] = {0}, base[ESP_LINK_CART_NAME_MAX];
+    char title[17] = {0};
     char romsz[16], ramsz[16], line[64];
 
-    cart_title_text(info, title, sizeof(title));
-    cart_base_name(info, base, sizeof(base));
-    const char *shown = title[0] ? title : base;
-    lv_label_set_text(ui->head, shown);
+    const char *shown = cart_shown_name(info, title, sizeof(title));
+    cart_head_set(ui, shown);
     lv_obj_set_style_text_color(ui->head, lv_color_hex(0x101010), 0);
     cart_dot_set(ui, shown, info->is_flash, head_y);
 
     // ONE summary line, not two. The action rows plus a title leave room for
     // exactly one, and the sizes read better beside the MBC than on a line of
     // their own anyway.
+    //
+    // Three-space gaps where they fit, two where they do not -- MEASURED, not
+    // counted ([[reference_menu_column_align]]). An MBC3 with a save AND a
+    // clock (Gold, Silver, Crystal) is 155 px at three spaces against a 152 px
+    // label, so the RTC tag was ellipsised; at two it is 146.
     cart_fmt_bytes(romsz, sizeof(romsz), info->rom_bytes);
     cart_fmt_bytes(ramsz, sizeof(ramsz), info->ram_bytes);
-    if (info->ram_bytes > 0) {
-        snprintf(line, sizeof(line), "%s   %s   %s save%s", cart_mbc_name(info->mbc),
-                 romsz, ramsz, info->has_rtc ? "   RTC" : "");
-    } else {
-        snprintf(line, sizeof(line), "%s   %s%s", cart_mbc_name(info->mbc),
-                 romsz, info->has_rtc ? "   RTC" : "");
+    for (const char *gap = "   "; ; gap = "  ") {
+        if (info->ram_bytes > 0) {
+            snprintf(line, sizeof(line), "%s%s%s%s%s save%s%s", cart_mbc_name(info->mbc),
+                     gap, romsz, gap, ramsz, info->has_rtc ? gap : "",
+                     info->has_rtc ? "RTC" : "");
+        } else {
+            snprintf(line, sizeof(line), "%s%s%s%s%s", cart_mbc_name(info->mbc),
+                     gap, romsz, info->has_rtc ? gap : "", info->has_rtc ? "RTC" : "");
+        }
+        if (gap[2] == '\0' ||
+            lv_txt_get_width(line, (uint32_t)strlen(line), UI_FONT_10, 0,
+                             LV_TEXT_FLAG_NONE) <= DISP_HOR_RES - 8) break;
     }
     lv_label_set_text(ui->sub, line);
     lv_obj_set_style_text_color(ui->sub, lv_color_hex(0x101010), 0);
@@ -771,6 +1106,14 @@ static void cart_clear_sheet(cart_ui_t *ui) {
     cart_rows_show(ui, 0);
     cart_bar_show(ui, false);
     lv_obj_add_flag(ui->dot, LV_OBJ_FLAG_HIDDEN);
+    // Every screen after this heads with a sentence unless it re-fits a cart
+    // name itself (cart_draw_header, the dump's result screen).
+    lv_obj_set_width(ui->head, CART_HEAD_W);
+    ui_label_marquee(ui->head, false, LV_LABEL_LONG_DOT);
+    // Likewise the two detail lines, which a prompt or result turns on for a
+    // file or folder name.
+    ui_label_marquee(ui->sub,  false, LV_LABEL_LONG_DOT);
+    ui_label_marquee(ui->info, false, LV_LABEL_LONG_DOT);
     // The rows double as plain text on the confirm and result screens, so the
     // sheet's selection highlight has to come OFF here -- otherwise whichever
     // row was under the cursor keeps its brown bar and white text on a screen
@@ -786,6 +1129,11 @@ static int cart_exists_prompt(cart_ui_t *ui, const char *head, const char *what,
     cart_layout_result(ui);
     lv_obj_set_style_text_color(ui->head, lv_color_hex(0x101010), 0);
     lv_label_set_text(ui->head, head);
+    // A file or folder name the user did not choose -- "Pocket Monsters -
+    // Crystal Version (Japan).gbc" -- so it scrolls rather than ellipsising
+    // away the part that says which one. cart_clear_sheet() turns it off again
+    // for whatever screen comes next.
+    ui_label_marquee(ui->sub, true, LV_LABEL_LONG_DOT);
     lv_label_set_text(ui->sub, what);
     lv_obj_set_style_text_color(ui->sub, lv_color_hex(0x101010), 0);
     lv_label_set_text(ui->info, "is already on the card");
@@ -801,6 +1149,12 @@ static int cart_exists_prompt(cart_ui_t *ui, const char *head, const char *what,
     snprintf(line, sizeof(line), "Keep both, as %s", keep_as);
     lv_label_set_text(ui->rows[1], line);
     cart_rows_show(ui, 2);
+    // ONE line scrolls at a time. The selected row scrolls when it is too long
+    // (cart_row_style), and "Keep both, as <a save folder>_BAK" often is -- so
+    // while that row is under the cursor the file name above it holds still.
+    const bool keep_scrolls = lv_txt_get_width(line, (uint32_t)strlen(line), UI_FONT_10,
+                                               0, LV_TEXT_FLAG_NONE) > CART_HEAD_W;
+    bool sub_scrolling = true;          // set on above, with the text
 
     int sel = 0;                 // Replace: the cursor starts on the thing the
                                  // user pressed A to do, not on the safest one
@@ -815,6 +1169,13 @@ static int cart_exists_prompt(cart_ui_t *ui, const char *head, const char *what,
             redraw = false;
             cart_row_style(ui->rows[0], sel == 0, true);
             cart_row_style(ui->rows[1], sel == 1, true);
+            // Only on a CHANGE: re-setting the mode restarts the scroll, and
+            // the name should not jump back to its start on every press.
+            const bool sub_on = !(sel == 1 && keep_scrolls);
+            if (sub_on != sub_scrolling) {
+                ui_label_marquee(ui->sub, sub_on, LV_LABEL_LONG_DOT);
+                sub_scrolling = sub_on;
+            }
             cart_paint();
         }
         if (!gpio_read(GPIO_IOX_nINT)) {
@@ -1102,6 +1463,74 @@ static void cart_index_put(const esp_link_cart_info_t *info, const char *rom,
     free(f);
 }
 
+static bool cart_play_rom_matches(const char *path, const esp_link_cart_info_t *info);
+static bool cart_play_file_crc(const char *path, uint32_t len, bool mbc2, uint32_t *crc_out);
+
+// Is the dump that just landed as GBC/<name>.<ext> a second copy of the release
+// file GBC/<pretty>.<ext> already on the card? Card mounted.
+//
+// Only a file THIS dump created can be called a duplicate: `name` must be one
+// of the header candidates that was free before the job (`taken`, snapshotted
+// then). cart_find_dumped() can hand back a file that was already there, and
+// that one may be a separate playthrough the user kept on purpose -- it is
+// never touched. The release file must then match the cartridge's header and
+// size AND hash to the same CRC32 as the dump: a release name is only ever
+// given to the ROM with that CRC, but a file that merely carries the name is
+// not taken on trust.
+static bool cart_dump_is_duplicate(const esp_link_cart_info_t *info, const char *base,
+                                   const char *ext, uint16_t taken, const char *name,
+                                   const char *pretty, uint32_t crc) {
+    char cand[ESP_LINK_CART_NAME_MAX + 8];
+    bool fresh = false;
+    for (int i = 1; i < 10 && !fresh; i++) {
+        cart_candidate_name(base, i, cand, sizeof(cand));
+        fresh = !(taken & (1u << i)) && strcmp(cand, name) == 0;
+    }
+    if (!fresh) return false;
+
+    char path[224];
+    uint32_t have = 0;
+    snprintf(path, sizeof(path), "GBC/%s.%s", pretty, ext);
+    return cart_play_rom_matches(path, info) &&
+           cart_play_file_crc(path, info->rom_bytes, false, &have) && have == crc;
+}
+
+// This cartridge's dump as the INDEX knows it: the bare name ("Pocket Monsters
+// - Crystal Version (Japan)") of a GBC/<name>.<ext> that is still there and
+// still this cartridge. Card mounted.
+//
+// The Cart app's half of what cart_play_find_rom() does. cart_existing_dump()
+// can only find dumps that kept their header name, so for a renamed one the
+// sheet found nothing: no "Already dumped" prompt, and Dump Save / Write Save
+// aimed at Saves/PM_CRYSTAL while the game's real save sat in the renamed
+// folder.
+//
+// Refused -- and left to the name search -- when the save folder the name
+// gives would not fit ESP_LINK_CART_NAME_MAX: every folder this app hands the
+// ESP or lists from the card is bounded by it, so a longer one would be
+// truncated into a folder no emulator looks in.
+static bool cart_index_dump_name(const esp_link_cart_info_t *info, const char *ext,
+                                 char *out, size_t n) {
+    cart_index_rec_t *r = (cart_index_rec_t *)malloc(sizeof(*r));
+    if (!r) return false;
+    bool ok = cart_index_find(info, r) && cart_play_rom_matches(r->rom, info);
+    if (ok) {
+        const char *name = r->rom + 4;              // past "GBC/"
+        const char *dot  = strrchr(name, '.');
+        const size_t len = dot ? (size_t)(dot - name) : 0;
+        ok = strncmp(r->rom, "GBC/", 4) == 0 && dot && strcmp(dot + 1, ext) == 0 &&
+             !strchr(name, '/') && len > 0 && len < n && len < ESP_LINK_CART_NAME_MAX;
+        if (ok) {
+            memcpy(out, name, len);
+            out[len] = '\0';
+        } else {
+            printf("[cart_app] index names %s, which this screen cannot use\n", r->rom);
+        }
+    }
+    free(r);
+    return ok;
+}
+
 // cart_rom_verify()'s pass -- size, CRC32, global checksum -- reading the file
 // ONCE and keeping it in memory (PSRAM at this size), so the halves check and
 // the de-patch that follow need no second and third pass over the card. Those
@@ -1264,7 +1693,21 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
     // a patched header is what invalidates the CRC32 in the first place — so a
     // dump keeping its header name is normal, not a miss.
     const char *pretty = cart_name_lookup(crc);
-    const bool renamed = pretty && cart_rename_to_canonical(crc, name, ext);
+    bool renamed = pretty && cart_rename_to_canonical(crc, name, ext);
+    if (pretty && !renamed && strcmp(pretty, name) != 0 &&
+        cart_dump_is_duplicate(info, base, ext, taken, name, pretty, crc)) {
+        // The release is already on the card and this dump is byte-for-byte
+        // the same ROM -- which is why the rename failed. Keeping a second copy
+        // under the header name is what left the cart showing (and saving as)
+        // "PM_CRYSTAL": the index would point at the copy. So the copy goes and
+        // the release file is the dump.
+        printf("[cart_app] %s.%s is the same ROM as \"%s.%s\" already on the card "
+               "(crc32=%08lX) -- keeping that one\n", name, ext, pretty, ext,
+               (unsigned long)crc);
+        cart_rm_dump(name, ext);
+        snprintf(name, name_sz, "%.*s", (int)name_sz - 1, pretty);
+        renamed = true;
+    }
     // The file is called `final_name` from here on. `name` may be too short to hold
     // a release name whole, which only matters for the screen; paths below use
     // `final_name` itself.
@@ -1739,7 +2182,7 @@ finish:;
     if (!finished) {
         return CART_JOB_FAIL;
     }
-    if (ui) lv_label_set_text(ui->head, name);
+    if (ui) cart_head_set(ui, name);
     return CART_JOB_OK;
 }
 
@@ -1828,12 +2271,19 @@ static lv_obj_t *cart_ui_build(cart_ui_t *ui) {
     lv_label_set_text(ui->bl, "");
     lv_label_set_text(ui->br, "");
 
+    // ONE LINE TALL, FIXED. Left content-sized, a LONG_DOT label never dots:
+    // LVGL wraps the text first and grows the label to fit, so a release name
+    // ("Pocket Monsters - Crystal Version (Japan)") broke onto a second line and
+    // ran into the label under it -- "Saves don't match", "is already on the
+    // card". With the height pinned, too long means "..." (or the marquee),
+    // never a second line. Every label here is one line by design.
     #define CART_ROW(var, y, colour)                                          \
         (var) = lv_label_create(body);                                        \
         lv_obj_set_style_text_font((var), UI_FONT_10, 0);                     \
         lv_obj_set_style_text_color((var), lv_color_hex(colour), 0);          \
         lv_label_set_long_mode((var), LV_LABEL_LONG_DOT);                     \
         lv_obj_set_width((var), DISP_HOR_RES - 8);                            \
+        lv_obj_set_height((var), lv_font_get_line_height(UI_FONT_10));        \
         lv_obj_set_style_text_align((var), LV_TEXT_ALIGN_CENTER, 0);          \
         lv_obj_align((var), LV_ALIGN_TOP_MID, 0, (y));                        \
         lv_label_set_text((var), "")
@@ -2082,7 +2532,12 @@ void run_cart_app(void) {
         // The JEDEC verdict, kept where the confirm screen below can reach it.
         const uint8_t probed_is_flash = info.is_flash;
         char had[ESP_LINK_CART_NAME_MAX + 8] = {0};
-        const bool have_rom = cart_existing_dump(base, dext, had, sizeof(had));
+        // The index first, as Play Cartridge does: it is the only thing that
+        // still recognises a dump renamed to its No-Intro release.
+        const bool have_indexed = cart_index_dump_name(&info, dext, had, sizeof(had));
+        const bool have_rom = have_indexed ||
+                              cart_existing_dump(base, dext, had, sizeof(had));
+        cart_named_set(&info, have_indexed ? had : NULL);
         char sav_dest[ESP_LINK_CART_NAME_MAX + 8];
         sd_sanitise_name(have_rom ? had : base, sav_dest, sizeof(sav_dest));
 
@@ -2274,13 +2729,17 @@ void run_cart_app(void) {
             cart_layout_result(&ui);     // same four-line rhythm as the result
             lv_label_set_text(ui.head, "Overwrite the save?");
             lv_obj_set_style_text_color(ui.head, lv_color_hex(0xB26A00), 0);
-            lv_label_set_text(ui.sub, title[0] ? title : base);
+            // The cart by the name the header uses, release name included.
+            char shown_buf[17];
+            lv_label_set_text(ui.sub, cart_shown_name(&info, shown_buf, sizeof(shown_buf)));
             lv_label_set_text(ui.bl, "B: Cancel");
             lv_label_set_text(ui.br, "A: Write");
             cart_rows_show(&ui, 0);
-            // The one label on this screen holding a name the user cannot
-            // predict, so it is the one allowed to scroll. Put back on the way
-            // out -- `info` is a plain detail line everywhere else.
+            // ONE scrolling line on this screen, and it is the source folder:
+            // it is the thing being chosen (L/R), so it is the one that has to
+            // be readable in full. The cart name above it ellipsises -- two
+            // lines crawling at once was tried and reads as noise. Put back on
+            // the way out: `info` is a plain detail line everywhere else.
             ui_label_marquee(ui.info, true, LV_LABEL_LONG_DOT);
 
             read_io_expander_states(0);
@@ -2372,6 +2831,13 @@ void run_cart_app(void) {
         }
 
         // ---- the result screen ----
+        //
+        // The name the dump landed under, copied OUT before cart_clear_sheet()
+        // drops `head` back to LONG_DOT -- which cuts the label's own text short
+        // at the ellipsis. cart_head_set() left it whole (scrolling, or short
+        // enough to need no dots), so this is the full name.
+        char landed[ESP_LINK_CART_NAME_MAX + 8];
+        snprintf(landed, sizeof(landed), "%s", lv_label_get_text(ui.head));
         cart_clear_sheet(&ui);
         cart_layout_result(&ui);
         lv_obj_set_style_text_color(ui.head, lv_color_hex(0x101010), 0);
@@ -2384,10 +2850,12 @@ void run_cart_app(void) {
                 // exactly as it did on the sheet -- this screen is showing the
                 // same cartridge under a different name.
                 lv_label_set_text(ui.sub, "Added to your library");
-                cart_dot_set(&ui, lv_label_get_text(ui.head), info.is_flash, 6);
+                cart_head_set(&ui, landed);
+                cart_dot_set(&ui, landed, info.is_flash, 6);
                 break;
             case CART_ACT_BACKUP:
                 lv_label_set_text(ui.head, "Save backed up");
+                ui_label_marquee(ui.sub, true, LV_LABEL_LONG_DOT);   // "Saves/<folder>"
                 lv_label_set_text(ui.sub, result);
                 break;
             default:
@@ -2656,6 +3124,7 @@ static bool cart_play_find_rom(const esp_link_cart_info_t *info, char *rom, size
                                uint8_t *bl, bool *indexed) {
     *bl = CART_BL_UNKNOWN;
     *indexed = false;
+    cart_named_set(info, NULL);
 
     cart_index_rec_t *r = (cart_index_rec_t *)malloc(sizeof(*r));
     if (r && cart_index_find(info, r)) {
@@ -2663,6 +3132,15 @@ static bool cart_play_find_rom(const esp_link_cart_info_t *info, char *rom, size
             snprintf(rom, rom_sz, "%s", r->rom);
             *bl = r->batteryless;
             *indexed = true;
+            // The name the "Saves don't match" prompt heads with. Display
+            // only, so a release name past the buffer is simply cut -- the
+            // label ellipsises long before that anyway.
+            char bare[ESP_LINK_CART_NAME_MAX];
+            const char *slash = strrchr(r->rom, '/');
+            snprintf(bare, sizeof(bare), "%s", slash ? slash + 1 : r->rom);
+            char *dot = strrchr(bare, '.');
+            if (dot) *dot = '\0';
+            cart_named_set(info, bare);
             free(r);
             return true;
         }

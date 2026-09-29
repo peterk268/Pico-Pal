@@ -1164,6 +1164,13 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
     }
     out->title_len = (uint8_t)n;
     memcpy(out->title, &hdr[0x34], n);
+    /* The 4 bytes the CGB title stops short of, raw -- the product code on a
+     * CGB-era cart. Sent unjudged: the console checks it against its serial
+     * table, which is the only thing that can tell a code from title text. */
+    memcpy(out->code, &hdr[0x3F], sizeof(out->code));
+    out->dest = (hdr[0x4A] == 0x00) ? ESP_LINK_CART_DEST_JAPAN
+              : (hdr[0x4A] == 0x01) ? ESP_LINK_CART_DEST_OVERSEAS
+                                    : ESP_LINK_CART_DEST_UNKNOWN;
 
     s_mbc = out->mbc;
     if (!out->logo_ok) {
