@@ -592,6 +592,25 @@
 #define ESP_CART_DUMP_REPEAT 0
 #endif
 
+/* Restore read-back with the rail HELD (test). After a restore -- Write Save,
+ * or Play Cartridge's write-back -- the SAME powered session holds 5 V for
+ * CART_RESTORE_READBACK_HOLD_MS, reads the save back off the cartridge into
+ * GBC/Saves/_CARTRB, and compares it with the file that was written.
+ *
+ * The ESP's own verify reads each 4 KB back straight after writing it, which
+ * cannot see bank ALIASING (MBC30 banks 4-7 landing on 0-3 would still pass).
+ * A whole-save read after every bank is written can. So with the rail never
+ * dropping: MATCH = the write path is good, and a save that is gone at the next
+ * launch was lost to the cartridge's battery. DIFFER = the write path.
+ * Costs one save read plus the hold per restore -- a test, not a feature.
+ * ON for the dead-battery check (2026-09-29); set back to 0 afterwards. */
+#ifndef CART_RESTORE_READBACK
+#define CART_RESTORE_READBACK 1
+#endif
+#ifndef CART_RESTORE_READBACK_HOLD_MS
+#define CART_RESTORE_READBACK_HOLD_MS 5000u
+#endif
+
 /* ---- Ladder steps F/G: RESTORE. THIS WRITES TO THE CARTRIDGE. ----
  *
  * Every other test in this file is read-only. This one drives the cart's data
