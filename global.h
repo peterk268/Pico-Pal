@@ -26,21 +26,72 @@ enum gb_init_error_e ret;
 
 uint8_t *ram = NULL;
 
-/* One fixed block for cartridge RAM, sized for the largest save this device
- * actually plays. Named because sd.h has to clamp reads against it -- a .sav
- * may legitimately be LARGER than this (an MBC3 RTC tail, or a 64/128 KB-SRAM
- * title we do not fit), and reading a whole file into it is a heap smash. */
-#define GB_CART_RAM_ALLOC 32768u
+/* Cartridge RAM is ONE block, sized per game at load (gb_alloc_ram):
+ *   - every cart up to 32 KB gets the 32 KB SRAM block it always had;
+ *   - a cart whose header asks for more (0x149 = 0x05 -> 64 KB, 0x04 -> 128 KB)
+ *     gets one block that size in PSRAM INSTEAD. In practice that is Japanese
+ *     Crystal (MBC30, 8 banks), plus homebrew. Save-RAM accesses are rare next
+ *     to the opcode fetches that already come from PSRAM, so it costs nothing.
+ * g_cart_ram_size is what `ram` really holds: the bound for the read/write
+ * hooks in gb.h and for every file path in sd.h. A .sav may still be LARGER
+ * than the cart (an MBC3 RTC tail, other tools' tails), so reads clamp to it. */
+#define GB_CART_RAM_ALLOC 32768u      // the normal block, in SRAM
+#define GB_CART_RAM_MAX   0x20000u    // largest header size (code 0x04)
 
-bool gb_alloc_ram(void)
+uint32_t g_cart_ram_size = 0;
+static bool g_cart_ram_psram = false;  // from psram_malloc: free with psram_free
+
+/* Bytes of cart RAM the ROM's header asks for, floored at the normal block.
+ * Read straight from the image because it runs before gb_init(). */
+static inline uint32_t gb_cart_ram_need(const uint8_t *rom_img)
 {
-    ram = malloc(GB_CART_RAM_ALLOC);
+    if (!rom_img) return GB_CART_RAM_ALLOC;
+    switch (rom_img[0x0149]) {
+    case 0x04: return 0x20000u;       // 128 KB, 16 banks
+    case 0x05: return 0x10000u;       // 64 KB, 8 banks (MBC30)
+    default:   return GB_CART_RAM_ALLOC;
+    }
+}
+
+void gb_free_ram(void)
+{
+    if (ram) {
+        if (g_cart_ram_psram) psram_free(ram);
+        else                  free(ram);
+    }
+    ram = NULL;
+    g_cart_ram_size  = 0;
+    g_cart_ram_psram = false;
+}
+
+bool gb_alloc_ram(uint32_t need)
+{
+    gb_free_ram();
+
+    if (need > GB_CART_RAM_ALLOC) {
+        // Forced out of SRAM: in-game SRAM is ~38 KB free, and a 64 KB block
+        // taking a hole there would starve everything allocated after it.
+        ram = (uint8_t *)psram_malloc(need);
+        if (ram) {
+            g_cart_ram_psram = true;
+        } else {
+            // Play on with the normal block. The hooks drop the upper banks
+            // and sd.h refuses to write a truncated .sav over a whole one.
+            printf("ERROR: %lu KB cart RAM alloc failed, upper banks disabled\n",
+                   (unsigned long)(need / 1024u));
+            need = GB_CART_RAM_ALLOC;
+        }
+    }
+    if (!ram) ram = (uint8_t *)malloc(need);
     if (!ram) {
-        printf("ERROR: Failed to alloc GB 32KB RAM block\n");
+        printf("ERROR: Failed to alloc GB %luKB RAM block\n", (unsigned long)(need / 1024u));
         return false;
     }
 
-    memset(ram, 0, GB_CART_RAM_ALLOC);
+    g_cart_ram_size = need;
+    memset(ram, 0, need);
+    if (need > GB_CART_RAM_ALLOC)
+        printf("I cart RAM: %lu KB in PSRAM\n", (unsigned long)(need / 1024u));
     return true;
 }
 
@@ -188,7 +239,6 @@ bool ram_changed = false;
 // nothing and cost a lot of complexity, so cart RAM is written whole, the way
 // every other emulator does it.
 // ---------------------------------------------------------------------------
-#define SRAM_MAX_BYTES 32768u   // size of the `ram` block
 
 // Set on any cart-RAM write; sampled+cleared on an interval to detect that the
 // game's writes have STOPPED. Separate from ram_changed, which ENABLE_AUTO_SAVE owns.
