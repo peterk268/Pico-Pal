@@ -57,7 +57,7 @@ SECTIONS
         . = ALIGN(4096);
         __flash_assets_start = .;
         *lv_font_*.c.o(.rodata.glyph_* .rodata.cmaps .rodata.unicode_list_* .rodata.kern_*)
-        *(.rodata.cart_name_blob .rodata.cart_name_index)
+        *(.rodata.cart_name_blob .rodata.cart_name_index .rodata.cart_code_index .rodata.cart_title_list)
         *(.rodata.vinyl_disc_* .rodata.cd_disc_* .rodata.cassette_cog_* .rodata.cassette_shell_img*)
         *(.rodata.launcher_*_png)
         *(.rodata.startup_chime_pcm)

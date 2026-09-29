@@ -1202,9 +1202,22 @@ void esp_link_dump_cart_info(const esp_link_cart_info_t *info)
     memcpy(title, info->title, n);
     title[n] = '\0';
 
-    printf("[esp_link] CART: logo=%s title=\"%s\" type=0x%02X mbc=%s cgb=0x%02X\n",
+    /* 0x013F-0x0142 raw (fw 1.50+): the product code on a CGB-era cart. Shown
+     * as hex too, because on an older cart it is title bytes or padding. */
+    char code[5];
+    for (int i = 0; i < 4; i++) {
+        const unsigned char c = (unsigned char)info->code[i];
+        code[i] = (c >= 0x20 && c < 0x7F) ? (char)c : '.';
+    }
+    code[4] = '\0';
+    printf("[esp_link] CART: logo=%s title=\"%s\" code=\"%s\" (%02X %02X %02X %02X) "
+           "dest=%s type=0x%02X mbc=%s cgb=0x%02X\n",
            info->logo_ok ? "OK" : "NO CART",
-           title, info->cart_type,
+           title, code, (unsigned char)info->code[0], (unsigned char)info->code[1],
+           (unsigned char)info->code[2], (unsigned char)info->code[3],
+           info->dest == ESP_LINK_CART_DEST_JAPAN    ? "Japan" :
+           info->dest == ESP_LINK_CART_DEST_OVERSEAS ? "overseas" : "?",
+           info->cart_type,
            (info->mbc < 6) ? mbcs[info->mbc] : "unsupported",
            info->cgb_flag);
     printf("[esp_link]   rom=%lu bytes (code 0x%02X)  ram=%lu bytes (code 0x%02X)"
