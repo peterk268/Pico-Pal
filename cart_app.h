@@ -1343,6 +1343,109 @@ static __attribute__((noinline)) bool cart_rom_finish(const esp_link_cart_info_t
 // see what is already there. It is normally the folder the emulator will load
 // this game's save from -- dumping a save is meant to make the game playable
 // here, and a save filed under a name nothing loads is a backup, not a dump.
+#if CART_RESTORE_READBACK
+#define CART_RB_NAME "_CARTRB"
+static int cart_play_save_same(const char *sd, const char *cart, uint32_t ram_bytes,
+                               bool mbc2);
+static bool cart_play_read_clock(const char *path, uint32_t ram_bytes,
+                                 uint8_t out[GB_RTC_TAIL_BYTES]);
+static void cart_play_log_clock(const char *who, const char *path, uint32_t ram_bytes);
+
+// Seconds on a clock block's CURRENT registers (day counter included).
+static int32_t cart_rb_clock_secs(const uint8_t t[GB_RTC_TAIL_BYTES]) {
+    const int32_t day = (int32_t)t[12] | ((int32_t)(t[16] & 0x01u) << 8);
+    return day * 86400 + (int32_t)t[8] * 3600 + (int32_t)t[4] * 60 + (int32_t)t[0];
+}
+
+// One read of the save into Saves/<name>, inside the restore's powered session.
+static bool cart_rb_read(cart_sess_t *s, cart_tick_cb_t tick, const char *name) {
+    esp_link_cart_status_t st2 = {0};
+    int32_t err = 0;
+    if (!esp_link_cart_dump_start(ESP_LINK_CART_WHAT_SAV, s->unix_time, name, &err) ||
+        err != 0 || !cart_job_wait(&st2, "readback", tick) ||
+        st2.state != ESP_LINK_CART_ST_DONE) {
+        printf("[cart_rb] the read-back into %s did not finish (state=%u err=%ld)\n",
+               name, st2.state, (long)(err ? err : st2.last_err));
+        cart_abort_job();
+        return false;
+    }
+    return true;
+}
+
+// CART_RESTORE_READBACK: inside the restore's powered session, read the save
+// back AT ONCE (Saves/_CARTRB0), hold the rail, then read it again
+// (Saves/_CARTRB). Two reads are what split the clock's failure modes: the
+// first says whether the register write LANDED, the second whether it then
+// KEPT and TICKED with 5 V up. True when the held read finished; the compare
+// waits for the card to be ours again (cart_restore_readback_compare).
+static bool cart_restore_readback(cart_sess_t *s, cart_tick_cb_t tick) {
+    cart_rb_read(s, tick, CART_RB_NAME "0");
+    printf("[cart_rb] holding 5 V for %u ms, then reading the save back again\n",
+           (unsigned)CART_RESTORE_READBACK_HOLD_MS);
+    for (uint32_t t = 0; t < CART_RESTORE_READBACK_HOLD_MS; t += 100) {
+        sleep_ms(100);
+        watchdog_update();
+    }
+    return cart_rb_read(s, tick, CART_RB_NAME);
+}
+
+static void cart_restore_readback_compare(const esp_link_cart_info_t *info,
+                                          const char *restore_src) {
+    char wrote[96];
+    snprintf(wrote, sizeof(wrote), "GBC/Saves/%s/save.sav", restore_src);
+    const char *read0 = "GBC/Saves/" CART_RB_NAME "0/save.sav";
+    const char *read  = "GBC/Saves/" CART_RB_NAME "/save.sav";
+    // "card" below is what was WRITTEN, "cartridge" is what the cart held
+    // afterwards with 5 V never dropping.
+    const int same = cart_play_save_same(wrote, read, info->ram_bytes,
+                                         info->mbc == ESP_LINK_CART_MBC_MBC2);
+    printf("[cart_rb] %s\n", same > 0
+           ? "MATCH with the rail held: the write path is good -- a save lost by "
+             "the next launch is the cartridge's battery"
+           : "DIFFER with the rail held: the WRITE PATH is not landing the save");
+
+    // The clock is not part of the RAM compare, so judge it on its own. With
+    // the rail up it must read back as WRITTEN at once (+ the ~1 s RAM read in
+    // front of it), then have TICKED through the hold. Read-back registers that
+    // are BEHIND what was written were never set, or were reset -- a stopped
+    // oscillator would read exactly what was written, not less.
+    uint8_t cw[GB_RTC_TAIL_BYTES], c0[GB_RTC_TAIL_BYTES], c1[GB_RTC_TAIL_BYTES];
+    if (info->has_rtc && cart_play_read_clock(wrote, info->ram_bytes, cw) &&
+        cart_play_read_clock(read, info->ram_bytes, c1)) {
+        const bool have0 = cart_play_read_clock(read0, info->ram_bytes, c0);
+        cart_play_log_clock("written", wrote, info->ram_bytes);
+        if (have0) cart_play_log_clock("at once", read0, info->ram_bytes);
+        cart_play_log_clock("held", read, info->ram_bytes);
+        const int32_t hold = (int32_t)(CART_RESTORE_READBACK_HOLD_MS / 1000u);
+        const int32_t d0 = have0 ? cart_rb_clock_secs(c0) - cart_rb_clock_secs(cw) : 0;
+        const int32_t d1 = cart_rb_clock_secs(c1) - cart_rb_clock_secs(cw);
+        const bool landed = have0 && d0 >= 0 && d0 <= 3;
+        const char *why =
+            (c1[16] & 0x40u)                 ? "HALTED -- the halt bit was left set" :
+            !have0                           ? "no immediate read to judge the write by" :
+            // Ignores writes AND never ticks: the MBC3's clock runs off the
+            // battery line, so with the cell flat it is simply unpowered even
+            // with 5 V up -- the games' own "the clock will not work" case.
+            (!landed && d1 == d0)            ? "DEAD -- ignores writes and does not tick: "
+                                               "the dead-battery signature (the MBC3 "
+                                               "clock runs off the battery)" :
+            !landed                          ? "the write did NOT LAND -- the registers "
+                                               "never took the written time" :
+            d1 == d0                         ? "set, but NOT TICKING -- the oscillator "
+                                               "is not running" :
+            (d1 < d0 || d1 > d0 + hold + 10) ? "set, then LOST with 5 V up -- the clock "
+                                               "reset during the hold" :
+                                               "set and ticking -- the RTC write path is good";
+        printf("[cart_rb] clock vs written: %+ld s at once, %+ld s after the %ld s "
+               "hold: %s\n", (long)d0, (long)d1, (long)hold, why);
+    }
+    f_unlink(read0);
+    f_unlink("GBC/Saves/" CART_RB_NAME "0");
+    f_unlink(read);
+    f_unlink("GBC/Saves/" CART_RB_NAME);
+}
+#endif
+
 static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
                          const esp_link_cart_info_t *probed,
                          const char *restore_src, const char *save_dest,
@@ -1354,6 +1457,9 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
     esp_link_cart_info_t info = {0};
     esp_link_cart_status_t st = {0};
     bool ok = false, wrote = false, did_rom = false, swapped = false;
+#if CART_RESTORE_READBACK
+    bool rb_done = false;
+#endif
     char base[ESP_LINK_CART_NAME_MAX] = {0};
     char bak[ESP_LINK_CART_NAME_MAX]  = {0};
     char name[ESP_LINK_CART_NAME_MAX + 8] = {0};
@@ -1491,6 +1597,9 @@ static cart_job_result_t cart_run_job(cart_ui_t *ui, cart_action_t act,
         }
         ok = true;
         snprintf(result, result_sz, "From Saves/%s", restore_src);
+#if CART_RESTORE_READBACK
+        rb_done = cart_restore_readback(&s, tick);
+#endif
         goto finish;
     }
 
@@ -1591,7 +1700,12 @@ finish:;
     // succeeded ("ESP read crc32=00000000, the file on the card is 709214AE").
     // The cart itself already verified every byte as it was written, which is
     // the check that matters for this operation.
-    if (act == CART_ACT_RESTORE) return CART_JOB_OK;
+    if (act == CART_ACT_RESTORE) {
+#if CART_RESTORE_READBACK
+        if (rb_done) cart_restore_readback_compare(&info, restore_src);
+#endif
+        return CART_JOB_OK;
+    }
 
     if (act == CART_ACT_BACKUP) {
         char path[224];
