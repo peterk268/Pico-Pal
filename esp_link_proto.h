@@ -505,7 +505,10 @@ typedef struct {
 #define ESP_LINK_CART_MBC_MBC2    2u
 #define ESP_LINK_CART_MBC_MBC3    3u
 #define ESP_LINK_CART_MBC_MBC5    5u
-#define ESP_LINK_CART_MBC_UNKNOWN 0xFFu  /* MBC6/7, TAMA5, HuC*, cameras...    */
+/* fw 1.56+. The save is a 93LC56/66 serial EEPROM behind the 0xAx8x register,
+ * not RAM on the bus; an older ESP reports these carts as UNKNOWN. */
+#define ESP_LINK_CART_MBC_MBC7    7u
+#define ESP_LINK_CART_MBC_UNKNOWN 0xFFu  /* MBC6, TAMA5, HuC*, cameras...      */
 
 /* CART_PROBE response (40 bytes; 36 before the flash fields were appended).
  * Everything the UI needs to draw a confirm screen, plus both checksums so
@@ -526,7 +529,9 @@ typedef struct {
     uint8_t  hdr_checksum;     /* header 0x014D as read                       */
     uint8_t  hdr_checksum_calc;/* recomputed; equal => the header read clean   */
     uint32_t rom_bytes;        /* decoded from rom_size_code                  */
-    uint32_t ram_bytes;        /* decoded; MBC2's 512 nibbles special-cased   */
+    uint32_t ram_bytes;        /* decoded; MBC2's 512 nibbles and MBC7's
+                                * EEPROM (256, or 512 on Command Master)
+                                * special-cased                               */
     uint16_t global_checksum;  /* header 0x014E-0x014F, byte-swapped to LE    */
     uint8_t  title_len;
     uint8_t  has_rtc;          /* MBC3+TIMER: the save carries an RTC block    */
@@ -580,7 +585,12 @@ typedef struct {
  * time clock block, in the layout every desktop emulator agrees on: ten 32-bit
  * little-endian registers (sec/min/hour/days-low/days-high, then the same five
  * as latched) and a 64-bit unix timestamp. Dumping without it produces a save
- * that plays but whose in-game clock restarts. */
+ * that plays but whose in-game clock restarts.
+ *
+ * READ ONLY. A dump appends it; a restore ignores it (fw 1.56+). Writing the
+ * MBC3/MBC30 clock needs PHI on cart pin 2, which this board does not drive,
+ * so the console's clock is the game's clock -- see cart_app.h, OUR RTC IS THE
+ * CLOCK. */
 #define ESP_LINK_CART_RTC_BYTES 48u
 
 /* Longest destination name the console may hand down. Header titles are 16
@@ -760,7 +770,7 @@ typedef struct {
 #define ESP_LINK_CART_ERR_WRONG_MODE   (-2)  /* e.g. cart op in accessory mode */
 #define ESP_LINK_CART_ERR_NO_CART      (-3)  /* Nintendo logo did not match    */
 #define ESP_LINK_CART_ERR_BAD_HEADER   (-4)  /* header checksum mismatch       */
-#define ESP_LINK_CART_ERR_UNSUP_MBC    (-5)  /* MBC6/7, TAMA5, camera...       */
+#define ESP_LINK_CART_ERR_UNSUP_MBC    (-5)  /* MBC6, TAMA5, camera...         */
 #define ESP_LINK_CART_ERR_NO_SD        (-6)  /* not inside a MOUNTed SD lease  */
 #define ESP_LINK_CART_ERR_FILE         (-7)  /* open/write/close failed        */
 #define ESP_LINK_CART_ERR_BUSY         (-8)  /* a dump is already running      */

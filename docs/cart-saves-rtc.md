@@ -8,6 +8,18 @@ thing it proves and the gate that proves it.
 This plan is about the **write** side and the **clock**. The read side is done —
 see `docs/cart-dumping.md` §9.2 for the ladder and §9.3 for what remains.
 
+> **2026-09-29 — the clock write is ABANDONED; P5 and P6's clock gate will not
+> run.** The MBC3/MBC30 clock-domain crossing is clocked by PHI (MBC3 pin 29 =
+> cart pin 2), which this board does not drive. ESP fw 1.51-1.55 were a lab on
+> the Crystal JP: writes landed late, scrambled into the wrong registers or not
+> at all, latches were never taken inside a session, and one run left the clock
+> halted. FlashGBX refuses clock access on MBC3+RAM and MBC30 carts without PHI
+> for the same reason. From fw 1.56 `mbc3_rtc_write()` is gone and a restore
+> ignores a `.sav`'s clock block; dumps still read the clock (the first read
+> after power-up is reliable). The console's clock is the game's clock — see
+> `cart_app.h`, OUR RTC IS THE CLOCK. The lab builds are parked in git stash
+> "rtc-lab 1.51-1.55".
+
 ---
 
 ## 0. Where we actually are
@@ -653,8 +665,10 @@ than now.
   saying so beats writing bytes that vanish. `docs/cart-batteryless-saves.md`
   has the analysis; `tools/repro_analyze.py --extract-save` pulls the save out
   of the ROM image.
-- **MBC7 can never be dumped** — it needs cart pin 2, reassigned to the
-  accessory port. Accepted up front.
+- **The MBC3 clock is read-only** (see the note at the top): writing it needs
+  PHI on cart pin 2.
+- ~~MBC7 can never be dumped~~ — wrong: only its accelerometer needs PHI. ROM
+  and EEPROM save are supported from ESP fw 1.56.
 - Multiple save slots per cart are not modelled; the dumper writes `save.sav`
   and the console's slot convention (`save1.sav`…) is unused on this path.
 

@@ -634,6 +634,9 @@ static void mbc_set_rom_bank(uint32_t bank)
         cart_write(0x2000, (uint8_t)(bank & 0xFFu), false);
         cart_write(0x3000, (uint8_t)((bank >> 8) & 0x01u), false);
         break;
+    case ESP_LINK_CART_MBC_MBC7:
+        cart_write(0x2000, (uint8_t)(bank & 0x7Fu), false);
+        break;
     default:
         break;
     }
@@ -686,6 +689,11 @@ static void mbc_ram_enable(bool on)
     }
     /* MBC2 wants A8 clear here, which 0x0000 satisfies for every MBC. */
     cart_write(0x0000, on ? 0x0Au : 0x00u, false);
+    /* MBC7 has a SECOND gate: its registers answer only with 0x40 written to
+     * 0x4000-0x5FFF as well (Pan Docs, MBC7 "RAM Enable 2"). */
+    if (s_mbc == ESP_LINK_CART_MBC_MBC7) {
+        cart_write(0x4000, on ? 0x40u : 0x00u, false);
+    }
     s_sram_enabled = on;
     sram_flag_sync();
 }
@@ -700,9 +708,19 @@ static void mbc_ram_enable(bool on)
  *
  * Skipping the clock is what makes a Gold/Silver/Crystal dump play fine but
  * restart its in-game clock, which is a subtle enough failure that people ship
- * it by accident. */
+ * it by accident.
+ *
+ * READ ONLY (fw 1.56). The MBC3's clock-domain crossing is clocked by PHI (MBC3
+ * pin 29, cart pin 2), and this board does not drive cart pin 2. Without it a
+ * latch is never taken within a session and writes land late, scrambled into
+ * the wrong registers, or not at all -- fw 1.51-1.55 tried every timing and
+ * ordering on a Crystal JP (MBC30) and one run left the clock HALTED. FlashGBX
+ * refuses clock access on these carts without PHI for the same reason. What
+ * does hold: the latched set is fresh at power-up, so the FIRST read in a
+ * session is the real time, and a dump is exactly that. The console's clock is
+ * the game's clock (cart_app.h, OUR RTC IS THE CLOCK); a restore leaves the
+ * cartridge's clock alone. */
 #define RTC_REG_BASE 0x08u   /* S, M, H, DL, DH at 0x08..0x0C                 */
-#define RTC_HALT_BIT 0x40u   /* bit 6 of DH stops the counter                 */
 
 /* Pan Docs, MBC3: "When accessing the RTC Registers, it is recommended to
  * execute a 4 us delay (4 Cycles in Normal Speed Mode) between the separate
@@ -736,24 +754,6 @@ static void mbc3_rtc_read(uint8_t out[5])
     }
 }
 
-static void mbc3_rtc_write(const uint8_t in[5])
-{
-    /* Halt before writing and release after: an un-halted counter can tick
-     * between the seconds write and the minutes write, which is how a restore
-     * lands a minute off (or, at a rollover, an hour). */
-    rtc_wr(0x4000, RTC_REG_BASE + 4u, false);
-    rtc_wr(0xA000, (uint8_t)(in[4] | RTC_HALT_BIT), true);
-
-    for (unsigned i = 0; i < 4; ++i) {
-        rtc_wr(0x4000, (uint8_t)(RTC_REG_BASE + i), false);
-        rtc_wr(0xA000, in[i], true);
-    }
-
-    rtc_wr(0x4000, RTC_REG_BASE + 4u, false);
-    rtc_wr(0xA000, (uint8_t)(in[4] & (uint8_t)~RTC_HALT_BIT), true);
-    mbc3_rtc_latch();
-}
-
 /* The 48-byte tail every desktop emulator agrees on: ten 32-bit little-endian
  * registers (current five, then latched five), then a 64-bit unix timestamp.
  * Each register's value lives in the low byte of its word. */
@@ -771,12 +771,174 @@ static void rtc_tail_build(const uint8_t r[5], uint32_t unix_time,
     out[43] = (uint8_t)(unix_time >> 24);
 }
 
-static void rtc_tail_parse(const uint8_t in[ESP_LINK_CART_RTC_BYTES],
-                           uint8_t r[5])
+/* ----------------------------------------------------------- MBC7 EEPROM --
+ *
+ * MBC7 (Kirby Tilt 'n' Tumble, Command Master) keeps its save in a Microchip
+ * 93LC56 serial EEPROM (Command Master: 93LC66), which the cartridge bus never
+ * addresses. The MBC7 register at 0xAx8x mirrors four of its pins -- bit 7 CS,
+ * bit 6 CLK, bit 1 DI, bit 0 DO -- and the save is bit-banged through it, MSB
+ * first: a start bit, 2 opcode bits, 8 address bits, then 16 data bits (Pan
+ * Docs, MBC7). One READ per word rather than a sequential read: it costs a
+ * frame's worth of time on 128 words and assumes nothing about auto-increment.
+ *
+ * NO PHI NEEDED. That CLK is a register bit on the data bus, not cart pin 2;
+ * only the accelerometer samples on PHI, and the console emulates tilt with
+ * its own IMU. sanni's cartreader reads and writes this EEPROM the same way
+ * with PHI held static (GB.ino, PR #808, tested on Korokoro Kirby).
+ *
+ * The .sav layout is the emulator's (walnut_cgb.h, __gb_mbc7_eeprom_clock):
+ * word N big-endian, MSB at byte 2N. Other tools differ -- sanni's files are
+ * little-endian words -- so a save from elsewhere may need its bytes swapped. */
+#define EEP_REG        0xA080u
+#define EEP_CS         0x80u
+#define EEP_CLK        0x40u
+#define EEP_DI         0x02u
+#define EEP_DO         0x01u
+#define EEP_OP_EXT     0x0u    /* sub-op in the top two address bits      */
+#define EEP_OP_WRITE   0x1u
+#define EEP_OP_READ    0x2u
+#define EEP_EXT_EWEN   0xC0u   /* erase/write enable                      */
+#define EEP_EXT_EWDS   0x00u   /* erase/write disable                     */
+/* 93LC56 self-timed write: 6 ms max (Microchip DS21794). */
+#define EEP_WRITE_TIMEOUT_US 20000
+
+/* Through the same A000-window cycle a Game Boy makes, /CS included. */
+static void eep_set(uint8_t v)
 {
-    for (unsigned i = 0; i < 5; ++i) {
-        r[i] = in[i * 4];           /* the CURRENT set, not the latched one   */
+    cart_write(EEP_REG, v, true);
+}
+
+/* One bit into DI, taken on CLK's rising edge; CS stays high. */
+static void eep_bit(unsigned b)
+{
+    const uint8_t di = b ? EEP_DI : 0u;
+    eep_set((uint8_t)(EEP_CS | di));
+    eep_set((uint8_t)(EEP_CS | EEP_CLK | di));
+}
+
+/* A fresh CS high, the start bit, the opcode and the address. The 93LC56
+ * ignores the address MSB (128 words); the 93LC66 uses all 8. */
+static void eep_cmd(uint8_t op, uint8_t addr)
+{
+    eep_set(0x00u);
+    eep_set(EEP_CS);
+    eep_bit(1u);
+    eep_bit(op & 2u);
+    eep_bit(op & 1u);
+    for (int i = 7; i >= 0; --i) {
+        eep_bit((addr >> i) & 1u);
     }
+}
+
+/* Clock once more and sample DO. */
+static unsigned eep_clock_do(void)
+{
+    eep_set(EEP_CS);
+    eep_set((uint8_t)(EEP_CS | EEP_CLK));
+    return cart_read(EEP_REG, true) & EEP_DO;
+}
+
+static uint16_t eep_read_word(uint8_t addr)
+{
+    eep_cmd(EEP_OP_READ, addr);
+    /* The last address bit leaves the dummy 0 on DO; each rising edge after it
+     * presents the next data bit, D15 first. */
+    uint16_t w = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        w = (uint16_t)((w << 1) | eep_clock_do());
+    }
+    eep_set(0x00u);
+    return w;
+}
+
+/* CS low starts the self-timed write; with CS back high DO reads 0 while it
+ * is busy and 1 once it is done. Clocked while polling, as sanni's is -- with
+ * DI low those are only leading zeros, which the EEPROM ignores. */
+static bool eep_wait_ready(void)
+{
+    eep_set(0x00u);
+    eep_set(EEP_CS);
+    const int64_t t0 = esp_timer_get_time();
+    bool ready = false;
+    while (!(ready = eep_clock_do()) &&
+           esp_timer_get_time() - t0 < EEP_WRITE_TIMEOUT_US) {
+    }
+    eep_set(0x00u);
+    return ready;
+}
+
+static void eep_ext(uint8_t sub)
+{
+    eep_cmd(EEP_OP_EXT, sub);
+    eep_set(0x00u);
+}
+
+/* The whole EEPROM into `out` (2 * words bytes, emulator byte order). Read
+ * twice and compared: unlike a ROM there is no checksum to catch a bad read,
+ * and a save that dumped wrong is written back wrong later. Needs the gates
+ * open (mbc_ram_enable). */
+static int32_t eep_dump(uint8_t *out, uint8_t *scratch, uint32_t bytes)
+{
+    const uint32_t words = bytes / 2u;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        for (uint32_t w = 0; w < words; ++w) {
+            const uint16_t v = eep_read_word((uint8_t)w);
+            out[w * 2u]      = (uint8_t)(v >> 8);
+            out[w * 2u + 1u] = (uint8_t)v;
+        }
+        for (uint32_t w = 0; w < words; ++w) {
+            const uint16_t v = eep_read_word((uint8_t)w);
+            scratch[w * 2u]      = (uint8_t)(v >> 8);
+            scratch[w * 2u + 1u] = (uint8_t)v;
+        }
+        if (memcmp(out, scratch, words * 2u) == 0) {
+            return 0;
+        }
+        vTaskDelay(1);
+    }
+    return ESP_LINK_CART_ERR_VERIFY;
+}
+
+/* Write `in` (2 * words bytes, emulator byte order) onto the EEPROM. Only the
+ * words that differ are programmed -- a Play Cartridge write-back usually
+ * changes a handful -- and every word is read back after. Write-disabled again
+ * on every way out. Needs the gates open (mbc_ram_enable). */
+static int32_t eep_restore(const uint8_t *in, uint32_t bytes)
+{
+    const uint32_t words = bytes / 2u;
+    int32_t err = 0;
+
+    eep_ext(EEP_EXT_EWEN);
+    for (uint32_t w = 0; w < words && !err; ++w) {
+        if (s_job_abort) {
+            err = ESP_LINK_CART_ERR_ABORTED;
+            break;
+        }
+        const uint16_t want = (uint16_t)((in[w * 2u] << 8) | in[w * 2u + 1u]);
+        if (eep_read_word((uint8_t)w) != want) {
+            eep_cmd(EEP_OP_WRITE, (uint8_t)w);
+            for (int i = 15; i >= 0; --i) {
+                eep_bit((want >> i) & 1u);
+            }
+            if (!eep_wait_ready() || eep_read_word((uint8_t)w) != want) {
+                err = ESP_LINK_CART_ERR_VERIFY;
+            }
+        }
+        s_st.done += 2u;
+    }
+    eep_ext(EEP_EXT_EWDS);
+    return err;
+}
+
+/* Command Master is the one MBC7 game on a 93LC66 (512 bytes); FlashGBX and
+ * sanni both single it out by its header. Everything else has the 93LC56. */
+static uint32_t mbc7_eeprom_bytes(const esp_link_cart_info_t *info)
+{
+    if (memcmp(info->code, "KCEJ", 4) == 0 ||
+        (info->title_len == 7 && memcmp(info->title, "CMASTER", 7) == 0)) {
+        return 512u;
+    }
+    return 256u;
 }
 
 /* Defined with the flasher, down in the flash section, but called from the
@@ -1086,6 +1248,7 @@ static uint8_t mbc_from_type(uint8_t type)
     case 0x12: case 0x13:                       return ESP_LINK_CART_MBC_MBC3;
     case 0x19: case 0x1A: case 0x1B:
     case 0x1C: case 0x1D: case 0x1E:            return ESP_LINK_CART_MBC_MBC5;
+    case 0x22:                                  return ESP_LINK_CART_MBC_MBC7;
     default:                                    return ESP_LINK_CART_MBC_UNKNOWN;
     }
 }
@@ -1171,6 +1334,12 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
     out->dest = (hdr[0x4A] == 0x00) ? ESP_LINK_CART_DEST_JAPAN
               : (hdr[0x4A] == 0x01) ? ESP_LINK_CART_DEST_OVERSEAS
                                     : ESP_LINK_CART_DEST_UNKNOWN;
+    /* MBC7's header says "no RAM" (0x149 = 0) like MBC2's: its save is the
+     * EEPROM, sized by which game this is -- which needs the title and code
+     * read above. */
+    if (out->mbc == ESP_LINK_CART_MBC_MBC7) {
+        out->ram_bytes = mbc7_eeprom_bytes(out);
+    }
 
     s_mbc = out->mbc;
     if (!out->logo_ok) {
@@ -2031,6 +2200,25 @@ static int32_t dump_sav(const esp_link_cart_info_t *info, const char *name,
 
     mbc_ram_enable(true);
 
+    if (info->mbc == ESP_LINK_CART_MBC_MBC7) {
+        /* The save is the EEPROM, not RAM on the bus. buf is CART_JOB_BUF, so
+         * the dump and its comparison copy sit side by side in it. */
+        int32_t err = eep_dump(buf, buf + info->ram_bytes, info->ram_bytes);
+        if (!err && fwrite(buf, 1, info->ram_bytes, f) != info->ram_bytes) {
+            err = ESP_LINK_CART_ERR_FILE;
+        }
+        mbc_ram_enable(false);
+        if (fclose(f) != 0 && !err) {
+            err = ESP_LINK_CART_ERR_FILE;
+        }
+        if (err) {
+            return err;
+        }
+        s_st.done += info->ram_bytes;
+        s_st.stage_flags |= ESP_LINK_CART_F_SAV_DONE;
+        return 0;
+    }
+
     for (uint32_t b = 0; b < banks; ++b) {
         mbc_set_ram_bank((uint8_t)b);
         for (uint32_t off = 0; off < bank_bytes; ) {
@@ -2087,8 +2275,8 @@ static int32_t restore_sav(const esp_link_cart_info_t *info, const char *name,
     uint32_t bank_bytes, banks;
 
     sav_geometry(info, &bank_bytes, &banks);
-    if (banks == 0 && !info->has_rtc) {
-        return ESP_LINK_CART_ERR_NO_SAVE;
+    if (banks == 0) {
+        return ESP_LINK_CART_ERR_NO_SAVE;   /* a clock-only cart: nothing to write */
     }
     char folder[ESP_LINK_CART_NAME_MAX];
     name_to_folder(name, folder, sizeof(folder));
@@ -2102,6 +2290,19 @@ static int32_t restore_sav(const esp_link_cart_info_t *info, const char *name,
     s_st.stage_flags |= ESP_LINK_CART_F_FILE_OPEN;
 
     mbc_ram_enable(true);
+
+    if (info->mbc == ESP_LINK_CART_MBC_MBC7) {
+        /* A short file programs what it has, as the RAM path below does. */
+        const size_t got = fread(buf, 1, info->ram_bytes, f);
+        const int32_t err = eep_restore(buf, (uint32_t)got);
+        mbc_ram_enable(false);
+        fclose(f);
+        if (err) {
+            return err;
+        }
+        s_st.stage_flags |= ESP_LINK_CART_F_SAV_DONE;
+        return 0;
+    }
 
     for (uint32_t b = 0; b < banks; ++b) {
         mbc_set_ram_bank((uint8_t)b);
@@ -2138,20 +2339,8 @@ static int32_t restore_sav(const esp_link_cart_info_t *info, const char *name,
         }
     }
 done:
-    /* The clock lives after the RAM, so seek rather than trusting where the
-     * read loop stopped -- a .sav written by another tool may be short, and a
-     * .sav with no tail at all is normal and must not be an error. */
-    if (info->has_rtc) {
-        uint8_t tail[ESP_LINK_CART_RTC_BYTES], r[5];
-        const long ram_total = (long)(bank_bytes * banks);
-
-        if (fseek(f, ram_total, SEEK_SET) == 0 &&
-            fread(tail, 1, sizeof(tail), f) == sizeof(tail)) {
-            rtc_tail_parse(tail, r);
-            mbc3_rtc_write(r);
-            s_st.done += sizeof(tail);
-        }
-    }
+    /* A clock block after the RAM is NOT written: the cartridge's clock is
+     * read-only here (see the MBC3 clock section). */
     mbc_ram_enable(false);
     fclose(f);
     s_st.stage_flags |= ESP_LINK_CART_F_SAV_DONE;
@@ -2481,8 +2670,7 @@ static void job_task(void *arg)
         err = flash_rom(&info, name, buf);
         if (err) { job_fail(err); goto out; }
     } else {
-        s_st.total = info.ram_bytes +
-                     (info.has_rtc ? ESP_LINK_CART_RTC_BYTES : 0u);
+        s_st.total = info.ram_bytes;
         err = restore_sav(&info, name, buf);
         if (err) { job_fail(err); goto out; }
     }

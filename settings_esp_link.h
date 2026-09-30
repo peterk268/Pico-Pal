@@ -592,25 +592,6 @@
 #define ESP_CART_DUMP_REPEAT 0
 #endif
 
-/* Restore read-back with the rail HELD (test). After a restore -- Write Save,
- * or Play Cartridge's write-back -- the SAME powered session holds 5 V for
- * CART_RESTORE_READBACK_HOLD_MS, reads the save back off the cartridge into
- * GBC/Saves/_CARTRB, and compares it with the file that was written.
- *
- * The ESP's own verify reads each 4 KB back straight after writing it, which
- * cannot see bank ALIASING (MBC30 banks 4-7 landing on 0-3 would still pass).
- * A whole-save read after every bank is written can. So with the rail never
- * dropping: MATCH = the write path is good, and a save that is gone at the next
- * launch was lost to the cartridge's battery. DIFFER = the write path.
- * Costs one save read plus the hold per restore -- a test, not a feature.
- * ON for the dead-battery check (2026-09-29); set back to 0 afterwards. */
-#ifndef CART_RESTORE_READBACK
-#define CART_RESTORE_READBACK 1
-#endif
-#ifndef CART_RESTORE_READBACK_HOLD_MS
-#define CART_RESTORE_READBACK_HOLD_MS 5000u
-#endif
-
 /* ---- Ladder steps F/G: RESTORE. THIS WRITES TO THE CARTRIDGE. ----
  *
  * Every other test in this file is read-only. This one drives the cart's data
@@ -917,7 +898,8 @@
 #define ESP_LINK_FW_EXPECTED_MAJOR 1
 #endif
 #ifndef ESP_LINK_FW_EXPECTED_MINOR
-#define ESP_LINK_FW_EXPECTED_MINOR 50   /* 1.50: CART_PROBE sends the header bytes the console needs to NAME a cartridge before it is dumped. esp_link_cart_info_t GREW AT THE TAIL, 40 -> 48 bytes: code[4] = 0x013F-0x0142 raw (the CGB product code, "BXTJ" = Pocket Monsters Crystal JP -- the title field stops short of it on purpose) and dest = 0x014A as ESP_LINK_CART_DEST_* (0 = unknown, so an older ESP reads as "either region"). The console looks the code up in cart_code_index, else matches the title against cart_title_list (cart_name_db.h). VALIDATE: the probe line prints code="BXTJ" dest=Japan for Crystal JP, and the sheet reads "Pocket Monsters - Crystal Version (Japan)" on a card that has never seen it. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=50 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 build`.
+#define ESP_LINK_FW_EXPECTED_MINOR 56   /* 1.56: MBC7 saves, and the MBC3 clock becomes READ ONLY. MBC7 (Kirby Tilt 'n' Tumble, cart type 0x22) is ESP_LINK_CART_MBC_MBC7 instead of UNKNOWN: ROM bank at 0x2000, a second RAM gate (0x4000 <- 0x40), and the save is the 93LC56 EEPROM (93LC66 on Command Master, 512 bytes) bit-banged through the 0xA080 register -- no PHI needed, only the accelerometer uses it. The probe reports ram_bytes 256/512 so every console save path works unchanged. Dumps read the EEPROM twice and compare; restores program only the words that differ and read each back. .sav layout = the emulator's, big-endian words. The clock: a restore no longer writes the MBC3/MBC30 clock at all (mbc3_rtc_write is gone, a .sav's clock block is ignored). Its clock-domain crossing is clocked by PHI (MBC3 pin 29 = cart pin 2), which this board does not drive -- 1.51-1.55 were the clock-write lab that established it (parked in git stash "rtc-lab 1.51-1.55"); one of those runs left the Crystal JP clock HALTED. Dumps still read the clock (the first read after power-up is reliable). VALIDATE: Kirby -- sheet reads "MBC7 ... 256 B save"; Dump Save gives a 256-byte save.sav that plays with its calibration intact; Write Save of a changed save verifies. Crystal -- Write Save / Play Cartridge write-back leave the cart clock untouched (next dump reads it ticking on). Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=56 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 build`.
+                                         * 1.50: CART_PROBE sends the header bytes the console needs to NAME a cartridge before it is dumped. esp_link_cart_info_t GREW AT THE TAIL, 40 -> 48 bytes: code[4] = 0x013F-0x0142 raw (the CGB product code, "BXTJ" = Pocket Monsters Crystal JP -- the title field stops short of it on purpose) and dest = 0x014A as ESP_LINK_CART_DEST_* (0 = unknown, so an older ESP reads as "either region"). The console looks the code up in cart_code_index, else matches the title against cart_title_list (cart_name_db.h). VALIDATE: the probe line prints code="BXTJ" dest=Japan for Crystal JP, and the sheet reads "Pocket Monsters - Crystal Version (Japan)" on a card that has never seen it. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=50 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 build`.
                                          * 1.49: the shift-register clock is MEASURED at cart power-up. bus_word_prime() forces the late (half-clock) MISO sample at every clock -- the IDF driver drops it above ~13 MHz, which is why a fixed 13.33 MHz failed -- and bus_tune() walks 10 -> 11.43 -> 13.33 -> 16 -> 20 MHz reading the Nintendo logo 4x at each step, keeping one step below the fastest that passed (10 MHz if nothing passes). clock_hz in CART_POWER is now a ceiling. It then times an 8-bit and a 32-bit transfer and an SPI register read, to split a transfer's clocks from its fixed cost. esp_link_cart_status_t GREW AT THE TAIL, 32 -> 44 bytes (clk_khz, tune_pass, tune_flags, xfer8_ns, xfer32_ns, reg_ns); the bump forces the reflash. CART_MISO_HALFCLK 0 / CART_BUS_TUNE 0 in esp_link_cart.c put back 1.48's bus. VALIDATE: re-dump the Red repro, crc32 709214AE. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=49 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 build`.
                                          * 1.48: a ROM dump's global checksum + CRC32 move off the cartridge reader's core. The 1.47 profile put them at 191 ms/MB on core 1 between blocks while the card writer on core 0 waited on the card with time to spare (8 ms of reader stall per MB), so wr_task() now digests each block before it fwrite()s it (wr_digest; in order, because the writer takes blocks in order) and publishes checksum_calc/crc32 itself. The inline path (CART_OVERLAP_WRITES 0, or no writer) digests in wr_submit() as before. No struct or command changed. VALIDATE: re-dump the Red repro, crc32 709214AE, running_cksum C086. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=48 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 build`.
                                          * 1.47: diagnostics only. esp_link_cart_status_t GREW AT THE TAIL, 24 -> 32 bytes: rd_xfer_ms / rd_other_ms / sum_ms / yield_ms split a ROM dump's cartridge reader (SPI transfers vs the rest of the read loop vs the ESP's CRC+checksum vs the per-bank yield), which the Cart app prints after "Dumping timing". The bump forces the reflash -- a 1.46 ESP answers 24 bytes and the console now demands 32. VALIDATE: re-dump the Red repro, crc32 709214AE. Build with `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=47 -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 build`.

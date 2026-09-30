@@ -123,7 +123,8 @@ J1 PIN USE
 ================================================================================
                 CART MODE                    ACCESSORY MODE
  1  VCC         5 V                          3.3 V
- 2  PHI         not driven (no MBC7)         ESP I36 input
+ 2  PHI         not driven (no RTC write,    ESP I36 input
+                no MBC7 accelerometer)
  3  /WR         write strobe                 buffered output
  4  /RD         read strobe                  buffered output
  5  /CS         SRAM chip select             buffered output
