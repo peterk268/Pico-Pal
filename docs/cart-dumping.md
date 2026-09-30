@@ -171,7 +171,7 @@ during ESP reset, flashing or power-down is undefined.
 | Cart pin | Name | Cart mode | Accessory mode |
 |----------|------|-----------|----------------|
 | 1 | VCC | 5 V from TPS2116 | 3.3 V from TPS2116 |
-| 2 | PHI (clock) | **not driven** — no MBC7 (§8.4) | ESP GPIO36 input |
+| 2 | PHI (clock) | **not driven** — so no MBC3 clock writes and no MBC7 accelerometer (§7.4) | ESP GPIO36 input |
 | 3 | /WR | write strobe | ESP GPIO9 out, buffered |
 | 4 | /RD | read strobe | ESP GPIO4 out, buffered |
 | 5 | /CS | SRAM chip select | ESP GPIO10 out, buffered |
@@ -860,8 +860,17 @@ the MCP7940N.
 
 ### 7.4 What this hardware cannot do
 
-- **MBC7** (Kirby Tilt 'n' Tumble) — needs cart pin 2 (PHI), which the design
-  reassigns to the accessory port. Accepted trade-off, stated up front.
+- **Write the MBC3/MBC30 clock.** Its clock-domain crossing is clocked by PHI
+  (MBC3 pin 29 = cart pin 2), which is not driven here. ESP fw 1.51-1.55 tried
+  every timing and ordering on a Crystal JP: writes landed late, in the wrong
+  registers or not at all, and one left the clock halted. FlashGBX refuses clock
+  access on these carts without PHI for the same reason. Dumps still READ it —
+  the first read after power-up is reliable — and restores leave it alone; the
+  console's clock is the game's clock (`cart_app.h`, OUR RTC IS THE CLOCK).
+- **MBC7's accelerometer** — it samples on PHI. The console emulates tilt with
+  its own IMU, so this costs nothing. The ROM and the EEPROM save do NOT need
+  PHI (the EEPROM is bit-banged through the `0xA080` register on the data
+  bus), and are supported from ESP fw 1.56.
 - **Cameras / TAMA5 / HuC3 exotica** — possible in principle, not planned.
 Flashing is **not in this version** but is wanted later — see §7.5 for what it
 needs and what already exists.
@@ -1391,8 +1400,8 @@ Recorded so they are not relitigated:
 
 - **5 V only for dumping.** That is what a real console does and what repro
   carts are built for; `PR1` keeps sharing `MODE_SELECT`.
-- **MBC7 is not supported.** It needs cart pin 2 (PHI), which the accessory port
-  takes. Accepted up front.
+- **MBC7: ROM + EEPROM save only** (fw 1.56). Its accelerometer needs cart pin
+  2 (PHI), which the accessory port takes; the console's IMU stands in for it.
 - **Original cartridges are the target.** Repro/clone tolerance is not a design
   input; flashing (§7.5) is explicitly a later, separate exercise.
 - **The address bus is not part of the accessory port** (F3).

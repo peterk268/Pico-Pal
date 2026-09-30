@@ -196,7 +196,7 @@ something needs it. So:
 
 | Not available | Why |
 |---------------|-----|
-| Cartridge clock (pin 2 as PHI) | reassigned to `ACC_IN0`. This is also why MBC7 cartridges cannot be dumped |
+| Cartridge clock (pin 2 as PHI) | reassigned to `ACC_IN0`. This is why the MBC3 cartridge clock is read-only and an MBC7's own accelerometer is unused (its ROM and save still work) |
 | The address lines (pins 6–21) | §4.4 |
 | 5 V | accessory mode selects the 3.3 V rail |
 | Analog in/out | no ADC or DAC is routed to this connector |
