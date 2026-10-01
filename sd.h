@@ -4349,18 +4349,12 @@ void draw_rom_list(lv_obj_t *list, char filenames[][256], uint16_t num_file, uin
             // but the highlight needs a solid fill to actually show.
             lv_obj_set_style_bg_opa(list_title, LV_OPA_COVER, LV_PART_MAIN);
             lv_obj_set_style_text_color(list_title, lv_color_black(), 0);
-            lv_label_set_long_mode(list_title, LV_LABEL_LONG_SCROLL_CIRCULAR); // enable scroll
-            lv_obj_set_style_anim_speed(list_title, 20, 0); // adjust speed
+            // Same marquee as the music track list: 500 ms pause before the
+            // name moves (and between loops), then 20 px/s.
+            ui_label_marquee(list_title, true, LV_LABEL_LONG_CLIP);
             // Curve the top/bottom of the bar at the ends of the ROM list.
             ui_list_row_edges(list_title, (i + page_start) == 0,
                               (i + page_start) == (num_file - 1), lv_color_hex(0x33CC66));
-
-            // create a one-shot timer to wait 500ms before starting scroll
-            // if (scroll_timer) {
-            //     lv_timer_del(scroll_timer);
-            //     scroll_timer = NULL;
-            // }
-            // scroll_timer = lv_timer_create(start_scroll_cb, 500, list_title);
         } else {
             lv_obj_set_width(list_title, DISP_HOR_RES - 30); // important for clipping/ellipsis
             lv_label_set_long_mode(list_title, LV_LABEL_LONG_CLIP); // clip/ellipsis for others
