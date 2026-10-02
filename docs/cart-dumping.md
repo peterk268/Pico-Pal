@@ -132,7 +132,7 @@ Three details in that table are load-bearing and easy to miss:
 | 9 | `nWR` | out | → U4B → cart pin 3, **and directly to U6 `OE`** |
 | 10 | `CS_SRAM` | out | → U4C → cart pin 5 |
 | 32 | `CART_EN` | out | TPS2116 `MODE` + (inverted) mux `EN` |
-| 33 | `MODE_SELECT` | out | TPS2116 `PR1` + mux `SEL` |
+| 33 | `MODE_SELECT` | out | TPS2116 `PR1` (through an inverter after the §3.1 rework) + mux `SEL` |
 | 13 | `ACC_EN` | out | **active high** → mux U1 S1A → `CART_D0` (accessory mode only) |
 | 34 | `ACC_nINT` | in | **active low** ← mux U1 S2A ← `CART_D1` (accessory mode only) |
 | 36 | `ACC_IN0` | in | cart pin 2 (PHI). Input-only pad |
@@ -192,7 +192,7 @@ cannot be separated in firmware:
 
 | `CART_EN` | `MODE_SELECT` | `CART_VCC` | `CART_D0..D7` connect to | Mode |
 |-----------|---------------|-----------|--------------------------|------|
-| 0 | X | **Hi-Z (off)** | nothing (mux disabled) | **OFF** |
+| 0 | the OFF level (§3.1) | **Hi-Z (off)** | nothing (mux disabled) | **OFF** |
 | 1 | 0 | 3.3 V | RP2350 I²C + SPI, ACC_EN/nINT | **ACCESSORY** |
 | 1 | 1 | 5.0 V | shift registers U5/U6 | **CART** |
 
@@ -225,7 +225,10 @@ impedance."*
 | ≤ 0.35 V | high | **shutdown, VOUT Hi-Z** |
 | ≤ 0.35 V | low | auto: *higher* input wins → **5 V** ⚠ |
 
-So the safe idle state is `CART_EN=0, MODE_SELECT=1`, and the dangerous corner
+So the safe idle state is `CART_EN=0, PR1=1` — **`MODE_SELECT` is not a don't-care
+when the rail is off.** Firmware before ESP 1.58 dropped only `CART_EN` and left
+`MODE_SELECT` low after accessory mode, and the slot measured **5.1 V "off"**
+(2026-10-02). And the dangerous corner
 is `MODE_SELECT` floating low while `CART_EN` is low — that silently selects
 auto mode and puts **5 V on the connector**. Which leads to:
 
@@ -236,6 +239,37 @@ auto mode and puts **5 V on the connector**. Which leads to:
 > **3V3, not 5 V**: a 5 V pull-up would sit 5 V on GPIO33 any time the ESP is not
 > actively pulling it low, and no ESP32 pad is 5 V tolerant — absolute max is
 > VDD + 0.3 V, in reset or not.
+
+#### 3.1.1 The PR1 inverter (v6 design, 2026-10-02)
+
+Designed into v6. The reworked-v5 board that stood in for v6 during bring-up
+never had it fitted.
+
+It makes leaving accessory mode a ONE-pin change (`CART_EN` low) that
+lands directly on shutdown:
+
+- an NMOS between `MODE_SELECT` (gate, **100 k pull-down**) and `PR1` (drain,
+  **100 k pull-up to VBAT**; source to GND), so `PR1 = NOT MODE_SELECT`. The old
+  `PR1`/`MODE_SELECT` pull-up R5 comes off;
+- **VIN1 ↔ VIN2 swapped** (VIN1 = 3V3, VIN2 = 5 V), so `MODE_SELECT` keeps its
+  meaning: low = 3.3 V accessory, high = 5 V cart;
+- **the mux `SEL` pins stay on the ESP side of the inverter** (the gate net).
+  Only `PR1` moves to the drain. If `SEL` followed `PR1`, cart mode would route
+  the 5 V cartridge data bus onto the RP2350's I²C and SPI.
+
+| `MODE` (=`CART_EN`) | `MODE_SELECT` | `PR1` | Result |
+|---|---|---|---|
+| 1 | 0 | high | VIN1 = **3.3 V** (accessory) |
+| 1 | 1 | low | VIN2 = **5 V** (cart) |
+| 0 | 0 | high | **shutdown** — the OFF state, and the reset state via the pulls |
+| 0 | 1 | low | higher input = **5 V** ⚠ |
+
+The OFF level of `MODE_SELECT` therefore flips: high before the rework, low
+after. It is a board constant, `BOARD_CART_PR1_INVERTED` in `board_rev.h`, sent
+to the ESP with every `CART_POWER` (`ESP_LINK_CART_PWRF_PR1_INV`, fw 1.58). The
+ESP leaves `MODE_SELECT` undriven until it has heard it, so the pulls hold the
+rail off in the meantime on either revision. `PR1` at VBAT is within spec: the
+control pins are rated 6 V absolute, 5.5 V recommended, independent of VIN.
 
 Switchover is **break-before-make** with a ~1.3 ms soft start, so changing
 `MODE_SELECT` while the rail is live browns out the cart. Firmware never does

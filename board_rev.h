@@ -61,6 +61,20 @@
 #define BOARD_HAS_RTC_WAKE 1
 #endif
 
+/* The cart-slot power mux as v6 is designed (docs/cart-dumping.md 3.1.1): an
+ * NMOS inverter between MODE_SELECT and the TPS2116's PR1 (PR1 pulled to VBAT,
+ * MODE_SELECT pulled DOWN), with VIN1/VIN2 swapped so MODE_SELECT keeps its
+ * meaning (low = 3.3 V accessory, high = 5 V cart). The one thing that flips is
+ * the level that parks the rail OFF: MODE_SELECT HIGH without the inverter, LOW
+ * with it.
+ * Getting this wrong leaves 5 V on the slot whenever it is "off", so it is sent
+ * to the ESP with every CART_POWER rather than guessed there.
+ * 1 = v6 as designed. The reworked-v5 board that stood in for v6 never had the
+ * inverter fitted; it is retired, and would need -DBOARD_CART_PR1_INVERTED=0. */
+#ifndef BOARD_CART_PR1_INVERTED
+#define BOARD_CART_PR1_INVERTED 1
+#endif
+
 #endif /* BOARD_REV_6 */
 
 /* ---------------------------------------------------- defaults, every board
@@ -110,6 +124,11 @@
  * to an RTC that cannot power anything up, and the alarm would never ring. */
 #ifndef BOARD_HAS_RTC_WAKE
 #define BOARD_HAS_RTC_WAKE 0
+#endif
+
+/* No cart slot, so no power mux to describe. */
+#ifndef BOARD_CART_PR1_INVERTED
+#define BOARD_CART_PR1_INVERTED 0
 #endif
 
 /* ------------------------------------------------------------ sanity checks

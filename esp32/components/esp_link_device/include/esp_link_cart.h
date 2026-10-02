@@ -50,7 +50,8 @@ extern "C" {
 #define CART_PIN_nWR         9   /* -> U4B -> cart pin 3, AND U6's OE         */
 #define CART_PIN_CS_SRAM    10   /* -> U4C -> cart pin 5                      */
 #define CART_PIN_CART_EN    32   /* TPS2116 MODE + (inverted) mux EN          */
-#define CART_PIN_MODE_SEL   33   /* TPS2116 PR1 + mux SEL                     */
+#define CART_PIN_MODE_SEL   33   /* TPS2116 PR1 (inverted on reworked boards, */
+                                 /* ESP_LINK_CART_PWRF_PR1_INV) + mux SEL     */
 #define CART_PIN_ACC_EN     13   /* accessory mode only, via mux -> CART_D0.  */
                                  /* ACTIVE HIGH: low = accessory not enabled, */
                                  /* which is where the 100k pull-down parks   */
@@ -63,8 +64,11 @@ extern "C" {
 /* GPIO32 and 33 are RTC pads with no internal pull at reset, so CART_EN floats
  * until firmware runs. That is safe ONLY because the TPS2116's MODE pin carries
  * a 10k pull-down: without it a floating MODE is an undefined rail. Same for
- * PR1's pull-up. Both are listed in the doc's bias-resistor table and neither
- * is optional. */
+ * PR1, which must sit HIGH: on the board as built that is a pull-up on
+ * MODE_SELECT; after the inverter rework it is PR1's own pull-up to VBAT, with
+ * MODE_SELECT pulled DOWN (the inverter's off state). Neither is optional --
+ * MODE low + PR1 low is 5 V on the slot. MODE_SEL itself is left undriven until
+ * the first CART_POWER says which board this is (mode_sel_init). */
 
 /* Data-line topology. See docs/cart-dumping.md F2.
  *
