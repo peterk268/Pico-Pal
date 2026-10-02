@@ -4133,6 +4133,10 @@ void run_settings_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_rig
             start = gpio_read(IOX_B_START);
             b     = gpio_read(IOX_B_B);
         }
+        // Power switch / low battery → leave without saving, so the caller's
+        // loop (which owns the shutdown path) sees it. Same exit every other
+        // sub-screen has; without it the switch did nothing while this was open.
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) break;
         // START → save and exit
         if (prev_start && !start) {
             mcp7940n_set_tm(RTC_I2C_PORT, &draft_tm);
