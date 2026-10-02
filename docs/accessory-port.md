@@ -141,10 +141,11 @@ Rules:
   sense).** Losing one of its two straps makes it read as the camera or IR
   board, and the console would then turn its own 3.3 V rail on into the pack's
   5 V output. That is an accepted risk, so make the pack's straps its most
-  reliable contacts. Whether it is merely a fight or real damage depends on the
-  console's slot power switch (TPS2116) blocking reverse current from its
-  output while the pack holds that output at 5 V — check the datasheet before
-  building the pack.
+  reliable contacts. The console's slot power switch (TPS2116) limits the
+  damage: its reverse current blocking turns the channel off once the output
+  sits 42 mV above the selected input, and in shutdown the output is high
+  impedance (datasheet SLVSFG1A §7.3.4, §7.6.1). So a 3.3 V selection into the
+  pack's 5 V is blocked rather than fought.
 - An unpowered real cartridge sits on the pull-ups too: pin 2 is its PHI input,
   pin 31 is unconnected on almost every cartridge. ~30 µA through a CMOS input's
   protection diode is harmless.

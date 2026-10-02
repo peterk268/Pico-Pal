@@ -69,6 +69,8 @@ static bool     s_pins_ready;
 static bool     s_bus_up;                 /* SPI3 claimed                     */
 static uint8_t  s_power = ESP_LINK_CART_PWR_OFF;
 static bool     s_acc_en;                 /* ACC_EN driven high (accessory)   */
+static bool     s_pr1_inv;                /* board has the PR1 inverter       */
+static bool     s_mode_sel_ready;         /* MODE_SEL is an output yet        */
 static bool     s_sram_enabled;           /* we wrote 0x0A to 0x0000          */
 static uint8_t  s_mbc = ESP_LINK_CART_MBC_NONE;
 static uint32_t s_clock_hz = CART_DEFAULT_CLOCK_HZ;
@@ -149,14 +151,16 @@ static void pins_init(void)
                           (1ULL << CART_PIN_nWR)       |
                           (1ULL << CART_PIN_CS_SRAM)   |
                           (1ULL << CART_PIN_CART_EN)   |
-                          (1ULL << CART_PIN_MODE_SEL)  |
                           (1ULL << CART_PIN_ACC_EN);
+    /* NOT MODE_SEL: its OFF level depends on the board (mode_sel_init), and
+     * this runs from CART_STATUS too, before the console has said which board
+     * it is. Left as an input, the board's own pull holds the rail off on
+     * either revision. */
 
     /* Levels BEFORE direction: an output pin briefly driving its reset level is
      * a glitch on the cart connector, and CART_EN's glitch is "5 V for a few
      * microseconds".  Same ordering rule as the RP2350 side's LED bring-up. */
     gpio_set_level(CART_PIN_CART_EN,  0);   /* TPS2116 MODE low  = shutdown   */
-    gpio_set_level(CART_PIN_MODE_SEL, 1);   /* TPS2116 PR1 high  = not "auto" */
     gpio_set_level(CART_PIN_ACC_EN,   0);   /* active high: not enabled       */
 
     gpio_config_t oc = {
@@ -986,12 +990,40 @@ static uint16_t rom_bank_window(uint32_t bank)
 static void bus_tune(uint32_t max_hz);
 #endif
 
+/* The MODE_SELECT level that, with MODE (CART_EN) low, holds the TPS2116 in
+ * SHUTDOWN. MODE low alone is NOT off: MODE low + PR1 low passes the HIGHER
+ * input, i.e. 5 V (datasheet 7.6.1; measured 5.1 V on 2026-10-02). PR1 must be
+ * high, and on a reworked board MODE_SELECT reaches PR1 through an inverter. */
+static inline int mode_sel_off(void)
+{
+    return s_pr1_inv ? 0 : 1;
+}
+
+static void mode_sel_init(void)
+{
+    if (s_mode_sel_ready) {
+        return;
+    }
+    gpio_set_level(CART_PIN_MODE_SEL, mode_sel_off());   /* level before dir */
+    gpio_config_t oc = {
+        .pin_bit_mask = 1ULL << CART_PIN_MODE_SEL,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&oc);
+    s_mode_sel_ready = true;
+}
+
 int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 {
     if (!req || req->mode > ESP_LINK_CART_PWR_CART) {
         return ESP_LINK_CART_ERR_WRONG_MODE;
     }
     pins_init();
+    s_pr1_inv = (req->flags & ESP_LINK_CART_PWRF_PR1_INV) != 0;
+    mode_sel_init();
 
     const uint32_t want_hz = req->clock_hz ? req->clock_hz
                                           : CART_DEFAULT_CLOCK_HZ;
@@ -1020,7 +1052,13 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
         gpio_set_level(CART_PIN_ACC_EN, 0);
         s_acc_en = false;
         bus_park();
+        /* MODE first, then PR1 high. From CART that order keeps 5 V on the
+         * cart (MODE low + PR1 low = the higher input) until the shutdown
+         * lands, instead of dipping it to 3.3 V through a switchover. From
+         * ACCESSORY on an unreworked board it passes MODE low + PR1 low for
+         * two register writes -- far inside the break-before-make delay. */
         gpio_set_level(CART_PIN_CART_EN, 0);
+        gpio_set_level(CART_PIN_MODE_SEL, mode_sel_off());
         vTaskDelay(pdMS_TO_TICKS(CART_RAIL_SETTLE_MS));
         s_power = ESP_LINK_CART_PWR_OFF;
         s_st.stage_flags &= (uint8_t)~ESP_LINK_CART_F_POWERED;

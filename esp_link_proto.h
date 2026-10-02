@@ -488,6 +488,10 @@ typedef struct {
 /* CART_POWER flags (fw 1.57+; an older ESP ignores the byte, so ACC_EN simply
  * stays low on one). */
 #define ESP_LINK_CART_PWRF_ACC_EN   0x01u  /* ACCESSORY mode: raise ACC_EN (D0)  */
+/* fw 1.58+: the board has the PR1 inverter rework, so MODE_SELECT LOW (not
+ * high) parks the TPS2116 in shutdown. A board constant (board_rev.h
+ * BOARD_CART_PR1_INVERTED), sent on EVERY CART_POWER. */
+#define ESP_LINK_CART_PWRF_PR1_INV  0x02u
 
 typedef struct {
     uint8_t  mode;       /* ESP_LINK_CART_PWR_*                               */

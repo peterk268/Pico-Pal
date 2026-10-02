@@ -1008,6 +1008,9 @@ bool esp_link_cart_power(uint8_t mode, uint32_t clock_hz,
 bool esp_link_cart_power_ex(uint8_t mode, uint8_t flags, uint32_t clock_hz,
                             uint8_t settle_us, uint8_t access_us, int32_t *err)
 {
+#if BOARD_CART_PR1_INVERTED
+    flags |= ESP_LINK_CART_PWRF_PR1_INV;   /* board constant, every call */
+#endif
     esp_link_cart_power_t req = {
         .mode      = mode,
         .flags     = flags,
