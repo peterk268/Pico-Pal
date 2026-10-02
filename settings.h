@@ -400,6 +400,14 @@
 #define MP3_UI_RESERVE_US  (50 * 1000)
 #endif
 
+// How far short of the next I2S DMA hand-off the Music loop's BT service must
+// be back (mp3_audio_pump): its UART round trips are clamped to that deadline.
+// Covers ms rounding plus the rest of the pass before the hand-off check. Must
+// stay well under MP3_UI_RESERVE_US, which is what admits the service at all.
+#ifndef MP3_BT_SERVICE_MARGIN_US
+#define MP3_BT_SERVICE_MARGIN_US  (10 * 1000)
+#endif
+
 // 1 = link dr_mp3's DSP inner cluster (drmp3d_synth, synth_pair, L3_imdct36,
 // L3_imdct12, L3_dct3_9 — tagged DRMP3_HOT in inc/dr_mp3.h) into SRAM instead of
 // running it from XIP flash. PLACEMENT ONLY: the float path is untouched and the

@@ -188,22 +188,42 @@ static bool esp_link_recv(uint8_t *cmd_out, uint8_t *payload, uint8_t max_payloa
  * ESP's queue when the first PONG arrives, and the first command after it is
  * the one that would pay. A NACK still ends the call: it is the ESP refusing
  * THIS command. */
+static bool     s_cap_active      = false;
+static uint32_t s_cap_deadline_ms = 0;
+
+void esp_link_cap_begin(uint32_t budget_ms)
+{
+    s_cap_deadline_ms = now_ms() + budget_ms;
+    s_cap_active      = true;
+}
+
+void esp_link_cap_end(void) { s_cap_active = false; }
+
 static bool esp_link_xfer(uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
                           uint8_t want_resp, uint8_t *rx, uint8_t rx_max,
                           uint8_t *rx_len, uint32_t timeout_ms)
 {
+    /* Under a cap (see esp_link_cap_begin), a call with no time left is not
+     * sent at all: firing a command we cannot wait for leaves its reply to be
+     * skipped as stale by the next call, for no gain. */
+    if (s_cap_active && now_ms() >= s_cap_deadline_ms) {
+        return false;
+    }
     uart_drain_rx();
     if (!esp_link_send(cmd, tx, tx_len)) {
         return false;
     }
-    const uint32_t deadline = now_ms() + timeout_ms;
+    uint32_t deadline = now_ms() + timeout_ms;
+    const bool capped = s_cap_active && deadline > s_cap_deadline_ms;
+    if (capped) deadline = s_cap_deadline_ms;
     for (;;) {
         const uint32_t now = now_ms();
-        if (now > deadline) {
-            return false;
-        }
         uint8_t rcmd = 0, rlen = 0;
-        if (!esp_link_recv(&rcmd, rx, rx_max, &rlen, deadline - now)) {
+        if (now > deadline ||
+            !esp_link_recv(&rcmd, rx, rx_max, &rlen, deadline - now)) {
+            if (capped) {
+                printf("[esp_link] cmd 0x%02X cut short at the audio deadline\n", cmd);
+            }
             return false;
         }
         if (rcmd == want_resp || rcmd == ESP_LINK_RESP_NACK) {

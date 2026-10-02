@@ -4820,7 +4820,35 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
             // (DAC off); while streaming, a doorbell is the ESP asking for a ring
             // refill -> it just sets g_bt_refill_wanted (no UART). Serviced by
             // esp_event_poll() in the controls block. See [[project_bt_audio_plan]].
-            bt_music_doorbell();
+            //
+            // On the DAC path this must respect the I2S deadline, exactly like the
+            // controls pass further down. Off BT, the doorbell also steps the
+            // auto-connect sweep and post-sleep reconnect (bt_link_service /
+            // bt_auto_service), and those make BLOCKING UART round trips: status
+            // polls, connect, the sweep-end disconnect -- 300-500ms timeouts each.
+            // The I2S DMA has no queued second buffer (the next one can only start
+            // once the current one ends, ~90us of FIFO slack), so any of those
+            // that straddles the end of a buffer is a gap in the music of the same
+            // length -- heard as lag on every device a boot sweep tried. So: only
+            // in the same safe window the controls pass gets, and with every
+            // round trip clamped to land MP3_BT_SERVICE_MARGIN_US short of the
+            // hand-off. An ESP that answers late just reads as a missed poll,
+            // which the wake/sweep state machine already retries.
+            // Paused (silence) and streaming (the DMA is idle) need neither.
+            if (g_bt_streaming || paused) {
+                bt_music_doorbell();
+            } else {
+                uint32_t rate       = track_sample_rate ? track_sample_rate : 44100u;
+                uint64_t period_us  = (uint64_t)PCM_FRAME_COUNT * 1000000ULL / rate;
+                uint64_t elapsed_us = time_us_64() - last_i2s;
+                if (period_us > MP3_UI_RESERVE_US &&
+                    elapsed_us <= period_us - MP3_UI_RESERVE_US) {
+                    esp_link_cap_begin((uint32_t)((period_us - elapsed_us
+                                                   - MP3_BT_SERVICE_MARGIN_US) / 1000u));
+                    bt_music_doorbell();
+                    esp_link_cap_end();
+                }
+            }
 #endif
 #if ENABLE_ESP && USE_I2S_32BIT
             // Demand refill: when the ESP asked (doorbell) and we're streaming,

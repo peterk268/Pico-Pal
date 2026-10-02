@@ -128,6 +128,16 @@ bool    esp_link_bt_get_status(esp_link_bt_status_t *out);
  * see the BOOTING phase in audio.h. */
 bool    esp_link_bt_get_status_ex(esp_link_bt_status_t *out, uint32_t timeout_ms);
 
+/* Bound every round trip until esp_link_cap_end() to ONE shared deadline,
+ * `budget_ms` from now: each call's own timeout is clamped to it, and a call
+ * made after it has passed fails without being sent. For a caller that blocks
+ * on the link from inside a hard real-time window -- the Music loop's BT
+ * service, which must be back before the next I2S DMA hand-off (mp3.h). A
+ * clamped call that times out logs "cut short"; to the caller it is an
+ * ordinary no-reply. Not nestable. */
+void    esp_link_cap_begin(uint32_t budget_ms);
+void    esp_link_cap_end(void);
+
 /* ---- IR: transmit-only SIR path over the ESP's IR LED (GPIO32) ----
  * docs/ir-and-pokewalker.md §7 Phase 0. Transmit only: the board's TSOP77438
  * is a 38 kHz demodulator and cannot decode SIR, so there is no RX half yet.
