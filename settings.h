@@ -401,8 +401,8 @@
 #endif
 
 // How far short of the next I2S DMA hand-off the Music loop's BT service must
-// be back (mp3_audio_pump): its UART round trips are clamped to that deadline.
-// Covers ms rounding plus the rest of the pass before the hand-off check. Must
+// be back (mp3_audio_pump): its UART round trips are capped at that deadline.
+// Covers the rest of the pass before the hand-off check, generously. Must
 // stay well under MP3_UI_RESERVE_US, which is what admits the service at all.
 #ifndef MP3_BT_SERVICE_MARGIN_US
 #define MP3_BT_SERVICE_MARGIN_US  (10 * 1000)

@@ -4843,8 +4843,8 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
                 uint64_t elapsed_us = time_us_64() - last_i2s;
                 if (period_us > MP3_UI_RESERVE_US &&
                     elapsed_us <= period_us - MP3_UI_RESERVE_US) {
-                    esp_link_cap_begin((uint32_t)((period_us - elapsed_us
-                                                   - MP3_BT_SERVICE_MARGIN_US) / 1000u));
+                    esp_link_cap_begin_us((uint32_t)(period_us - elapsed_us
+                                                     - MP3_BT_SERVICE_MARGIN_US));
                     bt_music_doorbell();
                     esp_link_cap_end();
                 }
