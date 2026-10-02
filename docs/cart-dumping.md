@@ -148,7 +148,8 @@ Already spoken for and **not** available: 0 (ESP boot strap / event doorbell),
 (in-package flash). GPIO9 and GPIO10 **are** free on ESP32-MINI-1 — the U4WDH's
 embedded flash is wired DIO, so only 6/7/8/11/16/17 are consumed.
 
-That leaves **2, 5, 15** free as outputs (GPIO12 is MTDI and selects
+That leaves **5, 15** free as outputs (GPIO2 was free too, but it is now the
+`BACK_FEED` enable of the second TPS2116 for the battery accessory) (GPIO12 is MTDI and selects
 `VDD_SDIO` — on a module with in-package flash, getting it wrong at boot is a
 brick-until-repower, so count it unusable), plus **GPIO37 and GPIO38** free as
 inputs. ESP32-MINI-1 does break 37/38 out, unlike WROOM-32; they are input-only
@@ -672,12 +673,16 @@ and **100 k works everywhere except where it has to beat an internal pull**:
 | mux `EN` | 100 k to 3V3 (**R1, exists**) | muxes disabled until `CART_EN` says otherwise |
 | `ACC_nINT` (ESP side, GPIO34) | 100 k to 3V3 (**R14/R15 — confirm polarity**) | GPIO34 has **no internal pull available at all**. Put it on the ESP side of the mux, not the connector side: then the pin is defined even with the port disabled, the accessory still gets its pull-up through the mux's 2 Ω, and the cart data bus is unloaded in cart mode. **Active low** |
 | `ACC_EN` (ESP side, GPIO13) | 100 k to GND (**R14/R15 — confirm polarity**) | GPIO13 floats until firmware drives it. **Active high**, so low = not enabled, which is where it must sit before firmware runs |
-| `ACC_IN0`/`ACC_IN1` (GPIO36/39... ) | 100 k to GND | see below |
+| `ACC_IN0`/`ACC_IN1` (GPIO36/39... ) | 100 k to GND — **planned: 100 k to 3V3** | see below |
 
 One caveat on that last row: **GPIO39 is now MISO**, so only GPIO36 (cart pin 2)
 and GPIO35 (cart pin 31) are accessory inputs, and both are input-only pads with
 no internal pulls. Give each a 100 k pull-down so an absent or half-inserted
 accessory reads as a stable zero rather than as noise.
+
+**Planned change: make both pull-UPS.** The two pins become accessory ID straps
+read with the rail off (accessory-port.md §3.3): an unpowered accessory can only
+strap a pin to GND, which a pull-down cannot tell apart from an empty slot.
 
 ### N1 — the 3.3 V mux passing 5 V is fine (do not "fix" this)
 
@@ -729,7 +734,9 @@ hardware SIR encoder.** The port's three buffered outputs are plain ESP GPIOs
 sitting behind a '125 — the buffer only level-shifts, it does not change where
 the signal comes from. So `UART_MODE_IRDA` routed through the GPIO matrix onto
 GPIO4/9/10 arrives at cart pins 4/3/5 as a proper SIR waveform, and cart pin 2
-(GPIO36) can be that UART's RX. The '125's ~5 ns propagation is nothing against
+(GPIO36) can be that UART's RX — though cart pin 31 (GPIO35) is the better
+choice, because GPIO36 has the ESP32 ~80 ns pull-down glitch erratum
+(accessory-port.md §4.3). The '125's ~5 ns propagation is nothing against
 115200 SIR's ~1.6 µs pulses. One buffered output and one input is exactly the
 shape you described, and no bridge chip is needed.
 
@@ -872,6 +879,8 @@ the MCP7940N.
   PHI (the EEPROM is bit-banged through the `0xA080` register on the data
   bus), and are supported from ESP fw 1.56.
 - **Cameras / TAMA5 / HuC3 exotica** — possible in principle, not planned.
+- **GBA cartridges** — not even with the shell off. Needs a board revision;
+  §7.6 lists exactly what. **Do not put a bare GBA board in this slot.**
 Flashing is **not in this version** but is wanted later — see §7.5 for what it
 needs and what already exists.
 
@@ -909,6 +918,67 @@ Two things to watch, both already visible in this design:
 Deliberately out of scope even then: anything that writes a cartridge the user
 did not ask to be written. `CART_POKE` is a debug tool and must not grow into a
 flasher.
+
+### 7.6 GBA cartridges (not supported — would need a board revision)
+
+Assessed 2026-10-02 on the question "can we dump GBA games by just taking the
+shell off?". **The shell is the easy part; the bus is the problem.** Nothing
+here is a firmware or pin-remap fix.
+
+**What already lines up.** The GBA edge is the same 32-pin, 1.5 mm pitch as
+DMG/CGB (that is how a GBA takes GB carts), so a shell-less GBA PCB makes
+contact. With no shell to key it, alignment is by hand — insert only with the
+rail off. Pins 3/4/5 are /WR, /RD, /CS on both; on GBA pin 5 is the **ROM**
+chip select.
+
+**Pin meanings that change on GBA:**
+
+| Cart pin | DMG/CGB (this board) | GBA |
+|----------|----------------------|-----|
+| 1 | VCC 5 V | VCC **3.3 V** |
+| 5 | /CS (SRAM) | /CS (**ROM**) |
+| 6–21 | A0–A15, host drives | **AD0–AD15**: host drives the address, then the cart drives 16-bit data back on the same pins |
+| 22–29 | D0–D7, bidirectional | **A16–A23**, host drives for the whole read burst (also D0–D7 for SRAM/Flash saves) |
+| 30 | /RES, tied high via R2 | **/CS2** — SRAM/Flash save chip select |
+| 31 | VIN (audio) | IRQ |
+
+A GBA ROM read is: put the halfword address on AD0–AD15 + A16–A23, drop /CS
+(the ROM latches it), **release AD0–AD15**, then pulse /RD — each pulse returns
+the next 16-bit halfword, auto-incrementing within a 128 KB block.
+
+**What blocks it on this board:**
+
+1. **Voltage.** GBA carts are 3.3 V parts; 5 V is out of spec and widely
+   reported to kill them. Cart mode is 5 V only, and because `MODE_SELECT` is
+   both `PR1` and the mux `SEL` (§3), 3.3 V always comes with the data bus routed
+   to the RP2350 rather than the shift registers. A "3.3 V + dumper" state needs
+   the rail select split onto its own GPIO. The AHCT '595s/'125 would then run
+   at 3.3 V — below spec (F3): expected to work, not guaranteed.
+2. **AD0–AD15 must be bidirectional; here they are output-only.** U7/U8 pin 13
+   (`OE`) is tied to GND, so the address drivers never let go — when the ROM
+   drives data back, all 16 lines are in contention (F1, sixteen bits wide).
+   And there is no read path: U5 only sees D0–D7. Fix: put U7/U8 `OE` on a
+   control line, and add two 74LVC165s on AD0–AD15 chained into U5's `DS`
+   (pin 10, currently tied to GND) so one 24-bit read returns everything.
+3. **Pins 22–29 must be driven continuously.** U6's `OE` is `nWR` (§1), so it
+   only drives during a write strobe. It needs its own enable.
+4. **Pin 30 (/CS2) is tied high through R2.** Fine for ROM dumps and for EEPROM
+   saves (those go over the ROM bus). SRAM and Flash saves need it driven — the
+   unused U4D gate is the obvious buffer.
+5. **GPIO budget.** That is ~4 new control lines (rail select, U7/U8 `OE`, U6
+   `OE`, /CS2) against two free outputs (GPIO5, GPIO15 — §2.1). The enables
+   only change once per 128 KB block, so a control '595 or an I/O expander is
+   fast enough for them. The rail select cannot go there: a shift register on
+   `CART_VCC` cannot pick its own rail, so that one must be a real GPIO.
+
+**Why not to experiment on the current board.** Beyond the 5 V rail: any
+SRAM-path access asserts pin 5, which on a GBA cart is ROM /CS. The ROM then
+drives AD0–AD15 into the always-enabled '595s.
+
+**If it is ever built:** auto-increment makes GBA reads cheap — one /RD pulse
+and one 16-bit read per halfword, no address re-shift — so at roughly today's
+~414 KB/s a 32 MB cart is on the order of 80 s. The console emulates GB/GBC
+only, so a `.gba` dump is for a PC or another device.
 
 ---
 

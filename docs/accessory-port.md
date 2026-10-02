@@ -12,13 +12,19 @@ everything you are allowed to rely on is below.
 > hooks are being written, but no accessory exists and nothing here has been
 > validated on hardware. Numbers marked ⚠ are design intent, not measurements.
 > Internal detail lives in [`cart-dumping.md`](cart-dumping.md).
+>
+> **Planned hardware change (next board revision):** the ID pins (§3.3) move
+> from console-side pull-*downs* to pull-*ups*. This document describes the
+> pull-up design. On boards still carrying the pull-downs, an open ID pin reads
+> 0 and the ID scheme does not work.
 
 ---
 
 ## 1. The one-paragraph version
 
 You get a **3.3 V rail**, the console's **SPI bus** (with a dedicated chip
-select), its **I²C bus**, **3 buffered outputs**, **2 dedicated inputs**, and an
+select), its **I²C bus**, **3 buffered outputs**, **2 ID/input pins** that tell
+the console what you are before it powers anything, and an
 **enable out / active-low interrupt in** pair. You do not get a clock, 5 V,
 hot-plug, or anything analog. The connector is a standard 32-pin
 Game Boy cartridge edge connector, and the console decides — in software —
@@ -31,7 +37,7 @@ whether the slot is a cartridge port or an accessory port.
 | Pin | Cart name | Accessory function | Direction (console's view) | Notes |
 |-----|-----------|--------------------|----------------------------|-------|
 | 1 | VCC | **+3.3 V** | supply out | switched; off until the console enables the port |
-| 2 | PHI | `ACC_IN0` | **in** | general input, weak console-side pull-down |
+| 2 | PHI | `ACC_IN0` / `ID0` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
 | 3 | /WR | `ACC_OUT1` | out | buffered push-pull |
 | 4 | /RD | `ACC_OUT0` | out | buffered push-pull |
 | 5 | /CS | `ACC_OUT2` | out | buffered push-pull |
@@ -45,7 +51,7 @@ whether the slot is a cartridge port or an accessory port.
 | 28 | D6 | `SPI_MOSI` | out | system SPI, **shared** |
 | 29 | D7 | `SPI_MISO` | **in** | system SPI, **shared** — you must Hi-Z it when deselected |
 | 30 | /RES | — | — | pulled to VCC through 10 kΩ; do not drive |
-| 31 | VIN | `ACC_IN1` | **in** | general input, weak console-side pull-down |
+| 31 | VIN | `ACC_IN1` / `ID1` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
 | 32 | GND | GND | — | |
 
 Everything is **3.3 V CMOS**. Nothing on this connector is 5 V tolerant in
@@ -69,13 +75,24 @@ accessory mode.
   cartridges. An accessory must be safe if that happens by mistake, or at
   minimum must fail safe rather than fail dangerous. Do not build anything whose
   failure at 5 V is a fire.
+- **Recommended (not required) ways to meet that:** parts that are 5 V-tolerant
+  on their **supply** pin, not just their I/O — a datasheet's "5 V tolerant"
+  almost always means the I/O, and pin 1 is your supply — or feed your board
+  from pin 1 through a 3.3 V regulator rated for at least 6 V input, so 5 V by
+  mistake never reaches your parts.
+  Your signal pins can still see 5 V-level signals for a few milliseconds while
+  the console looks for a cartridge and gives up, so do not hang anything on
+  pins 3–5 or 22–29 that a brief overdrive through its protection diodes would
+  destroy. The usual way to get 5 V by mistake is an ID strap that did not make
+  contact (§3.3).
 
 ### 3.2 Inputs, reset and interrupt
 
 `ACC_IN0` (pin 2) and `ACC_IN1` (pin 31) land on input-only pads that have **no
-internal pull of any kind**, so the console carries weak (100 kΩ) pull-downs for
-them. They are weak on purpose — enough that an empty or half-inserted slot
-reads as a stable zero, not enough to fight you. Drive them push-pull.
+internal pull of any kind**, so the console carries weak (100 kΩ) pull-ups for
+them. They do two jobs: before power they are your **ID straps** (§3.3), and
+once you are powered either one that you did *not* strap is a general input.
+Drive a data input push-pull, or open-drain against the console's pull-up.
 
 **`ACC_nINT` (pin 23) is active low** and weakly pulled up console-side. Pull it
 low to get attention and **hold it until you are acknowledged** — see §5 for why
@@ -91,7 +108,48 @@ If your accessory can leave any input floating — including while it is still i
 its own reset — put a pull resistor on your board too. The console's are sized
 to be overridden, not to be relied on.
 
-### 3.3 Hot-plug: don't
+### 3.3 Accessory ID: the straps
+
+The console reads pins 2 and 31 **with the slot unpowered and the mux off**.
+They go straight to the co-processor, not through the mux, so this read cannot
+energise anything. That is the point: the code decides which power the slot is
+allowed to get.
+
+Strap a pin with **10 kΩ to GND (pin 32)**. A strapped pin reads 0; an open pin
+reads 1 through the console's pull-up.
+
+| Pin 2 (`ID0`) | Pin 31 (`ID1`) | Meaning | Console does |
+|---|---|---|---|
+| 1 (open) | 1 (open) | Empty slot, or a real cartridge | Cartridge path (5 V, header probe) |
+| 0 | 1 | IR / link-port accessory | 3.3 V, link play and IR features become available |
+| 1 | 0 | Camera accessory | 3.3 V, Camera app — and at power-on, offers to open it straight away |
+| 0 | 0 | Battery pack | Never powers the slot; enables the back-feed path |
+
+Rules:
+
+- **Never strap a pin you also use as a data input.** A strap holds the line
+  low against the console's pull-up, and a weak driver (an IR receiver
+  module's open-collector output, say) cannot lift it back. So an accessory's
+  data input goes on whichever ID pin it leaves open. That is the only reason
+  the table puts IR on `ID0`: it keeps pin 31 free for the receiver (§4.3).
+- **A strap is a resistor, not a wire**, so a push-pull output can still drive
+  that pin once you are powered if you ever need it to.
+- **A strap that does not make contact reads as 1.** Every contact fault moves
+  the code toward `1 1`, which is "cartridge" and therefore 5 V. That is why
+  §3.1 asks accessories to survive 5 V on pin 1.
+- **Battery pack: identified by its straps alone (decided — no voltage
+  sense).** Losing one of its two straps makes it read as the camera or IR
+  board, and the console would then turn its own 3.3 V rail on into the pack's
+  5 V output. That is an accepted risk, so make the pack's straps its most
+  reliable contacts. Whether it is merely a fight or real damage depends on the
+  console's slot power switch (TPS2116) blocking reverse current from its
+  output while the pack holds that output at 5 V — check the datasheet before
+  building the pack.
+- An unpowered real cartridge sits on the pull-ups too: pin 2 is its PHI input,
+  pin 31 is unconnected on almost every cartridge. ~30 µA through a CMOS input's
+  protection diode is harmless.
+
+### 3.4 Hot-plug: don't
 
 There is no detect pin and no insertion sequencing. Insert and remove only with
 the console powered down or the port disabled. In accessory mode the data pins
@@ -141,11 +199,18 @@ frozen console.
 **co-processor pins behind a level-shifting buffer**, which means any peripheral
 inside that chip can be routed onto them — a UART, a hardware IrDA SIR encoder,
 PWM, a pulse generator — with about 5 ns of buffer delay and no software in the
-loop. `ACC_IN0` (pin 2) can be that peripheral's input the same way.
+loop. `ACC_IN0` or `ACC_IN1` (pins 2 / 31) can be that peripheral's input the
+same way.
 
 So an accessory needing a serial link, or an IR emitter, does not need to
 bit-bang it and does not need a bridge chip: one buffered output plus one input
-is a full-duplex UART, IrDA included. It does need firmware support on our side,
+is a full-duplex UART, IrDA included.
+
+**Use pin 31 (`ACC_IN1`, ESP GPIO35) for that input, not pin 2.** Pin 2 lands on
+GPIO36, which an ESP32 hardware erratum pulls low for ~80 ns whenever the ADC
+or certain sensor blocks power up, and that has been reported with the radios
+active too. A UART receiver can read that as a false start bit. GPIO35 is not
+affected. Either pin works electrically; this is the tie-breaker. It does need firmware support on our side,
 so talk to us before designing around a specific peripheral.
 
 The alternative worth knowing about is a **SPI/I²C-to-UART bridge** on your own
@@ -200,7 +265,7 @@ something needs it. So:
 | The address lines (pins 6–21) | §4.4 |
 | 5 V | accessory mode selects the 3.3 V rail |
 | Analog in/out | no ADC or DAC is routed to this connector |
-| Hot-plug | §3.3 |
+| Hot-plug | §3.4 |
 | Bus mastering | the console is always the SPI and I²C master |
 | Being a cartridge *and* an accessory | the mode is chosen in software; a device can only be one at a time |
 
@@ -208,6 +273,8 @@ something needs it. So:
 
 ## 7. Checklist before you build
 
+- [ ] ID straps set for your accessory, 10 kΩ to GND, and none on a pin you read data from (§3.3)
+- [ ] Recommended: survives 5 V on pin 1 — supply-tolerant parts, or a ≥ 6 V-input 3.3 V regulator (§3.1)
 - [ ] Pull resistors on every line you may leave floating (§3.2)
 - [ ] `ACC_nINT` treated as **active low**, `ACC_EN` as **active high** (§3.2)
 - [ ] Nothing connected to pins 6–21 (§4.3)

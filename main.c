@@ -479,6 +479,15 @@ int main(void)
 	watchdog_update();
 #endif
 
+#if ENABLE_CART_PORT && ESP_ACC_PORT_TEST
+	// Accessory-port pin check (docs/accessory-port.md): 3.3 V + ACC_EN, live
+	// ACC_nINT/IN0/IN1, an I2C scan and SPI levels + loopback, dwelling on each
+	// so the cart-edge pins can be metered. Same placement as the cart ladder:
+	// link up, spi0 initialised by the SD driver, no app on the bus yet.
+	esp_link_acc_port_test();
+	watchdog_update();
+#endif
+
 #if ENABLE_CART_PORT && ESP_CART_FLASH_ID_TEST
 	// Flashing step 1 (docs/cart-flashing.md §4): JEDEC software-ID + CFI query
 	// against the cartridge's flash chip. Read-only with respect to the flash

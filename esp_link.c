@@ -1002,9 +1002,15 @@ static bool cart_ack(uint8_t cmd, const uint8_t *tx, uint8_t tx_len,
 bool esp_link_cart_power(uint8_t mode, uint32_t clock_hz,
                          uint8_t settle_us, uint8_t access_us, int32_t *err)
 {
+    return esp_link_cart_power_ex(mode, 0, clock_hz, settle_us, access_us, err);
+}
+
+bool esp_link_cart_power_ex(uint8_t mode, uint8_t flags, uint32_t clock_hz,
+                            uint8_t settle_us, uint8_t access_us, int32_t *err)
+{
     esp_link_cart_power_t req = {
         .mode      = mode,
-        .flags     = 0,
+        .flags     = flags,
         .settle_us = settle_us,
         .access_us = access_us,
         .clock_hz  = clock_hz,
@@ -1470,6 +1476,386 @@ done:
     printf("===== CART BRING-UP TEST DONE =====\n\n");
 }
 #endif /* ESP_CART_BRINGUP_TEST */
+
+#if ESP_ACC_PORT_TEST
+/* ---- Accessory-port pin check (docs/accessory-port.md) --------------------
+ *
+ * A meter test, not a pass/fail: most of what it proves is a voltage on a cart
+ * edge pin, which only a probe can see. What firmware CAN judge it does -- the
+ * ESP-side input levels, the I2C scan and the SPI loopback -- and says so.
+ *
+ * Pin numbers in the log are CART EDGE pins (pin 32 = GND), matching
+ * accessory-port.md section 2. ACCESSORY mode only: this never puts 5 V on the
+ * connector, and every path out ends in OFF. */
+#include "hardware/spi.h"
+#include "hardware/i2c.h"
+
+/* gpio.h's, kept out of this TU like esp_link_spi.c does. */
+extern void gpio_write(uint8_t gpio_num, bool value);
+#define ACC_IOX_nCS     (17 + 48)  /* == gpio.h IOX_ACCESSORY_nCS, active low */
+#define ACC_SPI         spi0       /* shared SD/LCD/ESP bus (gpio.h ESP_SPI)   */
+#define ACC_SPI_HZ      1000000u   /* slow on purpose: bodge wires and probes   */
+#define ACC_I2C         i2c1       /* shared system bus (gpio.h IOX_I2C_PORT)   */
+
+static bool acc_power(uint8_t mode, uint8_t flags, const char *what)
+{
+    int32_t err = 0;
+    if (!esp_link_cart_power_ex(mode, flags, 0, 0, 0, &err)) {
+        printf("[acc]   %s: NO ANSWER -- the link is down\n", what);
+        return false;
+    }
+    if (err != 0) {
+        printf("[acc]   %s: REFUSED by the ESP (err=%ld)\n", what, (long)err);
+        return false;
+    }
+    return true;
+}
+
+/* 0xFFFF = could not read (link) -- distinct from any real sample, which
+ * always has bits 4-14 clear. */
+static uint16_t acc_pins_now(void)
+{
+    esp_link_cart_status_t st;
+    if (!esp_link_cart_get_status(&st)) {
+        return 0xFFFFu;
+    }
+    return st.acc_pins;
+}
+
+static void acc_print_pins(const char *tag, uint16_t p)
+{
+    if (p == 0xFFFFu) {
+        printf("[acc]   %s: status query FAILED (no answer)\n", tag);
+        return;
+    }
+    if (!(p & ESP_LINK_CART_ACC_PIN_VALID)) {
+        printf("[acc]   %s: ESP did not report pin levels (fw older than 1.57)\n",
+               tag);
+        return;
+    }
+    printf("[acc]   %s: D0/ACC_EN(22)=%s  D1/ACC_nINT(23)=%s  "
+           "PHI/IN0(2)=%u  AUD/IN1(31)=%u\n",
+           tag,
+           (p & ESP_LINK_CART_ACC_PIN_EN)   ? "HIGH" : "low",
+           (p & ESP_LINK_CART_ACC_PIN_nINT) ? "high(idle)" : "LOW(asserted)",
+           !!(p & ESP_LINK_CART_ACC_PIN_IN0),
+           !!(p & ESP_LINK_CART_ACC_PIN_IN1));
+}
+
+/* Swallow whatever is queued -- a terminal's CR+LF, or keys mashed while a
+ * step was printing -- so one p only ever advances one step. */
+static void acc_drain_input(void)
+{
+    while (getchar_timeout_us(2000) != PICO_ERROR_TIMEOUT) {
+        watchdog_update();
+    }
+}
+
+/* Hold the current step until a key arrives on the serial console (UART or
+ * USB). Meanwhile, optionally:
+ *   watch    -- poll the ESP and print every change of D0/D1/PHI/AUD, so
+ *               poking a pin with a jumper shows up immediately;
+ *   spi_byte -- >= 0: clock that byte continuously (nCS is the caller's), so
+ *               a DC meter reads a steady average.
+ * Returns 'p' (next), 'q' (quit) or 'r' (repeat, if the step offers
+ * it). Feeds the watchdog throughout. */
+static int acc_wait(bool watch, int spi_byte, bool allow_repeat, uint16_t *last)
+{
+    printf("[acc]   >> p = next%s, q = quit\n",
+           allow_repeat ? ", r = run again" : "");
+    acc_drain_input();
+
+    uint8_t buf[64];
+    if (spi_byte >= 0) {
+        memset(buf, (uint8_t)spi_byte, sizeof(buf));
+    }
+    uint32_t next_poll = now_ms();
+    for (;;) {
+        int c = getchar_timeout_us(0);
+        /* p, not Enter: a line-mode terminal sends CR/LF after every key,
+         * and those are ignored here rather than read as "next". */
+        if (c == 'p' || c == 'P') {
+            acc_drain_input();
+            return 'p';
+        }
+        if (c == 'q' || c == 'Q') {
+            return 'q';
+        }
+        if (allow_repeat && (c == 'r' || c == 'R')) {
+            return 'r';
+        }
+        if (spi_byte >= 0) {
+            spi_write_blocking(ACC_SPI, buf, sizeof(buf));   /* ~0.5 ms at 1 MHz */
+        } else {
+            sleep_ms(5);
+        }
+        if (watch && last && (int32_t)(now_ms() - next_poll) >= 0) {
+            uint16_t p = acc_pins_now();
+            if (p != *last) {
+                acc_print_pins("changed", p);
+                *last = p;
+            }
+            next_poll = now_ms() + 150;
+        }
+        watchdog_update();
+    }
+}
+
+/* The test only runs if someone is at the terminal: without this, a board
+ * booted with no serial attached would sit at step 1 forever. */
+static bool acc_start_gate(uint32_t ms)
+{
+    acc_drain_input();
+    const uint32_t end = now_ms() + ms;
+    while ((int32_t)(end - now_ms()) > 0) {
+        int c = getchar_timeout_us(10000);
+        watchdog_update();
+        if (c == 'p' || c == 'P') {
+            acc_drain_input();
+            return true;
+        }
+        if (c != PICO_ERROR_TIMEOUT && c != '\r' && c != '\n') {
+            return false;
+        }
+    }
+    return false;
+}
+
+static void acc_i2c_scan(void)
+{
+    static const struct { uint8_t addr; const char *name; } known[] = {
+        { 0x18, "audio DAC" }, { 0x20, "IO expander" }, { 0x55, "battery gauge" },
+        { 0x6B, "IMU" },       { 0x6F, "RTC" },
+    };
+    unsigned found_known = 0, foreign = 0, timeouts = 0;
+
+    printf("[acc]   Scanning the shared bus (D2/SCL pin 24, D3/SDA pin 25)...\n");
+    for (uint8_t a = 0x08; a < 0x78; a++) {
+        uint8_t b;
+        /* Bounded: a stuck bus must not hang boot (bq_i2c_boot_loop). */
+        int r = i2c_read_timeout_us(ACC_I2C, a, &b, 1, false, 2000);
+        watchdog_update();
+        if (r == PICO_ERROR_TIMEOUT) {
+            timeouts++;
+            continue;
+        }
+        if (r != 1) {
+            continue;   /* NAK: nobody home */
+        }
+        const char *name = NULL;
+        for (unsigned k = 0; k < sizeof(known) / sizeof(known[0]); k++) {
+            if (known[k].addr == a) {
+                name = known[k].name;
+            }
+        }
+        if (name) {
+            found_known++;
+        } else {
+            foreign++;
+        }
+        printf("[acc]   0x%02X  %s\n", a, name ? name : "<-- NOT A CONSOLE DEVICE (accessory?)");
+    }
+    printf("[acc]   %u/%u console devices answered, %u other, %u timeouts\n",
+           found_known, (unsigned)(sizeof(known) / sizeof(known[0])),
+           foreign, timeouts);
+    if (timeouts) {
+        printf("[acc]   FAIL: the bus TIMED OUT -- SDA or SCL is being "
+               "held low. Check D2/D3 (pins 24/25) for a short to GND or each other.\n");
+    } else if (found_known < sizeof(known) / sizeof(known[0])) {
+        printf("[acc]   WARN: a console device is missing. If it answers "
+               "with the slot OFF, the port is loading the bus.\n");
+    } else {
+        printf("[acc]   PASS (bus healthy with the port connected; the "
+               "pins themselves are proven by the 3.3 V pull-ups on a meter, or "
+               "by an I2C device on a breakout showing up above).\n");
+    }
+}
+
+static void acc_spi_loopback(void)
+{
+    uint8_t tx[64], rx[64];
+    for (unsigned i = 0; i < sizeof(tx); i++) {
+        tx[i] = (uint8_t)(i * 37u + 0x5Au);
+    }
+    tx[0] = 0x00; tx[1] = 0xFF; tx[2] = 0x55; tx[3] = 0xAA;
+
+    gpio_write(ACC_IOX_nCS, 0);
+    spi_write_read_blocking(ACC_SPI, tx, rx, sizeof(tx));
+    gpio_write(ACC_IOX_nCS, 1);
+
+    unsigned bad = 0, all_ff = 1, all_00 = 1;
+    uint8_t stuck_hi = 0xFF, stuck_lo = 0xFF;   /* bits that never went 0 / 1 */
+    for (unsigned i = 0; i < sizeof(tx); i++) {
+        bad      += (rx[i] != tx[i]);
+        all_ff   &= (rx[i] == 0xFF);
+        all_00   &= (rx[i] == 0x00);
+        stuck_hi &= rx[i];
+        stuck_lo &= (uint8_t)~rx[i];
+    }
+    if (!bad) {
+        printf("[acc]   PASS: D6/MOSI(28) -> D7/MISO(29) loopback, %u bytes "
+               "exact.\n", (unsigned)sizeof(tx));
+    } else if (all_ff || all_00) {
+        printf("[acc]   D7/MISO read constant 0x%02X -- no loopback. "
+               "Jumper D6 (pin 28) to D7 (pin 29) to test MISO (expected without one).\n",
+               rx[0]);
+    } else {
+        printf("[acc]   FAIL: %u/%u bytes wrong. first: wrote 0x%02X "
+               "read 0x%02X. bits never low=0x%02X never high=0x%02X\n",
+               bad, (unsigned)sizeof(tx), tx[0], rx[0], stuck_hi, stuck_lo);
+    }
+}
+
+#define ACC_STEPS 13
+#define ACC_STEP(n, title) \
+    printf("\n[acc] ---- Step %d/%d: %s ----\n", (n), ACC_STEPS, (title))
+#define ACC_METER(...) printf("[acc]   METER: " __VA_ARGS__)
+#define ACC_NEXT(watch, spi, last) \
+    do { if (acc_wait((watch), (spi), false, (last)) == 'q') goto quit; } while (0)
+
+void esp_link_acc_port_test(void)
+{
+    uint16_t last = 0;
+    bool spi_ok = gpio_get_function(ESP_LINK_SPI0_SCK_PIN) == GPIO_FUNC_SPI;
+
+    printf("\n===== ACCESSORY PORT TEST (docs/accessory-port.md) =====\n");
+    printf("[acc] Press p within %u s to run it. Any other key, or no "
+           "terminal, skips it.\n", (unsigned)(ESP_ACC_PORT_START_WAIT_MS / 1000));
+    if (!acc_start_gate(ESP_ACC_PORT_START_WAIT_MS)) {
+        printf("[acc] skipped.\n===== ACCESSORY PORT TEST SKIPPED =====\n\n");
+        return;
+    }
+    printf("[acc] EMPTY SLOT or a bare breakout only -- this never goes above "
+           "3.3 V.\n"
+           "[acc] Black probe on GND (pin 32) throughout. Names are the GB cart's,\n"
+           "[acc] pin numbers count from VDD = pin 1. Each step waits for p.\n");
+
+    /* ---- Rail OFF: the accessory-ID read --------------------------------
+     * PHI/AUD are wired straight to the ESP pads (no mux), so they read with
+     * nothing powered -- exactly what the ID strap check will do. */
+    ACC_STEP(1, "slot OFF -- the accessory-ID read");
+    if (!acc_power(ESP_LINK_CART_PWR_OFF, 0, "rail off")) {
+        goto quit;
+    }
+    ACC_METER("VDD (pin 1) = 0 V\n");
+    printf("[acc]   Empty slot reads PHI=0 AUD=0 with today's pull-downs, "
+           "1/1 once they are pull-ups:\n");
+    last = acc_pins_now();
+    acc_print_pins("now", last);
+    ACC_NEXT(true, -1, &last);
+
+    /* ---- Rail ON + ACC_EN, then the static levels one at a time --------- */
+    ACC_STEP(2, "slot ON at 3.3 V, ACC_EN raised");
+    if (!acc_power(ESP_LINK_CART_PWR_ACCESSORY, ESP_LINK_CART_PWRF_ACC_EN,
+                   "accessory mode")) {
+        goto quit;
+    }
+    ACC_METER("VDD (pin 1) = 3.3 V\n");
+    last = acc_pins_now();
+    acc_print_pins("now", last);
+    ACC_NEXT(true, -1, &last);
+
+    ACC_STEP(3, "D0 = ACC_EN");
+    ACC_METER("D0 (pin 22) = 3.3 V  (ACC_EN, driven high)\n");
+    if (last != 0xFFFFu && (last & ESP_LINK_CART_ACC_PIN_VALID) &&
+        !(last & ESP_LINK_CART_ACC_PIN_EN)) {
+        printf("[acc]   FAIL: the ESP reports ACC_EN low after being asked to "
+               "raise it\n");
+    }
+    ACC_NEXT(true, -1, &last);
+
+    ACC_STEP(4, "D1 = ACC_nINT");
+    ACC_METER("D1 (pin 23) = 3.3 V  (100k pull-up; it is an input, nothing "
+              "drives it)\n");
+    printf("[acc]   Then short D1 (pin 23) to GND (pin 32): the log must print "
+           "D1/ACC_nINT=LOW,\n"
+           "[acc]   and high(idle) again when you let go.\n");
+    ACC_NEXT(true, -1, &last);
+
+    ACC_STEP(5, "PHI + AUD = ID0 / ID1");
+    ACC_METER("PHI (pin 2) and AUD (pin 31) = 0 V with pull-downs, 3.3 V with "
+              "pull-ups\n");
+    printf("[acc]   Pull-downs: tie each to VDD (pin 1), log must show it = 1.\n"
+           "[acc]   Pull-ups:   tie each to GND (pin 32), log must show it = 0.\n");
+    ACC_NEXT(true, -1, &last);
+
+    ACC_STEP(6, "D2 / D3 = I2C SCL / SDA");
+    ACC_METER("D2 (pin 24) = 3.3 V  (SCL, bus pull-up)\n");
+    ACC_METER("D3 (pin 25) = 3.3 V  (SDA, bus pull-up)\n");
+    printf("[acc]   p runs the bus scan.\n");
+    ACC_NEXT(true, -1, &last);
+
+    ACC_STEP(7, "I2C scan");
+    acc_i2c_scan();
+    ACC_NEXT(true, -1, &last);
+
+    if (!spi_ok) {
+        printf("\n[acc] Steps 8-11 SKIPPED: spi0 pins are not in SPI mode (the SD "
+               "driver did not init them?)\n");
+    } else {
+        spi_set_baudrate(ACC_SPI, ACC_SPI_HZ);
+        spi_set_format(ACC_SPI, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+
+        ACC_STEP(8, "SPI idle levels");
+        ACC_METER("D4 (pin 26) = 3.3 V  (SPI_nCS, deselected)\n");
+        ACC_METER("D5 (pin 27) = 0 V    (SCK, mode 0 idles low)\n");
+        ACC_NEXT(true, -1, &last);
+
+        /* The accessory chip select stays low across 9 and 10 and is released
+         * on every way out of them, quit included. */
+        ACC_STEP(9, "SPI selected, clocking 0x00");
+        gpio_write(ACC_IOX_nCS, 0);
+        ACC_METER("D4 (pin 26) = 0 V    (SPI_nCS, now selected)\n");
+        ACC_METER("D6 (pin 28) = 0 V    (MOSI, all zeros)\n");
+        ACC_METER("D5 (pin 27) = ~1-2 V (SCK, a 1 MHz clock -- the meter "
+                  "averages it)\n");
+        int k = acc_wait(true, 0x00, false, &last);
+        if (k != 'q') {
+            ACC_STEP(10, "SPI selected, clocking 0xFF");
+            ACC_METER("D6 (pin 28) = ~3.3 V (MOSI, all ones)\n");
+            ACC_METER("D4 (pin 26) still 0 V, D5 (pin 27) still ~1-2 V\n");
+            k = acc_wait(true, 0xFF, false, &last);
+        }
+        gpio_write(ACC_IOX_nCS, 1);
+        if (k == 'q') {
+            goto quit;
+        }
+
+        ACC_STEP(11, "SPI loopback");
+        printf("[acc]   Fit a jumper D6/MOSI (pin 28) -> D7/MISO (pin 29), then press "
+               "p.\n"
+               "[acc]   (No jumper: it just reports no loopback.)\n");
+        ACC_NEXT(true, -1, &last);
+        do {
+            acc_spi_loopback();
+            k = acc_wait(true, -1, true, &last);
+        } while (k == 'r');
+        if (k == 'q') {
+            goto quit;
+        }
+        printf("[acc]   Remove the jumper.\n");
+    }
+
+    ACC_STEP(12, "ACC_EN released, slot still on");
+    if (acc_power(ESP_LINK_CART_PWR_ACCESSORY, 0, "ACC_EN low")) {
+        ACC_METER("D0 (pin 22) = 0 V    (ACC_EN must come back DOWN)\n");
+        ACC_METER("VDD (pin 1) still 3.3 V\n");
+        last = acc_pins_now();
+        acc_print_pins("now", last);
+        ACC_NEXT(true, -1, &last);
+    }
+
+quit:
+    ACC_STEP(13, "slot OFF");
+    if (!acc_power(ESP_LINK_CART_PWR_OFF, 0, "power down")) {
+        printf("[acc] *** WARNING: the slot may still be POWERED.\n");
+    }
+    esp_link_dump_cart_status();
+    ACC_METER("VDD (pin 1) = 0 V, D0 (pin 22) = 0 V\n");
+    acc_wait(false, -1, false, NULL);
+    printf("===== ACCESSORY PORT TEST DONE =====\n\n");
+}
+#endif /* ESP_ACC_PORT_TEST */
 
 #if ESP_CART_FLASH_ID_TEST
 /* ---- Flashing step 1: the JEDEC software-ID probe (cart-flashing.md 4) -----
