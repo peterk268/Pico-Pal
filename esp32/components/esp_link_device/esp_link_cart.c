@@ -68,6 +68,7 @@
 static bool     s_pins_ready;
 static bool     s_bus_up;                 /* SPI3 claimed                     */
 static uint8_t  s_power = ESP_LINK_CART_PWR_OFF;
+static bool     s_acc_en;                 /* ACC_EN driven high (accessory)   */
 static bool     s_sram_enabled;           /* we wrote 0x0A to 0x0000          */
 static uint8_t  s_mbc = ESP_LINK_CART_MBC_NONE;
 static uint32_t s_clock_hz = CART_DEFAULT_CLOCK_HZ;
@@ -994,8 +995,15 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 
     const uint32_t want_hz = req->clock_hz ? req->clock_hz
                                           : CART_DEFAULT_CLOCK_HZ;
+    /* ACC_EN is only ever high in ACCESSORY mode, and only when asked for:
+     * the accessory contract (docs/accessory-port.md 3.2) is "not enabled
+     * until the console says so". */
+    const bool want_acc_en = req->mode == ESP_LINK_CART_PWR_ACCESSORY &&
+                             (req->flags & ESP_LINK_CART_PWRF_ACC_EN);
     if (req->mode == s_power && s_power != ESP_LINK_CART_PWR_OFF &&
         want_hz == s_clock_hz) {
+        gpio_set_level(CART_PIN_ACC_EN, want_acc_en ? 1 : 0);
+        s_acc_en = want_acc_en;
         return 0;
     }
 
@@ -1007,6 +1015,10 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
         if (s_sram_enabled) {
             mbc_ram_enable(false);          /* §5.2 -- never skip this        */
         }
+        /* Disable the accessory BEFORE its rail goes, so it sees a clean
+         * enable-then-power ordering in both directions. */
+        gpio_set_level(CART_PIN_ACC_EN, 0);
+        s_acc_en = false;
         bus_park();
         gpio_set_level(CART_PIN_CART_EN, 0);
         vTaskDelay(pdMS_TO_TICKS(CART_RAIL_SETTLE_MS));
@@ -1057,6 +1069,11 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
         bus_tune(s_clock_hz);
     }
 #endif
+    /* Last, once the rail has settled: enable after power. */
+    if (want_acc_en) {
+        gpio_set_level(CART_PIN_ACC_EN, 1);
+        s_acc_en = true;
+    }
     s_st.power_mode = req->mode;
     s_st.stage_flags |= ESP_LINK_CART_F_POWERED;
     return 0;
@@ -2788,6 +2805,23 @@ void esp_link_cart_status(esp_link_cart_status_t *out)
 {
     *out = s_st;
     out->power_mode = s_power;
+    /* Sampled live, so a caller polling CART_STATUS sees ACC_nINT move. The
+     * inputs only mean anything in ACCESSORY mode (the mux routes D1 to us
+     * there), but they are reported regardless -- interpreting them is the
+     * console's job. */
+    /* pins_init() parks every cart output at its safe level and is a no-op
+     * once done, so calling it here only means IN0/IN1 (cart pins 2/31, wired
+     * straight to the pads, NOT through the mux) can be read with the rail
+     * OFF -- before anything on the connector has been energised. */
+    pins_init();
+    out->acc_pins = 0;
+    if (s_pins_ready) {
+        out->acc_pins = ESP_LINK_CART_ACC_PIN_VALID |
+            (s_acc_en                          ? ESP_LINK_CART_ACC_PIN_EN   : 0) |
+            (gpio_get_level(CART_PIN_ACC_nINT) ? ESP_LINK_CART_ACC_PIN_nINT : 0) |
+            (gpio_get_level(CART_PIN_ACC_IN0)  ? ESP_LINK_CART_ACC_PIN_IN0  : 0) |
+            (gpio_get_level(CART_PIN_ACC_IN1)  ? ESP_LINK_CART_ACC_PIN_IN1  : 0);
+    }
 }
 
 /* ---------------------------------------------------------- peek / poke -- */

@@ -259,6 +259,9 @@ void esp_link_dump_sd_status(void);
  * a lockstep firmware bump on both chips. */
 bool esp_link_cart_power(uint8_t mode, uint32_t clock_hz,
                          uint8_t settle_us, uint8_t access_us, int32_t *err);
+/* Same, with ESP_LINK_CART_PWRF_* flags (fw 1.57+; an older ESP ignores them). */
+bool esp_link_cart_power_ex(uint8_t mode, uint8_t flags, uint32_t clock_hz,
+                            uint8_t settle_us, uint8_t access_us, int32_t *err);
 
 /* Loopback the shift-register path with NO CARTRIDGE INSERTED. Run it in
  * ACCESSORY mode: the mux then points the connector's data pins at the RP2350
@@ -341,6 +344,17 @@ void esp_link_dump_cart_status(void);
  * and always powers the slot back down on the way out -- including on every
  * failure path, because that is what disables cartridge SRAM first. */
 void esp_link_cart_bringup_test(void);
+#endif
+
+#if ESP_ACC_PORT_TEST
+/* Accessory-port pin check (docs/accessory-port.md), for a multimeter on an
+ * EMPTY slot. Interactive over the serial console: runs only if p arrives
+ * within ESP_ACC_PORT_START_WAIT_MS, then each step names the GB cart pins to
+ * meter and waits for p (q quits). D1/PHI/AUD are printed live, the I2C
+ * bus is scanned, the SPI lines are held at known averages and then looped
+ * back (jumper D6 -> D7). Feeds the watchdog, and always powers the slot back
+ * down. */
+void esp_link_acc_port_test(void);
 #endif
 
 #if ESP_CART_FLASH_ID_TEST

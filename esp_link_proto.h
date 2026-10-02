@@ -485,9 +485,13 @@ typedef struct {
  * first life, and finding its ceiling must not cost a lockstep firmware version
  * bump on both chips (same reasoning as esp_link_sd_take_t.clock_hz). 0 => the
  * ESP default. Ignored for PWR_OFF. */
+/* CART_POWER flags (fw 1.57+; an older ESP ignores the byte, so ACC_EN simply
+ * stays low on one). */
+#define ESP_LINK_CART_PWRF_ACC_EN   0x01u  /* ACCESSORY mode: raise ACC_EN (D0)  */
+
 typedef struct {
     uint8_t  mode;       /* ESP_LINK_CART_PWR_*                               */
-    uint8_t  flags;      /* reserved                                          */
+    uint8_t  flags;      /* ESP_LINK_CART_PWRF_*                              */
     /* Bus cycle shaping, microseconds, 0 => the ESP default. Runtime for the
      * same reason clock_hz is: these two numbers are most of the dump time
      * (they are paid once per BYTE), and finding how low a given cartridge
@@ -711,8 +715,17 @@ typedef struct {
     uint16_t xfer8_ns;
     uint16_t xfer32_ns;
     uint16_t reg_ns;
-    uint16_t reserved2;
+    /* Accessory-port pin levels, sampled when the status is built (fw 1.57+,
+     * was `reserved2`, so a 1.56 ESP answers 0 -- i.e. ACC_PIN_VALID clear).
+     * Raw logic levels, NOT asserted-ness: ACC_nINT reads 1 when idle. */
+    uint16_t acc_pins;
 } esp_link_cart_status_t;
+
+#define ESP_LINK_CART_ACC_PIN_EN     0x0001u  /* ACC_EN as driven (D0, pin 22)   */
+#define ESP_LINK_CART_ACC_PIN_nINT   0x0002u  /* ACC_nINT level (D1, pin 23)     */
+#define ESP_LINK_CART_ACC_PIN_IN0    0x0004u  /* ACC_IN0 level (pin 2)           */
+#define ESP_LINK_CART_ACC_PIN_IN1    0x0008u  /* ACC_IN1 level (pin 31)          */
+#define ESP_LINK_CART_ACC_PIN_VALID  0x8000u  /* the ESP sampled these at all    */
 
 #define ESP_LINK_CART_TUNE_RAN       0x01u  /* the ladder ran (max clock > 10 MHz) */
 #define ESP_LINK_CART_TUNE_NONE      0x02u  /* nothing read the logo: 10 MHz fallback */
