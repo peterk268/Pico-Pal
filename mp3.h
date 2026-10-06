@@ -4327,6 +4327,25 @@ static void mp3_restore_view_ctx(void)
 {
     g_resume_view_pos_ok  = false;
     g_resume_land_on_list = false;
+
+    // Load the library from music_db.bin on EVERY launch, not only when the
+    // saved view/context needs it. Cache-only, so it never scans (finding D).
+    // Done here because audio hasn't started yet: left to the first
+    // Albums/Artists switch, the same load runs mid-playback inside
+    // mp3_apply_nav_change() with nothing feeding the I2S DMA -- an audible gap
+    // every session even though the cache was perfectly good. Now that switch
+    // finds lib_ready() and returns at once. A stale cache is still discarded
+    // here (all-or-nothing), so new files still get scanned on that first
+    // switch -- that pause is the real "library changed" case.
+    //
+    // This also covers the persisted queue contexts: queue_nav[k] can be ALBUMS
+    // while both the view and the context are SONGS, and without a loaded
+    // library mp3_ctx_adopt_queued() degrades the entry to Songs when it pops.
+    const uint64_t t_lib = time_us_64();
+    const bool have_lib = mp3_library_load_cached();
+    printf("[LIB] boot cache load: %s in %llu ms\n", have_lib ? "ready" : "not ready",
+           (unsigned long long)((time_us_64() - t_lib) / 1000ULL));
+
     if (!g_resume_has_view) return;
 
     // Was a LIST on screen at power-off, or Now Playing? A v3 file has no
@@ -4337,23 +4356,6 @@ static void mp3_restore_view_ctx(void)
 #else
     g_resume_land_on_list = false;      // always launch on Now Playing
 #endif
-
-    // The library is needed to browse a restored Albums/Artists nav and to
-    // resolve a group playback context. A pure Songs session needs none of it --
-    // but it can still have a row to come back to, which is why this no longer
-    // returns early.
-    bool want_lib = (g_resume.view_nav != MP3_NAV_SONGS) ||
-                    (g_resume.ctx_nav  != MP3_NAV_SONGS);
-    // ...and so does a QUEUED entry: queue_nav[k] can be ALBUMS while both the
-    // view and the context are SONGS (queue a track from an album, walk back to
-    // All Songs, power off). Without this the library never loads at boot --
-    // mp3_library_ensure() has exactly one caller, mp3_apply_nav_change() -- so
-    // mp3_ctx_adopt_queued()'s !lib_ready() test degrades the entry to Songs
-    // when it pops, and queue_nav/queue_hash, whose only reason to exist is this
-    // path, could never once resolve.
-    for (uint8_t k = 0; !want_lib && k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++)
-        want_lib = (g_resume.queue_nav[k] != MP3_NAV_SONGS);
-    const bool have_lib = want_lib ? mp3_library_load_cached() : true;
 
     // ── the nav: a PREFERENCE, restored whichever screen was up ──
     if (have_lib &&
