@@ -11,6 +11,8 @@ void sleep_and_shutdown_peripherals();
 void gpio_write(uint8_t gpio_num, bool value);
 void start_lcd(bool button_leds_restore, bool start_core1);
 void shutdown_lcd(bool button_leds_restore, bool shutdown_core1);
+// Defined in mp3.h (it needs the Music dim state), used by leds.h.
+uint16_t pwr_led_tied_level(void);
 void draw_now_playing(lv_obj_t *parent);
 void draw_track_list(lv_obj_t *list,
                      char filenames[][256],

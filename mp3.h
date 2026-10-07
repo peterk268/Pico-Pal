@@ -755,6 +755,24 @@ static void mp3_dim_drop_silent(void) {
     }
 }
 
+// Level the PWR LED goes back to when the low-battery flash ends (TIE_PWR_LED_TO_LCD).
+// It mirrors the backlight the user CHOSE, not the live lcd_led_duty_cycle, which is
+// held down temporarily in two places:
+//   - panel off (shutdown_lcd / any SD op): set_sd_busy() zeroes it and keeps the
+//     real value in sd_prev_lcd_led_duty_cycle;
+//   - Music Always-On dim: faded to MP3_DIM_LCD_DUTY (13/6400), real value in
+//     mp3_dim_saved_lcd.
+// Restoring from the live value latched the PWR LED off whenever the battery climbed
+// back over LOW_POWER_THRESHOLD during either, and nothing re-ties it afterwards.
+// Dim is checked first: a panel-off taken from dim captured the dim level.
+uint16_t pwr_led_tied_level(void) {
+    if (g_mp3_dimmed && mp3_dim_touched_lcd) return mp3_dim_saved_lcd;
+    if (g_mp3_dim_ramp_running && !g_mp3_dimmed) return g_mp3_dim_lcd_target; // fading back up
+    if (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE) && !lcd_keep_alive)
+        return sd_prev_lcd_led_duty_cycle;
+    return lcd_led_duty_cycle;
+}
+
 // ===================================================================
 // Idle check-in: "Still listening?"
 // -------------------------------------------------------------------

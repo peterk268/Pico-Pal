@@ -320,7 +320,10 @@ void setup_pwr_led_flash(uint32_t interval_ms) {
 void remove_pwr_led_flash() {
     cancel_repeating_timer(&pwr_led_timer);
     decrease_pwr_brightness(MAX_BRIGHTNESS); // Turn off LED
-    pwr_led_duty_cycle = TIE_PWR_LED_TO_LCD ? lcd_led_duty_cycle : prev_pwr_led_duty_cycle; // Restore brightness
+    // Tied mode restores the user's CHOSEN backlight level, not the live
+    // lcd_led_duty_cycle -- that reads 0 while the panel is off, which latched
+    // the PWR LED off (see pwr_led_tied_level in mp3.h).
+    pwr_led_duty_cycle = TIE_PWR_LED_TO_LCD ? pwr_led_tied_level() : prev_pwr_led_duty_cycle; // Restore brightness
     increase_pwr_brightness(pwr_led_duty_cycle); // Apply restored brightness
 }
 
