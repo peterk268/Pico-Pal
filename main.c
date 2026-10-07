@@ -978,6 +978,10 @@ restart_rom:
 	putstdio("\n> ");
 	// resetting led timer because of bug
 #if ENABLE_BAT_MONITORING
+	// Stop a flash the launcher started before forgetting it: with low_power
+	// cleared, a battery that recovers never reaches the remove path, so the
+	// orphaned timer kept driving the PWR LED. Still low -> next check restarts it.
+	if (low_power) remove_pwr_led_flash();
 	low_power = false;
 	low_power_shutdown = false;
 #endif

@@ -970,7 +970,7 @@ void shutdown_peripherals(bool keep_i2c) {
     config_iox_ports();
 
     if (!keep_i2c) {
-        remove_pwr_led_flash();
+        cancel_repeating_timer(&pwr_led_timer); // stop the flash only; remove_pwr_led_flash() would relight it
         cancel_repeating_timer(&battery_timer);
         enable_bat_monitor_shutdown();
         i2c_deinit(IOX_I2C_PORT);
