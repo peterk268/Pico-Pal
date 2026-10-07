@@ -1557,7 +1557,8 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 if (is_wav) {
                                     wav_dec = (drwav *)calloc(1, sizeof(drwav));
                                     if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek, wav_fatfs_tell, &stream->file, NULL)) {
-                                        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (wav_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
+                                                  ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -1569,7 +1570,8 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                 } else if (is_flac) {
                                     flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek, flac_fatfs_tell, &stream->file, NULL);
                                     if (flac_dec) {
-                                        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (flac_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
+                                                  ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -1584,7 +1586,8 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                                     if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                                    stream, &s_drmp3_alloc)) {
                                         mp3_dec_inited = true;
-                                        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+                                        pcm_buf = (mp3_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
+                                                  ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
                                         if (pcm_buf) {
                                             audio_available = true;
                                             audio_open = true;
@@ -1746,7 +1749,8 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 }
                 audio_retry = 0;   // healthy decode → reset the retry budget
                 uint8_t ch = is_wav ? (uint8_t)wav_dec->channels : (is_flac ? (uint8_t)flac_dec->channels : (uint8_t)mp3_dec->channels);
-                mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, ch);
+                mp3_pcm_mono_to_stereo(pcm_buf, frames, ch);   // buffer is stereo from here on
+                mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, 2);
                 i2s_dma_write(&i2s_config, pcm_buf);
                 // DMA write blocks ~139ms — that's our update rate during audio phase
                 continue;  // skip the sleep_ms below when audio is running
@@ -1898,7 +1902,8 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         wav_dec = (drwav *)calloc(1, sizeof(drwav));
         if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek,
                                   wav_fatfs_tell, &stream->file, NULL)) {
-            pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (wav_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
+                      ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, wav_dec->sampleRate, false);
                 ok = true;
@@ -1908,7 +1913,8 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek,
                                flac_fatfs_tell, &stream->file, NULL);
         if (flac_dec) {
-            pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (flac_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
+                      ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, flac_dec->sampleRate, false);
                 ok = true;
@@ -1920,7 +1926,8 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
                                    stream, &s_drmp3_alloc)) {
             mp3_dec_inited = true;
-            pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+            pcm_buf = (mp3_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
+                      ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
             if (pcm_buf) {
                 i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
                 ok = true;
@@ -2089,7 +2096,8 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
         uint8_t ch = is_wav  ? (uint8_t)wav_dec->channels
                    : (is_flac ? (uint8_t)flac_dec->channels
                               : (uint8_t)mp3_dec->channels);
-        mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, ch);
+        mp3_pcm_mono_to_stereo(pcm_buf, frames, ch);   // buffer is stereo from here on
+        mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, 2);
         i2s_dma_write(&i2s_config, pcm_buf);  // blocks ~139 ms — paces the loop
     }
 
