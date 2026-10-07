@@ -64,6 +64,9 @@
 #define A_HOLD_PLAYNEXT_MS       450
 // Keep holding A past this to clear the entire play-next queue
 #define A_HOLD_CLEAR_QUEUE_MS    1500
+// After a hold fires, A must stay released this long before a new press counts,
+// so switch bounce on letting go can't register as a tap and play the track.
+#define A_HOLD_RELEASE_DEBOUNCE_MS 150
 // SELECT on its own: tap opens the music menu, hold past this jumps the list
 // straight back to the playing track (the same thing the menu's "Now Playing /
 // Jump" row does). 450ms matches the A-hold tier so both holds feel the same.
@@ -5971,6 +5974,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
     bool     a_hold_fired  = true;   // tier-1 (queue toggle) armed only by a press edge
     bool     a_clear_fired = true;   // tier-2 (clear queue) armed only by a press edge
     bool     a_press_wake  = false;  // this press only woke the screen
+    // Hold-release latch: set when a hold tier fires, released only after A
+    // has been up continuously for A_HOLD_RELEASE_DEBOUNCE_MS. IOX reads run
+    // undebounced while nINT is asserted, so letting go of a queue hold can
+    // bounce release->press->release -- and that fresh press edge re-armed
+    // a_hold_fired, so the bounce's release played the track just queued.
+    bool     a_hold_latch      = false;
+    uint64_t a_hold_release_us = 0;
 
 #if MP3_SELECT_OPENS_MENU
     // SELECT button: tap (menu) vs hold (jump to the playing track), split the
@@ -6832,7 +6842,19 @@ static play_result_t mp3_play_single_track(const char *filepath,
             // A → tap: play the selected track (or toggle Now Playing).
             //     hold (in the track list): queue the selected track to play
             //     next, without interrupting what's playing now.
-            if (!prev_btn_a && btn_a) {
+            if (a_hold_latch) {
+                if (btn_a) {
+                    a_hold_release_us = now_us;
+                } else {
+                    // Once let go, tier 2 can't fire off a bounce either: a
+                    // release at ~1.4s plus a bounce press would otherwise see
+                    // the original a_press_us cross 1500ms and wipe the queue.
+                    a_clear_fired = true;
+                    if (now_us - a_hold_release_us >= A_HOLD_RELEASE_DEBOUNCE_MS * 1000)
+                        a_hold_latch = false;
+                }
+            }
+            if (!prev_btn_a && btn_a && !a_hold_latch) {
                 a_press_us    = now_us;
                 a_hold_fired  = false;
                 a_clear_fired = false;
@@ -6851,7 +6873,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 g_selected_file >= 0 &&
                 (now_us - a_press_us) / 1000 >= A_HOLD_PLAYNEXT_MS) {
 
-                a_hold_fired = true;
+                a_hold_fired      = true;
+                a_hold_latch      = true;
+                a_hold_release_us = now_us;
                 // A new track (not already queued) can't fit once the queue is full.
                 bool full_add = (mp3_queue_pos(g_selected_file) < 0 &&
                                  g_queue_len >= MP3_QUEUE_MAX);
