@@ -469,6 +469,14 @@ void i2s_stop(i2s_config_t *i2s_config) {
 // Restart I2S after a clock change. Assumes i2s_set_sample_freq() has already been
 // called to update the PIO clock dividers for the new sys clock. Re-enables both SMs
 // in sync so MCLK and BCLK/LRCLK start phase-aligned.
+//
+// UNUSED TODAY (nothing calls i2s_stop/i2s_restart) and NOT frame-safe as written:
+// pio_sm_restart() clears the OSR/shift counters but NOT the PC or X, so the SM
+// resumes wherever i2s_stop() froze it -- possibly mid-frame in the RIGHT half.
+// Under USE_I2S_32BIT (one FIFO word per channel) the next word then lands in the
+// wrong slot and L/R stay SWAPPED for the rest of the session. Before using this,
+// exec a jmp to the program's entry point (keep the add_program offset from
+// i2s_init) after pio_sm_restart(), and feed only whole frames (even word counts).
 void i2s_restart(i2s_config_t *i2s_config) {
     pio_sm_clear_fifos(i2s_config->pio, i2s_config->sm);
     pio_sm_restart(i2s_config->pio, i2s_config->sm);

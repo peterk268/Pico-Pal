@@ -52,23 +52,32 @@ bitloop0:
 public entry_point:
     set x, 14         side 0b11
 
-; 32-bit-per-channel variant. Same waveform shape, but each half-frame is 32 BCLKs
-; instead of 16. One 32-bit FIFO word per channel (autopull threshold stays at 32).
+; 32-bit-per-channel variant. Each half-frame is 32 BCLKs instead of 16, and
+; there is one 32-bit FIFO word per channel (autopull threshold stays at 32).
+;
+; LRCLK polarity is the MIRROR of audio_i2s above, on purpose. The 16-bit program
+; sends the FIFO word's top half under LRCLK=1 (RIGHT), which is correct only
+; because an interleaved int16 L,R pair read as a little-endian uint32 is
+; (R<<16)|L. Here each channel is its own word, in memory order, and every PCM
+; source interleaves L first -- so the FIRST word of a frame must go out under
+; LRCLK=0 (LEFT). A straight copy of the 16-bit waveform swapped L/R.
+;
+; Word order is therefore | word 2n: LEFT (ws=0) | word 2n+1: RIGHT (ws=1) |.
 .program audio_i2s_32
 .side_set 2
 
 bitloop1_32:
-    out pins, 1          side 0b10
-    jmp x-- bitloop1_32  side 0b11
     out pins, 1          side 0b00
-    set x, 30            side 0b01
+    jmp x-- bitloop1_32  side 0b01
+    out pins, 1          side 0b10
+    set x, 30            side 0b11
 
 bitloop0_32:
-    out pins, 1          side 0b00
-    jmp x-- bitloop0_32  side 0b01
     out pins, 1          side 0b10
+    jmp x-- bitloop0_32  side 0b11
+    out pins, 1          side 0b00
 public entry_point_32:
-    set x, 30            side 0b11
+    set x, 30            side 0b01
 
 % c-sdk {
 

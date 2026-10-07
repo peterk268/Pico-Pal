@@ -1835,6 +1835,23 @@ static inline void mp3_zero_pcm_tail(i2s_sample_t *pcm,
     memset(pcm + start, 0, (total - start) * sizeof(i2s_sample_t));
 }
 
+// PCM buffers are ALWAYS interleaved stereo past this point: the I2S feed clocks
+// PCM_FRAME_COUNT * 2 samples per buffer no matter what the file is. Decoders
+// write the file's NATIVE layout, so a mono track filled only the first half --
+// the DMA then played consecutive mono samples as L,R pairs (2x speed, each ear
+// every other sample) followed by a half-buffer of stale audio. Expand in place
+// right after the decode: back-to-front, since sample i lands at 2i/2i+1 >= i, a
+// write never clobbers a not-yet-read sample. >2 channels is rejected at open
+// (it would overrun the stereo-sized buffer during the decode itself).
+static inline uint64_t mp3_pcm_mono_to_stereo(i2s_sample_t *pcm, uint64_t frames,
+                                              uint32_t src_channels) {
+    if (src_channels == 1 && pcm) {
+        for (size_t i = (size_t)frames; i-- > 0; )
+            pcm[2u * i] = pcm[2u * i + 1u] = pcm[i];
+    }
+    return frames;
+}
+
 #if ENABLE_ESP && USE_I2S_32BIT
 // ---------------------------------------------------------------------------
 // 48k -> 44.1k resample for the Bluetooth path.
@@ -4824,18 +4841,25 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
     // Same dispatch the playback loop uses; redefined here because that one is
     // declared further down the file, inside mp3_play_single_track.
 #if USE_I2S_32BIT
-#define DECODE_FRAMES(dst) \
+#define DECODE_FRAMES(dst) mp3_pcm_mono_to_stereo((dst), \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
      : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s32(m4a,  PCM_FRAME_COUNT, (int32_t *)(dst)) \
-               : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst)))
+               : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst))), \
+    DECODE_SRC_CHANNELS)
 #else
-#define DECODE_FRAMES(dst) \
+#define DECODE_FRAMES(dst) mp3_pcm_mono_to_stereo((dst), \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s16(wav,   PCM_FRAME_COUNT, (dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s16(flac, PCM_FRAME_COUNT, (drflac_int16 *)(dst)) \
      : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s16(m4a,  PCM_FRAME_COUNT, (int16_t *)(dst)) \
-               : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst)))
+               : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst))), \
+    DECODE_SRC_CHANNELS)
 #endif
+// The file's native channel count (1 or 2), read off whichever decoder is open.
+// Not `channels`: that is the BUFFER layout, which is stereo after the upmix.
+#define DECODE_SRC_CHANNELS \
+    (is_wav ? (uint32_t)wav->channels : is_flac ? (uint32_t)flac->channels \
+     : is_m4a ? (uint32_t)m4a->channels : (uint32_t)mp3->channels)
 
     // ---- BEGIN verbatim body (was mp3_play_single_track's loop) ----
 #if ENABLE_ESP
@@ -5207,6 +5231,7 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
     // ---- END verbatim body ----
 
 #undef DECODE_FRAMES
+#undef DECODE_SRC_CHANNELS
 #undef last_i2s
 #undef buf_play
 #undef buf_decoding
@@ -5783,6 +5808,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
     }
 
+    // The PCM buffers hold PCM_FRAME_COUNT STEREO frames and the decode writes the
+    // native layout straight into them, so a 3+ channel file would overrun the
+    // buffer during the decode itself. Mono is fine (upmixed after each decode).
+    if (track_channels == 0 || track_channels > 2) {
+        printf("E %u-channel audio unsupported, skipping\n", (unsigned)track_channels);
+        result = PLAY_RESULT_NEXT;
+        goto CLEANUP_MP3;
+    }
+
     if (show_now_playing) {
         draw_now_playing(mp3_list_obj);
     }
@@ -5790,7 +5824,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
     printf("%s: %u Hz, %u ch\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "M4A" : "MP3", track_sample_rate, track_channels);
 #if ALLOW_48KHz_PERFECT_PITCH
     // Switch sys clock for optimal integer I2S divider: 300MHz for 48kHz, 340MHz for everything else.
-    // No-ops if already at the right clock. Handles I2S stop/restart + DAC mute internally.
+    // No-ops if already at the right clock. Handles DAC mute + I2S re-divide internally
+    // (it never stops the PIO SM, so I2S frame alignment survives the switch).
     switch_to_48khz_clock(track_sample_rate == 48000, track_sample_rate, is_muted);
 #endif
     i2s_set_sample_freq(&i2s_config, track_sample_rate, false);
@@ -5801,7 +5836,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
     apply_eq_preset(g_eq_preset);
 #endif
 
-    uint8_t channels = track_channels;
+    // Buffer layout, not the file's: DECODE_FRAMES upmixes mono, so every buffer
+    // past the decode (zero tail, BT tee, BT resampler, I2S) is interleaved stereo.
+    uint8_t channels = 2;
     // Persistent decode buffers — allocated once at max (stereo) size, reused across tracks.
     // Under 32-bit audio the I2S DMA reads these buffers DIRECTLY (i2s_dma_write_direct*),
     // so their placement matters: SRAM means the DMA never touches the QMI, which removes
@@ -5886,18 +5923,25 @@ static play_result_t mp3_play_single_track(const char *filepath,
     i2s_sample_t *buf_decoding = pcmB;
 
 #if USE_I2S_32BIT
-#define DECODE_FRAMES(dst) \
+#define DECODE_FRAMES(dst) mp3_pcm_mono_to_stereo((dst), \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
      : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s32(m4a,  PCM_FRAME_COUNT, (int32_t *)(dst)) \
-               : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst)))
+               : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst))), \
+    DECODE_SRC_CHANNELS)
 #else
-#define DECODE_FRAMES(dst) \
+#define DECODE_FRAMES(dst) mp3_pcm_mono_to_stereo((dst), \
     (is_wav  ? (uint64_t)drwav_read_pcm_frames_s16(wav,   PCM_FRAME_COUNT, (dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s16(flac, PCM_FRAME_COUNT, (drflac_int16 *)(dst)) \
      : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s16(m4a,  PCM_FRAME_COUNT, (int16_t *)(dst)) \
-               : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst)))
+               : (uint64_t)drmp3_read_pcm_frames_s16(mp3,  PCM_FRAME_COUNT, (dst))), \
+    DECODE_SRC_CHANNELS)
 #endif
+// The file's native channel count (1 or 2), read off whichever decoder is open.
+// Not `channels`: that is the BUFFER layout, which is stereo after the upmix.
+#define DECODE_SRC_CHANNELS \
+    (is_wav ? (uint32_t)wav->channels : is_flac ? (uint32_t)flac->channels \
+     : is_m4a ? (uint32_t)m4a->channels : (uint32_t)mp3->channels)
 
     printf("Starting %s stream...\n", is_wav ? "WAV" : is_flac ? "FLAC" : is_m4a ? "M4A" : "MP3");
     if (is_flac && flac)
