@@ -367,6 +367,14 @@ void esp_link_cart_bringup_test(void);
 void esp_link_acc_port_test(void);
 #endif
 
+#if ESP_ACC_OLED_TEST
+/* Accessory I2C demo: a 0.96" SSD1306 OLED on D2/SCL (pin 24) + D3/SDA
+ * (pin 25), powered from VDD (pin 1) in ACCESSORY mode. Same p-to-start gate
+ * as the port test; animates a test card until p, shows all-pixels-on until
+ * p again, then powers the slot down. */
+void esp_link_acc_oled_test(void);
+#endif
+
 #if ESP_CART_FLASH_ID_TEST
 /* Flashing step 1 (docs/cart-flashing.md §4): ask the cartridge's flash chip
  * what it is, using the JEDEC software-ID and CFI query sequences.
