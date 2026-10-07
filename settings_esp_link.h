@@ -405,6 +405,22 @@
 #error "ESP_ACC_PORT_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
 #endif
 
+/* Accessory I2C demo: drive a 0.96" SSD1306 OLED module wired to the cart
+ * edge (VCC->pin 1, GND->32, SCL->D2 pin 24, SDA->D3 pin 25). Runs at boot
+ * after ESP_ACC_PORT_TEST, behind the same p-within-10s gate. HEIGHT is 64 for
+ * the common 128x64 module, 32 for the 128x32 strip.
+ * OFF: PASSED on hardware 2026-10-07 -- 128x64 module at 0x3C, card + all
+ * five animations + all-pixels-on clean. */
+#ifndef ESP_ACC_OLED_TEST
+#define ESP_ACC_OLED_TEST 0
+#endif
+#ifndef ESP_ACC_OLED_HEIGHT
+#define ESP_ACC_OLED_HEIGHT 64
+#endif
+#if ESP_ACC_OLED_TEST && !ENABLE_CART_PORT
+#error "ESP_ACC_OLED_TEST needs ENABLE_CART_PORT (a v6 board) - see board_rev.h"
+#endif
+
 #if ESP_CART_PROBE_TEST && !ESP_CART_BRINGUP_TEST
 #error "ESP_CART_PROBE_TEST is ladder step C and runs inside ESP_CART_BRINGUP_TEST - turn that on too"
 #endif

@@ -488,6 +488,13 @@ int main(void)
 	watchdog_update();
 #endif
 
+#if ENABLE_CART_PORT && ESP_ACC_OLED_TEST
+	// Accessory I2C demo: SSD1306 OLED on D2/D3. Same placement and reason as
+	// the port test above.
+	esp_link_acc_oled_test();
+	watchdog_update();
+#endif
+
 #if ENABLE_CART_PORT && ESP_CART_FLASH_ID_TEST
 	// Flashing step 1 (docs/cart-flashing.md §4): JEDEC software-ID + CFI query
 	// against the cartridge's flash chip. Read-only with respect to the flash

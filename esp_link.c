@@ -1514,7 +1514,7 @@ done:
 }
 #endif /* ESP_CART_BRINGUP_TEST */
 
-#if ESP_ACC_PORT_TEST
+#if ESP_ACC_PORT_TEST || ESP_ACC_OLED_TEST
 /* ---- Accessory-port pin check (docs/accessory-port.md) --------------------
  *
  * A meter test, not a pass/fail: most of what it proves is a voltage on a cart
@@ -1657,7 +1657,9 @@ static bool acc_start_gate(uint32_t ms)
     }
     return false;
 }
+#endif /* ESP_ACC_PORT_TEST || ESP_ACC_OLED_TEST */
 
+#if ESP_ACC_PORT_TEST
 static void acc_i2c_scan(void)
 {
     static const struct { uint8_t addr; const char *name; } known[] = {
@@ -1893,6 +1895,407 @@ quit:
     printf("===== ACCESSORY PORT TEST DONE =====\n\n");
 }
 #endif /* ESP_ACC_PORT_TEST */
+
+#if ESP_ACC_OLED_TEST
+/* ---- Accessory I2C demo: a 0.96" SSD1306 OLED on the cart edge -------------
+ *
+ * Wiring (cart edge pins, pin 1 = VDD): VCC -> VDD (1), GND -> GND (32),
+ * SCL -> D2 (24), SDA -> D3 (25). The mux only joins D2/D3 to the console's
+ * i2c1 bus in ACCESSORY mode, so the slot sits at 3.3 V for the whole test and
+ * is powered down on every way out. The module's own pull-ups go to that
+ * 3.3 V, in parallel with the bus's -- fine at 400 kHz. */
+#define OLED_W      128
+#define OLED_H      ESP_ACC_OLED_HEIGHT
+#define OLED_PAGES  (OLED_H / 8)
+
+static uint8_t s_oled_addr;
+static uint8_t s_oled_tx[1 + OLED_W * OLED_PAGES];   /* 0x40 + framebuffer */
+static uint8_t *const s_oled_fb = &s_oled_tx[1];
+
+/* Classic 5x7, columns LSB = top. Space, '-', '.', '0'-':', 'A'-'Z' only. */
+static const uint8_t s_oled_font[][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46},
+    {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
+    {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03}, {0x36,0x49,0x49,0x49,0x36},
+    {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00},
+    {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01},
+    {0x3E,0x41,0x49,0x49,0x7A}, {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00},
+    {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
+    {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46},
+    {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F},
+    {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F}, {0x63,0x14,0x08,0x14,0x63},
+    {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43},
+};
+
+static const uint8_t *oled_glyph(char c)
+{
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c == '-') return s_oled_font[1];
+    if (c == '.') return s_oled_font[2];
+    if (c >= '0' && c <= ':') return s_oled_font[3 + (c - '0')];
+    if (c >= 'A' && c <= 'Z') return s_oled_font[14 + (c - 'A')];
+    return s_oled_font[0];
+}
+
+static void oled_px(int x, int y, bool on)
+{
+    if (x < 0 || x >= OLED_W || y < 0 || y >= OLED_H) return;
+    uint8_t *b = &s_oled_fb[(y / 8) * OLED_W + x];
+    if (on) *b |= (uint8_t)(1u << (y & 7));
+    else    *b &= (uint8_t)~(1u << (y & 7));
+}
+
+static void oled_text(int x, int y, const char *s, int scale)
+{
+    for (; *s; s++, x += 6 * scale) {
+        const uint8_t *g = oled_glyph(*s);
+        for (int cx = 0; cx < 5; cx++)
+            for (int cy = 0; cy < 7; cy++)
+                if (g[cx] & (1u << cy))
+                    for (int sx = 0; sx < scale; sx++)
+                        for (int sy = 0; sy < scale; sy++)
+                            oled_px(x + cx * scale + sx, y + cy * scale + sy, true);
+    }
+}
+
+static void oled_rect(int x0, int y0, int x1, int y1)
+{
+    for (int x = x0; x <= x1; x++) { oled_px(x, y0, true); oled_px(x, y1, true); }
+    for (int y = y0; y <= y1; y++) { oled_px(x0, y, true); oled_px(x1, y, true); }
+}
+
+/* Control byte 0x00 = every following byte is a command. Bounded, like the
+ * scan: a stuck bus must not hang boot. */
+static bool oled_cmds(const uint8_t *cmds, size_t n)
+{
+    uint8_t buf[32];
+    if (n + 1 > sizeof(buf)) return false;
+    buf[0] = 0x00;
+    memcpy(&buf[1], cmds, n);
+    return i2c_write_timeout_us(ACC_I2C, s_oled_addr, buf, n + 1, false, 5000)
+           == (int)(n + 1);
+}
+
+static bool oled_flush(void)
+{
+    static const uint8_t win[] = { 0x21, 0, OLED_W - 1, 0x22, 0, OLED_PAGES - 1 };
+    if (!oled_cmds(win, sizeof(win))) return false;
+    s_oled_tx[0] = 0x40;   /* control byte: data stream */
+    /* 1025 bytes at 400 kHz ~= 23 ms. */
+    return i2c_write_timeout_us(ACC_I2C, s_oled_addr, s_oled_tx,
+                                sizeof(s_oled_tx), false, 60000)
+           == (int)sizeof(s_oled_tx);
+}
+
+static bool oled_probe(uint8_t addr)
+{
+    const uint8_t nop[2] = { 0x00, 0xE3 };
+    return i2c_write_timeout_us(ACC_I2C, addr, nop, 2, false, 2000) == 2;
+}
+
+static void oled_draw_card(uint32_t frame, uint32_t errors)
+{
+    char line[24];
+    memset(s_oled_fb, 0, OLED_W * OLED_PAGES);
+    oled_rect(0, 0, OLED_W - 1, OLED_H - 1);
+    oled_text(4, 3, "PICO PAL", 1);
+    if (OLED_H >= 64) {
+        oled_text(4, 13, "ACCESSORY PORT", 1);
+        oled_text(4, 25, "OLED OK", 2);
+        snprintf(line, sizeof(line), "F %lu E %lu",
+                 (unsigned long)frame, (unsigned long)errors);
+        oled_text(4, 43, line, 1);
+        /* Bouncing block: a frozen screen is obvious at a glance. */
+        int span = OLED_W - 2 - 8, x = (int)(frame % (2u * span));
+        if (x > span) x = 2 * span - x;
+        for (int dx = 0; dx < 8; dx++)
+            for (int dy = 0; dy < 6; dy++)
+                oled_px(1 + x + dx, 54 + dy, true);
+    } else {
+        snprintf(line, sizeof(line), "OK F %lu E %lu",
+                 (unsigned long)frame, (unsigned long)errors);
+        oled_text(4, 14, line, 1);
+    }
+}
+
+/* ---- Demo animations, one per p press after the card --------------------- */
+#include <math.h>
+#include <stdlib.h>   /* abs() */
+
+static int8_t   s_sin8[256];          /* sin * 127, 256 steps per turn */
+static uint8_t  s_oled_prev[OLED_W * OLED_PAGES];   /* life: last generation */
+static uint32_t s_rng = 0x1234567u;
+
+static uint32_t oled_rand(void)
+{
+    s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5;
+    return s_rng;
+}
+
+static bool oled_get(const uint8_t *fb, int x, int y)
+{
+    x = (x + OLED_W) % OLED_W;   /* wraps: life is a torus */
+    y = (y + OLED_H) % OLED_H;
+    return (fb[(y / 8) * OLED_W + x] >> (y & 7)) & 1u;
+}
+
+static void oled_line(int x0, int y0, int x1, int y1)
+{
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        oled_px(x0, y0, true);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* Warp starfield: stars fly out from the centre, near ones drawn 2x2. */
+#define OLED_STARS 96
+static struct { int16_t x, y; int16_t z; } s_stars[OLED_STARS];
+
+static void oled_star_spawn(int i, bool anywhere)
+{
+    s_stars[i].x = (int16_t)((int)(oled_rand() % 1024u) - 512);
+    s_stars[i].y = (int16_t)((int)(oled_rand() % 1024u) - 512);
+    s_stars[i].z = anywhere ? (int16_t)(16 + oled_rand() % 1008u) : 1024;
+}
+
+static void oled_draw_stars(uint32_t sf)
+{
+    if (sf == 0)
+        for (int i = 0; i < OLED_STARS; i++) oled_star_spawn(i, true);
+    memset(s_oled_fb, 0, OLED_W * OLED_PAGES);
+    for (int i = 0; i < OLED_STARS; i++) {
+        s_stars[i].z -= 14;
+        if (s_stars[i].z < 16) { oled_star_spawn(i, false); continue; }
+        int sx = OLED_W / 2 + s_stars[i].x * 64 / s_stars[i].z;
+        int sy = OLED_H / 2 + s_stars[i].y * 64 / s_stars[i].z;
+        if (sx < 0 || sx >= OLED_W || sy < 0 || sy >= OLED_H) {
+            oled_star_spawn(i, false);
+            continue;
+        }
+        oled_px(sx, sy, true);
+        if (s_stars[i].z < 300) {
+            oled_px(sx + 1, sy, true);
+            oled_px(sx, sy + 1, true);
+            oled_px(sx + 1, sy + 1, true);
+        }
+    }
+}
+
+/* Spinning wireframe cube. */
+static void oled_draw_cube(uint32_t sf)
+{
+    static const int8_t v[8][3] = {
+        {-1,-1,-1}, { 1,-1,-1}, { 1, 1,-1}, {-1, 1,-1},
+        {-1,-1, 1}, { 1,-1, 1}, { 1, 1, 1}, {-1, 1, 1},
+    };
+    static const uint8_t e[12][2] = {
+        {0,1},{1,2},{2,3},{3,0}, {4,5},{5,6},{6,7},{7,4}, {0,4},{1,5},{2,6},{3,7},
+    };
+    float a = sf * 0.045f, b = sf * 0.031f;
+    float ca = cosf(a), sa = sinf(a), cb = cosf(b), sb = sinf(b);
+    float f = OLED_H * 0.6f;
+    int px[8], py[8];
+    for (int i = 0; i < 8; i++) {
+        float x = v[i][0], y = v[i][1], z = v[i][2];
+        float x1 = x * ca + z * sa,  z1 = -x * sa + z * ca;   /* yaw   */
+        float y1 = y * cb - z1 * sb, z2 = y * sb + z1 * cb;   /* pitch */
+        float d = z2 + 4.0f;
+        px[i] = OLED_W / 2 + (int)(x1 * f / d);
+        py[i] = OLED_H / 2 + (int)(y1 * f / d);
+    }
+    memset(s_oled_fb, 0, OLED_W * OLED_PAGES);
+    for (int i = 0; i < 12; i++)
+        oled_line(px[e[i][0]], py[e[i][0]], px[e[i][1]], py[e[i][1]]);
+}
+
+/* Plasma, ordered-dithered (4x4 Bayer) to fake 17 grey levels. */
+static void oled_draw_plasma(uint32_t sf)
+{
+    static const uint8_t bayer[4][4] = {
+        { 0, 8, 2,10}, {12, 4,14, 6}, { 3,11, 1, 9}, {15, 7,13, 5},
+    };
+    uint8_t t = (uint8_t)(sf * 3u);
+    memset(s_oled_fb, 0, OLED_W * OLED_PAGES);
+    for (int y = 0; y < OLED_H; y++) {
+        for (int x = 0; x < OLED_W; x++) {
+            int s = s_sin8[(uint8_t)(x * 3 + t)]
+                  + s_sin8[(uint8_t)(y * 5 - 2 * t)]
+                  + s_sin8[(uint8_t)((x + y) * 2 + t)]
+                  + s_sin8[(uint8_t)(s_sin8[(uint8_t)(x * 2)] + y * 4 + t)];
+            int level = (s + 508) * 17 / 1017;   /* 0..16 */
+            if (level > bayer[y & 3][x & 3]) oled_px(x, y, true);
+        }
+    }
+}
+
+/* Conway's Life on a torus; reseeds every ~20 s or if it dies out. */
+static void oled_draw_life(uint32_t sf)
+{
+    if (sf % 400u == 0) {
+        for (size_t i = 0; i < sizeof(s_oled_prev); i++)
+            s_oled_fb[i] = (uint8_t)(oled_rand() & oled_rand());   /* ~25% alive */
+        return;
+    }
+    memcpy(s_oled_prev, s_oled_fb, sizeof(s_oled_prev));
+    memset(s_oled_fb, 0, OLED_W * OLED_PAGES);
+    unsigned alive = 0;
+    for (int y = 0; y < OLED_H; y++) {
+        for (int x = 0; x < OLED_W; x++) {
+            int n = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if ((dx || dy) && oled_get(s_oled_prev, x + dx, y + dy)) n++;
+            bool live = oled_get(s_oled_prev, x, y);
+            if (n == 3 || (live && n == 2)) { oled_px(x, y, true); alive++; }
+        }
+    }
+    if (alive < 8)
+        for (size_t i = 0; i < sizeof(s_oled_prev); i++)
+            s_oled_fb[i] = (uint8_t)(oled_rand() & oled_rand());
+}
+
+/* Sine scroller: big text riding a wave, with a wave line under it. */
+static void oled_draw_scroller(uint32_t sf)
+{
+    static const char msg[] = "PICO PAL - ACCESSORY PORT - OLED ON D2 D3 -   ";
+    const int cw = 12, total = (int)(sizeof(msg) - 1) * cw;
+    int off = (int)((sf * 2u) % (uint32_t)total);
+    int amp = OLED_H / 2 - 10;
+    memset(s_oled_fb, 0, OLED_W * OLED_PAGES);
+    for (int i = 0; i < (int)sizeof(msg) - 1; i++) {
+        int x = i * cw - off;
+        if (x < -cw) x += total;            /* wrap the tail round */
+        if (x >= OLED_W) continue;
+        int y = OLED_H / 2 - 7 + s_sin8[(uint8_t)(x * 2 + sf * 4u)] * amp / 127;
+        char ch[2] = { msg[i], 0 };
+        oled_text(x, y, ch, 2);
+    }
+    for (int x = 0; x < OLED_W; x++)
+        oled_px(x, OLED_H - 3 + s_sin8[(uint8_t)(x * 8 - sf * 6u)] * 2 / 127, true);
+}
+
+void esp_link_acc_oled_test(void)
+{
+    printf("\n===== ACCESSORY OLED TEST (SSD1306 on D2/D3) =====\n");
+    printf("[oled] Wire VCC->VDD(1) GND->GND(32) SCL->D2(24) SDA->D3(25).\n");
+    printf("[oled] Press p within %u s to run it. Any other key, or no "
+           "terminal, skips it.\n", (unsigned)(ESP_ACC_PORT_START_WAIT_MS / 1000));
+    if (!acc_start_gate(ESP_ACC_PORT_START_WAIT_MS)) {
+        printf("[oled] skipped.\n===== ACCESSORY OLED TEST SKIPPED =====\n\n");
+        return;
+    }
+    if (!acc_power(ESP_LINK_CART_PWR_ACCESSORY, ESP_LINK_CART_PWRF_ACC_EN,
+                   "accessory mode")) {
+        goto off;
+    }
+    /* Module LDO + the SSD1306's RC reset. */
+    for (int i = 0; i < 10; i++) { sleep_ms(10); watchdog_update(); }
+
+    s_oled_addr = 0;
+    if (oled_probe(0x3C))      s_oled_addr = 0x3C;
+    else if (oled_probe(0x3D)) s_oled_addr = 0x3D;
+    if (!s_oled_addr) {
+        printf("[oled] FAIL: nothing at 0x3C or 0x3D. Check VCC on pin 1 "
+               "(3.3 V?) and SCL/SDA not swapped.\n");
+        goto off;
+    }
+    printf("[oled] found at 0x%02X, %dx%d\n", s_oled_addr, OLED_W, OLED_H);
+
+    const uint8_t init[] = {
+        0xAE,                         /* display off                      */
+        0xD5, 0x80,                   /* clock div                        */
+        0xA8, OLED_H - 1,             /* multiplex                        */
+        0xD3, 0x00,                   /* display offset                   */
+        0x40,                         /* start line 0                     */
+        0x8D, 0x14,                   /* charge pump ON (no 7-9 V supply) */
+        0x20, 0x00,                   /* horizontal addressing            */
+        0xA1, 0xC8,                   /* segment remap + COM scan dec     */
+        0xDA, (OLED_H == 64) ? 0x12 : 0x02,  /* COM pins                  */
+        0x81, 0xCF,                   /* contrast                         */
+        0xD9, 0xF1,                   /* precharge                        */
+        0xDB, 0x40,                   /* VCOMH                            */
+        0xA4, 0xA6, 0x2E,             /* RAM display, normal, no scroll   */
+        0xAF,                         /* display on                       */
+    };
+    if (!oled_cmds(init, sizeof(init))) {
+        printf("[oled] FAIL: init sequence NAKed / timed out\n");
+        goto off;
+    }
+
+    for (int i = 0; i < 256; i++)
+        s_sin8[i] = (int8_t)lrintf(127.0f * sinf(i * (2.0f * 3.14159265f / 256.0f)));
+    s_rng ^= time_us_32();
+
+    static const char *const stages[] = {
+        "test card", "starfield", "cube", "plasma", "life", "scroller",
+        "all pixels ON -- look for dead rows/columns",
+    };
+    enum { N_STAGES = sizeof(stages) / sizeof(stages[0]) };
+    printf("[oled] p = next animation, q = quit. Stage 1/%d: %s\n",
+           N_STAGES, stages[0]);
+    acc_drain_input();
+    uint32_t frame = 0, sf = 0, errors = 0, t0 = now_ms();
+    int stage = 0;
+    for (;;) {
+        int c = getchar_timeout_us(0);
+        if (c == 'q' || c == 'Q') break;
+        if (c == 'p' || c == 'P') {
+            acc_drain_input();
+            if (++stage == N_STAGES) break;
+            sf = 0;
+            t0 = now_ms();
+            printf("[oled] Stage %d/%d: %s%s\n", stage + 1, N_STAGES,
+                   stages[stage], stage == N_STAGES - 1 ? ". p = done." : "");
+            if (stage == N_STAGES - 1) {
+                const uint8_t all_on = 0xA5;
+                if (!oled_cmds(&all_on, 1)) errors++;
+            }
+        }
+        if (stage < N_STAGES - 1) {
+            switch (stage) {
+            case 0: oled_draw_card(frame, errors); break;
+            case 1: oled_draw_stars(sf);           break;
+            case 2: oled_draw_cube(sf);            break;
+            case 3: oled_draw_plasma(sf);          break;
+            case 4: oled_draw_life(sf);            break;
+            case 5: oled_draw_scroller(sf);        break;
+            }
+            if (!oled_flush()) errors++;
+            frame++;
+            if ((++sf % 100u) == 0) {
+                uint32_t dt = now_ms() - t0;
+                printf("[oled] %s: %lu frames, %lu errors, %lu.%lu fps\n",
+                       stages[stage], (unsigned long)frame, (unsigned long)errors,
+                       (unsigned long)(100000u / dt),
+                       (unsigned long)((1000000u / dt) % 10u));
+                t0 = now_ms();
+            }
+        } else {
+            sleep_ms(10);
+        }
+        watchdog_update();
+    }
+    const uint8_t off_cmds[] = { 0xA4, 0xAE };
+    oled_cmds(off_cmds, sizeof(off_cmds));
+    printf("[oled] %lu frames, %lu I2C errors\n",
+           (unsigned long)frame, (unsigned long)errors);
+
+off:
+    if (!acc_power(ESP_LINK_CART_PWR_OFF, 0, "power down")) {
+        printf("[oled] *** WARNING: the slot may still be POWERED.\n");
+    }
+    printf("===== ACCESSORY OLED TEST DONE =====\n\n");
+}
+#endif /* ESP_ACC_OLED_TEST */
 
 #if ESP_CART_FLASH_ID_TEST
 /* ---- Flashing step 1: the JEDEC software-ID probe (cart-flashing.md 4) -----
