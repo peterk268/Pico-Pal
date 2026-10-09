@@ -747,6 +747,29 @@ static bool cart_pick_backup(const cart_saves_t *s, const char *base,
 
 // ---------------------------------------------------------------- the session
 
+// Can the slot have 5 V? Without the OTG boost (BOARD_HAS_OTG 0) it is USB VBUS
+// or nothing, and a missing cable reads as "no cartridge" exactly as it always
+// has. With it, the ESP boosts the battery for every CART_POWER, and the BQ will
+// not start below VBATLOWV_OTG (3.0-3.15 V rising, SLUSDF7A 8.5) -- a pack that
+// close to it then sags further under a cart. 3.4 V is docs/usb-c-otg.md's
+// floor, which the shutdown at BATTERY_VOLTAGE_SHUTDOWN_mV never gets near
+// enforcing. A charger on VBUS powers the slot itself (the boost will not start
+// over a live VBUS, 9.3.4), so charge current waives it.
+#define CART_WHY_BATTERY "Battery too low"
+#if BOARD_HAS_OTG
+#define CART_OTG_MIN_mV 3400
+static bool cart_5v_ok(void) {
+    const uint16_t mv = read_voltage_mV();
+    if (mv >= CART_OTG_MIN_mV) return true;
+    const int16_t ma = get_average_current_mA();
+    printf("[cart_app] battery %u mV (< %u), %d mA: %s\n", mv, CART_OTG_MIN_mV,
+           ma, ma > 0 ? "charging, slot runs off VBUS" : "refusing the boost");
+    return ma > 0;
+}
+#else
+static bool cart_5v_ok(void) { return true; }
+#endif
+
 typedef struct {
     sd_card_t *pSD;
     uint32_t   unix_time;
@@ -760,6 +783,9 @@ typedef struct {
 static bool cart_sess_open(cart_sess_t *s, const char **why) {
     memset(s, 0, sizeof(*s));
     s->pSD = sd_get_by_num(0);
+
+    // Before anything that has to be undone: nothing is leased or powered yet.
+    if (!cart_5v_ok()) { *why = CART_WHY_BATTERY; return false; }
 
     cart_step();
     if (!sd_mount_retry("cart_app")) { *why = "SD card not readable"; return false; }
@@ -3495,6 +3521,7 @@ bool cart_play_launch(const char **why_out) {
     // ---- what is in the slot ----
     // Pressing A on this row is the user saying "use the slot", which is what
     // puts 5 V on the connector -- the thing the Cart app's gate screen asks for.
+    if (!cart_5v_ok()) { why = CART_WHY_BATTERY; goto out; }
     if (!cart_play_probe(&c->info, &opened)) {
         why = !opened            ? CART_PLAY_WHY_PORT
             : !c->info.logo_ok   ? CART_PLAY_WHY_NO_CART

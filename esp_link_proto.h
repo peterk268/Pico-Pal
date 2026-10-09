@@ -492,11 +492,13 @@ typedef struct {
  * high) parks the TPS2116 in shutdown. A board constant (board_rev.h
  * BOARD_CART_PR1_INVERTED), sent on EVERY CART_POWER. */
 #define ESP_LINK_CART_PWRF_PR1_INV  0x02u
-/* fw 1.59+: the board drives the cart's nRD from ESP GPIO5, not GPIO4. GPIO4
- * is then the BQ25616J OTG enable (docs/usb-c-otg.md). A board constant
- * (board_rev.h BOARD_CART_NRD_GPIO5), sent on EVERY CART_POWER. The ESP drives
- * neither pin until the first one arrives. */
-#define ESP_LINK_CART_PWRF_NRD_GPIO5 0x04u
+/* fw 1.59+: the board has the BQ25616J OTG boost on ESP GPIO4, so the cart's
+ * nRD is on GPIO5 instead (docs/usb-c-otg.md). fw 1.60+ also raises the boost
+ * for CART mode and drops it on the way back to OFF. A board constant
+ * (board_rev.h BOARD_HAS_OTG), sent on EVERY CART_POWER. The ESP drives neither
+ * pin until the first one arrives. Was ESP_LINK_CART_PWRF_NRD_GPIO5; same bit,
+ * so a 1.59 ESP still places nRD from it (it just never boosts). */
+#define ESP_LINK_CART_PWRF_OTG      0x04u
 
 typedef struct {
     uint8_t  mode;       /* ESP_LINK_CART_PWR_*                               */
