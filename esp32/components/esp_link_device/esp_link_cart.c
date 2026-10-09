@@ -42,6 +42,17 @@
 
 #define CART_RAIL_SETTLE_MS  10  /* TPS2116 soft start is ~1.3 ms; be lazy    */
 
+/* OTG high -> 5 V on VBUS, before CART_EN may pass it to the slot. The BQ25616J
+ * waits 30 ms from OTG high before it even starts the converter (SLUSDF7A
+ * 9.3.4, condition 4), then soft-starts into whatever sits on VBUS. The ramp is
+ * not in the datasheet, so this is the docs/usb-c-otg.md budget until VBUS has
+ * been scoped -- paid once per session, not per byte. Too short shows up as a
+ * logo-read failure ("no cartridge"), never as a bad dump: the rail is up or the
+ * header does not read. */
+#ifndef CART_BOOST_SETTLE_MS
+#define CART_BOOST_SETTLE_MS 100
+#endif
+
 /* 1 (fw 1.45) = bus_word() without register reads, see there. 0 = the 1.43
  * sequence, if a re-dump ever fails its CRC and this is suspected. */
 #ifndef CART_BUS_LEAN
@@ -72,6 +83,7 @@ static bool     s_acc_en;                 /* ACC_EN driven high (accessory)   */
 static bool     s_pr1_inv;                /* board has the PR1 inverter       */
 static bool     s_mode_sel_ready;         /* MODE_SEL is an output yet        */
 static uint32_t s_nrd_bit;                /* 1u << nRD's pin; 0 until known   */
+static bool     s_otg;                    /* board has the boost on GPIO4     */
 static bool     s_sram_enabled;           /* we wrote 0x0A to 0x0000          */
 static uint8_t  s_mbc = ESP_LINK_CART_MBC_NONE;
 static uint32_t s_clock_hz = CART_DEFAULT_CLOCK_HZ;
@@ -1051,6 +1063,28 @@ static void nrd_init(bool swapped)
     s_nrd_bit = 1u << pin;
 }
 
+/* The BQ25616J boost's OTG pin, from the same board flag as nRD -- it is the
+ * pin nRD vacated. Latched once like nrd_init. Without the flag GPIO4 is nRD and
+ * is never touched here. Low before output, and never gpio_reset_pin(): that
+ * enables the internal pull-UP, which against the board's 100k pull-down sits
+ * OTG at ~2.3 V, i.e. half on (docs/usb-c-otg.md). */
+static void otg_init(bool present)
+{
+    if (s_otg || !present) {
+        return;
+    }
+    gpio_set_level(CART_PIN_OTG, 0);         /* boost off: level before dir  */
+    gpio_config_t oc = {
+        .pin_bit_mask = 1ULL << CART_PIN_OTG,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&oc);
+    s_otg = true;
+}
+
 int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 {
     if (!req || req->mode > ESP_LINK_CART_PWR_CART) {
@@ -1059,7 +1093,8 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
     pins_init();
     s_pr1_inv = (req->flags & ESP_LINK_CART_PWRF_PR1_INV) != 0;
     mode_sel_init();
-    nrd_init((req->flags & ESP_LINK_CART_PWRF_NRD_GPIO5) != 0);
+    nrd_init((req->flags & ESP_LINK_CART_PWRF_OTG) != 0);
+    otg_init((req->flags & ESP_LINK_CART_PWRF_OTG) != 0);
 
     const uint32_t want_hz = req->clock_hz ? req->clock_hz
                                           : CART_DEFAULT_CLOCK_HZ;
@@ -1096,6 +1131,11 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
         gpio_set_level(CART_PIN_CART_EN, 0);
         gpio_set_level(CART_PIN_MODE_SEL, mode_sel_off());
         vTaskDelay(pdMS_TO_TICKS(CART_RAIL_SETTLE_MS));
+        /* The boost is upstream of the TPS2116, so it goes LAST: the slot is
+         * already shut down, and the cart never sees VBUS sag under it. */
+        if (s_otg) {
+            gpio_set_level(CART_PIN_OTG, 0);
+        }
         s_power = ESP_LINK_CART_PWR_OFF;
         s_st.stage_flags &= (uint8_t)~ESP_LINK_CART_F_POWERED;
     }
@@ -1116,6 +1156,17 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
     }
 
     bus_park();
+    /* The boost FIRST, so CART_EN passes a settled 5 V rather than a ramp. It
+     * is always low here (OFF drops it), so this is a fresh rising edge every
+     * session -- and toggling OTG is what clears a latched boost fault
+     * (SLUSDF7A 9.3.5), so a fault never outlives the session it happened in.
+     * A charger already on VBUS keeps the boost from starting at all (9.3.4,
+     * condition 2) and powers the slot itself, which is fine either way.
+     * ACCESSORY is 3.3 V and never boosts. */
+    if (s_otg && req->mode == ESP_LINK_CART_PWR_CART) {
+        gpio_set_level(CART_PIN_OTG, 1);
+        vTaskDelay(pdMS_TO_TICKS(CART_BOOST_SETTLE_MS));
+    }
     /* PR1 high selects VIN1 (5 V, cart); low selects VIN2 (3.3 V, accessory).
      * The mux SEL rides along: high = B side = shift registers. */
     gpio_set_level(CART_PIN_MODE_SEL,

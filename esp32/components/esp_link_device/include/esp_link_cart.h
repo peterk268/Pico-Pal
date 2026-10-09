@@ -75,13 +75,14 @@ extern "C" {
  * pull is its signal's safe level: nRD goes to GPIO5 (pull-up = strobe idle),
  * and GPIO4 (pull-down = boost off) becomes the BQ25616J's OTG enable for the
  * 5 V boost (docs/usb-c-otg.md). The console says which with
- * ESP_LINK_CART_PWRF_NRD_GPIO5 on every CART_POWER, and nRD is left undriven
+ * ESP_LINK_CART_PWRF_OTG on every CART_POWER, and nRD is left undriven
  * until it does (nrd_init) -- on a v6 board, "nRD high" on GPIO4 is the boost
  * switched on. Its 10k pull-up holds it deasserted meanwhile on either board.
  *
- * CART_PIN_OTG is reserved, not driven: nothing in this firmware turns the
- * boost on yet. Whoever does must check the board flag first -- on a board
- * without the swap, GPIO4 IS nRD. */
+ * CART_PIN_OTG is driven ONLY with that same flag (otg_init), and only by
+ * esp_link_cart_power(): high before CART_EN for CART mode, low after CART_EN
+ * on the way back to OFF. On a board without the swap GPIO4 IS nRD, so without
+ * the flag it is never touched as OTG. */
 #define CART_PIN_OTG         4   /* v6: BQ25616J OTG, ACTIVE HIGH (boost on)  */
 
 /* Data-line topology. See docs/cart-dumping.md F2.

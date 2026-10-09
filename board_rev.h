@@ -75,18 +75,24 @@
 #define BOARD_CART_PR1_INVERTED 1
 #endif
 
-/* Which ESP pin drives the cart's read strobe (nRD -> U4A -> cart pin 4). v6 as
- * designed swaps GPIO4 and GPIO5 (docs/usb-c-otg.md, "Pin swap"): nRD moves to
- * GPIO5, whose reset pull-UP is the strobe's idle level, and GPIO4, whose reset
- * pull-DOWN is "boost off", becomes the BQ25616J's OTG enable. Neither pin
- * fights its own reset pull any more.
- * Getting this wrong on a v6 board strobes the BOOST instead of the cart, so it
- * is sent to the ESP with every CART_POWER, like the PR1 flag above, and the
- * ESP drives neither pin until it arrives.
- * 1 = v6 as designed. 0 = nRD on GPIO4: the reworked-v5 test board, and every
- * board before the swap. Left at 0 while that board is the one on the bench. */
-#ifndef BOARD_CART_NRD_GPIO5
-#define BOARD_CART_NRD_GPIO5 1
+/* 1 = the BQ25616J's own OTG boost is wired up as the cart slot's 5 V source
+ * (docs/usb-c-otg.md). ESP GPIO4 drives its OTG pin, so the cart's read strobe
+ * (nRD -> U4A -> cart pin 4) moved to GPIO5 ("Pin swap"): each pin's reset pull
+ * is now its signal's safe level -- GPIO4 pull-DOWN = boost off, GPIO5 pull-UP
+ * = strobe idle. The ESP raises the boost before the slot goes to 5 V and drops
+ * it after, inside CART_POWER (fw 1.60), so every cart operation is powered
+ * from the battery.
+ * 0 = no boost: nRD on GPIO4, and the slot's 5 V is whatever is on USB VBUS --
+ * the console has to be plugged in to touch a cartridge at all. The reworked-v5
+ * test board, and every board before the swap.
+ * This ONE flag carries both facts because they are one wire: on a board
+ * without the swap GPIO4 IS nRD, so "boost on" there would be a stuck read
+ * strobe, and on a board with it "nRD high" on GPIO4 is the boost switched on.
+ * Sent to the ESP with every CART_POWER, like the PR1 flag above, and the ESP
+ * drives neither pin until it arrives.
+ * 1 = v6 as designed. Left at 0 while the test board is the one on the bench. */
+#ifndef BOARD_HAS_OTG
+#define BOARD_HAS_OTG 1
 #endif
 
 #endif /* BOARD_REV_6 */
@@ -145,9 +151,9 @@
 #define BOARD_CART_PR1_INVERTED 0
 #endif
 
-/* No cart slot either, so no read strobe to place. */
-#ifndef BOARD_CART_NRD_GPIO5
-#define BOARD_CART_NRD_GPIO5 0
+/* No co-processor to drive a boost, and no read strobe to place. */
+#ifndef BOARD_HAS_OTG
+#define BOARD_HAS_OTG 0
 #endif
 
 /* ------------------------------------------------------------ sanity checks
@@ -173,6 +179,11 @@
  * build claiming both is claiming two different uses of the same ESP pins. */
 #if ENABLE_CART_PORT && BOARD_HAS_IR_LED
 #error "The IR emitter was removed to give the cart port ESP GPIO32/35 - set BOARD_HAS_IR_LED=0 (docs/cart-dumping.md N4)"
+#endif
+
+/* OTG is GPIO4 on the ESP, and only the ESP's CART_POWER ever raises it. */
+#if BOARD_HAS_OTG && !ENABLE_ESP
+#error "BOARD_HAS_OTG needs ENABLE_ESP: the boost's OTG pin is ESP GPIO4 (docs/usb-c-otg.md)"
 #endif
 
 #endif /* BOARD_REV_H */

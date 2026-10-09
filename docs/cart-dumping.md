@@ -151,9 +151,12 @@ embedded flash is wired DIO, so only 6/7/8/11/16/17 are consumed.
 **v6 swaps GPIO4 and GPIO5** ([usb-c-otg.md](usb-c-otg.md), "Pin swap"): `nRD`
 moves to GPIO5, whose reset pull-up is the strobe's idle level, and GPIO4, whose
 reset pull-down is "boost off", becomes the BQ25616J's `OTG` enable. The pin is a
-board constant, `BOARD_CART_NRD_GPIO5` in `board_rev.h`, sent to the ESP on every
-`CART_POWER` as `ESP_LINK_CART_PWRF_NRD_GPIO5` (fw 1.59+), exactly like the PR1
-flag (§3.1). The ESP drives neither pin until it arrives.
+board constant, `BOARD_HAS_OTG` in `board_rev.h`, sent to the ESP on every
+`CART_POWER` as `ESP_LINK_CART_PWRF_OTG` (fw 1.59+), exactly like the PR1
+flag (§3.1). The ESP drives neither pin until it arrives. From fw 1.60 the same
+flag makes CART mode raise the boost first, so the slot's 5 V comes from the
+battery (§5.1). Without it, the slot's 5 V is USB VBUS and the console has to be
+plugged in.
 
 That leaves **15** free as an output (GPIO2 was free too, but it is now the
 `BACK_FEED` enable of the second TPS2116 for the battery accessory; GPIO5 is
@@ -509,11 +512,17 @@ loader's direct-to-PSRAM DMA is not usable under the live Cart UI.
 ### 5.1 Power sequencing
 
 ```
-power-up:   park every bus pin  ->  set MODE_SELECT  ->  raise CART_EN
+power-up:   park every bus pin  ->  [OTG board, CART mode: raise OTG, wait 100 ms]
+                                ->  set MODE_SELECT  ->  raise CART_EN
                                                           -> wait 5 ms (soft start)
 power-down: [if SRAM was enabled: write 0x00 to 0x0000]  ->  park every bus pin
                                                           ->  drop CART_EN
+                                ->  [OTG board: drop OTG, after the rail settle]
 ```
+
+The boost (`BOARD_HAS_OTG`, fw 1.60) is upstream of the TPS2116, so it comes up
+first and goes down last: the cart only ever sees a settled 5 V or none. See
+[usb-c-otg.md](usb-c-otg.md), "Cart session".
 
 "Park" = `nRD`, `nWR`, `CS_SRAM` **high** (deasserted), all three latches
 **low**, `SHF_CLK` low. Two reasons, both real:
