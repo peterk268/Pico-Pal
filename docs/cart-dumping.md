@@ -128,7 +128,7 @@ Three details in that table are load-bearing and easy to miss:
 | 19 | `LATCH_IN` | out | U5 `PL` (active low, 10 k pull-up R3) |
 | 21 | `LATCH_ADD` | out | U7+U8 `RCLK` |
 | 22 | `LATCH_OUT` | out | U6 `RCLK` |
-| 4 | `nRD` | out | → U4A → cart pin 4 |
+| 4 (v6: **5**) | `nRD` | out | → U4A → cart pin 4. v6 moves it to GPIO5 and gives GPIO4 to the USB-C boost's OTG enable — see below |
 | 9 | `nWR` | out | → U4B → cart pin 3, **and directly to U6 `OE`** |
 | 10 | `CS_SRAM` | out | → U4C → cart pin 5 |
 | 32 | `CART_EN` | out | TPS2116 `MODE` + (inverted) mux `EN` |
@@ -148,8 +148,16 @@ Already spoken for and **not** available: 0 (ESP boot strap / event doorbell),
 (in-package flash). GPIO9 and GPIO10 **are** free on ESP32-MINI-1 — the U4WDH's
 embedded flash is wired DIO, so only 6/7/8/11/16/17 are consumed.
 
-That leaves **5, 15** free as outputs (GPIO2 was free too, but it is now the
-`BACK_FEED` enable of the second TPS2116 for the battery accessory) (GPIO12 is MTDI and selects
+**v6 swaps GPIO4 and GPIO5** ([usb-c-otg.md](usb-c-otg.md), "Pin swap"): `nRD`
+moves to GPIO5, whose reset pull-up is the strobe's idle level, and GPIO4, whose
+reset pull-down is "boost off", becomes the BQ25616J's `OTG` enable. The pin is a
+board constant, `BOARD_CART_NRD_GPIO5` in `board_rev.h`, sent to the ESP on every
+`CART_POWER` as `ESP_LINK_CART_PWRF_NRD_GPIO5` (fw 1.59+), exactly like the PR1
+flag (§3.1). The ESP drives neither pin until it arrives.
+
+That leaves **15** free as an output (GPIO2 was free too, but it is now the
+`BACK_FEED` enable of the second TPS2116 for the battery accessory; GPIO5 is
+`nRD` on v6) (GPIO12 is MTDI and selects
 `VDD_SDIO` — on a module with in-package flash, getting it wrong at boot is a
 brick-until-repower, so count it unusable), plus **GPIO37 and GPIO38** free as
 inputs. ESP32-MINI-1 does break 37/38 out, unlike WROOM-32; they are input-only
@@ -174,7 +182,7 @@ during ESP reset, flashing or power-down is undefined.
 | 1 | VCC | 5 V from TPS2116 | 3.3 V from TPS2116 |
 | 2 | PHI (clock) | **not driven** — so no MBC3 clock writes and no MBC7 accelerometer (§7.4) | ESP GPIO36 input |
 | 3 | /WR | write strobe | ESP GPIO9 out, buffered |
-| 4 | /RD | read strobe | ESP GPIO4 out, buffered |
+| 4 | /RD | read strobe | ESP GPIO4 (v6: GPIO5) out, buffered |
 | 5 | /CS | SRAM chip select | ESP GPIO10 out, buffered |
 | 6–21 | A0–A15 | address bus | 16 static outputs (see accessory-port.md) |
 | 22–29 | D0–D7 | data bus | ACC_EN, ACC_nINT, I2C_SCL, I2C_SDA, SPI_nCS, SPI_CLK, SPI_MOSI, SPI_MISO |
@@ -510,9 +518,12 @@ power-down: [if SRAM was enabled: write 0x00 to 0x0000]  ->  park every bus pin
 "Park" = `nRD`, `nWR`, `CS_SRAM` **high** (deasserted), all three latches
 **low**, `SHF_CLK` low. Two reasons, both real:
 
-- `nRD` (GPIO4) has an **internal pull-down at reset**, i.e. the ESP wakes up
-  with the read strobe *asserted*. Harmless only because the rail is off. Never
-  let the rail come up before the pins are set.
+- `nRD` on GPIO4 (pre-v6 boards) has an **internal pull-down at reset**, i.e.
+  the ESP wakes up with the read strobe *asserted*. Harmless only because the
+  rail is off. Never let the rail come up before the pins are set. On v6 `nRD`
+  is GPIO5, whose reset pull-up agrees with it. Since fw 1.59 the ESP drives
+  `nRD` only after the first `CART_POWER` names its pin, because on v6 GPIO4
+  is the boost's `OTG` enable.
 - The '595s and '125 are powered from `CART_VCC`. Driving their inputs while
   their VCC is off is the classic back-powering path. AHCT tolerates it, but
   parking costs nothing and removes the question. (With the split wiring the
@@ -687,10 +698,12 @@ and **100 k works everywhere except where it has to beat an internal pull**:
 - The TPS2116's `MODE` and `PR1` leakages are 0.1 µA max, so 100 k develops
   10 mV against thresholds of 0.35 V and 1 V. Either value is fine, and 100 k on
   `PR1` saves ~300 µA whenever the ESP holds it low for accessory mode.
-- **`nRD` is the exception: keep it at 10 k.** GPIO4 resets with an internal
-  weak pull-*down* of about 45 k, so the external pull-up fights a divider —
-  10 k gives 2.7 V (a valid AHCT high), 100 k gives 1.0 V, which is *below* the
-  1.6 V threshold and would leave the read strobe asserted.
+- **`nRD` on GPIO4 is the exception: keep it at 10 k.** GPIO4 resets with an
+  internal weak pull-*down* of about 45 k, so the external pull-up fights a
+  divider — 10 k gives 2.7 V (a valid AHCT high), 100 k gives 1.0 V, which is
+  *below* the 1.6 V threshold and would leave the read strobe asserted. On v6,
+  `nRD` is on GPIO5, whose pull-up agrees. Keep the 10 k there anyway: it holds
+  the strobe deasserted until fw 1.59 starts driving it.
 - `nWR` (GPIO9) and `CS_SRAM` (GPIO10) reset with internal pull-*ups*, which
   agree with the external ones, so 100 k is fine there.
 - The two 100 k accessory pulls want to stay weak so an accessory can override
@@ -703,7 +716,7 @@ and **100 k works everywhere except where it has to beat an internal pull**:
 | `LATCH_ADD`, `LATCH_OUT` | 10 k to GND | idle low = no spurious `RCLK` edge latching garbage onto the address bus before firmware runs |
 | `LATCH_IN` | 10 k to 3V3 (**R3, exists**) | `PL` is active low; high = "not loading" |
 | `SHF_CLK` | 10 k to GND | matches SPI mode 0's idle level |
-| `nRD`, `nWR`, `CS_SRAM` | **10 k** (`nRD`) / 10–100 k to 3V3 | deasserted by default. `nRD` (GPIO4) resets with an internal *pull-down*, i.e. the read strobe asserted; the external 10 k beats the ~45 k internal comfortably. `nWR`'s pull-up also holds U6's `OE` high, keeping the data-out register off the bus |
+| `nRD`, `nWR`, `CS_SRAM` | **10 k** (`nRD`) / 10–100 k to 3V3 | deasserted by default. `nRD` on GPIO4 (pre-v6) resets with an internal *pull-down*, i.e. the read strobe asserted; the external 10 k beats the ~45 k internal comfortably. On v6 (GPIO5) it agrees with the internal pull-up. `nWR`'s pull-up also holds U6's `OE` high, keeping the data-out register off the bus |
 | mux `EN` | 100 k to 3V3 (**R1, exists**) | muxes disabled until `CART_EN` says otherwise |
 | `ACC_nINT` (ESP side, GPIO34) | 100 k to 3V3 (**R14/R15 — confirm polarity**) | GPIO34 has **no internal pull available at all**. Put it on the ESP side of the mux, not the connector side: then the pin is defined even with the port disabled, the accessory still gets its pull-up through the mux's 2 Ω, and the cart data bus is unloaded in cart mode. **Active low** |
 | `ACC_EN` (ESP side, GPIO13) | 100 k to GND (**R14/R15 — confirm polarity**) | GPIO13 floats until firmware drives it. **Active high**, so low = not enabled, which is where it must sit before firmware runs |
@@ -767,7 +780,7 @@ invariant, the GPIO-matrix reroute — is still true of any UART-driven emitter.
 hardware SIR encoder.** The port's three buffered outputs are plain ESP GPIOs
 sitting behind a '125 — the buffer only level-shifts, it does not change where
 the signal comes from. So `UART_MODE_IRDA` routed through the GPIO matrix onto
-GPIO4/9/10 arrives at cart pins 4/3/5 as a proper SIR waveform, and cart pin 2
+GPIO4/9/10 (GPIO5/9/10 on v6) arrives at cart pins 4/3/5 as a proper SIR waveform, and cart pin 2
 (GPIO36) can be that UART's RX — though cart pin 31 (GPIO35) is the better
 choice, because GPIO36 has the ESP32 ~80 ns pull-down glitch erratum
 (accessory-port.md §4.3). The '125's ~5 ns propagation is nothing against
@@ -1000,7 +1013,7 @@ the next 16-bit halfword, auto-incrementing within a 128 KB block.
    saves (those go over the ROM bus). SRAM and Flash saves need it driven — the
    unused U4D gate is the obvious buffer.
 5. **GPIO budget.** That is ~4 new control lines (rail select, U7/U8 `OE`, U6
-   `OE`, /CS2) against two free outputs (GPIO5, GPIO15 — §2.1). The enables
+   `OE`, /CS2) against one free output (GPIO15 — §2.1; GPIO5 is `nRD` on v6). The enables
    only change once per 128 KB block, so a control '595 or an I/O expander is
    fast enough for them. The rail select cannot go there: a shift register on
    `CART_VCC` cannot pick its own rail, so that one must be a real GPIO.

@@ -12,7 +12,7 @@ SHF_MISO      I39      I    U5 pin 9 (QH)
 LATCH_IN      IO19     O    U5 pin 1  (PL, active low)
 LATCH_ADD     IO21     O    U7 + U8 pin 12 (RCLK)
 LATCH_OUT     IO22     O    U6 pin 12 (RCLK)
-nRD           IO4      O    U4A in -> J1.4
+nRD           IO5      O    U4A in -> J1.4   (v6: was IO4, see usb-c-otg.md)
 nWR           IO9      O    U4B in -> J1.3  AND U6 pin 13 (OE)
 CS_SRAM       IO10     O    U4C in -> J1.5
 CART_EN       IO32     O    U3 pin 5 (MODE) + Q1 gate
@@ -26,7 +26,9 @@ Do NOT use for this sheet:
   IO0, IO1, IO3, IO14, IO25, IO26, IO27   link, SPI slave, boot strap
   IO6, IO7, IO8, IO11, IO16, IO17         in-package flash
   IO12                                    MTDI / VDD_SDIO select
-Spare after this sheet: IO2, IO5, IO15 (out), I37, I38 (in only).
+Taken off this sheet:  IO2 = BACK_FEED (2nd TPS2116 EN), IO4 = BQ25616J OTG
+                       (active high; 100k to GND at the BQ pin).
+Spare after this sheet: IO15 (out), I37, I38 (in only).
 
 --- TO RP2350 / SYSTEM BUSES ---------------------------------------------------
 NET           GOES TO                              NOTE
@@ -100,10 +102,10 @@ U3 PR1            10k-100k 3V3   MODE low + PR1 LOW = auto mode = whichever
   (= MODE_SELECT)                input is higher = 5 V ON THE CONNECTOR.
                                  The pull-up holds the shutdown corner.
                                  To 3V3, NOT 5 V: no ESP32 pad is 5 V tolerant.
-nRD               10k 3V3        10k, NOT 100k: IO4 resets with an internal
-                                 ~45k pull-DOWN. 10k divides to 2.7 V (valid
-                                 AHCT high); 100k gives 1.0 V, below the 1.6 V
-                                 threshold, leaving the read strobe asserted.
+nRD               10k 3V3        On IO5 its reset pull-UP agrees; the 10k holds
+                                 the strobe off until firmware drives it.
+                                 (On the old IO4 it HAD to be 10k: IO4 resets
+                                 with a ~45k pull-DOWN.)
 nWR, CS_SRAM      10k-100k 3V3   IO9/IO10 reset with internal pull-ups already
 LATCH_ADD         10k-100k GND   no spurious RCLK before firmware runs
 LATCH_OUT         10k-100k GND   same
