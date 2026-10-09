@@ -419,7 +419,7 @@ and is not in autoselect. It reports itself as erasing, forever.
 | A slow sector, or a mis-queued chip erase | 60 s timeout: still not done, and a chip erase is 35 s typical |
 | Idle-task starvation from tight polling | `flash_wait()` yields; no change |
 | Sector-erase time-out window (~50 µs) | 200 µs settle before first poll; no change |
-| SPI pin conflict between the SD lease and the cart | SD lease is SPI2 on GPIO 14/25/26/27; cart is SPI3 on 18/23/39 + 4/9/10/19/21/22/32/33. **No overlap.** |
+| SPI pin conflict between the SD lease and the cart | SD lease is SPI2 on GPIO 14/25/26/27; cart is SPI3 on 18/23/39 + 4 (5 on v6)/9/10/19/21/22/32/33. **No overlap.** |
 
 **The one hypothesis left, and it is untested: the SD lease is active during the
 job and was not during step 1e.** The flash is a 3 V die fed by the cart board's

@@ -46,7 +46,8 @@ extern "C" {
 #define CART_PIN_LATCH_IN   19   /* U5 '165 PL, active low (10k pull-up R3)   */
 #define CART_PIN_LATCH_ADD  21   /* U7+U8 RCLK, rising edge latches           */
 #define CART_PIN_LATCH_OUT  22   /* U6 RCLK, rising edge latches              */
-#define CART_PIN_nRD         4   /* -> U4A -> cart pin 4                      */
+#define CART_PIN_nRD         4   /* -> U4A -> cart pin 4 ...                  */
+#define CART_PIN_nRD_SWAPPED 5   /* ... or here on v6: see below              */
 #define CART_PIN_nWR         9   /* -> U4B -> cart pin 3, AND U6's OE         */
 #define CART_PIN_CS_SRAM    10   /* -> U4C -> cart pin 5                      */
 #define CART_PIN_CART_EN    32   /* TPS2116 MODE + (inverted) mux EN          */
@@ -69,6 +70,19 @@ extern "C" {
  * MODE_SELECT pulled DOWN (the inverter's off state). Neither is optional --
  * MODE low + PR1 low is 5 V on the slot. MODE_SEL itself is left undriven until
  * the first CART_POWER says which board this is (mode_sel_init). */
+
+/* nRD moves with the board, too. v6 swaps GPIO4 and GPIO5 so each pin's reset
+ * pull is its signal's safe level: nRD goes to GPIO5 (pull-up = strobe idle),
+ * and GPIO4 (pull-down = boost off) becomes the BQ25616J's OTG enable for the
+ * 5 V boost (docs/usb-c-otg.md). The console says which with
+ * ESP_LINK_CART_PWRF_NRD_GPIO5 on every CART_POWER, and nRD is left undriven
+ * until it does (nrd_init) -- on a v6 board, "nRD high" on GPIO4 is the boost
+ * switched on. Its 10k pull-up holds it deasserted meanwhile on either board.
+ *
+ * CART_PIN_OTG is reserved, not driven: nothing in this firmware turns the
+ * boost on yet. Whoever does must check the board flag first -- on a board
+ * without the swap, GPIO4 IS nRD. */
+#define CART_PIN_OTG         4   /* v6: BQ25616J OTG, ACTIVE HIGH (boost on)  */
 
 /* Data-line topology. See docs/cart-dumping.md F2.
  *

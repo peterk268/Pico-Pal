@@ -1045,6 +1045,9 @@ bool esp_link_cart_power_ex(uint8_t mode, uint8_t flags, uint32_t clock_hz,
 #if BOARD_CART_PR1_INVERTED
     flags |= ESP_LINK_CART_PWRF_PR1_INV;   /* board constant, every call */
 #endif
+#if BOARD_CART_NRD_GPIO5
+    flags |= ESP_LINK_CART_PWRF_NRD_GPIO5; /* board constant, every call */
+#endif
     esp_link_cart_power_t req = {
         .mode      = mode,
         .flags     = flags,

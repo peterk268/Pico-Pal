@@ -71,6 +71,7 @@ static uint8_t  s_power = ESP_LINK_CART_PWR_OFF;
 static bool     s_acc_en;                 /* ACC_EN driven high (accessory)   */
 static bool     s_pr1_inv;                /* board has the PR1 inverter       */
 static bool     s_mode_sel_ready;         /* MODE_SEL is an output yet        */
+static uint32_t s_nrd_bit;                /* 1u << nRD's pin; 0 until known   */
 static bool     s_sram_enabled;           /* we wrote 0x0A to 0x0000          */
 static uint8_t  s_mbc = ESP_LINK_CART_MBC_NONE;
 static uint32_t s_clock_hz = CART_DEFAULT_CLOCK_HZ;
@@ -103,6 +104,13 @@ static esp_link_cart_status_t s_st;
 #define PIN_HI(p) REG_WRITE(GPIO_OUT_W1TS_REG, 1u << (p))
 #define PIN_LO(p) REG_WRITE(GPIO_OUT_W1TC_REG, 1u << (p))
 
+/* nRD's pin is a board constant that arrives with the first CART_POWER
+ * (nrd_init), so it is a mask in RAM rather than a shift by a literal. One
+ * extra load against a strobe paid in microseconds. Writing 0 to W1TS/W1TC
+ * changes nothing, so before nrd_init these touch no pin at all. */
+#define NRD_HI() REG_WRITE(GPIO_OUT_W1TS_REG, s_nrd_bit)
+#define NRD_LO() REG_WRITE(GPIO_OUT_W1TC_REG, s_nrd_bit)
+
 /* esp_rom_delay_us()'s own wait -- the CPU cycle counter against ticks-per-us
  * -- inlined, because the per-byte path pays it twice a byte and the call is a
  * visible slice of a 1 us delay. Never shorter than asked. */
@@ -120,18 +128,20 @@ static inline __attribute__((always_inline)) void bus_delay_us(uint32_t us)
 
 #if CART_PIN_LATCH_IN >= 32 || CART_PIN_LATCH_ADD >= 32 || \
     CART_PIN_LATCH_OUT >= 32 || CART_PIN_nRD >= 32 || \
+    CART_PIN_nRD_SWAPPED >= 32 || \
     CART_PIN_nWR >= 32 || CART_PIN_CS_SRAM >= 32
 #error "hot-loop pins must be < 32 for the W1TS/W1TC fast path"
 #endif
 
 /* The parked state, and the ONLY state the bus may be in when CART_VCC moves.
  * Strobes deasserted, latches low, so nothing is asserted into a rail that is
- * coming up or going down.  Note GPIO4 (nRD) resets with an internal PULL-DOWN,
- * i.e. the ESP wakes with the read strobe asserted -- parking before the rail
- * is not defensive, it is required. */
+ * coming up or going down.  Note GPIO4 (nRD before the v6 swap) resets with an
+ * internal PULL-DOWN, i.e. the ESP wakes with the read strobe asserted --
+ * parking before the rail is not defensive, it is required.  nRD is a no-op
+ * here until nrd_init has said which pin it is. */
 static void bus_park(void)
 {
-    PIN_HI(CART_PIN_nRD);
+    NRD_HI();
     PIN_HI(CART_PIN_nWR);          /* also floats U6's outputs (OE = nWR)     */
     PIN_HI(CART_PIN_CS_SRAM);
     PIN_HI(CART_PIN_LATCH_IN);     /* '165 PL is active low: high = shifting  */
@@ -147,7 +157,6 @@ static void pins_init(void)
     const uint64_t outs = (1ULL << CART_PIN_LATCH_IN)  |
                           (1ULL << CART_PIN_LATCH_ADD) |
                           (1ULL << CART_PIN_LATCH_OUT) |
-                          (1ULL << CART_PIN_nRD)       |
                           (1ULL << CART_PIN_nWR)       |
                           (1ULL << CART_PIN_CS_SRAM)   |
                           (1ULL << CART_PIN_CART_EN)   |
@@ -155,7 +164,10 @@ static void pins_init(void)
     /* NOT MODE_SEL: its OFF level depends on the board (mode_sel_init), and
      * this runs from CART_STATUS too, before the console has said which board
      * it is. Left as an input, the board's own pull holds the rail off on
-     * either revision. */
+     * either revision.
+     * NOT nRD either, for the same reason with a worse failure: on a v6 board
+     * GPIO4 is the boost's OTG enable, so "parking nRD high" there would turn
+     * the 5 V boost on (nrd_init). */
 
     /* Levels BEFORE direction: an output pin briefly driving its reset level is
      * a glitch on the cart connector, and CART_EN's glitch is "5 V for a few
@@ -429,7 +441,7 @@ static inline __attribute__((always_inline)) void cart_strobe_capture(bool sram)
     }
     bus_delay_us(s_settle_us);
 
-    PIN_LO(CART_PIN_nRD);
+    NRD_LO();
     bus_delay_us(s_access_us);
 
     /* Snapshot WHILE the read strobe is still asserted.  The bus is only valid
@@ -437,7 +449,7 @@ static inline __attribute__((always_inline)) void cart_strobe_capture(bool sram)
     PIN_LO(CART_PIN_LATCH_IN);
     PIN_HI(CART_PIN_LATCH_IN);
 
-    PIN_HI(CART_PIN_nRD);
+    NRD_HI();
     if (sram) {
         PIN_HI(CART_PIN_CS_SRAM);
     }
@@ -518,7 +530,7 @@ static void cart_read_rom_stream(uint16_t base, uint32_t n, uint8_t *dst)
 #define ROM_STREAM_TX(a) ((uint32_t)((uint16_t)(a) >> 8) | \
                           ((uint32_t)((a) & 0xFFu) << 8))
     addr_set(base);                              /* addr 0 on the pins        */
-    PIN_LO(CART_PIN_nRD);
+    NRD_LO();
     (void)bus_word(ROM_STREAM_TX(base + 1u), 16); /* addr 1 in; addr 0's access */
 
     for (uint32_t i = 0; i < n; ++i) {
@@ -533,7 +545,7 @@ static void cart_read_rom_stream(uint16_t base, uint32_t n, uint8_t *dst)
         xfer += esp_cpu_get_cycle_count() - c0;
     }
 
-    PIN_HI(CART_PIN_nRD);
+    NRD_HI();
     s_prof_xfer_cyc += xfer;
 #undef ROM_STREAM_TX
 }
@@ -1016,6 +1028,29 @@ static void mode_sel_init(void)
     s_mode_sel_ready = true;
 }
 
+/* nRD's pin, from the board flag. Latched by the FIRST CART_POWER and never
+ * moved after: it is a board constant, and un-driving a pin that has been
+ * strobing the cart would leave it floating against whatever else is on it.
+ * The pin that is NOT nRD is not touched at all -- on v6 that is GPIO4, the
+ * boost's OTG enable, and its own pull-down keeps the boost off. */
+static void nrd_init(bool swapped)
+{
+    if (s_nrd_bit) {
+        return;
+    }
+    const int pin = swapped ? CART_PIN_nRD_SWAPPED : CART_PIN_nRD;
+    gpio_set_level(pin, 1);                  /* deasserted: level before dir */
+    gpio_config_t oc = {
+        .pin_bit_mask = 1ULL << pin,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&oc);
+    s_nrd_bit = 1u << pin;
+}
+
 int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 {
     if (!req || req->mode > ESP_LINK_CART_PWR_CART) {
@@ -1024,6 +1059,7 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
     pins_init();
     s_pr1_inv = (req->flags & ESP_LINK_CART_PWRF_PR1_INV) != 0;
     mode_sel_init();
+    nrd_init((req->flags & ESP_LINK_CART_PWRF_NRD_GPIO5) != 0);
 
     const uint32_t want_hz = req->clock_hz ? req->clock_hz
                                           : CART_DEFAULT_CLOCK_HZ;

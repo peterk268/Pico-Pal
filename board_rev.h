@@ -75,6 +75,20 @@
 #define BOARD_CART_PR1_INVERTED 1
 #endif
 
+/* Which ESP pin drives the cart's read strobe (nRD -> U4A -> cart pin 4). v6 as
+ * designed swaps GPIO4 and GPIO5 (docs/usb-c-otg.md, "Pin swap"): nRD moves to
+ * GPIO5, whose reset pull-UP is the strobe's idle level, and GPIO4, whose reset
+ * pull-DOWN is "boost off", becomes the BQ25616J's OTG enable. Neither pin
+ * fights its own reset pull any more.
+ * Getting this wrong on a v6 board strobes the BOOST instead of the cart, so it
+ * is sent to the ESP with every CART_POWER, like the PR1 flag above, and the
+ * ESP drives neither pin until it arrives.
+ * 1 = v6 as designed. 0 = nRD on GPIO4: the reworked-v5 test board, and every
+ * board before the swap. Left at 0 while that board is the one on the bench. */
+#ifndef BOARD_CART_NRD_GPIO5
+#define BOARD_CART_NRD_GPIO5 1
+#endif
+
 #endif /* BOARD_REV_6 */
 
 /* ---------------------------------------------------- defaults, every board
@@ -129,6 +143,11 @@
 /* No cart slot, so no power mux to describe. */
 #ifndef BOARD_CART_PR1_INVERTED
 #define BOARD_CART_PR1_INVERTED 0
+#endif
+
+/* No cart slot either, so no read strobe to place. */
+#ifndef BOARD_CART_NRD_GPIO5
+#define BOARD_CART_NRD_GPIO5 0
 #endif
 
 /* ------------------------------------------------------------ sanity checks
