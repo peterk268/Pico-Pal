@@ -475,6 +475,28 @@
 // Below this much current (either direction) the capacity/current division runs
 // away to hours that mean nothing, so the page shows "--:--" instead.
 #define BAT_ETA_MIN_mA 5
+// Charge-ETA model (bat_charge_eta_s in sd.h). The BQ25616 is CC-CV: constant ICHG
+// until the pack reaches VREG (VSET floating = 4.20V, SLUSDF7A 9.3.5), then the
+// current decays roughly exponentially, so remaining/current reads 2-3x short for
+// the whole CV tail. The model is cell = OCV(SoC) + R, with R fitted live from the
+// gauge's voltage vs the OCV table at the present current, integrated forward to
+// the target. ICHG is resistor-set to ~1.45A = ~1C on the 1500mAh pack (rated 0.75A
+// standard, 1.5A max), so CV starts around 60% and the 80% target already sits in
+// the taper. The model reads the live current, never ICHG, so a USB port's input
+// limit or system load slowing the charge is followed automatically.
+// Cell-side voltage during CV: the charger regulates its BAT pin at 4.20V and the
+// gauge reads ~10-30mV lower through the BATFET (19.5mR) + sense (7mR) + wiring.
+#define BAT_CV_CELL_mV        4180
+// Fitted-R clamps and the fallback when V <= OCV (table vs cell mismatch).
+#define BAT_CHG_R_MIN_mOHM    50
+#define BAT_CHG_R_MAX_mOHM    400
+// "Full" is when the GAUGE says 100%, not when the charger stops: OpConfigC
+// SOCHold99 (default on) holds 99% until Flags()[FC], which needs AverageCurrent
+// under Design Capacity / (0.1h x Taper Rate 100) = 1500/10 = 150mA for two
+// consecutive 40s windows (SLUUCD5B 7.4.2.3.10). The charger's own ITERM (5% of
+// ICHG) is lower, so the gauge always declares full first.
+#define BAT_FULL_TAPER_mA     150
+#define BAT_FULL_QUAL_S       80
 // 1: Time & Battery page shows a rolling average of the last CURRENT_HIST_LEN
 // DISCHARGE readings, i.e. what the board has actually been drawing over the last
 // ~100s rather than whatever the gauge caught on one read. Falls back to the live
