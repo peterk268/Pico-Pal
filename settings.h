@@ -484,19 +484,22 @@
 // standard, 1.5A max), so CV starts around 60% and the 80% target already sits in
 // the taper. The model reads the live current, never ICHG, so a USB port's input
 // limit or system load slowing the charge is followed automatically.
-// Cell-side voltage during CV: the charger regulates its BAT pin at 4.20V and the
-// gauge reads ~10-30mV lower through the BATFET (19.5mR) + sense (7mR) + wiring.
-#define BAT_CV_CELL_mV        4180
+// The charger holds its regulation point fixed, and BAT_CHG_PATH_mOHM of BATFET +
+// sense + wiring sits between it and where the gauge measures, so the gauge's
+// voltage CREEPS UP as the CV current falls (4184mV @677mA -> 4204mV @143mA on
+// the 2026-10-10 log). V + I x 38mR read 4209-4210mV for the whole charge.
+#define BAT_CV_PIN_mV         4209
+#define BAT_CHG_PATH_mOHM     38
 // Fitted-R clamps and the fallback when V <= OCV (table vs cell mismatch).
 #define BAT_CHG_R_MIN_mOHM    50
-#define BAT_CHG_R_MAX_mOHM    400
+#define BAT_CHG_R_MAX_mOHM    800   // real pack fits ~400mR at 1C (2026-10-10 log)
 // "Full" is when the GAUGE says 100%, not when the charger stops: OpConfigC
 // SOCHold99 (default on) holds 99% until Flags()[FC], which needs AverageCurrent
 // under Design Capacity / (0.1h x Taper Rate 100) = 1500/10 = 150mA for two
 // consecutive 40s windows (SLUUCD5B 7.4.2.3.10). The charger's own ITERM (5% of
 // ICHG) is lower, so the gauge always declares full first.
 #define BAT_FULL_TAPER_mA     150
-#define BAT_FULL_QUAL_S       80
+#define BAT_FULL_QUAL_S       95   // log: 150mA crossed ~15:45:30, 100% at 15:47:07
 // 1: Time & Battery page shows a rolling average of the last CURRENT_HIST_LEN
 // DISCHARGE readings, i.e. what the board has actually been drawing over the last
 // ~100s rather than whatever the gauge caught on one read. Falls back to the live
