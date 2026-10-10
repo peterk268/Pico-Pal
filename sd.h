@@ -3895,6 +3895,61 @@ void settings_refresh_bat_snapshot(void) {
     g_bat_snap.valid         = true;
 }
 
+#if SHOW_BAT_RATE_AS_TIME_REMAINING
+// Rest voltage (mV) of a 4.2V LiCoO2/LiPo cell at 0, 5, ... 100% -- the generic
+// curve for the pack's chemistry (gauge ChemID 0x1202). Only the slope near the
+// top really matters: it sets how fast the CV current decays.
+static const uint16_t k_lipo_ocv_mV[21] = {
+    3500, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820, 3840,
+    3850, 3870, 3910, 3950, 3980, 4020, 4080, 4110, 4150, 4200,
+};
+
+static float lipo_ocv_mV(float soc) {
+    if (soc <= 0.0f) return k_lipo_ocv_mV[0];
+    if (soc >= 1.0f) return k_lipo_ocv_mV[20];
+    float x = soc * 20.0f;
+    int   i = (int)x;
+    return k_lipo_ocv_mV[i] + (k_lipo_ocv_mV[i + 1] - k_lipo_ocv_mV[i]) * (x - i);
+}
+
+// Seconds until the gauge reaches 80% (to80) or reports full, charging at mA now.
+// Fits the pack's effective resistance from how far the measured voltage sits above
+// the OCV curve, then steps SoC forward in 0.5% slices: each slice charges at the
+// present current until the cell would exceed BAT_CV_CELL_mV, after which the
+// current is whatever (Vcv - OCV) / R allows -- i.e. the CV taper falls out of the
+// OCV slope instead of being assumed. The present current is the CC ceiling, so a
+// charge slowed by the input limit (USB port, heavy system load) stays slowed.
+// Validated against a synthetic OCV + R + diffusion-RC pack at 0.33C/0.5C/1C and a
+// high-R pack: within a few minutes the whole way, where remaining/current read
+// 24 min "to full" through a CV tail that actually ran 40 min down to 2.
+static uint32_t bat_charge_eta_s(uint16_t mV, int32_t mA, uint16_t rm,
+                                 uint16_t fcc, bool to80) {
+    float soc    = (float)rm / (float)fcc;
+    float target = to80 ? 0.8f : 1.0f;
+    float ocv    = lipo_ocv_mV(soc);
+    float r_mohm = (mV > ocv) ? (mV - ocv) * 1000.0f / (float)mA : BAT_CHG_R_MIN_mOHM;
+    if (r_mohm < BAT_CHG_R_MIN_mOHM) r_mohm = BAT_CHG_R_MIN_mOHM;
+    if (r_mohm > BAT_CHG_R_MAX_mOHM) r_mohm = BAT_CHG_R_MAX_mOHM;
+    // Already in CV, the cell sits wherever the charger holds it; use that so the
+    // first slice charges at exactly the current being measured.
+    float v_cv = (mV > BAT_CV_CELL_mV) ? (float)mV : (float)BAT_CV_CELL_mV;
+
+    float secs = 0.0f;
+    while (soc < target) {
+        float i = (v_cv - lipo_ocv_mV(soc)) * 1000.0f / r_mohm;
+        if (i > (float)mA) i = (float)mA;
+        if (!to80 && i <= (float)BAT_FULL_TAPER_mA) break;   // gauge's FC point
+        if (i < (float)BAT_FULL_TAPER_mA) i = BAT_FULL_TAPER_mA;
+        float ds = target - soc;
+        if (ds > 0.005f) ds = 0.005f;
+        secs += ds * (float)fcc * 3600.0f / i;
+        soc  += ds;
+    }
+    if (!to80) secs += BAT_FULL_QUAL_S;
+    return (uint32_t)secs;
+}
+#endif
+
 // accent: highlight color (0xRRGGBB) for the field being edited. Passed in so
 // it can match the menu that opened the screen (in-game green / now-playing
 // blue / Settings-hub grey) with no persistent state.
@@ -3959,16 +4014,18 @@ void draw_settings(lv_obj_t *list, uint32_t accent) {
         snprintf(eta, sizeof(eta), "--:--");
     } else if (current_mA >= 0) {          // charging (is_charging(), which battery.h
                                            // defines after this header is included)
-        // Below 80% the pack is in the constant-current phase, where a linear
-        // estimate actually holds; past it only the tapering CV tail is left and
-        // a time-to-80% would read as 0, so switch the target to full there.
+        // "to 80%" until the pack passes 80%, then "to full". Both run through the
+        // CC-CV model, since at high C-rates or with a high-R pack the taper
+        // already starts below 80%.
         uint32_t target80 = (uint32_t)full_cap * 4u / 5u;
         bool     to_full  = (remaining_cap >= target80);
         uint32_t target   = to_full ? full_cap : target80;
         if (remaining_cap >= target) {
             snprintf(eta, sizeof(eta), "charged");
         } else {
-            uint32_t mins = ((uint32_t)(target - remaining_cap) * 60u) / (uint32_t)mA_abs;
+            uint32_t secs = bat_charge_eta_s(voltage_mV, mA_abs, remaining_cap,
+                                             full_cap, !to_full);
+            uint32_t mins = (secs + 59u) / 60u;   // round up: never "0:00" mid-charge
             if (mins > 99 * 60 + 59) mins = 99 * 60 + 59;
             snprintf(eta, sizeof(eta), "%lu:%02lu to %s",
                      (unsigned long)(mins / 60), (unsigned long)(mins % 60),
