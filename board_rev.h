@@ -8,10 +8,13 @@
  * lived only in settings.h would be 1 in main.c and 0 in esp_link.c with no
  * warning. Every board-dependent switch belongs here for that reason.
  *
- * BOARD_REV_6 is the master. Everything below it is DERIVED, and every derived
- * flag is #ifndef-wrapped so an explicit -DFLAG=x on the compiler line still
- * wins -- that is what keeps the bodged v5 prototype (ESP fitted by hand, no
- * cart port) buildable as -DENABLE_ESP=1 with BOARD_REV_6 left at 0.
+ * BOARD_REV_6 is the master, and BOARD_V6_MOCKUP picks which v6 under it.
+ * Everything below them is DERIVED, and every derived flag is #ifndef-wrapped
+ * so an explicit -DFLAG=x on the compiler line still wins.
+ *
+ *   v5 and earlier          BOARD_REV_6 0
+ *   v6 mockup (bodged v5)   BOARD_REV_6 1, BOARD_V6_MOCKUP 1
+ *   real v6                 BOARD_REV_6 1, BOARD_V6_MOCKUP 0
  */
 
 #ifndef BOARD_REV_H
@@ -27,6 +30,19 @@
  */
 #ifndef BOARD_REV_6
 #define BOARD_REV_6 1
+#endif
+
+/* ------------------------------------------------- which v6 (rev 6 only)
+ *
+ * 1 = the MOCKUP: the bodged v5 standing in for v6 on the bench. It has the
+ *     ESP, cart port and accessory port, but not every v6 rework.
+ * 0 = the REAL v6 board, every rework fitted as designed.
+ * This only picks the reworks marked "mockup:" below (PR1 inverter, OTG
+ * boost, SD_nCS, RTC wake), each mockup value written next to its flag. A
+ * one-off -DFLAG=x still beats it. Ignored when BOARD_REV_6 is 0.
+ */
+#ifndef BOARD_V6_MOCKUP
+#define BOARD_V6_MOCKUP 0
 #endif
 
 /* ------------------------------------------------------- derived, rev 6 on */
@@ -55,10 +71,15 @@
 #define ENABLE_CART_PORT 1
 #endif
 
-/* The RTC's MFP pin powers the board up for alarms (see below). A v6 board
- * built before the MFP rework must override this with -DBOARD_HAS_RTC_WAKE=0. */
+/* The RTC's MFP pin powers the board up for alarms (see below).
+ * mockup: 0 -- the bench board is without the MFP wire, so a switched-off
+ * alarm handed to the RTC would never ring. */
 #ifndef BOARD_HAS_RTC_WAKE
+#if BOARD_V6_MOCKUP
+#define BOARD_HAS_RTC_WAKE 0
+#else
 #define BOARD_HAS_RTC_WAKE 1
+#endif
 #endif
 
 /* The cart-slot power mux as v6 is designed (docs/cart-dumping.md 3.1.1): an
@@ -69,10 +90,14 @@
  * with it.
  * Getting this wrong leaves 5 V on the slot whenever it is "off", so it is sent
  * to the ESP with every CART_POWER rather than guessed there.
- * 1 = v6 as designed. The reworked-v5 board that stood in for v6 never had the
- * inverter fitted; it is retired, and would need -DBOARD_CART_PR1_INVERTED=0. */
+ * 1 = v6 as designed.
+ * mockup: 0 -- the bench board never had the inverter fitted. */
 #ifndef BOARD_CART_PR1_INVERTED
+#if BOARD_V6_MOCKUP
+#define BOARD_CART_PR1_INVERTED 0
+#else
 #define BOARD_CART_PR1_INVERTED 1
+#endif
 #endif
 
 /* 1 = the BQ25616J's own OTG boost is wired up as the cart slot's 5 V source
@@ -90,9 +115,32 @@
  * strobe, and on a board with it "nRD high" on GPIO4 is the boost switched on.
  * Sent to the ESP with every CART_POWER, like the PR1 flag above, and the ESP
  * drives neither pin until it arrives.
- * 1 = v6 as designed. Left at 0 while the test board is the one on the bench. */
+ * 1 = v6 as designed.
+ * mockup: 0 -- no pin swap, nRD is still on GPIO4. */
 #ifndef BOARD_HAS_OTG
+#if BOARD_V6_MOCKUP
+#define BOARD_HAS_OTG 0
+#else
 #define BOARD_HAS_OTG 1
+#endif
+#endif
+
+/* 1 = IOX P10 drives the SD card's nCS DIRECTLY (active-LOW, SD_nCS). v6 drops
+ * the inverter that every earlier board has between P10 and the card, which is
+ * why sd_spi_select() and the ESP SD lease write a 1 to select.
+ * Callers do NOT change: IOX_SD_CS stays a logical "1 = selected" everywhere,
+ * and gpio.h flips the bit only where Port1 is packed for the IOX and unpacked
+ * from it. Getting this wrong leaves the card selected while it is idle and
+ * deselected while it is being talked to: no SD at all (sd_boot_gate), and a
+ * card driving MISO under every LCD/ESP transfer on the shared spi0.
+ * 1 = v6 as designed.
+ * mockup: 0 -- the bench board still has the inverter. */
+#ifndef BOARD_SD_nCS
+#if BOARD_V6_MOCKUP
+#define BOARD_SD_nCS 0
+#else
+#define BOARD_SD_nCS 1
+#endif
 #endif
 
 #endif /* BOARD_REV_6 */
@@ -154,6 +202,11 @@
 /* No co-processor to drive a boost, and no read strobe to place. */
 #ifndef BOARD_HAS_OTG
 #define BOARD_HAS_OTG 0
+#endif
+
+/* The inverter is on the board: IOX P10 high = card selected. */
+#ifndef BOARD_SD_nCS
+#define BOARD_SD_nCS 0
 #endif
 
 /* ------------------------------------------------------------ sanity checks

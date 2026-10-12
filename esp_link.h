@@ -43,14 +43,16 @@ extern "C" {
 #define ESP_LINK_IOX_ESP_nCS   (12 + 48)  /* 60 - ESP SPI CS (unused in step 1) */
 
 /* Shared SPI0 pins + the SD card's chip select, mirrored from gpio.h for the
- * bus lease (see esp_link_sd_take). NOTE the polarity: IOX_SD_CS is an
- * ACTIVE-HIGH select -- the board inverts it to the card's nCS, which is why
- * the SD driver's sd_spi_select() writes a 1. Getting this backwards makes
- * every command the ESP sends time out, so it is spelled out here. */
+ * bus lease (see esp_link_sd_take). NOTE the polarity: gpio_write() on
+ * IOX_SD_CS is a LOGICAL select, 1 = selected, on every board -- the same 1
+ * the SD driver's sd_spi_select() writes. Before v6 the board inverts the pin
+ * to the card's nCS; on v6 the pin IS the card's nCS and gpio.h inverts it
+ * instead (BOARD_SD_nCS, board_rev.h). Getting this backwards makes every
+ * command the ESP sends time out, so it is spelled out here. */
 #define ESP_LINK_SPI0_SCK_PIN  2
 #define ESP_LINK_SPI0_MOSI_PIN 3
 #define ESP_LINK_SPI0_MISO_PIN 4
-#define ESP_LINK_IOX_SD_CS     (10 + 48)  /* 58 - active-HIGH SD card select   */
+#define ESP_LINK_IOX_SD_CS     (10 + 48)  /* 58 - SD card select, 1 = selected */
 
 typedef struct {
     uint8_t proto_ver;
