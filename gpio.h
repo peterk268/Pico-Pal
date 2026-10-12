@@ -358,7 +358,8 @@ void read_io_expander_states(int8_t port) {
         // matching get_iox_port_states(1)'s packing. (Using `IOX_x - 48` here is
         // wrong: those are 10..17, and read_buffer is a uint8_t, so `1<<10`+ is
         // always masked to 0 — every Port1 read silently returned 0.)
-        sd_cs_state      = read_buffer & (1 << (IOX_SD_CS      - IOX_SD_CS));
+        // Back to the logical "1 = selected" on a board with SD_nCS (board_rev.h).
+        sd_cs_state      = ((read_buffer & (1 << (IOX_SD_CS    - IOX_SD_CS))) != 0) ^ BOARD_SD_nCS;
         lcd_ncs_state    = read_buffer & (1 << (IOX_LCD_nCS    - IOX_SD_CS));
         esp_ncs_state    = read_buffer & (1 << (IOX_ESP_nCS    - IOX_SD_CS));
         lcd_rst_state    = read_buffer & (1 << (IOX_LCD_nRST   - IOX_SD_CS));
@@ -564,7 +565,9 @@ uint8_t get_iox_port_states(bool port) {
                (lcd_rst_state << 3) |
                (esp_ncs_state << 2) |
                (lcd_ncs_state << 1) |
-               (sd_cs_state << 0);
+               // sd_cs_state is logical "1 = selected"; on a board with SD_nCS
+               // (board_rev.h) the pin itself is the card's active-low nCS.
+               ((sd_cs_state ^ BOARD_SD_nCS) << 0);
     }
 }
 

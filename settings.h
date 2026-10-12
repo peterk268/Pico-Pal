@@ -89,12 +89,13 @@
 // a clock that moves backwards, so an unset RTC skips the correction rather
 // than guessing. 0 restores the clock exactly as saved (frozen while off).
 #define GB_RTC_APPLY_ELAPSED 1
-// Which physical board this build targets. BOARD_REV_6 is the master switch and
-// ENABLE_ESP / BOARD_HAS_ACCESSORY / BOARD_HAS_IR_LED / ENABLE_CART_PORT are all
-// derived from it — see board_rev.h, which is also included by
+// Which physical board this build targets. BOARD_REV_6 is the master switch,
+// BOARD_V6_MOCKUP picks the bench mockup vs the real v6 under it, and every
+// other board flag (ENABLE_ESP, BOARD_HAS_ACCESSORY, BOARD_HAS_OTG, ...) is
+// derived from those two — see board_rev.h, which is also included by
 // settings_esp_link.h so the esp_link.c translation unit gets the same answers.
-// Set BOARD_REV_6 there (or -DBOARD_REV_6=1); do not redefine the derived flags
-// here, or the two translation units will disagree.
+// Set them there (or -DBOARD_REV_6=1 / -DBOARD_V6_MOCKUP=0); do not redefine
+// the derived flags here, or the two translation units will disagree.
 #include "board_rev.h"
 
 // ENABLE_ESP is the single master for the ESP32 co-processor: the link feature

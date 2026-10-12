@@ -763,7 +763,7 @@ static bool esp_link_spi_resume_remote(void)
  * clean give, failed take, silent ESP -- goes through here. */
 static void esp_spi_bus_reclaim(void)
 {
-    gpio_write(ESP_LINK_IOX_SD_CS, 0);   /* deselect (active-HIGH) */
+    gpio_write(ESP_LINK_IOX_SD_CS, 0);   /* deselect (logical; see ESP_LINK_IOX_SD_CS) */
     esp_spi_pads_reclaim();
     esp_link_spi_resume_remote();
 }
@@ -786,7 +786,7 @@ bool esp_link_sd_take_mode(uint8_t mode, uint32_t clock_hz)
      * its first CMD0, and our pads must be Hi-Z before the ESP drives SCK, so
      * every local step happens BEFORE the command goes out. */
     esp_spi_pads_release();
-    gpio_write(ESP_LINK_IOX_SD_CS, 1);   /* ACTIVE-HIGH select; held all session */
+    gpio_write(ESP_LINK_IOX_SD_CS, 1);   /* logical select; held all session */
 
     uint8_t resp[4];
     uint8_t rlen = 0;

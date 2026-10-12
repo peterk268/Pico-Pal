@@ -79,7 +79,7 @@ void esp_link_sd_bringup_test(void) {
     }
 
     // ---- the handover ------------------------------------------------------
-    // take() Hi-Zs our SCK/MOSI and asserts the card's (active-HIGH) select
+    // take() Hi-Zs our SCK/MOSI and asserts the card's (logical, 1 = selected) select
     // before the ESP is told to go; the ESP parks its SPI slave, re-inits SPI2
     // as master, and re-runs the card's SPI-mode init with CS still low.
     if (!esp_link_sd_take(0 /* ESP default session clock */)) {
