@@ -255,6 +255,10 @@ something needs it. So:
 - `ACC_nINT` is **not** a fast interrupt. It is polled/edge-detected on the ESP
   and forwarded over a serial link. Assume milliseconds, not microseconds, and
   hold the line asserted until acknowledged.
+- *Possible later, not promised:* the ESP's `ACC_nINT` pin can wake it from
+  deep sleep, so a future firmware could let an accessory wake a sleeping ESP
+  instead of keeping it awake. Don't design around this yet. See
+  [`cart-dumping.md`](cart-dumping.md) §8.5.
 
 ---
 
