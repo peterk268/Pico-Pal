@@ -1131,6 +1131,78 @@ flags: assume you are debugging blind, because you are.
 | `esp_link.c/.h` | RP2350 | client wrappers — **not yet written**, §9.3 |
 | `cart_app.h` | RP2350 | the UI — **written 2026-09-21**, §9.3 |
 
+### 8.5 Waking a deep-sleeping ESP from `ACC_nINT` — possible, not built
+
+Written down 2026-10-12 so the option isn't lost. There's no accessory that
+needs it yet, and none of the code below exists.
+
+**Short answer: the hardware supports it.** `ACC_nINT` lands on **GPIO34**,
+which on the original ESP32 (our target) is **RTC_GPIO4**, so it can be a
+deep-sleep wake source. Its pull-up is the external 100 k on the ESP side of the
+mux (§6.1), so the pin still reads idle-high in deep sleep. GPIO34 has no
+internal pull to lose anyway.
+
+Five things have to be true for it to work:
+
+1. **Use ext0, not ext1.** On the original ESP32, ext1 applies one mode
+   (`ALL_LOW` or `ANY_HIGH`) to every pin in its mask. The planned
+   battery-pack wake in `docs/usb-c-otg.md` already uses ext1 on the ID straps
+   (GPIO35/36, `ALL_LOW` while on boost). Adding GPIO34 to that mask would only
+   wake the ESP when the pack is in **and** the accessory is asserting. ext0 is
+   a separate unit, so arm both:
+   `esp_sleep_enable_ext0_wakeup(GPIO_NUM_34, 0)`. Cost: ext0 keeps the RTC
+   peripheral power domain on in sleep, which adds a few µA. ext1 doesn't need
+   it.
+2. **Hold the port in accessory mode through sleep.** `ACC_nINT` only reaches
+   GPIO34 through the TMUX1574 in accessory mode. Before
+   `esp_deep_sleep_start()`, `gpio_hold_en()` these three:
+
+   | Pin | Signal | RTC pad | Held at |
+   |-----|--------|---------|---------|
+   | GPIO32 | `CART_EN` | RTC_GPIO9 | its accessory-mode level |
+   | GPIO33 | `MODE_SEL` | RTC_GPIO8 | its accessory-mode level (mind `ESP_LINK_CART_PWRF_PR1_INV`) |
+   | GPIO13 | `ACC_EN` | RTC_GPIO14 | high, so the accessory stays enabled |
+
+   All three are RTC pads, so the holds survive deep sleep. This is the same
+   mechanism the USB-C plan uses for GPIO4/GPIO2.
+3. **Deep sleep, not powered off.** If the RP2350 cuts the ESP with
+   `IOX_ESP_EN` (CHIP_PU low), the holds are lost and nothing can wake it. The
+   ESP has to be put into deep sleep and left powered.
+4. **The wake is level-triggered.** `accessory-port.md` §5 tells accessory
+   makers to hold `ACC_nINT` low until it's acknowledged. If the ESP re-arms
+   ext0 while the line is still low, it wakes again straight away, in a loop.
+   This is the same trap as the ext1 strap wake. After an
+   `ESP_SLEEP_WAKEUP_EXT0` wake, service the accessory, wait for GPIO34 to read
+   high, and only then re-arm and sleep. A deep-sleep wake reboots the app, but
+   held pins stay held until `gpio_hold_dis()`. So `app_main` should check the
+   wake cause first and take a fast path that doesn't re-initialise the
+   held pins.
+5. **Tell the RP2350 with the existing doorbell.** After boot, the ESP's GPIO0
+   (the boot strap, wired to IOX P16 = `IOX_ESP_BOOT`) is the ESP→RP2350 event
+   line. Flashing doesn't need it once the RP2350 has called
+   `esp_event_line_enable()`. On the ESP side, `esp_link_event_signal()`
+   toggles it. That trips the IOX nINT, the RP2350 latches
+   `g_esp_event_pending`, and then it polls the ESP over the link for detail. So
+   an accessory wake is: ext0 wakes the ESP → it rings the doorbell → the RP2350
+   polls. The doorbell is a generic "go poll", so add an accessory-interrupt
+   reason to whatever the RP2350 queries after it rings. Two things to watch
+   across deep sleep:
+   - **Go to sleep with the line high. No hold is needed.** The line is pulled
+     up on the board, so once deep sleep releases the pad it rests high, which
+     is also the normal-boot strap level. The catch is the doorbell's toggle
+     state. If the ESP's last doorbell left GPIO0 **low**, releasing the pad
+     lets it rise, and that edge reads as one more doorbell. Before
+     `esp_deep_sleep_start()`, if `s_event_level == 0`, ring once more on
+     purpose. The RP2350 polls, finds nothing, and the line is high going into
+     sleep. One extra empty poll is harmless.
+   - **A wake resets the doorbell's state, and that's fine.** After the reboot,
+     `s_event_level` starts at 1 and `s_event_ready` is false. That matches the
+     wire as long as the line went to sleep high (above). The lazy init is still
+     safe, because the RP2350 left P16 as an input before the sleep.
+
+If this gets built, update `accessory-port.md` §5, which currently says an
+accessory that uses `ACC_nINT` keeps the ESP awake.
+
 ---
 
 ## 9. Plan
