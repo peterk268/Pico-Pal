@@ -472,6 +472,11 @@
 // optimistic FCC (~1.66Ah vs ~1.3Ah). Keep it 0 for normal builds: SELECT-hold is
 // a real gesture in Music and games, and each dump is ~40 I2C reads plus printf.
 #define BAT_GAUGE_LEARN_DUMP 0
+// 1: at boot, write the gauge's Max % Default Qmax = 100 so it can't learn above
+// 1500mAh. The first attempt (2026-10-13) didn't take: its unvalidated reads gave
+// a wrong checksum, which the gauge rejects. Those same reads produced "1 0 0 0..."
+// dumps. Writes now use the checksum-validated bq_df_read_block().
+#define BAT_GAUGE_QMAX_CEILING 1
 #define BAT_HAS_PERCENT_ISSUES 0
 // 1: Time & Battery shows an estimated time -- "2:41 left" while discharging, and
 // while charging "1:12 to 80%" until the pack passes 80% then "0:35 to full".
