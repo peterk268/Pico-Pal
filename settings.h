@@ -467,6 +467,11 @@
 #define BAT_IMMEDIATE_CHECK 1
 #define BATTERY_TIMER_INTERVAL_MS 10000
 #define BAT_MONITOR_DEBUG 0
+// 1: hold SELECT through a battery tick (<=10s) to print the gauge's learned
+// Qmax / Ra table / IT status as [GAUGE] lines (read-only). Used to diagnose the
+// optimistic FCC (~1.66Ah vs ~1.3Ah). Keep it 0 for normal builds: SELECT-hold is
+// a real gesture in Music and games, and each dump is ~40 I2C reads plus printf.
+#define BAT_GAUGE_LEARN_DUMP 0
 #define BAT_HAS_PERCENT_ISSUES 0
 // 1: Time & Battery shows an estimated time -- "2:41 left" while discharging, and
 // while charging "1:12 to 80%" until the pack passes 80% then "0:35 to full".

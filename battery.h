@@ -229,10 +229,22 @@ static bool bat_show_charging(int16_t current_mA, uint16_t percent) {
     return current_mA > 0 && percent < 100;
 }
 
+void dump_gauge_learning();
+
 void process_bat_percent() {
     uint16_t percent = get_bat_charge_percent();
     int16_t current_mA = get_average_current_mA();
     uint16_t voltage_mV = read_voltage_mV();
+
+#if BAT_GAUGE_LEARN_DUMP
+    // Hold SELECT through a battery tick (up to BATTERY_TIMER_INTERVAL_MS) to
+    // print the [GAUGE] dump. Fires once per hold. It runs here, not at boot,
+    // because USB serial reconnects too late to catch boot output.
+    static bool s_gauge_dump_held = false;
+    bool sel_down = !gpio_get(GPIO_B_SELECT);   // direct GPIO, active-low
+    if (sel_down && !s_gauge_dump_held) dump_gauge_learning();
+    s_gauge_dump_held = sel_down;
+#endif
 
 #if AVG_CURRENT_DRAW
     record_current_sample(current_mA);
@@ -866,12 +878,138 @@ void set_sleep_current_mA(int16_t sleep_current_mA) {
     bq_needs_to_save = true;
 }
 
+// --- Learned-state dump (READ-ONLY) -------------------------------------------
+// Prints what Impedance Track has learned, to diagnose an optimistic capacity. A
+// 0%->FC charge on 2026-10-13 counted only ~1.3Ah into the cell, but FCC claimed
+// ~1.66Ah. Section refs are to the TRM (SLUUCD5B).
+//  - Qmax Cell 0 (State 82, off 0) is chemical capacity, scaled so that
+//    mAh = raw * DesignCapacity / 2^14 (7.4.2.3.1). It can learn up to
+//    Max % Default Qmax = 120% of DC, i.e. 1800mAh on this pack.
+//  - CONTROL_STATUS QMAX_UP / RES_UP: has the gauge updated Qmax / Ra since POR?
+//    RUP_DIS means Ra updates were disabled.
+//  - Ra table (subclass 89) is the learned cell impedance per DOD grid point,
+//    from full (index 0) to empty (14). The fresh CHEM_B (1202) table, read right
+//    after a POR on 2026-10-13, is 50,30,34,46,38,32,37,31,32,35,39,39,61,115,200.
+//    The TRM's 78,35,39,... is the default CHEM_A table, so don't compare with it.
+//    RUP_DIS=1 straight after a POR is expected: Ra only learns once Qmax has.
+// It is read-only, so there is no data-flash commit and no clock-stretch window
+// ([[project_bq_i2c_boot_loop]]). The cost is about 40 short reads plus 2x2ms.
+static void bq_df_select(uint8_t subclass, uint8_t block) {
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, (uint8_t[]){0x61, 0x00}, 2, false);
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, (uint8_t[]){0x3E, subclass}, 2, false);
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, (uint8_t[]){0x3F, block}, 2, false);
+    sleep_ms(2);
+}
+
+// Data memory is big-endian (MSB at the listed offset).
+static int16_t bq_df_i2(uint8_t off) {
+    return (int16_t)((read_register_8(0x40 + off) << 8) | read_register_8(0x41 + off));
+}
+
+void dump_gauge_learning() {
+    subcommand_control(0x0008); // CHEM_ID -- 0x1202 = CHEM_B (4.2V), what config sets
+    sleep_ms(2);
+    uint16_t chem  = read_register(0x00);
+    subcommand_control(0x0000); // CONTROL_STATUS
+    sleep_ms(2);
+    uint16_t ctrl  = read_register(0x00);
+    uint16_t flags = read_register(0x06);
+
+    printf("[GAUGE] chem=0x%04X ctrl=0x%04X QMAX_UP=%d RES_UP=%d RUP_DIS=%d VOK=%d SEALED=%d | flags=0x%04X FC=%d OCVTAKEN=%d ITPOR=%d\n",
+           chem, ctrl, (ctrl >> 9) & 1, (ctrl >> 8) & 1, (ctrl >> 2) & 1, (ctrl >> 1) & 1, (ctrl >> 13) & 1,
+           flags, (flags >> 9) & 1, (flags >> 7) & 1, (flags >> 5) & 1);
+
+    printf("[GAUGE] NAC=%u FAC=%u RM=%u FCC=%u RMunf=%u FCCunf=%u SOCunf=%u T=%dC\n",
+           read_register(0x08), read_register(0x0A), read_register(0x0C), read_register(0x0E),
+           read_register(0x28), read_register(0x2C), read_register(0x30),
+           ((int)read_register(0x02) - 2732) / 10);
+
+    bq_df_select(0x52, 0); // State
+    int16_t  qmax_raw = bq_df_i2(0);
+    uint8_t  upd      = read_register_8(0x40 + 2);
+    int16_t  dcap     = bq_df_i2(6);
+    int16_t  term_mV  = bq_df_i2(10);
+    int16_t  taper    = bq_df_i2(21);
+    uint32_t qmax_mAh = (uint32_t)qmax_raw * (uint16_t)dcap / 16384u;
+    printf("[GAUGE] Qmax raw=%d -> %lu mAh (DC=%d, %lu%% of DC) UpdStatus=0x%02X TermV=%d TaperRate=%d\n",
+           qmax_raw, (unsigned long)qmax_mAh, dcap,
+           dcap ? (unsigned long)(qmax_mAh * 100u / (uint16_t)dcap) : 0ul, upd, term_mV, taper);
+
+    bq_df_select(89, 0); // Ra0 RAM
+    printf("[GAUGE] Ra:");
+    for (uint8_t i = 0; i < 15; i++) printf(" %d", bq_df_i2(i * 2));
+    printf("\n");
+
+    // IT Cfg (80) offsets 32..63 as raw bytes. The TRM's summary table and its
+    // detail sections disagree on the offsets of the Qmax limits (Max Qmax Change
+    // 20 / Qmax Max Delta % 10 / Max % Default Qmax 120 / Qmax Filter 96, all
+    // decimal), so locate that run in real silicon before writing any of them.
+    bq_df_select(80, 1);
+    printf("[GAUGE] ITCfg[32..63]:");
+    for (uint8_t i = 0; i < 32; i++) printf(" %u", read_register_8(0x40 + i));
+    printf("\n");
+}
+
+// Max % Default Qmax: IT Cfg (80), offset 45, U1, %DCap. It caps how high learned
+// Qmax may go. The ROM default is 120 (1800mAh on this pack). Located from silicon:
+// the TRM's summary table puts it at 45, while its detail section wrongly says 47.
+// A raw block-1 dump read 20/10/120/96 at offsets 43..46. Block 1 covers offsets
+// 32..63, so it sits at 0x40 + 13 = 0x4D.
+//
+// WHY CLAMP. Before the 2026-10-13 reset the gauge had learned Qmax = 1775mAh
+// (118%) and an Ra table 5-17x too high at the empty end. A 0%->full charge put
+// only ~1.31Ah into the cell. The likely loop: Fast Qmax runs at the end of EVERY
+// discharge here (V < TermV+125mV, I < C/4), an inflated Qmax makes the gauge
+// blame the end-of-discharge collapse on Ra, and that inflates the next Qmax. 100%
+// means Qmax can never exceed the 1500mAh rating; it can still learn DOWN freely.
+//
+// Like every gauge setting it lives in RAM and is lost on a gauge POR (battery
+// disconnect). So this re-applies after a POR and is skipped while it holds.
+#define BQ_MAX_DEFAULT_QMAX_PCT 100
+
+void set_max_default_qmax_pct(uint8_t pct) {
+    // A helper that ran earlier this boot may have just committed a block.
+    // Reading during that commit's clock-stretch is what boot-looped
+    // set_terminate_voltage() ([[project_bq_i2c_boot_loop]]), so let it settle first.
+    if (bq_needs_to_save) {
+        sleep_ms(100);
+        watchdog_update();
+    }
+
+    const uint8_t REG = 0x40 + (45 - 32);
+    bq_df_select(80, 1);
+    uint8_t old_val = read_register_8(REG);
+    if (old_val == pct) {
+        printf("Max %% Default Qmax already %u. Skipping write.\n", pct);
+        return;
+    }
+
+    enter_config();
+
+    // Re-select after SET_CFGUPDATE and use the checksum read now, not the one
+    // from before entering config.
+    bq_df_select(80, 1);
+    old_val = read_register_8(REG);
+    uint8_t old_csum = read_register_8(0x60);
+    uint8_t new_csum = 255 - ((255 - old_csum - old_val + pct) & 0xFF);
+
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){REG, pct}, 2, false);
+    i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
+                       (uint8_t[]){0x60, new_csum}, 2, false);
+    printf("Wrote Max %% Default Qmax: %u -> %u (csum 0x%02X)\n", old_val, pct, new_csum);
+
+    sleep_ms(100);
+    bq_needs_to_save = true;
+}
+
 void config_battery_monitor() {
 #if ENABLE_BAT_MONITORING
     printf("Configuring Battery Monitor...\n");
 
     // You must unseal in order to read values:
     bq_unseal();
+
 
     set_design_capacity(1500);
     watchdog_update();
@@ -883,6 +1021,10 @@ void config_battery_monitor() {
     change_bat_chem_to_lipo();
     watchdog_update();
     fix_cc_gain_sign_positive();
+    watchdog_update();
+    // Last, so a chemistry change (which reloads that chem's tables) can't undo it.
+    set_max_default_qmax_pct(BQ_MAX_DEFAULT_QMAX_PCT);
+    watchdog_update();
 
     if (bq_needs_to_save) {
         watchdog_disable();
