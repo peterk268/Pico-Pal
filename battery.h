@@ -114,7 +114,9 @@ bool is_charging(int16_t current_mA) {
 void shutdown_peripherals(bool keep_i2c);
 
 // --- Configurable parameters ---
-#define LOW_POWER_THRESHOLD      20  // Warning threshold
+// Warning threshold. Was 20, but 20->10% is ~2.5h of play on this pack, so the
+// flash ran for hours while there was plenty left.
+#define LOW_POWER_THRESHOLD      10
 
 // Shut down at the gauge's OWN 0%, not at a percentage above it. Verified against
 // the BQ27427 TRM (SLUUCD5B, rev June 2026) -- section refs below are to it.
@@ -248,15 +250,13 @@ void process_bat_percent() {
     // --- Low-power warning ---
     if (percent <= LOW_POWER_THRESHOLD) {
         // step = flash phase advance per tick (see pwr_led_timer_callback):
-        // higher = faster breathe. PWR_FLASH_PHASE_MAX(16) ticks at step=1.
+        // higher = faster breathe. PWR_FLASH_PHASE_MAX(24) ticks at step=1.
+        // Two gentle tiers only -- the old 0.16s strobe tier is gone.
         if (percent <= LOW_POWER_THRESHOLD / 2) {
-            // 10% and below: fast flash (~0.16s per half-breathe)
-            step = 4;
-        } else if (percent <= (LOW_POWER_THRESHOLD * 3 / 4)) {
-            // 15-10%: medium flash (~0.32s)
+            // 5% and below: quicker breathe (~0.48s per half-breathe)
             step = 2;
         } else {
-            // 20-15%: slow flash (~0.64s)
+            // 10-6%: slow breathe (~0.96s)
             step = 1;
         }
         if (!low_power) {

@@ -273,9 +273,25 @@ uint16_t step = 1;
 // visible breathe across the whole cycle, the way the old 625kHz sub-driver-min
 // low end used to for free. See project_led_pwm_carrier.
 // PHASE_MAX = ramp resolution/base length; `step` = phase advance/tick = speed.
-// @16: step=1 -> 16 ticks -> ~0.64s half-breathe; step=2 -> ~0.32s; step=4 -> ~0.16s.
-#define PWR_FLASH_PHASE_MAX 16
+// @24: step=1 -> 24 ticks -> ~0.96s half-breathe; step=2 -> ~0.48s.
+#define PWR_FLASH_PHASE_MAX 24
 int pwr_flash_phase = 0;
+
+uint16_t prev_pwr_led_duty_cycle;
+
+// Top of the breathe = the brightness the user already picked for the PWR LED, not
+// full duty. Full-on read as a strobe next to a dimmed panel in a dark room; capped
+// here it tracks the night profile and the brightness menu live. Floored at the
+// dimmest visible display step so a backlight set to L1 (off) still warns.
+#define PWR_FLASH_PEAK_FLOOR 25   // brightness_levels[2]
+static uint16_t pwr_flash_peak(void) {
+#if TIE_PWR_LED_TO_LCD
+    uint16_t peak = pwr_led_tied_level();
+#else
+    uint16_t peak = prev_pwr_led_duty_cycle;
+#endif
+    return peak < PWR_FLASH_PEAK_FLOOR ? PWR_FLASH_PEAK_FLOOR : peak;
+}
 
 bool pwr_led_timer_callback(repeating_timer_t *rt) {
     if (increasing) {
@@ -292,9 +308,9 @@ bool pwr_led_timer_callback(repeating_timer_t *rt) {
         }
     }
 
-    // duty = (phase / PHASE_MAX)^2 * MAX_BRIGHTNESS  (gamma ~2.0)
+    // duty = (phase / PHASE_MAX)^2 * peak  (gamma ~2.0)
     uint32_t p = (uint32_t)pwr_flash_phase;
-    uint16_t duty = (uint16_t)((p * p * (uint32_t)MAX_BRIGHTNESS) /
+    uint16_t duty = (uint16_t)((p * p * (uint32_t)pwr_flash_peak()) /
                                (PWR_FLASH_PHASE_MAX * PWR_FLASH_PHASE_MAX));
     pwr_led_duty_cycle = duty;
     pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_PWR_LED),
@@ -303,8 +319,6 @@ bool pwr_led_timer_callback(repeating_timer_t *rt) {
     // watchdog_update();
     return true; // keep running
 }
-
-uint16_t prev_pwr_led_duty_cycle;
 
 void setup_pwr_led_flash(uint32_t interval_ms) {
 #if !TIE_PWR_LED_TO_LCD
