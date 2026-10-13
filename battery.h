@@ -898,12 +898,42 @@ static void bq_df_select(uint8_t subclass, uint8_t block) {
     i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, (uint8_t[]){0x61, 0x00}, 2, false);
     i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, (uint8_t[]){0x3E, subclass}, 2, false);
     i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, (uint8_t[]){0x3F, block}, 2, false);
-    sleep_ms(2);
+}
+
+static uint8_t bq_df_csum(const uint8_t buf[32]) {
+    uint8_t sum = 0;
+    for (int i = 0; i < 32; i++) sum += buf[i];
+    return 255 - sum;
+}
+
+// Select a 32-byte data-memory block and burst-read it, keeping it only if it
+// matches the gauge's own BlockDataChecksum (0x60) AND isn't all zero. Returns
+// false after 4 bad tries. While the gauge is in SLEEP (CONTROL_STATUS 0x10, i.e.
+// charge done and battery current 0) it often serves an EMPTY block: all zeros,
+// sometimes with a stray 1 in byte 0, checksum 0xFF. All-zero plus 0xFF passes
+// the checksum, so it's rejected separately. No real block here is all zero.
+// FCC/NAC stayed put through those reads, so the RAM data itself was intact.
+static uint8_t g_bq_last_csum_gauge, g_bq_last_csum_calc;   // last attempt, for the dump
+
+static bool bq_df_read_block(uint8_t subclass, uint8_t block, uint8_t buf[32]) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        bq_df_select(subclass, block);
+        sleep_ms(attempt == 0 ? 5 : 25);
+        uint8_t reg = 0x40;
+        i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, &reg, 1, true);
+        i2c_read_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR, buf, 32, false);
+        g_bq_last_csum_gauge = read_register_8(0x60);
+        g_bq_last_csum_calc  = bq_df_csum(buf);
+        bool nonzero = false;
+        for (int i = 0; i < 32; i++) nonzero |= (buf[i] != 0);
+        if (nonzero && g_bq_last_csum_gauge == g_bq_last_csum_calc) return true;
+    }
+    return false;
 }
 
 // Data memory is big-endian (MSB at the listed offset).
-static int16_t bq_df_i2(uint8_t off) {
-    return (int16_t)((read_register_8(0x40 + off) << 8) | read_register_8(0x41 + off));
+static int16_t bq_buf_i2(const uint8_t buf[32], uint8_t off) {
+    return (int16_t)((buf[off] << 8) | buf[off + 1]);
 }
 
 void dump_gauge_learning() {
@@ -915,8 +945,8 @@ void dump_gauge_learning() {
     uint16_t ctrl  = read_register(0x00);
     uint16_t flags = read_register(0x06);
 
-    printf("[GAUGE] chem=0x%04X ctrl=0x%04X QMAX_UP=%d RES_UP=%d RUP_DIS=%d VOK=%d SEALED=%d | flags=0x%04X FC=%d OCVTAKEN=%d ITPOR=%d\n",
-           chem, ctrl, (ctrl >> 9) & 1, (ctrl >> 8) & 1, (ctrl >> 2) & 1, (ctrl >> 1) & 1, (ctrl >> 13) & 1,
+    printf("[GAUGE] chem=0x%04X ctrl=0x%04X SLEEP=%d QMAX_UP=%d RES_UP=%d RUP_DIS=%d VOK=%d SEALED=%d | flags=0x%04X FC=%d OCVTAKEN=%d ITPOR=%d\n",
+           chem, ctrl, (ctrl >> 4) & 1, (ctrl >> 9) & 1, (ctrl >> 8) & 1, (ctrl >> 2) & 1, (ctrl >> 1) & 1, (ctrl >> 13) & 1,
            flags, (flags >> 9) & 1, (flags >> 7) & 1, (flags >> 5) & 1);
 
     printf("[GAUGE] NAC=%u FAC=%u RM=%u FCC=%u RMunf=%u FCCunf=%u SOCunf=%u T=%dC\n",
@@ -924,30 +954,29 @@ void dump_gauge_learning() {
            read_register(0x28), read_register(0x2C), read_register(0x30),
            ((int)read_register(0x02) - 2732) / 10);
 
-    bq_df_select(0x52, 0); // State
-    int16_t  qmax_raw = bq_df_i2(0);
-    uint8_t  upd      = read_register_8(0x40 + 2);
-    int16_t  dcap     = bq_df_i2(6);
-    int16_t  term_mV  = bq_df_i2(10);
-    int16_t  taper    = bq_df_i2(21);
+    uint8_t blk[32];
+    bool ok = bq_df_read_block(0x52, 0, blk); // State
+    int16_t  qmax_raw = bq_buf_i2(blk, 0);
+    int16_t  dcap     = bq_buf_i2(blk, 6);
     uint32_t qmax_mAh = (uint32_t)qmax_raw * (uint16_t)dcap / 16384u;
-    printf("[GAUGE] Qmax raw=%d -> %lu mAh (DC=%d, %lu%% of DC) UpdStatus=0x%02X TermV=%d TaperRate=%d\n",
-           qmax_raw, (unsigned long)qmax_mAh, dcap,
-           dcap ? (unsigned long)(qmax_mAh * 100u / (uint16_t)dcap) : 0ul, upd, term_mV, taper);
+    printf("[GAUGE] %sQmax raw=%d -> %lu mAh (DC=%d, %lu%% of DC) UpdStatus=0x%02X TermV=%d TaperRate=%d\n",
+           ok ? "" : "(BAD READ) ", qmax_raw, (unsigned long)qmax_mAh, dcap,
+           dcap ? (unsigned long)(qmax_mAh * 100u / (uint16_t)dcap) : 0ul,
+           blk[2], bq_buf_i2(blk, 10), bq_buf_i2(blk, 21));
 
-    bq_df_select(89, 0); // Ra0 RAM
-    printf("[GAUGE] Ra:");
-    for (uint8_t i = 0; i < 15; i++) printf(" %d", bq_df_i2(i * 2));
+    ok = bq_df_read_block(89, 0, blk); // Ra0 RAM
+    printf("[GAUGE] %sRa:", ok ? "" : "(BAD READ) ");
+    for (uint8_t i = 0; i < 15; i++) printf(" %d", bq_buf_i2(blk, i * 2));
     printf("\n");
 
-    // IT Cfg (80) offsets 32..63 as raw bytes. The TRM's summary table and its
-    // detail sections disagree on the offsets of the Qmax limits (Max Qmax Change
-    // 20 / Qmax Max Delta % 10 / Max % Default Qmax 120 / Qmax Filter 96, all
-    // decimal), so locate that run in real silicon before writing any of them.
-    bq_df_select(80, 1);
-    printf("[GAUGE] ITCfg[32..63]:");
-    for (uint8_t i = 0; i < 32; i++) printf(" %u", read_register_8(0x40 + i));
-    printf("\n");
+    // IT Cfg (80) block 1 = offsets 32..63. The Qmax limits sit at 43..46: Max
+    // Qmax Change 20 / Qmax Max Delta % 10 / Max % Default Qmax (ROM 120, we
+    // write BQ_MAX_DEFAULT_QMAX_PCT) / Qmax Filter 96.
+    ok = bq_df_read_block(80, 1, blk);
+    printf("[GAUGE] %sITCfg[32..63]:", ok ? "" : "(BAD READ) ");
+    for (uint8_t i = 0; i < 32; i++) printf(" %u", blk[i]);
+    printf("  -> MaxDefQmax%%=%u csum gauge=0x%02X calc=0x%02X\n",
+           blk[45 - 32], g_bq_last_csum_gauge, g_bq_last_csum_calc);
 }
 
 // Max % Default Qmax: IT Cfg (80), offset 45, U1, %DCap. It caps how high learned
@@ -976,31 +1005,42 @@ void set_max_default_qmax_pct(uint8_t pct) {
         watchdog_update();
     }
 
-    const uint8_t REG = 0x40 + (45 - 32);
-    bq_df_select(80, 1);
-    uint8_t old_val = read_register_8(REG);
-    if (old_val == pct) {
+    const uint8_t OFF = 45 - 32;   // index within block 1
+    uint8_t blk[32];
+    // A SLEEPing gauge (plugged in, charge done, I=0) serves empty blocks, so the
+    // pre-check can fail at boot. If an earlier helper already put us in CONFIG
+    // UPDATE, fall through and read in there. Otherwise try again next boot. We
+    // don't enter CFGUPDATE just to look: that would cost every plugged-in boot.
+    bool known = bq_df_read_block(80, 1, blk);
+    if (!known && !bq_needs_to_save) {
+        printf("Max %% Default Qmax: IT Cfg unreadable (gauge asleep?). Retry next boot.\n");
+        return;
+    }
+    if (known && blk[OFF] == pct) {
         printf("Max %% Default Qmax already %u. Skipping write.\n", pct);
         return;
     }
 
     enter_config();
 
-    // Re-select after SET_CFGUPDATE and use the checksum read now, not the one
-    // from before entering config.
-    bq_df_select(80, 1);
-    old_val = read_register_8(REG);
-    uint8_t old_csum = read_register_8(0x60);
-    uint8_t new_csum = 255 - ((255 - old_csum - old_val + pct) & 0xFF);
+    // Re-read inside CONFIG UPDATE. The new checksum is computed from the whole
+    // validated block, so a bad read can never yield a commit the gauge accepts.
+    bq_needs_to_save = true;   // we're in CFGUPDATE now, so save_config() must exit it
+    if (!bq_df_read_block(80, 1, blk)) {
+        printf("Max %% Default Qmax: IT Cfg re-read failed checksum. Not writing.\n");
+        return;
+    }
+    uint8_t old_val = blk[OFF];
+    blk[OFF] = pct;
+    uint8_t new_csum = bq_df_csum(blk);
 
     i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
-                       (uint8_t[]){REG, pct}, 2, false);
+                       (uint8_t[]){(uint8_t)(0x40 + OFF), pct}, 2, false);
     i2c_write_blocking(BAT_MONITOR_I2C_PORT, BAT_MONITOR_I2C_ADDR,
                        (uint8_t[]){0x60, new_csum}, 2, false);
     printf("Wrote Max %% Default Qmax: %u -> %u (csum 0x%02X)\n", old_val, pct, new_csum);
 
     sleep_ms(100);
-    bq_needs_to_save = true;
 }
 
 void config_battery_monitor() {
@@ -1022,9 +1062,11 @@ void config_battery_monitor() {
     watchdog_update();
     fix_cc_gain_sign_positive();
     watchdog_update();
+#if BAT_GAUGE_QMAX_CEILING
     // Last, so a chemistry change (which reloads that chem's tables) can't undo it.
     set_max_default_qmax_pct(BQ_MAX_DEFAULT_QMAX_PCT);
     watchdog_update();
+#endif
 
     if (bq_needs_to_save) {
         watchdog_disable();
