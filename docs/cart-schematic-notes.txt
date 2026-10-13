@@ -74,19 +74,26 @@ electrical requirement, not a substitution -- update the symbol and the BOM
 so a later build cannot get it wrong.
 
 ================================================================================
-NOTE 3 -- v6: U4 IS AN SN74LV4T125, NOT A 74AHCT125
+NOTE 3 -- v6: U4 = SN74LV4T125, U6/U7/U8 = SN74LV8T595 (TI LVxT, NOT AHCT)
 ================================================================================
-U4 runs from CART_VCC, which is 5 V in cart mode and 3.3 V in accessory mode.
-AHCT is only specified for 4.5-5.5 V, so the v5 part sits below spec whenever
-the accessory port is up. SN74LV4T125: 1.8-5.5 V supply, TTL input levels at
-5 V (3.3 V ESP drive -> 5 V out), 5.5 V-tolerant inputs, Ioff partial power-
-down -- in spec at both rails, and the 3V3 pull-ups on nRD/nWR/CS_SRAM still
-cannot back-power CART_VCC with the port off. Do NOT substitute HC/HCT: their
-input clamp diodes to VCC would back-feed the rail.
+These chips run from CART_VCC, which is 5 V in cart mode and 3.3 V in accessory
+mode. AHCT is only specified for 4.5-5.5 V, so on v5 they sit below spec
+whenever the accessory port is up. LVxT parts: 1.65/1.8-5.5 V supply, TTL input
+levels at 5 V (3.3 V ESP drive -> 5 V out), 5.5 V-tolerant inputs with only a
+ground clamp -- in spec at both rails, and the 3V3 pull-ups on nRD/nWR/CS_SRAM
+still cannot back-power CART_VCC with the port off. Do NOT substitute HC/HCT:
+their input clamp diodes to VCC would back-feed the rail.
 
-Package: PW (TSSOP-14) preferred. RGY (VQFN-14, 3.5 x 3.5 mm) only if space
-is tight. No SOIC. Check the pin table against the '125 symbol -- the static
-ties below assume the standard '125 pinout. U6/U7/U8 stay 74AHCT595.
+  U4          SN74LV4T125   PW (TSSOP-14). RGY VQFN only if tight. No SOIC.
+                            CHECK its pin table against the '125 symbol.
+  U6/U7/U8    SN74LV8T595   PW (TSSOP-16). Standard '595 pinout (verified
+                            against SCAS994) -- ties below are unchanged.
+  U5          74LVC165      unchanged, on 3V3 (NOTE 2).
+
+With U7/U8 in spec at 3.3 V, A0-A15 (J1.6-21) become 16 accessory OUTPUTS on
+v6 -- output-only, OE stays tied to GND. Optional: 22-33R series resistor
+footprints on A0-A15 (LV8T outputs are fast and strong). Detail:
+cart-dumping.md F3, accessory-port.md 4.5.
 
 ================================================================================
 MANDATORY STATIC TIES  (an unconnected active-low enable is an UNDEFINED

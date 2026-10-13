@@ -23,7 +23,8 @@ everything you are allowed to rely on is below.
 ## 1. The one-paragraph version
 
 You get a **3.3 V rail**, the console's **SPI bus** (with a dedicated chip
-select), its **I²C bus**, **3 buffered outputs**, **2 ID/input pins** that tell
+select), its **I²C bus**, **3 buffered outputs**, on v6 boards **16 latched
+outputs** on the old address pins, **2 ID/input pins** that tell
 the console what you are before it powers anything, and an
 **enable out / active-low interrupt in** pair. You do not get a clock, 5 V,
 hot-plug, or anything analog. The connector is a standard 32-pin
@@ -41,7 +42,7 @@ whether the slot is a cartridge port or an accessory port.
 | 3 | /WR | `ACC_OUT1` | out | buffered push-pull |
 | 4 | /RD | `ACC_OUT0` | out | buffered push-pull |
 | 5 | /CS | `ACC_OUT2` | out | buffered push-pull |
-| 6–21 | A0–A15 | — | — | **not part of this interface.** Driven to 0 V; do not connect |
+| 6–21 | A0–A15 | `ACC_A0`–`ACC_A15` (**v6 only**) | out | 16 latched push-pull outputs, updated as one word (§4.5). On v5: not part of this interface — do not connect |
 | 22 | D0 | `ACC_EN` | out | **active high**, held low (not enabled) until firmware raises it |
 | 23 | D1 | `ACC_nINT` | **in** | **active low**, pulled up console-side |
 | 24 | D2 | `I2C_SCL` | bidir | system I²C, 400 kHz, **shared** |
@@ -227,12 +228,31 @@ individually-timed edges — chip selects, mode straps, an LED, a strobe. They a
 driven by the co-processor, so see §5 on latency before designing a protocol
 around toggling them.
 
-**The address lines (pins 6–21) are not offered.** The console drives them to
-0 V when it enables the port, so they are a defined level rather than a floating
-one — but they come from parts running below their rated supply voltage in this
-mode (`cart-dumping.md` §6 F3), the console reserves the right to drive them,
-and a future revision may change what they do. Do not connect to them, and do
-not treat sixteen pins at 0 V as sixteen extra grounds.
+### 4.5 The sixteen latched outputs (v6 boards only)
+
+`ACC_A0`–`ACC_A15` (pins 6–21, the cartridge address lines) are sixteen
+**3.3 V push-pull outputs** from a pair of shift registers. Use them for things
+that change as a group and not often: an LED bar or matrix row, a parallel
+DAC/ladder, mux selects, relay or power-switch enables, mode straps.
+
+- **Output-only, always driven.** Never drive these pins from the accessory —
+  that is a short against the console. There is no input path on them.
+- **Updated as one 16-bit word.** All sixteen change together on one latch
+  edge, then stay static until the next update. Edges are not perfectly
+  simultaneous: a rising output can lag a falling one by up to ~45 ns, so if
+  you latch them with your own strobe, give them ≥ 1 µs after a change.
+- **0 V when the port is enabled**, until the console writes them.
+- ⚠ **Drive: ≤ 4 mA per pin, ≤ 30 mA across all sixteen**, and it counts against
+  the pin-1 current budget (§3.1). Drive LEDs through resistors, anything bigger
+  through a transistor.
+- **Latency is the co-processor's** (§5): ~1 ms per update from the main CPU,
+  and only while the ESP is awake. Not for bit-banging a bus.
+- **v5 boards:** the same pins are electrically there but come from parts
+  running below their rated supply in accessory mode (`cart-dumping.md` §6 F3).
+  They are not offered; do not connect to them.
+
+> **Status: firmware not built yet.** The hardware is in the v6 design; the
+> console-side command to write the word is still to come.
 
 ---
 
@@ -244,7 +264,7 @@ latency:
 | Signal | Terminates at | Latency |
 |--------|---------------|---------|
 | `I2C_*`, `SPI_*` | **RP2350** (the main CPU) | direct, microseconds |
-| `ACC_OUT0/1/2`, `ACC_EN`, `ACC_nINT`, `ACC_IN0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
+| `ACC_OUT0/1/2`, `ACC_A0–A15`, `ACC_EN`, `ACC_nINT`, `ACC_IN0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
 
 The ESP32 is **normally powered down** to save battery and is woken only when
 something needs it. So:
@@ -267,7 +287,7 @@ something needs it. So:
 | Not available | Why |
 |---------------|-----|
 | Cartridge clock (pin 2 as PHI) | reassigned to `ACC_IN0`. This is why the MBC3 cartridge clock is read-only and an MBC7's own accelerometer is unused (its ROM and save still work) |
-| The address lines (pins 6–21) | §4.4 |
+| The address lines (pins 6–21) on v5 boards, or as **inputs** on any board | §4.5 |
 | 5 V | accessory mode selects the 3.3 V rail |
 | Analog in/out | no ADC or DAC is routed to this connector |
 | Hot-plug | §3.4 |
@@ -282,7 +302,7 @@ something needs it. So:
 - [ ] Recommended: survives 5 V on pin 1 — supply-tolerant parts, or a ≥ 6 V-input 3.3 V regulator (§3.1)
 - [ ] Pull resistors on every line you may leave floating (§3.2)
 - [ ] `ACC_nINT` treated as **active low**, `ACC_EN` as **active high** (§3.2)
-- [ ] Nothing connected to pins 6–21 (§4.3)
+- [ ] Pins 6–21 used only as inputs to your board, v6 only, within the drive limits — or not connected at all (§4.5)
 - [ ] `SPI_MISO` tri-states when `SPI_nCS` is high (§4.1)
 - [ ] I²C address does not collide (§4.2) and preferably is selectable
 - [ ] Cold-start clean, no back-powering while pin 1 is at 0 V (§3.1)
