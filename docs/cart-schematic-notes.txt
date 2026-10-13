@@ -74,6 +74,21 @@ electrical requirement, not a substitution -- update the symbol and the BOM
 so a later build cannot get it wrong.
 
 ================================================================================
+NOTE 3 -- v6: U4 IS AN SN74LV4T125, NOT A 74AHCT125
+================================================================================
+U4 runs from CART_VCC, which is 5 V in cart mode and 3.3 V in accessory mode.
+AHCT is only specified for 4.5-5.5 V, so the v5 part sits below spec whenever
+the accessory port is up. SN74LV4T125: 1.8-5.5 V supply, TTL input levels at
+5 V (3.3 V ESP drive -> 5 V out), 5.5 V-tolerant inputs, Ioff partial power-
+down -- in spec at both rails, and the 3V3 pull-ups on nRD/nWR/CS_SRAM still
+cannot back-power CART_VCC with the port off. Do NOT substitute HC/HCT: their
+input clamp diodes to VCC would back-feed the rail.
+
+Package: PW (TSSOP-14) preferred. RGY (VQFN-14, 3.5 x 3.5 mm) only if space
+is tight. No SOIC. Check the pin table against the '125 symbol -- the static
+ties below assume the standard '125 pinout. U6/U7/U8 stay 74AHCT595.
+
+================================================================================
 MANDATORY STATIC TIES  (an unconnected active-low enable is an UNDEFINED
 enable, not an asserted one -- these are not optional)
 ================================================================================
