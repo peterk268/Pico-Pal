@@ -45,8 +45,9 @@ expansion board that bodges this onto the current prototype is on order. Every
 - The dump path is **ESP → SD directly** over the existing SD lease. Files land
   where the emulator already looks, so a finished dump is a playable game with
   its real save (§8.2).
-- **The accessory port does not include the address bus** (§6 F3). Accessories
-  get power, SPI, I²C, three buffered outputs, reset/interrupt and two inputs.
+- **Accessories get** power, SPI, I²C, three buffered outputs, reset/interrupt
+  and two inputs — plus, on v6, **A0–A15 as sixteen latched outputs** (§6 F3).
+  On v5 the address bus is not part of the accessory port.
 
 ---
 
@@ -71,9 +72,9 @@ expansion board that bodges this onto the current prototype is on order. Every
    |            |
    +--> SHF_MOSI / SHF_MISO / SHF_CLK
             |
-            +--> 74AHCT595 U7 --QH'--> 74AHCT595 U8  ==> CART_A0..A15 (16 bit)
+            +--> LV8T595 U7 --QH'--> LV8T595 U8  ==> CART_A0..A15 (16 bit)
             |
-            +--> 74AHCT595 U6  --(OE tied to nWR)--+
+            +--> LV8T595 U6  --(OE tied to nWR)--+
             |                                      |
             +<-- 74LVC165  U5  <-------------------+== SHIFT_D0..D7
                                                           |
@@ -97,9 +98,9 @@ expansion board that bodges this onto the current prototype is on order. Every
 | U3 | TPS2116 | 2:1 power mux, VIN1=5 V VIN2=3V3 → `CART_VCC` | — |
 | U4 | SN74LV4T125 (v6; v5 = 74AHCT125) | 3 buffers: `nRD`, `nWR`, `CS_SRAM` → cart (3.3 V in → CART_VCC out) | CART_VCC |
 | U5 | 74LVC165 | parallel-in/serial-out: reads `SHIFT_D0..D7` | **3V3** |
-| U6 | 74AHCT595 | serial-in/parallel-out: drives `SHIFT_D0..D7`, `OE` tied to `nWR` | CART_VCC |
-| U7 | 74AHCT595 | address low, `CART_A0..A7` | CART_VCC |
-| U8 | 74AHCT595 | address high, `CART_A8..A15`, fed from U7's `QH'` | CART_VCC |
+| U6 | SN74LV8T595 (v6; v5 = 74AHCT595) | serial-in/parallel-out: drives `SHIFT_D0..D7`, `OE` tied to `nWR` | CART_VCC |
+| U7 | SN74LV8T595 (v6; v5 = 74AHCT595) | address low, `CART_A0..A7` | CART_VCC |
+| U8 | SN74LV8T595 (v6; v5 = 74AHCT595) | address high, `CART_A8..A15`, fed from U7's `QH'` | CART_VCC |
 | Q1 | Si2302 | inverter: `CART_EN` → mux `EN` (active low), R1 100 k pull-up, R4 100 k gate pull-down | — |
 
 Three details in that table are load-bearing and easy to miss:
@@ -111,7 +112,7 @@ Three details in that table are load-bearing and easy to miss:
   §5.3 for why the hold time is still fine).
 - **U5 is on 3V3, everything else cart-facing is on `CART_VCC`.** LVC inputs are
   5 V-tolerant, so U5 can watch a 5 V bus from a 3.3 V rail. That is why it is
-  LVC and not AHCT.
+  LVC and not AHCT/LVxT.
 - **The mux is powered from 3V3 but passes 5 V.** In spec — see §6 N1.
 
 ---
@@ -364,13 +365,13 @@ Only two edges deserve thought:
 
 - **Data setup on a write.** `nWR` reaches U6's `OE` directly but reaches the
   cart through U4B (~5 ns for the v5 AHCT125 — re-check against the v6
-  LV4T125's datasheet tpd), so data goes valid ~6 ns *after* the cart sees `WR`
+  LV4T125's datasheet tpd; see F3), so data goes valid ~6 ns *after* the cart sees `WR`
   fall. Irrelevant against a strobe hundreds of ns wide — SRAM latches on the
   rising edge.
 - **Data hold on a write.** Same asymmetry, now working for us: U6's
   `OE`-to-Hi-Z (~12 ns at 5 V) starts *before* the cart sees `WR` rise (~5 ns of
-  buffer delay), leaving roughly +7 ns of hold. A *faster* U4 shrinks this, so recompute it
-  with the LV4T125's tpd before trusting the number. Thin, but SRAMs of this era
+  buffer delay), leaving roughly +7 ns of hold. **v6:** the LV8T595 disables in ~3.5 ns
+  typical, so this can shrink to ~0 — see F3; one real SRAM save on v6 settles it. Thin, but SRAMs of this era
   specify 0 ns. If SRAM writes ever come back corrupted, this is suspect #2
   (after "did you enable the SRAM").
 
@@ -536,7 +537,8 @@ first and goes down last: the cart only ever sees a settled 5 V or none. See
   `nRD` only after the first `CART_POWER` names its pin, because on v6 GPIO4
   is the boost's `OTG` enable.
 - The '595s and '125 are powered from `CART_VCC`. Driving their inputs while
-  their VCC is off is the classic back-powering path. AHCT tolerates it, but
+  their VCC is off is the classic back-powering path. AHCT and LVxT tolerate
+  it (no input diode to VCC), but
   parking costs nothing and removes the question. (With the split wiring the
   ESP's MOSI is parked like everything else; `SHF_MISO` is an input, so U5
   driving it while `CART_VCC` is off is U5's business and it is on the always-on
@@ -642,49 +644,82 @@ firmware's reach. It would also give less noise margin at 5 V (3.3 V over a
 
 That is a different case from `SER`/`SRCLK`/`RCLK`/`nRD`/`nWR`, which *must*
 cross rails — they arrive at 3.3 V from the ESP into a part running at 5 V, and
-handling that is the entire reason these are AHCT (TTL thresholds) rather than
-AHC. Unavoidable cross-rail signals are why the part was chosen; avoidable ones
+handling that is the entire reason these are AHCT on v5 / LVxT on v6 (both
+with TTL-level thresholds at 5 V) rather than AHC. Unavoidable cross-rail signals are why the part was chosen; avoidable ones
 are worth not creating.
 
-### F3 — the address bus should not be part of the accessory contract
+### F3 — the cart-facing logic must be in spec at 3.3 V too
 
-`U4`, `U6`, `U7` and `U8` are all **AHCT, a 4.5 V–5.5 V family** (its 2 V–5.5 V
-sibling is AHC, which has CMOS input thresholds and so could not accept 3.3 V
-drive at 5 V VCC — AHCT is the correct choice here, this is a real trade-off,
-not a mistake). Running them from `CART_VCC` means that in accessory mode they
-sit at 3.3 V, about 1.2 V below their spec floor.
+**v5 (history).** `U4`, `U6`, `U7` and `U8` are **AHCT, a 4.5 V–5.5 V family**
+(its 2 V–5.5 V sibling AHC has CMOS input thresholds and could not accept 3.3 V
+drive at 5 V VCC). Running them from `CART_VCC` means that in accessory mode they
+sit at 3.3 V, about 1.2 V below their spec floor. They very probably work — the
+die is CMOS and functions down to ~2 V — but it is **unguaranteed silicon
+behaviour**, so on v5 A0–A15 were dropped from the accessory port and only the
+three '125 buffers were offered.
 
-They will very probably work: the die is CMOS and functions down to ~2 V, our
-inputs are 3.3 V CMOS against a 1.6 V TTL threshold, and a CMOS output at
-VCC = 3.3 V still swings to ~3.1 V. But it is **unguaranteed silicon behaviour**,
-and the answer is to not build anything load-bearing on top of it:
+**v6 decision (2026-10-13): every cart-facing chip on `CART_VCC` becomes TI
+LVxT.** LVxT is a single-supply 1.65/1.8 V–5.5 V family whose input thresholds
+are lowered for up-translation (VIH = 2.0 V at 5 V, TTL-equivalent; 1.45 V at
+3.3 V) and whose inputs tolerate 5.5 V with **only a ground clamp** — no diode
+to VCC. That makes the parts in spec at *both* `CART_VCC` levels, and keeps the
+property that matters when the port is off: the 3V3 pull-ups on
+`nRD`/`nWR`/`CS_SRAM` and anything the ESP leaves high cannot back-power
+`CART_VCC` through their inputs (HC/HCT would, via their input clamp diodes —
+never substitute those). No firmware change for cart mode. U5 stays a 74LVC165
+on 3V3.
 
-- **Drop A0–A15 from the accessory port.** Sixteen static, block-updating,
-  below-spec outputs were never much of a feature, and removing them removes the
-  question. `accessory-port.md` no longer lists them, and their state in
-  accessory mode is **unspecified** — whatever the last cart operation left
-  latched. An accessory must not read anything into A0–A15.
-- The three '125 buffers (`nRD`/`nWR`/`CS_SRAM` as accessory GPIO) stay, because
-  an accessory genuinely needs a couple of clean individually-timed outputs.
-  Buffering a GPIO is the least demanding thing an AHCT part can be asked to do
-  and it will be fine at 3.3 V.
+| Ref | v5 | v6 | Package |
+|-----|----|----|---------|
+| U4 | 74AHCT125 | **SN74LV4T125** | PW, TSSOP-14 (RGY VQFN-14 3.5 × 3.5 mm only if tight; no SOIC) |
+| U6, U7, U8 | 74AHCT595 | **SN74LV8T595** | PW, TSSOP-16, 5 × 6.4 mm (BQB WQFN 3.5 × 2.5 mm only if tight) |
 
-**v6 decision (2026-10-13): U4 becomes an SN74LV4T125.** It is a single-supply
-1.8 V–5.5 V buffer with input thresholds lowered for up-translation (TTL levels
-at 5 V), 5.5 V-tolerant inputs and Ioff partial power-down. That makes it in
-spec at *both* `CART_VCC` levels: 3.3 V → 5 V while dumping, plain 3.3 V buffer
-in accessory mode. It keeps the property that matters most when the port is off
-— the 3V3 pull-ups on `nRD`/`nWR`/`CS_SRAM` cannot back-power `CART_VCC`
-through its inputs (an HC/HCT part would, via its input clamp diodes). No
-firmware change. The '595s stay AHCT: nothing in accessory mode reads their
-outputs, and no LVxT '595 replaces them cleanly.
+TSSOP over QFN because these chips are on the circuit most likely to be bodged
+again; QFN pads cannot be lifted or tacked.
 
-- **Package:** PW (TSSOP-14) recommended — still probe-able and bodge-able while
-  the cart circuit is changing. RGY (VQFN-14, 3.5 × 3.5 mm, exposed pad) only if
-  the area near J1 is actually tight. There is **no SOIC** option.
-- **Before layout:** check its pin table against the '125 symbol — the static
-  ties in §6 (OE on pins 1/4/10/13, U4D `A` on pin 12) assume the standard
-  '125 pinout.
+SN74LV8T595 numbers that matter here (datasheet SCAS994, Mar 2024):
+
+- **Pinout is the standard '595** (QB–QH 1–7, GND 8, QH' 9, SRCLR 10, SRCLK 11,
+  RCLK 12, OE 13, SER 14, QA 15, VCC 16) — the static ties in §6 are unchanged.
+  The LV4T125's pin table still needs checking against the '125 symbol.
+- **fmax 95 MHz worst case at 5 V / 50 pF** (66.5 MHz at 3.3 V). SER setup
+  1.8 ns, hold 0. The 20 MHz `SHF_CLK` ceiling has no margin problem.
+- **Schmitt-trigger inputs**, and a **power-on reset** that puts the registers
+  in a known state *if* VCC starts below 0.3 V and ramps no faster than
+  6 µs/V. Firmware still latches `0x0000` after the rail comes up; the POR is
+  a bonus, not relied on.
+- **RCLK → Q rising edge is slow: tPLH up to 46 ns** at 50 pF (falling 9 ns).
+  Irrelevant to dumping — the streamed read spends a whole 16-bit transfer
+  (> 800 ns) between `LATCH_ADD` and the next `LATCH_IN` — but it is skew an
+  accessory reading A0–A15 must allow for (`accessory-port.md` §4.5).
+- **±25 mA recommended per output, ±75 mA absolute max through VCC/GND per
+  chip.** Faster, stronger edges than AHCT; the datasheet warns about ringing
+  into light loads. Footprints for 22–33 Ω series resistors on A0–A15 are cheap
+  insurance if the layout has room.
+- **Write-hold (§4.4) needs re-checking.** U6's OE-to-Hi-Z is ~3.5 ns typical
+  (9.8/11.9 ns max) versus the ~12 ns assumed for AHCT, so on paper the +7 ns
+  of hold can shrink to ~0 once the LV4T125's delay is subtracted. The data
+  bus has no other driver during a write, so its capacitance holds the level
+  well past the strobe — but do one real SRAM save on v6 before trusting it.
+
+**A0–A15 become 16 accessory outputs on v6** (`accessory-port.md` §4.5). With
+U7/U8 in spec at 3.3 V there is no reason left to hide them. What they are and
+are not:
+
+- **Output-only, always driven.** U7/U8 `OE` (pin 13) is tied to GND, so an
+  accessory must never drive these pins.
+- **Updated as one 16-bit word**: the ESP shifts it over SPI3 (the same
+  `addr_set()` path dumping uses) and pulses `LATCH_ADD`; all sixteen change on
+  that edge, within the tPLH/tPHL skew above. They are static between updates.
+  Shifting also clocks U6 and U5, which is harmless: U6 only latches on
+  `LATCH_OUT` and its outputs sit on the mux's B side, disconnected in
+  accessory mode.
+- **ESP-owned**, like `ACC_OUT0/1/2`: the ESP must be awake, and the RP2350
+  reaches them over the link (~1 ms).
+- **Defined at 0 V** from the moment the port is enabled — firmware latches
+  `0x0000` right after the rail comes up.
+- **Firmware: not built.** Needs an esp_link command (write the 16-bit word,
+  optionally a mask) and a v6 board gate — v5's AHCT parts stay unofficial.
 
 #### Which rail the address drivers sit on: keep them on `CART_VCC`
 
@@ -699,15 +734,14 @@ is worse, for exactly the reason that they could then never be turned off:
   back-powering it through its input protection diodes. `CART_EN` would stop
   meaning "the connector is dead".
 
-On `CART_VCC` all three states are clean: 5 V and in spec while dumping, 3.3 V
-and unused in accessory mode, and genuinely unpowered when the port is off.
-The one thing it costs is the below-spec corner, and that corner is now
-*unobservable* because nothing reads those pins in accessory mode.
+On `CART_VCC` all three states are clean: 5 V while dumping, 3.3 V in
+accessory mode, and genuinely unpowered when the port is off. On v5 that cost
+a below-spec corner in accessory mode; on v6's LVxT parts it is in spec, which
+is what lets A0–A15 become accessory outputs.
 
 Firmware latches `0x0000` immediately after the rail comes up, so the sixteen
 pins sit at a defined 0 V rather than at whatever the '595s' storage registers
-happened to power up holding. They are still not part of the accessory contract
-— this just makes "not part of the contract" mean a defined level.
+happened to power up holding.
 
 ### 6.1 Bias resistors — the ones that are load-bearing
 
@@ -1023,8 +1057,8 @@ the next 16-bit halfword, auto-incrementing within a 128 KB block.
    reported to kill them. Cart mode is 5 V only, and because `MODE_SELECT` is
    both `PR1` and the mux `SEL` (§3), 3.3 V always comes with the data bus routed
    to the RP2350 rather than the shift registers. A "3.3 V + dumper" state needs
-   the rail select split onto its own GPIO. The AHCT '595s/'125 would then run
-   at 3.3 V — below spec (F3): expected to work, not guaranteed.
+   the rail select split onto its own GPIO. On v5 the AHCT '595s/'125 would then
+   run at 3.3 V below spec (F3); v6's LVxT parts are in spec at 3.3 V.
 2. **AD0–AD15 must be bidirectional; here they are output-only.** U7/U8 pin 13
    (`OE`) is tied to GND, so the address drivers never let go — when the ROM
    drives data back, all 16 lines are in contention (F1, sixteen bits wide).
@@ -1617,7 +1651,8 @@ Recorded so they are not relitigated:
   2 (PHI), which the accessory port takes; the console's IMU stands in for it.
 - **Original cartridges are the target.** Repro/clone tolerance is not a design
   input; flashing (§7.5) is explicitly a later, separate exercise.
-- **The address bus is not part of the accessory port** (F3).
+- **A0–A15 are accessory outputs on v6 only** (F3, decided 2026-10-13 with the
+  LVxT switch). Output-only; v5's AHCT parts keep them unofficial.
 - **`ACC_nINT` is active low, `ACC_EN` is active high**, both biased on the ESP
   side so they park inactive before firmware runs (§6.1).
 - **RTC in the `.sav` ships in v1** (§7.3.1).
