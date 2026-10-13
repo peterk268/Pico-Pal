@@ -991,6 +991,10 @@ restart_rom:
 	if (low_power) remove_pwr_led_flash();
 	low_power = false;
 	low_power_shutdown = false;
+	// Re-evaluate NOW rather than on the first in-game battery tick: that tick
+	// alternates with the RTC sync, so a still-low pack sat SOLID for 20-40s of
+	// gameplay before the flash came back.
+	process_bat_percent();
 #endif
 	cancel_repeating_timer(&battery_timer);
 	// Set up a repeating timer for periodic tasks (RTC sync + battery monitoring)
