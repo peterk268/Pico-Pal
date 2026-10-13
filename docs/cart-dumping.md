@@ -65,7 +65,7 @@ expansion board that bodges this onto the current prototype is on order. Every
    |            |                |          | power mux  |----> CART_VCC
    |            |                |          +------------+       |
    |            |          +-----v------+                        |
-   |            |          | 74AHCT125  |  3.3V in, CART_VCC out |
+   |            |          | LV4T125    |  3.3V in, CART_VCC out |
    |            |          | x3 buffers |------------------------+--> cart
    |            |          +------------+                            nRD/nWR/CS
    |            |
@@ -95,7 +95,7 @@ expansion board that bodges this onto the current prototype is on order. Every
 | U1 | TMUX1574 | muxes `CART_D0..D3` ↔ {ACC_EN, ACC_nINT, I2C_SCL, I2C_SDA} / `SHIFT_D0..D3` | 3V3 |
 | U2 | TMUX1574 | muxes `CART_D4..D7` ↔ {SPI_nCS, SPI_CLK, SPI_MOSI, SPI_MISO} / `SHIFT_D4..D7` | 3V3 |
 | U3 | TPS2116 | 2:1 power mux, VIN1=5 V VIN2=3V3 → `CART_VCC` | — |
-| U4 | 74AHCT125 | 3 buffers: `nRD`, `nWR`, `CS_SRAM` → cart (3.3 V in → CART_VCC out) | CART_VCC |
+| U4 | SN74LV4T125 (v6; v5 = 74AHCT125) | 3 buffers: `nRD`, `nWR`, `CS_SRAM` → cart (3.3 V in → CART_VCC out) | CART_VCC |
 | U5 | 74LVC165 | parallel-in/serial-out: reads `SHIFT_D0..D7` | **3V3** |
 | U6 | 74AHCT595 | serial-in/parallel-out: drives `SHIFT_D0..D7`, `OE` tied to `nWR` | CART_VCC |
 | U7 | 74AHCT595 | address low, `CART_A0..A7` | CART_VCC |
@@ -363,12 +363,14 @@ minimum timing is at risk** — mask ROMs and MBCs have no minimum cycle time.
 Only two edges deserve thought:
 
 - **Data setup on a write.** `nWR` reaches U6's `OE` directly but reaches the
-  cart through U4B (~5 ns), so data goes valid ~6 ns *after* the cart sees `WR`
+  cart through U4B (~5 ns for the v5 AHCT125 — re-check against the v6
+  LV4T125's datasheet tpd), so data goes valid ~6 ns *after* the cart sees `WR`
   fall. Irrelevant against a strobe hundreds of ns wide — SRAM latches on the
   rising edge.
 - **Data hold on a write.** Same asymmetry, now working for us: U6's
   `OE`-to-Hi-Z (~12 ns at 5 V) starts *before* the cart sees `WR` rise (~5 ns of
-  buffer delay), leaving roughly +7 ns of hold. Thin, but SRAMs of this era
+  buffer delay), leaving roughly +7 ns of hold. A *faster* U4 shrinks this, so recompute it
+  with the LV4T125's tpd before trusting the number. Thin, but SRAMs of this era
   specify 0 ns. If SRAM writes ever come back corrupted, this is suspect #2
   (after "did you enable the SRAM").
 
@@ -667,9 +669,22 @@ and the answer is to not build anything load-bearing on top of it:
   Buffering a GPIO is the least demanding thing an AHCT part can be asked to do
   and it will be fine at 3.3 V.
 
-If those three ever prove marginal, the real fix is a dual-rail translator
-(74LVC8T245, VCCA = 3V3, VCCB = `CART_VCC`) in a later revision — not a firmware
-workaround.
+**v6 decision (2026-10-13): U4 becomes an SN74LV4T125.** It is a single-supply
+1.8 V–5.5 V buffer with input thresholds lowered for up-translation (TTL levels
+at 5 V), 5.5 V-tolerant inputs and Ioff partial power-down. That makes it in
+spec at *both* `CART_VCC` levels: 3.3 V → 5 V while dumping, plain 3.3 V buffer
+in accessory mode. It keeps the property that matters most when the port is off
+— the 3V3 pull-ups on `nRD`/`nWR`/`CS_SRAM` cannot back-power `CART_VCC`
+through its inputs (an HC/HCT part would, via its input clamp diodes). No
+firmware change. The '595s stay AHCT: nothing in accessory mode reads their
+outputs, and no LVxT '595 replaces them cleanly.
+
+- **Package:** PW (TSSOP-14) recommended — still probe-able and bodge-able while
+  the cart circuit is changing. RGY (VQFN-14, 3.5 × 3.5 mm, exposed pad) only if
+  the area near J1 is actually tight. There is **no SOIC** option.
+- **Before layout:** check its pin table against the '125 symbol — the static
+  ties in §6 (OE on pins 1/4/10/13, U4D `A` on pin 12) assume the standard
+  '125 pinout.
 
 #### Which rail the address drivers sit on: keep them on `CART_VCC`
 
