@@ -986,7 +986,7 @@ void dump_gauge_learning() {
 // 32..63, so it sits at 0x40 + 13 = 0x4D.
 //
 // WHY CLAMP. Before the 2026-10-13 reset the gauge had learned Qmax = 1775mAh
-// (118%) and an Ra table 5-17x too high at the empty end. A 0%->full charge put
+// (118%) and an Ra table ~3-4x the CHEM_B baseline. A 0%->full charge put
 // only ~1.31Ah into the cell. The likely loop: Fast Qmax runs at the end of EVERY
 // discharge here (V < TermV+125mV, I < C/4), an inflated Qmax makes the gauge
 // blame the end-of-discharge collapse on Ra, and that inflates the next Qmax. 100%
