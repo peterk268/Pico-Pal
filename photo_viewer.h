@@ -83,7 +83,7 @@ typedef struct {
 // The two lists are allocated at their FULL cap up front (the scan does not
 // know the count in advance) -- ~353KB together. Plain malloc: SRAM first,
 // spilling into the big PSRAM pool. psram_malloc() is only for an allocation
-// that must be FORCED out of SRAM, and it serves a 384KB explicit heap -- these
+// that must be FORCED out of SRAM, and it served a 384KB explicit heap at the time -- these
 // lists took 92% of it for no reason, which is what left Zoom & Crop with
 // nowhere to allocate (see photo_zoom_build_src).
 static photo_entry_t *g_photos     = NULL;   // picture list
@@ -121,7 +121,7 @@ static int            g_photo_src_h = 0;
 //
 // The working copy goes through PLAIN malloc, which is SRAM-first and spills
 // into the big PSRAM pool when (as here) it cannot fit. psram_malloc() is only
-// for forcing an allocation out of SRAM -- it serves a separate 384KB explicit
+// for forcing an allocation out of SRAM -- it serves a separate explicit (384KB at the time)
 // heap, and using it here (while the picture lists were also on it) is what
 // made every zoom fail with "Zoom unavailable".
 //

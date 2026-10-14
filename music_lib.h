@@ -35,10 +35,15 @@
 // ===================================================================
 // Limits and layout
 // ===================================================================
-#define LIB_MAX_GROUPS      1024            // artists (and separately albums)
-#define LIB_POOL_BYTES      (64u * 1024u)   // shared name string pool
+// Sized for MP3_MAX_TRACKS = 20000: a library that big runs ~1500-2000 albums
+// and about as many artists (compilations add more), at ~20 B per pooled name.
+// All of it is explicit-heap PSRAM (~170 KB of tables + pool); see the budget
+// at SFE_PSRAM_EXPLICIT_BYTES. Raising these needs no cache-format change --
+// music_db.bin only has to be <= the caps to load.
+#define LIB_MAX_GROUPS      4096            // artists (and separately albums)
+#define LIB_POOL_BYTES      (192u * 1024u)  // shared name string pool
 #define LIB_NAME_MAX        64              // bytes per stored name, incl NUL
-#define LIB_MAP_SLOTS       2048            // intern hash map (power of two)
+#define LIB_MAP_SLOTS       8192            // intern hash map (power of two, >= 2x groups)
 #define LIB_SCRATCH_BYTES   (16u * 1024u)   // tag-parse scratch, reused per file
 #define LIB_INVALID         0xFFFFu         // "unresolved" group id
 #define LIB_POOL_INVALID    0xFFFFFFFFu
@@ -56,8 +61,8 @@
 // can compact them. Past the caps, lib_intern() returns LIB_INVALID and every
 // new album silently becomes "Unknown", permanently. The exit is a full rebuild
 // -- the phase 4 machinery, triggered by pressure instead of by the menu row.
-#define LIB_GC_GROUP_HI     ((LIB_MAX_GROUPS * 3) / 4)      // 768 of 1024
-#define LIB_GC_POOL_HI      ((LIB_POOL_BYTES * 3u) / 4u)    // 48 KB of 64 KB
+#define LIB_GC_GROUP_HI     ((LIB_MAX_GROUPS * 3) / 4)      // 3072 of 4096
+#define LIB_GC_POOL_HI      ((LIB_POOL_BYTES * 3u) / 4u)    // 144 KB of 192 KB
 // ...but only once usage has GROWN this much since the last known-clean state.
 // Without this a genuinely large library -- 800 real albums, no garbage at all
 // -- would sit permanently over the high-water mark and rebuild itself from
@@ -66,13 +71,13 @@
 // so right after one the delta is 0 and the trigger is armed but silent; it only
 // fires again once this much NEW naming has accumulated on top, which is the
 // only situation where a rebuild can plausibly reclaim anything.
-#define LIB_GC_GROUP_DELTA  (LIB_MAX_GROUPS / 8)            // 128 groups
-#define LIB_GC_POOL_DELTA   (LIB_POOL_BYTES / 8u)           // 8 KB of names
+#define LIB_GC_GROUP_DELTA  (LIB_MAX_GROUPS / 8)            // 512 groups
+#define LIB_GC_POOL_DELTA   (LIB_POOL_BYTES / 8u)           // 24 KB of names
 
 // Which group table a call refers to. Phase 2's mp3_nav_t maps onto this.
 typedef enum { LIB_KIND_ALBUM = 0, LIB_KIND_ARTIST = 1, LIB_KIND_COUNT } lib_kind_t;
 
-// Per-track resolution, parallel to g_playlist. 8 B x 4096 = 32 KB.
+// Per-track resolution, parallel to g_playlist. 8 B x 20000 = 160 KB.
 // path_hash/crt are NOT here on purpose: they are match keys that live in the
 // cache file and in a temporary map that is freed once resolution finishes.
 typedef struct {
