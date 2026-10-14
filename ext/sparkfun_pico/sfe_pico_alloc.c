@@ -100,7 +100,7 @@ static bool _bInitalized = false;
 
 // Bytes carved off the top of PSRAM for the explicit psram_malloc() heap. The
 // remainder stays in the main (auto) pool so large ROM allocations still spill
-// into PSRAM. 384 KB comfortably holds the 32-bit stereo PCM double-buffer
+// into PSRAM. Originally 384 KB, for the 32-bit stereo PCM double-buffer
 // (~96 KB) with headroom; only carved when PSRAM is at least twice this size.
 //
 // Carve ONLY when 32-bit audio is on — that's the sole consumer (the PSRAM-
@@ -108,9 +108,20 @@ static bool _bInitalized = false;
 // in SRAM and psram_malloc is unused, so leave ALL of PSRAM in the main pool
 // (full ROM headroom). USE_I2S_32BIT reaches this file because sfe_pico_alloc.c
 // is an INTERFACE source compiled into the RP2350_GBC target (which -D's it).
+//
+// LOCAL CHANGE RP2350-GBC: 384 KB -> 1.75 MB for the 20000-track music cap
+// (MP3_MAX_TRACKS). Worst case at the cap, all psram_malloc():
+//   resident  ~790 KB  crt/mod stamps + shuffle order (3 x 80 KB), music_lib
+//                      entries 160 KB, rows 80 KB, name pool 192 KB, group
+//                      tables/maps/order ~114 KB, tag scratch 16 KB
+//   + PCM      96 KB   only with PCM_FORCE_PSRAM=1
+//   + transient 597 KB music_db.bin load: 24 B/track records + 128 KB hash map
+//   = ~1.48 MB peak, ~270 KB spare. The main pool keeps ~6.25 MB: the 20k
+//   playlist's 256 B rows (5 MB, trimmed to the real count after the scan), or
+//   a 4 MB ROM -- the biggest GBC ROM -- with room to spare.
 #ifndef SFE_PSRAM_EXPLICIT_BYTES
 #  if defined(USE_I2S_32BIT) && (USE_I2S_32BIT)
-#    define SFE_PSRAM_EXPLICIT_BYTES (384u * 1024u)
+#    define SFE_PSRAM_EXPLICIT_BYTES (1792u * 1024u)
 #  else
 #    define SFE_PSRAM_EXPLICIT_BYTES 0u
 #  endif

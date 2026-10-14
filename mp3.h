@@ -99,8 +99,19 @@
 #define NAV_REPEAT_FAST_INTERVAL_MS   55   // steady-state scroll rate (~18 rows/s)
 #define NAV_REPEAT_RAMP_MS             0   // 0 = no ramp
 
-// Maximum playlist size and path length
-#define MP3_MAX_TRACKS            4096
+// Maximum playlist size and path length.
+//
+// 20000 = an 80 GB iPod's worth. The fixed 256 B path rows cost ~5 MB of the
+// main PSRAM pool at this cap, so the playlist is allocated at the cap only
+// while it is being SCANNED and is trimmed to the real track count afterwards
+// (mp3_playlist_trim) -- a 300-song card holds ~75 KB, not 5 MB. The per-track
+// side arrays (crt/mod stamps, shuffle order, music_lib) live in the explicit
+// psram_malloc() heap, which is sized for this cap (SFE_PSRAM_EXPLICIT_BYTES).
+//
+// HARD CEILING 65534: music_lib stores track indices as uint16_t (group rows,
+// group first/count, LIB_INVALID = 0xFFFF). Going past that is a type change,
+// not a define change.
+#define MP3_MAX_TRACKS            20000
 #define MP3_MAX_PATH_LEN          256
 
 #define MP3_INACTIVE_TIMEOUT_US    (9000000ULL)   // 9 seconds
@@ -1946,11 +1957,23 @@ static inline drmp3_uint64 mp3_read_pcm_frames_s32(drmp3 *mp3, drmp3_uint64 fram
 static char (*g_playlist)[MP3_MAX_PATH_LEN] = NULL;
 static int   g_track_count  = 0;
 static int   g_playlist_cap = 0;
+// True once a complete, sorted playlist is sitting in g_playlist and is safe to
+// play without re-scanning. play_mp3_stream() checks this to skip its own scan.
+// Set by the home-screen prefetch (below).
+static bool  g_playlist_prefetched = false;
+// True once mp3_playlist_trim() has shrunk g_playlist to its track count: the
+// list is finished and has no room left to scan into.
+static bool  g_playlist_trimmed = false;
 
 // Parallel to g_playlist: a per-track "date added to the SD card" key, taken from
 // the FAT *creation* timestamp (not the modified time, which is usually the file's
 // original encode date). Packed (fcrdate<<16 | fcrtime) so a plain unsigned
 // compare is chronological. Kept in lockstep with g_playlist through every sort.
+//
+// psram_malloc(), like g_track_mod below: at MP3_MAX_TRACKS this is 80 KB, and
+// the SRAM-first malloc() would happily park it in an SRAM hole on the home
+// screen (where the prefetch allocates it) and carry it into Music, where ALAC
+// has ~28 KB free.
 static uint32_t *g_track_crt = NULL;
 
 // Parallel to g_playlist as well: the FAT *modification* stamp, packed the same
@@ -2039,7 +2062,9 @@ static void build_shuffle_order_from_seed(uint32_t seed) {
         return;
 
     if (!g_shuffle_order) {
-        g_shuffle_order = (int *)malloc(sizeof(int) * g_track_count);
+        // Explicit PSRAM heap: 80 KB at 20k tracks, and malloc() is SRAM-first
+        // -- this runs at Music start, before the decoders take their SRAM.
+        g_shuffle_order = (int *)psram_malloc(sizeof(int) * g_track_count);
         if (!g_shuffle_order) {
             printf("shuffle malloc fail\n");
             g_shuffle_n = 0;
@@ -2257,23 +2282,54 @@ static const char* basename_from_path(const char *path) {
     return slash ? (slash + 1) : path;
 }
 
+static void mp3_playlist_free(void) {
+    if (g_playlist)  { free(g_playlist);        g_playlist  = NULL; }
+    if (g_track_crt) { psram_free(g_track_crt); g_track_crt = NULL; }
+    if (g_track_mod) { psram_free(g_track_mod); g_track_mod = NULL; }
+    g_playlist_cap = 0;
+    g_track_count  = 0;
+    g_playlist_trimmed = false;
+}
+
 // Allocate playlist array in PSRAM
 static bool mp3_playlist_init(void) {
     if (g_playlist) {
-        return true; // already allocated
+        // Untrimmed block: reuse it. A TRIMMED block (mp3_playlist_trim) is a
+        // finished list with no room left to scan into, so it is only reusable
+        // when it is the prefetched list this session is about to play.
+        // Anything else -- e.g. a prefetch that found nothing -- is reallocated
+        // at full size, which the "loading" skeleton rows also rely on.
+        if (!g_playlist_trimmed || g_playlist_prefetched)
+            return true;
+        mp3_playlist_free();
     }
 
-    g_playlist = (char (*)[MP3_MAX_PATH_LEN])malloc(MP3_MAX_TRACKS * MP3_MAX_PATH_LEN);
+    // The rows are only this big while the scan runs; mp3_playlist_trim()
+    // hands everything past the real track count back afterwards. If the pool
+    // can't give us one ~5 MB block, take what it can (halving) rather than no
+    // music at all -- the scan simply stops at the smaller cap. Never below
+    // 2048 rows (512 KB): malloc() is SRAM-first, and a block small enough to
+    // fit an SRAM hole on the home screen would ride into Music and starve the
+    // decoders. Below that floor, failing outright is the better outcome.
+    int cap = MP3_MAX_TRACKS;
+    while (cap >= 2048) {
+        g_playlist = (char (*)[MP3_MAX_PATH_LEN])malloc((size_t)cap * MP3_MAX_PATH_LEN);
+        if (g_playlist) break;
+        cap /= 2;
+    }
     if (!g_playlist) {
         printf("playlist malloc fail\n");
         g_playlist_cap = 0;
         return false;
     }
+    if (cap < MP3_MAX_TRACKS)
+        printf("[PL] playlist capped at %d tracks (no %u KB block)\n",
+               cap, (unsigned)((MP3_MAX_TRACKS * MP3_MAX_PATH_LEN) / 1024));
 
-    // Parallel creation-date keys for the "newest added" sort. If this small
+    // Parallel creation-date keys for the "newest added" sort. If this
     // allocation fails we can still run alphabetically, so don't fail the whole
     // init — the sort code guards on g_track_crt being non-NULL.
-    g_track_crt = (uint32_t *)malloc(MP3_MAX_TRACKS * sizeof(uint32_t));
+    g_track_crt = (uint32_t *)psram_malloc(MP3_MAX_TRACKS * sizeof(uint32_t));
     if (g_track_crt)
         memset(g_track_crt, 0, MP3_MAX_TRACKS * sizeof(uint32_t));
 
@@ -2286,9 +2342,30 @@ static bool mp3_playlist_init(void) {
     else
         printf("[LIB] track mod-stamp alloc failed - cache keys on creation only\n");
 
-    g_playlist_cap = MP3_MAX_TRACKS;
-    memset(g_playlist, 0, MP3_MAX_TRACKS * MP3_MAX_PATH_LEN);
+    // No memset of the rows: at the cap that is ~5 MB of PSRAM writes in a
+    // single un-sliced prefetch step (a visible launcher hitch), and nothing
+    // needs it -- every row is snprintf'd before it is read, nothing reads past
+    // g_track_count, and the trim discards the unused rows anyway.
+    g_playlist_cap = cap;
     return true;
+}
+
+// Shrink the scanned + sorted playlist to its real track count. In-place: TLSF
+// trims the tail of the block, so nothing is copied and the freed ~5 MB goes
+// back to the pool as one piece. Only g_playlist is trimmed -- the parallel
+// stamp arrays live in the fixed-size explicit heap, where shrinking them would
+// free space nobody else can use. Keeps at least one row so the block survives
+// an empty card (mp3_playlist_init() then reallocates it at full size).
+static void mp3_playlist_trim(void) {
+    if (!g_playlist || g_playlist_trimmed) return;
+    g_playlist_trimmed = true;        // finished either way: no more scanning into it
+    int keep = (g_track_count > 0) ? g_track_count : 1;
+    if (keep >= g_playlist_cap) return;
+    char (*p)[MP3_MAX_PATH_LEN] =
+        (char (*)[MP3_MAX_PATH_LEN])realloc(g_playlist, (size_t)keep * MP3_MAX_PATH_LEN);
+    if (!p) return;                   // keep the big block; still correct
+    g_playlist     = p;
+    g_playlist_cap = keep;
 }
 
 // Scan a directory ("music" or "") and append .mp3 files to playlist
@@ -2485,6 +2562,7 @@ static void mp3_build_playlist(void) {
            (unsigned long long)t_sort_us,
            (unsigned long long)(t_sort_us / 1000ULL),
            g_track_count);
+    mp3_playlist_trim();
 }
 
 // The Albums/Artists metadata library. Included HERE, not from main.c: it needs
@@ -3133,8 +3211,9 @@ static inline bool mp3_jump_np_available(void)
 // everywhere else in the SD code.
 //
 // On exit the launcher either keeps the result (Music -> instant) via
-// mp3_prefetch_finalize_for_music(), or frees the ~1 MB block via
-// mp3_prefetch_discard() (any other app, or low-power shutdown).
+// mp3_prefetch_finalize_for_music(), or frees the playlist (~5 MB while
+// scanning, trimmed to 256 B/track once sorted) via mp3_prefetch_discard()
+// (any other app, or low-power shutdown).
 // ===================================================================
 typedef enum {
     MP3_PF_IDLE = 0,    // nothing started / nothing allocated
@@ -3149,9 +3228,6 @@ static mp3_prefetch_phase_t g_pf_phase  = MP3_PF_IDLE;
 static DIR  g_pf_dir;
 static bool g_pf_dir_open = false;
 static bool g_pf_mounted  = false;
-// True once a complete, sorted playlist is sitting in g_playlist and is safe to
-// play without re-scanning. play_mp3_stream() checks this to skip its own scan.
-static bool g_playlist_prefetched = false;
 
 // Release the SD resources the prefetch is holding (open dir + our mount).
 // Safe to call when nothing is held.
@@ -3256,6 +3332,7 @@ static void mp3_prefetch_run(int budget, uint64_t deadline_us) {
 
     case MP3_PF_SORT:
         mp3_sort_playlist(NULL);
+        mp3_playlist_trim();        // hand the unused rows back before ROM prefetch runs
         mp3_prefetch_release_sd();
         g_playlist_prefetched = (g_track_count > 0);
         g_pf_phase = MP3_PF_DONE;
@@ -3288,11 +3365,7 @@ bool mp3_prefetch_done(void) {
 // rebuild from scratch if Music is somehow reached afterwards.
 void mp3_prefetch_discard(void) {
     mp3_prefetch_release_sd();
-    if (g_playlist) { free(g_playlist); g_playlist = NULL; }
-    if (g_track_crt) { free(g_track_crt); g_track_crt = NULL; }
-    if (g_track_mod) { psram_free(g_track_mod); g_track_mod = NULL; }
-    g_playlist_cap = 0;
-    g_track_count  = 0;
+    mp3_playlist_free();
     g_playlist_prefetched = false;
     g_pf_phase = MP3_PF_IDLE;
 }
@@ -3326,7 +3399,7 @@ void mp3_prefetch_finalize_for_music(void) {
 // Game ROM is explicitly malloc'd into PSRAM and is never in SRAM.
 //
 // 32-bit audio only: a SECOND TLSF heap is carved off the top of PSRAM
-// (sfe_pico_alloc.c, ~384 KB) and served by psram_malloc()/psram_free().
+// (sfe_pico_alloc.c, ~1.75 MB) and served by psram_malloc()/psram_free().
 // The PCM decode double-buffers go there via the PCM_ALLOC macro so the
 // doubled 32-bit buffers stay off scarce SRAM. The realtime I2S dma_buf
 // stays in SRAM (never DMA from PSRAM). With 16-bit audio nothing is
@@ -8955,5 +9028,5 @@ void play_mp3_stream(const char *start_filename) {
     f_unmount(pSD->pcName);
     // If you ever want to free playlist:
     // if (g_playlist) { free(g_playlist); g_playlist = NULL; g_playlist_cap = 0; }
-    // if (g_shuffle_order) { free(g_shuffle_order); g_shuffle_order = NULL; g_shuffle_pos = 0; }
+    // if (g_shuffle_order) { psram_free(g_shuffle_order); g_shuffle_order = NULL; g_shuffle_pos = 0; }
 }

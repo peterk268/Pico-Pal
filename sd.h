@@ -3494,7 +3494,7 @@ static bool has_gb_extension(const char *name) {
 // rom_prefetch_discard() (any other app / shutdown). The 1 MB is also freed at
 // the top of load_cart_rom_file() so the big ROM malloc has the PSRAM back.
 // ===================================================================
-#define ROM_PF_MAX_FILES  4096                 // cap (matches MP3_MAX_TRACKS)
+#define ROM_PF_MAX_FILES  4096                 // cap (deliberately NOT MP3_MAX_TRACKS)
 #define ROM_PF_PATH_LEN   256                  // "GBC/<name>" relative path
 
 static char (*g_rom_list)[ROM_PF_PATH_LEN] = NULL;  // sorted PSRAM list
@@ -3620,6 +3620,14 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
 
     case ROM_PF_SORT:
         qsort(g_rom_list, g_rom_count, ROM_PF_PATH_LEN, rom_list_cmp);
+        // Trim the 1 MB cap-sized block to the real count (in place, no copy) so
+        // it doesn't sit next to the music prefetch's ~5 MB scan block -- see
+        // mp3_playlist_trim(). Keep one row so an empty card still has a block.
+        if (g_rom_count < ROM_PF_MAX_FILES) {
+            void *p = realloc(g_rom_list,
+                              (size_t)(g_rom_count > 0 ? g_rom_count : 1) * ROM_PF_PATH_LEN);
+            if (p) g_rom_list = (char (*)[ROM_PF_PATH_LEN])p;
+        }
         rom_prefetch_release_sd();
         g_rom_list_prefetched = (g_rom_count > 0);
         g_rpf_phase = ROM_PF_DONE;
