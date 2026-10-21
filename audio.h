@@ -467,6 +467,14 @@ hs_seek_t g_hs_seek = HS_SEEK_NONE;
 // the same next/prev the click count would have produced. Nothing to special-case.
 #define HS_HOLD_US 300000
 
+// Dead time after a TRRS headset is first seen. Sliding the plug in drags the
+// sleeve contact across the mic ring, which shorts it exactly like the remote's
+// key does — and a couple of contact bounces followed by a >HS_HOLD_US short is
+// the "hold the 2nd click" gesture, i.e. a fast-forward that latched on plug-in.
+// For this long the press flag is still read (to drain whatever the insertion
+// left in the sticky bit) but nothing is counted.
+#define HS_PLUG_GRACE_US 1000000
+
 // Reference for the SAR codes this board produces, kept with the experiment
 // below. The SAR spans 0..AVDD/2 (1.65V) over 128 codes (~12.9mV/code) and the
 // mic node is MICBIAS divided by the pressed key:
@@ -538,20 +546,31 @@ static void hs_button_service(void) {
     static uint64_t down_us    = 0;
     static uint64_t last_up_us = 0;
     static uint64_t next_us    = 0;
+    static bool     had_mic    = false;  // headset seen on the previous call
+    static uint64_t plug_us    = 0;      // when it was first seen
 
     // Bail-outs have to drop the seek too, or an unplug mid-gesture leaves the
     // music loop seeking against a button nobody is holding.
     if (!g_headset_has_mic) {
         armed = true; holding = false; clicks = 0; g_hs_seek = HS_SEEK_NONE;
+        had_mic = false;
         return;
     }
 #if ENABLE_ESP
     // Over BT the DAC (and with it the detect block) is powered down, and the
-    // audio isn't going to the jack anyway.
-    if (g_bt_streaming) { holding = false; g_hs_seek = HS_SEEK_NONE; return; }
+    // audio isn't going to the jack anyway. Clearing had_mic gives the hand-back
+    // the same grace as a plug-in, since MICBIAS comes back up with the codec.
+    if (g_bt_streaming) {
+        holding = false; g_hs_seek = HS_SEEK_NONE; had_mic = false;
+        return;
+    }
 #endif
 
     uint64_t now = time_us_64();
+    if (!had_mic) {          // rising edge: a bouncing insertion restarts it
+        had_mic = true;
+        plug_us = now;
+    }
     if ((int64_t)(now - next_us) < 0) return;
     next_us = now + HS_BTN_POLL_US;
 
@@ -563,6 +582,15 @@ static void hs_button_service(void) {
     dac_i2c_read(0, 0x2C, f, 3);
     bool went_down = (f[0] & 0x20) != 0;
     bool held_now  = (f[2] & 0x20) != 0;
+
+    // Plug-in grace: the read above already cleared the sticky bit, so the
+    // insertion's fake presses die here. A short still live when the grace ends
+    // is harmless — counting only starts from a fresh sticky edge.
+    if ((int64_t)(now - plug_us) < HS_PLUG_GRACE_US) {
+        armed = true; holding = false; clicks = 0; g_hs_seek = HS_SEEK_NONE;
+        g_hs_pending = HS_BTN_NONE;
+        return;
+    }
 
     if (armed && went_down) {                       // press
         armed   = false;
