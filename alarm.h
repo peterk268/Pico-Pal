@@ -3,9 +3,10 @@
 // ================================================================
 // Entry: run_alarm_clock() — triggered when UP is held at boot.
 //
-// UI:  Black bg, warm amber text.  U/D moves the cursor (hour, minute,
-//      AM/PM, then the settings rows), L/R changes the selected value.
-//      START saves alarm and enters sleep.
+// UI:  Black bg, warm amber text.  U/D moves the cursor (wake time, then
+//      the settings rows), L/R changes the selected value. A opens the
+//      wake time as a drum picker: L/R picks hour/minute/AM-PM, U/D spins
+//      it, A/B (or Right past AM/PM) closes. START saves alarm and enters sleep.
 //
 // Sleep: mirrors sleep_and_shutdown_peripherals() — full shutdown
 //        (Core 1/DPI off) — but uses a 60s RTC-check loop instead
@@ -201,15 +202,27 @@ static alarm_sound_mode_t g_alarm_sound_mode = ALARM_SOUND_AT_WAKE;
 // dark, so every field is visible at once and nothing is behind a scroll.
 // The old title and "Wake Up At:" caption were dropped to make room; "Sunrise"
 // as the window row's name puts the word back on screen.
+//
+// The wake time has room above and below for the drum picker's up/down
+// chevrons (6px of ink at rows 2..7 of their line). Ink rows, measured from
+// the font tables: chevron-up 14..19, digits 23..29, chevron-down 32..37.
 #define ALARM_ROW_PAD_X   8
 #define ALARM_Y_NOW       2
-#define ALARM_Y_TIME      18
-#define ALARM_Y_RULE1     34
-#define ALARM_Y_ROW0      40
+#define ALARM_Y_CHEV_UP   12
+#define ALARM_Y_TIME      21
+#define ALARM_Y_CHEV_DN   30
+#define ALARM_Y_RULE1     41
+#define ALARM_Y_ROW0      46
 #define ALARM_ROW_STEP    15
-#define ALARM_Y_RULE2     101
+#define ALARM_Y_RULE2     106
 #define ALARM_Y_HINT1     114
 #define ALARM_Y_HINT2     127
+// Wake-time pieces: x offsets of each label's centre from screen centre. The
+// chevrons use the same offsets, so they sit centred on their column.
+#define ALARM_TIME_DX_HOUR   (-28)
+#define ALARM_TIME_DX_COLON  (-8)
+#define ALARM_TIME_DX_MIN    8
+#define ALARM_TIME_DX_AMPM   32
 // Max brightness presets for LEDs during alarm
 #define ALARM_BRIGHTNESS_LOW    650u    // 16-bit duty scale (0..MAX_BRIGHTNESS)
 #define ALARM_BRIGHTNESS_MEDIUM 2900u
@@ -243,11 +256,10 @@ typedef enum {
     ALARM_BRIGHTNESS_PRESET_COUNT
 } alarm_brightness_preset_t;
 
-// U/D walks these in the order they appear on screen, top to bottom.
+// U/D walks these in the order they appear on screen, top to bottom. The wake
+// time is ONE stop; its hour/minute/AM-PM parts only exist inside the picker.
 typedef enum {
-    ALARM_FIELD_HOUR = 0,
-    ALARM_FIELD_MINUTE,
-    ALARM_FIELD_AMPM,
+    ALARM_FIELD_TIME = 0,
     ALARM_FIELD_WINDOW,
     ALARM_FIELD_SOUND,
     ALARM_FIELD_BRIGHTNESS,
@@ -255,15 +267,36 @@ typedef enum {
     ALARM_FIELD_COUNT
 } alarm_field_t;
 
-// ONE fixed mapping for the whole screen: Up/Down walks this list, Left/Right
-// edits whatever is selected. It deliberately does NOT follow the layout —
-// an earlier version swapped the axes between the time line and the settings
-// rows (L/R walked the time, U/D walked the rows), and silently reassigning
-// both buttons as the cursor crossed the rule felt like a mode change with no
-// indicator. The cost of the fixed mapping is that Down steps sideways along
-// the time line (hour → minute → AM/PM) before dropping to Sunrise; the gain
-// is that U/D-moves and L/R-edits mean the same thing here as in every other
-// menu on the device (settings_app.h, mp3_menu.h, in_game_menu.h).
+// The drum picker's columns, left to right.
+typedef enum {
+    ALARM_PART_HOUR = 0,
+    ALARM_PART_MINUTE,
+    ALARM_PART_AMPM,
+    ALARM_PART_COUNT
+} alarm_time_part_t;
+
+// The list uses the device-wide mapping: Up/Down walks the fields, Left/Right
+// edits the selected one (settings_app.h, mp3_menu.h, in_game_menu.h).
+//
+// The wake time is the exception, and it is a VISIBLE one. Two earlier designs
+// both failed on it: swapping the axes by region (L/R walked the time line,
+// U/D the rows) silently reassigned both buttons as the cursor crossed the
+// rule; flattening hour/minute/AM-PM into the U/D list made Down step SIDEWAYS
+// along the time line. Both came from the time being three loose fields.
+// Now it is one stop, and A opens it as a drum picker — L/R picks the column,
+// U/D spins it, like a phone's alarm wheels — announced by chevrons on the
+// column and the rest of the screen dimming. A/B, or Right past AM/PM,
+// closes it. The wake time is usually set once and left, so the extra press
+// is cheap.
+typedef struct {
+    alarm_field_t     field;
+    bool              editing;   // drum picker open (field is ALARM_FIELD_TIME)
+    alarm_time_part_t part;      // picker column, while editing
+} alarm_cursor_t;
+
+// Hold-to-repeat on whatever axis changes a value, at the launcher's timing.
+#define ALARM_REPEAT_DELAY_US   (LAUNCHER_NAV_REPEAT_DELAY_MS  * 1000ull)
+#define ALARM_REPEAT_PERIOD_US  (LAUNCHER_NAV_REPEAT_PERIOD_MS * 1000ull)
 static alarm_field_t alarm_field_step(alarm_field_t f, int dir) {
     int n = (int)f + dir;
     if (n < 0) n = ALARM_FIELD_COUNT - 1;
@@ -517,9 +550,12 @@ static const char* alarm_sound_mode_name(alarm_sound_mode_t m) {
 
 typedef struct {
     lv_obj_t *cur_time_lbl;
+    lv_obj_t *countdown_lbl;   // "Bedtime: 8h 48m", above the button hint
     lv_obj_t *hour_lbl;
+    lv_obj_t *colon_lbl;
     lv_obj_t *min_lbl;
     lv_obj_t *ampm_lbl;
+    lv_obj_t *chev_up, *chev_dn;   // drum-picker chevrons; hidden in the list
     // Each settings row is a name/value PAIR — name left-aligned, value
     // right-aligned — rather than one padded string. The font is proportional,
     // so a "%-10s" value column visibly drifts from row to row.
@@ -550,8 +586,12 @@ static void alarm_make_rule(lv_obj_t *scr, int y) {
     lv_obj_align(r, LV_ALIGN_TOP_MID, 0, y);
 }
 
-static void alarm_row_color(lv_obj_t *a, lv_obj_t *b, bool selected) {
-    lv_color_t c = lv_color_hex(selected ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER);
+static uint32_t alarm_row_hex(bool selected) {
+    return selected ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER;
+}
+
+static void alarm_row_color(lv_obj_t *a, lv_obj_t *b, uint32_t hex) {
+    lv_color_t c = lv_color_hex(hex);
     lv_obj_set_style_text_color(a, c, 0);
     lv_obj_set_style_text_color(b, c, 0);
 }
@@ -575,10 +615,25 @@ static bool alarm_sleep_row_missing(uint8_t minutes) {
 }
 
 static void alarm_update_ui_fields(alarm_ui_t *ui, const alarm_settings_t *s,
-                                   alarm_field_t field, const rtc_time_t *now);
+                                   const alarm_cursor_t *cur, const rtc_time_t *now);
+
+// One piece of the wake time, centred at its column offset.
+static lv_obj_t *alarm_make_time_part(lv_obj_t *scr, int dx) {
+    lv_obj_t *l = lv_label_create(scr);
+    lv_obj_align(l, LV_ALIGN_TOP_MID, dx, ALARM_Y_TIME);
+    return l;
+}
+
+static lv_obj_t *alarm_make_chevron(lv_obj_t *scr, const char *sym) {
+    lv_obj_t *l = lv_label_create(scr);
+    lv_label_set_text(l, sym);
+    lv_obj_set_style_text_color(l, lv_color_hex(ALARM_COLOR_SELECT), 0);
+    lv_obj_add_flag(l, LV_OBJ_FLAG_HIDDEN);
+    return l;
+}
 
 static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
-                                   alarm_field_t field,
+                                   const alarm_cursor_t *cur,
                                    const rtc_time_t *now)
 {
     alarm_ui_t ui = {0};
@@ -593,20 +648,15 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
     lv_obj_set_style_text_color(ui.cur_time_lbl, lv_color_hex(ALARM_COLOR_DIM), 0);
     lv_obj_align(ui.cur_time_lbl, LV_ALIGN_TOP_MID, 0, ALARM_Y_NOW);
 
-    // Wake time: three separately selectable fields on one line.
-    ui.hour_lbl = lv_label_create(scr);
-    lv_obj_align(ui.hour_lbl, LV_ALIGN_TOP_MID, -28, ALARM_Y_TIME);
+    // Wake time: one stop in the list, three columns in the picker.
+    ui.hour_lbl  = alarm_make_time_part(scr, ALARM_TIME_DX_HOUR);
+    ui.colon_lbl = alarm_make_time_part(scr, ALARM_TIME_DX_COLON);
+    lv_label_set_text(ui.colon_lbl, ":");
+    ui.min_lbl   = alarm_make_time_part(scr, ALARM_TIME_DX_MIN);
+    ui.ampm_lbl  = alarm_make_time_part(scr, ALARM_TIME_DX_AMPM);
 
-    lv_obj_t *colon = lv_label_create(scr);
-    lv_label_set_text(colon, ":");
-    lv_obj_set_style_text_color(colon, lv_color_hex(ALARM_COLOR_AMBER), 0);
-    lv_obj_align(colon, LV_ALIGN_TOP_MID, -8, ALARM_Y_TIME);
-
-    ui.min_lbl = lv_label_create(scr);
-    lv_obj_align(ui.min_lbl, LV_ALIGN_TOP_MID, 8, ALARM_Y_TIME);
-
-    ui.ampm_lbl = lv_label_create(scr);
-    lv_obj_align(ui.ampm_lbl, LV_ALIGN_TOP_MID, 32, ALARM_Y_TIME);
+    ui.chev_up = alarm_make_chevron(scr, LV_SYMBOL_UP);
+    ui.chev_dn = alarm_make_chevron(scr, LV_SYMBOL_DOWN);
 
     alarm_make_rule(scr, ALARM_Y_RULE1);
 
@@ -622,18 +672,18 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
 
     alarm_make_rule(scr, ALARM_Y_RULE2);
 
-    lv_obj_t *hint2 = lv_label_create(scr);
-    lv_label_set_text(hint2, "START: set alarm & sleep");
-    lv_obj_set_style_text_color(hint2, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(hint2, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT1);
+    // How much sleep the alarm leaves you, counted from now.
+    ui.countdown_lbl = lv_label_create(scr);
+    lv_obj_set_style_text_color(ui.countdown_lbl, lv_color_hex(ALARM_COLOR_DIM), 0);
+    lv_obj_align(ui.countdown_lbl, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT1);
 
-    lv_obj_t *hint3 = lv_label_create(scr);
-    lv_label_set_text(hint3, "SELECT: sound help");
-    lv_obj_set_style_text_color(hint3, lv_color_hex(ALARM_COLOR_DIM), 0);
-    lv_obj_align(hint3, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT2);
+    lv_obj_t *hint = lv_label_create(scr);
+    lv_label_set_text(hint, "START: set   SELECT: help");
+    lv_obj_set_style_text_color(hint, lv_color_hex(ALARM_COLOR_DIM), 0);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT2);
 
     // All text + colour lives in one place so create and update can't drift.
-    alarm_update_ui_fields(&ui, s, field, now);
+    alarm_update_ui_fields(&ui, s, cur, now);
 
     lv_tick_inc(1);
     lv_timer_handler();
@@ -642,12 +692,15 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
     return ui;
 }
 
+static int alarm_minutes_until(const rtc_time_t *now, uint8_t alarm_h, uint8_t alarm_m);
+
 static void alarm_update_ui_fields(alarm_ui_t *ui,
                                     const alarm_settings_t *s,
-                                    alarm_field_t field,
+                                    const alarm_cursor_t *cur,
                                     const rtc_time_t *now)
 {
-    if (s->hour == 0xFF) {
+    bool set = (s->hour != 0xFF);
+    if (!set) {
         lv_label_set_text(ui->hour_lbl, "--");
         lv_label_set_text(ui->min_lbl,  "--");
         lv_label_set_text(ui->ampm_lbl, "--");
@@ -662,24 +715,54 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
     lv_label_set_text(ui->bright_val, brightness_preset_name(g_alarm_brightness_preset));
     alarm_set_sleep_value(ui->sleep_val, s->sleep_sound_minutes);
 
-    lv_obj_set_style_text_color(ui->hour_lbl,
-        lv_color_hex(field == ALARM_FIELD_HOUR   ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_set_style_text_color(ui->min_lbl,
-        lv_color_hex(field == ALARM_FIELD_MINUTE ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
-    lv_obj_set_style_text_color(ui->ampm_lbl,
-        lv_color_hex(field == ALARM_FIELD_AMPM   ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+    // Wake time: green as a whole when it is the list's selection; in the
+    // picker only the column being spun is green, with chevrons above/below.
+    bool time_sel = (cur->field == ALARM_FIELD_TIME) && !cur->editing;
+    lv_obj_t *parts[ALARM_PART_COUNT] = { ui->hour_lbl, ui->min_lbl, ui->ampm_lbl };
+    for (int i = 0; i < ALARM_PART_COUNT; i++) {
+        bool sel = time_sel || (cur->editing && cur->part == (alarm_time_part_t)i);
+        lv_obj_set_style_text_color(parts[i],
+            lv_color_hex(sel ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
+    }
+    lv_obj_set_style_text_color(ui->colon_lbl,
+        lv_color_hex(time_sel ? ALARM_COLOR_SELECT : ALARM_COLOR_AMBER), 0);
 
-    alarm_row_color(ui->window_name, ui->window_val, field == ALARM_FIELD_WINDOW);
-    alarm_row_color(ui->sound_name,  ui->sound_val,  field == ALARM_FIELD_SOUND);
-    alarm_row_color(ui->bright_name, ui->bright_val, field == ALARM_FIELD_BRIGHTNESS);
-    alarm_row_color(ui->sleep_name,  ui->sleep_val,  field == ALARM_FIELD_SLEEP_SOUND);
+    if (cur->editing) {
+        static const int part_dx[ALARM_PART_COUNT] = {
+            ALARM_TIME_DX_HOUR, ALARM_TIME_DX_MIN, ALARM_TIME_DX_AMPM,
+        };
+        int dx = part_dx[cur->part];
+        lv_obj_align(ui->chev_up, LV_ALIGN_TOP_MID, dx, ALARM_Y_CHEV_UP);
+        lv_obj_align(ui->chev_dn, LV_ALIGN_TOP_MID, dx, ALARM_Y_CHEV_DN);
+        lv_obj_clear_flag(ui->chev_up, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(ui->chev_dn, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(ui->chev_up, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui->chev_dn, LV_OBJ_FLAG_HIDDEN);
+    }
 
-    // Applied AFTER the selection colours so a missing sound file still reads as
-    // missing on the row you happen to be sitting on.
-    if (alarm_sound_row_missing())
-        lv_obj_set_style_text_color(ui->sound_val, lv_color_hex(ALARM_COLOR_MISSING), 0);
-    if (alarm_sleep_row_missing(s->sleep_sound_minutes))
-        lv_obj_set_style_text_color(ui->sleep_val, lv_color_hex(ALARM_COLOR_MISSING), 0);
+    if (cur->editing) {
+        // Everything outside the picker steps back, so it is obvious the
+        // D-pad belongs to the time right now. Missing-file red included:
+        // it comes back the moment the picker closes.
+        alarm_row_color(ui->window_name, ui->window_val, ALARM_COLOR_DIM);
+        alarm_row_color(ui->sound_name,  ui->sound_val,  ALARM_COLOR_DIM);
+        alarm_row_color(ui->bright_name, ui->bright_val, ALARM_COLOR_DIM);
+        alarm_row_color(ui->sleep_name,  ui->sleep_val,  ALARM_COLOR_DIM);
+    } else {
+        alarm_row_color(ui->window_name, ui->window_val, alarm_row_hex(cur->field == ALARM_FIELD_WINDOW));
+        alarm_row_color(ui->sound_name,  ui->sound_val,  alarm_row_hex(cur->field == ALARM_FIELD_SOUND));
+        alarm_row_color(ui->bright_name, ui->bright_val, alarm_row_hex(cur->field == ALARM_FIELD_BRIGHTNESS));
+        alarm_row_color(ui->sleep_name,  ui->sleep_val,  alarm_row_hex(cur->field == ALARM_FIELD_SLEEP_SOUND));
+
+        // Applied AFTER the selection colours so a missing sound file still reads as
+        // missing on the row you happen to be sitting on.
+        if (alarm_sound_row_missing())
+            lv_obj_set_style_text_color(ui->sound_val, lv_color_hex(ALARM_COLOR_MISSING), 0);
+        if (alarm_sleep_row_missing(s->sleep_sound_minutes))
+            lv_obj_set_style_text_color(ui->sleep_val, lv_color_hex(ALARM_COLOR_MISSING), 0);
+    }
+
 
     if (now && ui->cur_time_lbl) {
         lv_label_set_text_fmt(ui->cur_time_lbl, "Now: %02u:%02u %s",
@@ -687,6 +770,16 @@ static void alarm_update_ui_fields(alarm_ui_t *ui,
             is_pm(now->hours) ? "PM" : "AM");
     } else if (ui->cur_time_lbl) {
         lv_label_set_text(ui->cur_time_lbl, "Now: --:-- --");
+    }
+
+    // Whole minutes, so it can read up to a minute long — fine for "is this
+    // the right morning", which is all it is for.
+    if (now && set) {
+        int m = alarm_minutes_until(now, s->hour, s->minute);
+        if (m >= 60) lv_label_set_text_fmt(ui->countdown_lbl, "Bedtime: %dh %02dm", m / 60, m % 60);
+        else         lv_label_set_text_fmt(ui->countdown_lbl, "Bedtime: %dm", m);
+    } else {
+        lv_label_set_text(ui->countdown_lbl, "");
     }
 }
 
@@ -2258,14 +2351,14 @@ void run_alarm_clock(void) {
     rtc_time_t rtc_now = {0};
     bool rtc_ok = mcp7940n_get_time(RTC_I2C_PORT, &rtc_now);
 
-    alarm_field_t field = ALARM_FIELD_HOUR;
+    alarm_cursor_t cur = { ALARM_FIELD_TIME, false, ALARM_PART_HOUR };
 
     // Working 12h values (initialise from loaded alarm or defaults)
     uint8_t disp_hour  = (alarm.hour != 0xFF) ? to_12h(alarm.hour) : 7;
     uint8_t disp_min   = (alarm.hour != 0xFF) ? alarm.minute        : 0;
     bool    disp_pm    = (alarm.hour != 0xFF) ? is_pm(alarm.hour)   : false;
 
-    alarm_ui_t ui = alarm_create_ui(&alarm, field, rtc_ok ? &rtc_now : NULL);
+    alarm_ui_t ui = alarm_create_ui(&alarm, &cur, rtc_ok ? &rtc_now : NULL);
 
     // UI is built and flushed (dark) — reveal it and restore the backlight.
     set_sd_busy(false);
@@ -2276,11 +2369,18 @@ void run_alarm_clock(void) {
     // Edge-detection state — initialise to released (active-low, so true = released)
     bool prev_left = true, prev_right = true;
     bool prev_up   = true, prev_down  = true, prev_start = true, prev_sel = true;
+    bool prev_a    = true, prev_b     = true;
     // Current button state (active-low: false = pressed)
     bool btn_left = true, btn_right = true;
     bool btn_up   = true, btn_down  = true, btn_start = true, btn_sel = true;
+    bool btn_a    = true, btn_b     = true;
 
-    alarm_field_t prev_field = field;
+    // Hold-to-repeat on the value axis: the step being repeated (0 = none)
+    // and when it next fires.
+    int      rep_delta = 0;
+    uint64_t rep_due   = 0;
+
+    alarm_field_t prev_field = cur.field;
 
     while (true) {
         watchdog_update();
@@ -2290,7 +2390,7 @@ void run_alarm_clock(void) {
         if (now_ms - last_rtc_refresh >= 2000) {
             last_rtc_refresh = now_ms;
             rtc_ok = mcp7940n_get_time(RTC_I2C_PORT, &rtc_now);
-            alarm_update_ui_fields(&ui, &alarm, field, rtc_ok ? &rtc_now : NULL);
+            alarm_update_ui_fields(&ui, &alarm, &cur, rtc_ok ? &rtc_now : NULL);
         }
 
         // Read buttons only when IOX interrupt fires (same as sd.h)
@@ -2301,6 +2401,8 @@ void run_alarm_clock(void) {
             btn_up    = gpio_read(IOX_B_UP);
             btn_down  = gpio_read(IOX_B_DOWN);
             btn_start = gpio_read(IOX_B_START);
+            btn_a     = gpio_read(IOX_B_A);
+            btn_b     = gpio_read(IOX_B_B);
         }
         btn_sel = gpio_read(GPIO_B_SELECT);   // direct GPIO, not on the IOX
 
@@ -2309,7 +2411,7 @@ void run_alarm_clock(void) {
         // that closed it (possibly still held) don't leak a spurious press.
         if (!btn_sel && prev_sel) {
             alarm_show_help_overlay();
-            ui = alarm_create_ui(&alarm, field, rtc_ok ? &rtc_now : NULL);
+            ui = alarm_create_ui(&alarm, &cur, rtc_ok ? &rtc_now : NULL);
             last_rtc_refresh = to_ms_since_boot(get_absolute_time());
             if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
             btn_left  = prev_left  = gpio_read(IOX_B_LEFT);
@@ -2317,86 +2419,151 @@ void run_alarm_clock(void) {
             btn_up    = prev_up    = gpio_read(IOX_B_UP);
             btn_down  = prev_down  = gpio_read(IOX_B_DOWN);
             btn_start = prev_start = gpio_read(IOX_B_START);
+            btn_a     = prev_a     = gpio_read(IOX_B_A);
+            btn_b     = prev_b     = gpio_read(IOX_B_B);
             btn_sel   = prev_sel   = gpio_read(GPIO_B_SELECT);
-            prev_field = field;
+            rep_delta  = 0;
+            prev_field = cur.field;
             last_lvgl_tick = time_us_64();
             continue;
         }
 
         bool changed = false;
 
-        // Edge: only act on the falling edge (just pressed). Up/Down moves the
-        // cursor, Left/Right decrements/increments the value — the SAME fixed
-        // mapping every other menu on the device uses (settings_app.h,
-        // mp3_menu.h, in_game_menu.h). It never changes meaning mid-screen.
-        int nav = 0, delta = 0;
-        if (!btn_up && prev_up)          nav   = -1;
-        else if (!btn_down && prev_down) nav   = +1;
-        else if (!btn_left && prev_left) delta = -1;
-        else if (!btn_right && prev_right) delta = +1;
+        // Edge: only act on the falling edge (just pressed). In the list, U/D
+        // moves and L/R edits, like every other menu. In the drum picker, L/R
+        // picks the column and U/D spins it (Up = bigger number). A opens the
+        // picker from anywhere; A/B (or Right past AM/PM) close it. L/R on the Time row also opens
+        // it — "sideways into the time" is exactly what the hand expects there.
+        int move = 0, delta = 0;
+        bool open_picker = false;
+        if (cur.editing) {
+            if ((!btn_a && prev_a) || (!btn_b && prev_b)) {
+                cur.editing = false;
+                changed = true;
+            }
+            else if (!btn_left  && prev_left)  move  = -1;
+            else if (!btn_right && prev_right) move  = +1;
+            else if (!btn_up    && prev_up)    delta = +1;
+            else if (!btn_down  && prev_down)  delta = -1;
+        } else {
+            if (!btn_a && prev_a)              open_picker = true;
+            else if (!btn_up    && prev_up)    move  = -1;
+            else if (!btn_down  && prev_down)  move  = +1;
+            else if (!btn_left  && prev_left)  delta = -1;
+            else if (!btn_right && prev_right) delta = +1;
+            if (delta != 0 && cur.field == ALARM_FIELD_TIME) {
+                open_picker = true;
+                delta = 0;
+            }
+        }
 
-        if (nav != 0) {
-            field = alarm_field_step(field, nav);
+        // Ensure we have a valid starting point before anything is edited
+        if ((open_picker || delta != 0) && alarm.hour == 0xFF) {
+            disp_hour = 7; disp_min = 0; disp_pm = false;
+            alarm.magic  = ALARM_MAGIC;
+            alarm.hour   = to_24h(disp_hour, disp_pm);
+            alarm.minute = disp_min;
+        }
+
+        if (open_picker) {
+            cur.field   = ALARM_FIELD_TIME;
+            cur.editing = true;
+            cur.part    = ALARM_PART_HOUR;
+            changed = true;
+        }
+
+        // Hold-to-repeat. A fresh press starts the delay; holding the SAME
+        // button keeps stepping. Any move or mode change cancels it.
+        uint64_t loop_us = time_us_64();
+        if (delta != 0) {
+            rep_delta = delta;
+            rep_due   = loop_us + ALARM_REPEAT_DELAY_US;
+        } else if (rep_delta != 0) {
+            bool held = cur.editing ? !(rep_delta > 0 ? btn_up    : btn_down)
+                                    : !(rep_delta > 0 ? btn_right : btn_left);
+            if (!held || move != 0 || changed) {
+                rep_delta = 0;
+            } else if (loop_us >= rep_due) {
+                delta    = rep_delta;
+                rep_due += ALARM_REPEAT_PERIOD_US;
+            }
+        }
+
+        if (move != 0) {
+            if (cur.editing) {
+                // Right off the AM/PM end closes the picker, the same as A —
+                // you walk out of the time the way you walked in. The hour
+                // end is a wall: wrapping round to AM/PM looks like the
+                // cursor jumped.
+                int p = (int)cur.part + move;
+                if (p >= ALARM_PART_COUNT)  cur.editing = false;
+                else if (p >= 0)            cur.part = (alarm_time_part_t)p;
+            } else {
+                cur.field = alarm_field_step(cur.field, move);
+            }
             changed = true;
         } else if (delta != 0) {
-            // Ensure we have a valid starting point
-            if (alarm.hour == 0xFF) {
-                disp_hour = 7; disp_min = 0; disp_pm = false;
-                alarm.hour = to_24h(disp_hour, disp_pm);
-                alarm.minute = disp_min;
-            }
-            switch (field) {
-                case ALARM_FIELD_HOUR: {
-                    int h = (int)disp_hour + delta;
-                    if (h < 1)  h = 12;
-                    if (h > 12) h = 1;
-                    disp_hour = (uint8_t)h;
-                    break;
-                }
-                case ALARM_FIELD_MINUTE: {
-                    int m = (int)disp_min + delta;
-                    if (m < 0)  m = 59;
-                    if (m > 59) m = 0;
-                    disp_min = (uint8_t)m;
-                    break;
-                }
-                case ALARM_FIELD_AMPM:
-                    disp_pm = !disp_pm;
-                    break;
-                case ALARM_FIELD_WINDOW: {
-                    int w = (int)alarm_window_min_to_idx(g_alarm_window_min) + delta;
-                    if (w < 0) w = ALARM_WINDOW_OPT_COUNT - 1;
-                    if (w >= ALARM_WINDOW_OPT_COUNT) w = 0;
-                    g_alarm_window_min = alarm_window_idx_to_min((uint8_t)w);
-                    break;
-                }
-                case ALARM_FIELD_SOUND: {
-                    int m = (int)g_alarm_sound_mode + delta;
-                    if (m < 0) m = ALARM_SOUND_MODE_COUNT - 1;
-                    if (m >= ALARM_SOUND_MODE_COUNT) m = 0;
-                    g_alarm_sound_mode = (alarm_sound_mode_t)m;
-                    break;
-                }
-                case ALARM_FIELD_BRIGHTNESS: {
-                    int p = (int)g_alarm_brightness_preset + delta;
-                    if (p < 0) p = ALARM_BRIGHTNESS_PRESET_COUNT - 1;
-                    if (p >= ALARM_BRIGHTNESS_PRESET_COUNT) p = 0;
-                    g_alarm_brightness_preset = (alarm_brightness_preset_t)p;
-                    break;
-                }
-                case ALARM_FIELD_SLEEP_SOUND: {
-                    int v = (int)alarm.sleep_sound_minutes;
-                    if (delta > 0) {
-                        if (v == 0)       v = 5;
-                        else if (v < 60)  v += 5;
-                    } else {
-                        if (v <= 5)       v = 0;
-                        else              v -= 5;
+            if (cur.editing) {
+                switch (cur.part) {
+                    case ALARM_PART_HOUR: {
+                        int h = (int)disp_hour + delta;
+                        if (h < 1)  h = 12;
+                        if (h > 12) h = 1;
+                        disp_hour = (uint8_t)h;
+                        break;
                     }
-                    alarm.sleep_sound_minutes = (uint8_t)v;
-                    break;
+                    case ALARM_PART_MINUTE: {
+                        int m = (int)disp_min + delta;
+                        if (m < 0)  m = 59;
+                        if (m > 59) m = 0;
+                        disp_min = (uint8_t)m;
+                        break;
+                    }
+                    case ALARM_PART_AMPM:
+                        // A two-state toggle flickers under repeat; one per press.
+                        disp_pm = !disp_pm;
+                        rep_delta = 0;
+                        break;
+                    default: break;
                 }
-                default: break;
+            } else {
+                switch (cur.field) {
+                    case ALARM_FIELD_WINDOW: {
+                        int w = (int)alarm_window_min_to_idx(g_alarm_window_min) + delta;
+                        if (w < 0) w = ALARM_WINDOW_OPT_COUNT - 1;
+                        if (w >= ALARM_WINDOW_OPT_COUNT) w = 0;
+                        g_alarm_window_min = alarm_window_idx_to_min((uint8_t)w);
+                        break;
+                    }
+                    case ALARM_FIELD_SOUND: {
+                        int m = (int)g_alarm_sound_mode + delta;
+                        if (m < 0) m = ALARM_SOUND_MODE_COUNT - 1;
+                        if (m >= ALARM_SOUND_MODE_COUNT) m = 0;
+                        g_alarm_sound_mode = (alarm_sound_mode_t)m;
+                        break;
+                    }
+                    case ALARM_FIELD_BRIGHTNESS: {
+                        int p = (int)g_alarm_brightness_preset + delta;
+                        if (p < 0) p = ALARM_BRIGHTNESS_PRESET_COUNT - 1;
+                        if (p >= ALARM_BRIGHTNESS_PRESET_COUNT) p = 0;
+                        g_alarm_brightness_preset = (alarm_brightness_preset_t)p;
+                        break;
+                    }
+                    case ALARM_FIELD_SLEEP_SOUND: {
+                        int v = (int)alarm.sleep_sound_minutes;
+                        if (delta > 0) {
+                            if (v == 0)       v = 5;
+                            else if (v < 60)  v += 5;
+                        } else {
+                            if (v <= 5)       v = 0;
+                            else              v -= 5;
+                        }
+                        alarm.sleep_sound_minutes = (uint8_t)v;
+                        break;
+                    }
+                    default: break;
+                }
             }
             alarm.magic  = ALARM_MAGIC;
             alarm.hour   = to_24h(disp_hour, disp_pm);
@@ -2405,11 +2572,11 @@ void run_alarm_clock(void) {
         }
 
         if (changed) {
-            alarm_update_ui_fields(&ui, &alarm, field, rtc_ok ? &rtc_now : NULL);
+            alarm_update_ui_fields(&ui, &alarm, &cur, rtc_ok ? &rtc_now : NULL);
         }
 
         // Live brightness preview when brightness field is selected
-        if (field == ALARM_FIELD_BRIGHTNESS && (prev_field != ALARM_FIELD_BRIGHTNESS || changed)) {
+        if (cur.field == ALARM_FIELD_BRIGHTNESS && (prev_field != ALARM_FIELD_BRIGHTNESS || changed)) {
             uint16_t preview_brightness = brightness_preset_to_value(g_alarm_brightness_preset);
             lcd_led_duty_cycle = preview_brightness;
             // Buttons preview at the CAPPED level the sunrise actually drives
@@ -2419,7 +2586,7 @@ void run_alarm_clock(void) {
             adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
             adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
         }
-        if (field != ALARM_FIELD_BRIGHTNESS && prev_field == ALARM_FIELD_BRIGHTNESS) {
+        if (cur.field != ALARM_FIELD_BRIGHTNESS && prev_field == ALARM_FIELD_BRIGHTNESS) {
             // Restore previous target brightness only when leaving the brightness field
             lcd_led_duty_cycle = lcd_target_brightness;
             button_led_duty_cycle = button_target_brightness;
@@ -2584,7 +2751,9 @@ void run_alarm_clock(void) {
         prev_down  = btn_down;
         prev_start = btn_start;
         prev_sel   = btn_sel;
-        prev_field = field;
+        prev_a     = btn_a;
+        prev_b     = btn_b;
+        prev_field = cur.field;
 
         // Drive LVGL with actual elapsed time — every iteration, regardless of input
         uint64_t now_us = time_us_64();
