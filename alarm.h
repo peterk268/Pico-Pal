@@ -1218,6 +1218,37 @@ static uint32_t alarm_emitted(rgb_t col, uint16_t duty) {
     return (uint32_t)duty * alarm_luma255(col.r, col.g, col.b);
 }
 
+// Ratchet: emitted light may never step down. alarm_dawn_point is monotone
+// in exact arithmetic, but the RGB565 lattice it has to land on is not, and
+// one dark frame reads as a flicker rather than as dawn. Shared by the real
+// sunrise and the settings-screen preview so the two can't drift apart.
+typedef struct {
+    bool     have;
+    uint32_t emitted;
+    rgb_t    col;
+    uint16_t duty;
+} alarm_ratchet_t;
+
+static void alarm_ratchet_apply(alarm_ratchet_t *r, rgb_t *col, uint16_t *duty) {
+    uint32_t emitted = alarm_emitted(*col, *duty);
+    if (r->have && emitted < r->emitted) {
+        *col = r->col; *duty = r->duty;
+    } else {
+        r->emitted = emitted;
+        r->col = *col; r->duty = *duty;
+        r->have = true;
+    }
+}
+
+// Button-LED level at ramp point t: dark until ALARM_BTN_LED_START_T, then a
+// gamma rise to btn_peak at t=255.
+static uint16_t alarm_btn_led_at(uint8_t t, uint16_t btn_peak) {
+    if (t < ALARM_BTN_LED_START_T) return 0;
+    uint8_t bt = (uint8_t)(((uint32_t)(t - ALARM_BTN_LED_START_T) * 255u) /
+                           (uint32_t)(255u - ALARM_BTN_LED_START_T));
+    return (uint16_t)(((uint64_t)btn_peak * (uint64_t)alarm_gamma22_q16(bt)) >> 16);
+}
+
 // Text colour tracks the background rather than being fixed black or white.
 // Fixed black would be invisible through the ember minutes, when the fill is
 // barely above zero — and the clock was asked for at EVERY point of the ramp.
@@ -1423,13 +1454,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     uint64_t held_since_us = 0;    // start of the current press; 0 = none
     bool held_off      = false;    // a long hold ended the alarm
 
-    // Ratchet: emitted light may never step down. alarm_dawn_point is monotone
-    // in exact arithmetic, but the RGB565 lattice it has to land on is not, and
-    // one dark frame reads as a flicker rather than as dawn.
-    uint32_t last_emitted = 0;
-    rgb_t    last_col     = { 0, 0, 0 };
-    uint16_t last_duty    = 0;
-    bool     have_last    = false;
+    alarm_ratchet_t ratchet = {0};   // see alarm_ratchet_apply
 
     // Minute-of-day last read off the RTC, or -1 if no read has succeeded yet.
     // A failed read keeps the previous value on screen rather than blanking it.
@@ -1551,14 +1576,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 alarm_dawn_point(t, peak_duty, &col, &duty);
 
                 // Ratchet applies to the RAMP only.
-                uint32_t emitted = alarm_emitted(col, duty);
-                if (have_last && emitted < last_emitted) {
-                    col = last_col; duty = last_duty;
-                } else {
-                    last_emitted = emitted;
-                    last_col = col; last_duty = duty;
-                    have_last = true;
-                }
+                alarm_ratchet_apply(&ratchet, &col, &duty);
             } else {
                 // Past the alarm time: hold the peak and let the white drift
                 // cool. Deliberately NOT ratcheted — daylight white is very
@@ -1607,12 +1625,7 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 btn_target = btn_peak;
             } else {
                 uint8_t t = (uint8_t)(((uint64_t)cur_s * 255ull) / (uint64_t)window_s);
-                if (t >= ALARM_BTN_LED_START_T) {
-                    uint8_t bt = (uint8_t)(((uint32_t)(t - ALARM_BTN_LED_START_T) * 255u) /
-                                           (uint32_t)(255u - ALARM_BTN_LED_START_T));
-                    btn_target = (uint16_t)(((uint64_t)btn_peak *
-                                             (uint64_t)alarm_gamma22_q16(bt)) >> 16);
-                }
+                btn_target = alarm_btn_led_at(t, btn_peak);
             }
             if (button_led_duty_cycle < btn_target) {
                 button_led_duty_cycle = btn_target;
@@ -2241,6 +2254,89 @@ unmount_and_return:
     }
 }
 
+// ── Sunrise Preview ───────────────────────────────────────────────
+// A on the Sunrise or Brightness row plays the whole dawn compressed into
+// ALARM_PREVIEW_MS at the selected brightness, then holds the peak briefly —
+// the presets otherwise only show their END point, which says little about
+// how the ramp reads. Same curve, ratchet and button-LED schedule as the real
+// sunrise (alarm_dawn_point / alarm_ratchet_apply / alarm_btn_led_at). Drawn
+// as the LVGL screen bg, never straight into lvgl_fb (see the on-screen clock
+// notes: a direct fill skips the vblank wait). Any fresh press ends it early.
+// The caller rebuilds the main UI and restores the LED levels afterwards.
+#define ALARM_PREVIEW_MS       10000u
+#define ALARM_PREVIEW_HOLD_MS  1500u
+
+static bool alarm_any_button_down(void) {
+    if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
+    return !gpio_read(IOX_B_A)    || !gpio_read(IOX_B_B)    ||
+           !gpio_read(IOX_B_UP)   || !gpio_read(IOX_B_DOWN) ||
+           !gpio_read(IOX_B_LEFT) || !gpio_read(IOX_B_RIGHT) ||
+           !gpio_read(IOX_B_START) || !gpio_read(GPIO_B_SELECT);
+}
+
+static void alarm_preview_sunrise(void) {
+    const uint16_t peak_duty = brightness_preset_to_value(g_alarm_brightness_preset);
+    const uint16_t btn_peak  = (uint16_t)(((uint32_t)peak_duty * ALARM_BTN_LED_PEAK_PCT) / 100u);
+    const uint64_t ramp_us   = (uint64_t)ALARM_PREVIEW_MS * 1000ull;
+    const uint64_t end_us    = ramp_us + (uint64_t)ALARM_PREVIEW_HOLD_MS * 1000ull;
+
+    lv_obj_t *scr = lv_scr_act();
+    lv_obj_clean(scr);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+    button_led_duty_cycle = 0;
+    adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+
+    // Seeded from the live buttons so the A that started this (likely still
+    // held) can't end it; it takes a fresh press after everything is up.
+    bool prev_any = alarm_any_button_down();
+
+    alarm_ratchet_t ratchet = {0};
+    bool     painted = false;
+    rgb_t    shown   = { 0, 0, 0 };
+    uint64_t start   = time_us_64();
+    uint64_t last_tick = start;
+
+    while (true) {
+        watchdog_update();
+
+        uint64_t now_us  = time_us_64();
+        uint64_t elapsed = now_us - start;
+        if (elapsed >= end_us) break;
+
+        uint8_t t = (elapsed >= ramp_us) ? 255u : (uint8_t)((elapsed * 255ull) / ramp_us);
+        rgb_t    col;
+        uint16_t duty;
+        alarm_dawn_point(t, peak_duty, &col, &duty);
+        alarm_ratchet_apply(&ratchet, &col, &duty);
+
+        if (!painted || col.r != shown.r || col.g != shown.g || col.b != shown.b) {
+            painted = true;
+            shown = col;
+            lv_obj_set_style_bg_color(scr, lv_color_make(col.r, col.g, col.b), 0);
+        }
+        if (lcd_led_duty_cycle != duty) {
+            lcd_led_duty_cycle = duty;
+            adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+        }
+        uint16_t btn = alarm_btn_led_at(t, btn_peak);
+        if (button_led_duty_cycle != btn) {
+            button_led_duty_cycle = btn;
+            adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+        }
+
+        bool any = alarm_any_button_down();
+        if (any && !prev_any) break;
+        prev_any = any;
+
+        lv_tick_inc((uint32_t)((now_us - last_tick) / 1000u));
+        last_tick = now_us;
+        lv_timer_handler();
+        sleep_ms(16);
+    }
+}
+
 // ── Help Overlay ──────────────────────────────────────────────────
 // SELECT from the alarm screen shows this read-only sound-file reference
 // with live Loaded/Missing status (the main screen has no room for it).
@@ -2265,6 +2361,9 @@ static void alarm_show_help_overlay(void) {
         "Sleep: whitenoise\n"
         "  %s\n"
         "Types: mp3 wav flac\n"
+        "\n"
+        "A on Sunrise/Brightness:\n"
+        "  previews the sunrise\n"
         "SELECT/B: Back",
         g_alarm_has_sunrise ? "#40C040 Loaded#" : "#E85050 Missing#",
         g_alarm_has_sleep   ? "#40C040 Loaded#" : "#E85050 Missing#");
@@ -2331,13 +2430,22 @@ void run_alarm_clock(void) {
             g_alarm_sound_mode = (alarm_sound_mode_t)alarm.sound_mode;
         }
     } else {
-        // First-run defaults — alarm.hour stays 0xFF; user must still set a time
+        // First-run defaults
         alarm.brightness_preset   = (uint8_t)g_alarm_brightness_preset;  // MEDIUM
         alarm.sleep_sound_minutes = 30;
         alarm.window_idx          = ALARM_WINDOW_DEFAULT_IDX;            // 30 min
         alarm.sound_mode          = (uint8_t)g_alarm_sound_mode;         // AT_WAKE
         g_alarm_window_min        = alarm_window_idx_to_min(alarm.window_idx);
     }
+    // No saved time yet: start on 7:00 AM rather than "--:--". A blank time
+    // made START silently do nothing, which read as a broken button.
+    if (alarm.hour == 0xFF) {
+        alarm.hour   = 7;
+        alarm.minute = 0;
+    }
+    alarm.magic = ALARM_MAGIC;
+    // What's on the card, to tell whether B has anything to save.
+    const alarm_settings_t alarm_at_entry = alarm;
 
     // Scan /alarm for the sunrise + sleep sounds (drives the inline "(no file)"
     // status and the SELECT help overlay) and seed the README into an empty
@@ -2353,10 +2461,10 @@ void run_alarm_clock(void) {
 
     alarm_cursor_t cur = { ALARM_FIELD_TIME, false, ALARM_PART_HOUR };
 
-    // Working 12h values (initialise from loaded alarm or defaults)
-    uint8_t disp_hour  = (alarm.hour != 0xFF) ? to_12h(alarm.hour) : 7;
-    uint8_t disp_min   = (alarm.hour != 0xFF) ? alarm.minute        : 0;
-    bool    disp_pm    = (alarm.hour != 0xFF) ? is_pm(alarm.hour)   : false;
+    // Working 12h values
+    uint8_t disp_hour  = to_12h(alarm.hour);
+    uint8_t disp_min   = alarm.minute;
+    bool    disp_pm    = is_pm(alarm.hour);
 
     alarm_ui_t ui = alarm_create_ui(&alarm, &cur, rtc_ok ? &rtc_now : NULL);
 
@@ -2406,11 +2514,26 @@ void run_alarm_clock(void) {
         }
         btn_sel = gpio_read(GPIO_B_SELECT);   // direct GPIO, not on the IOX
 
-        // SELECT → sound-file help overlay. It owns the screen until dismissed;
+        // Full-screen takeovers: SELECT → sound-file help; A on the Sunrise or
+        // Brightness row → sunrise preview. Each owns the screen until done;
         // rebuild the main UI and re-seed edge state afterwards so the button(s)
         // that closed it (possibly still held) don't leak a spurious press.
-        if (!btn_sel && prev_sel) {
-            alarm_show_help_overlay();
+        bool want_help    = !btn_sel && prev_sel;
+        bool want_preview = !want_help && !cur.editing && !btn_a && prev_a &&
+                            (cur.field == ALARM_FIELD_WINDOW ||
+                             cur.field == ALARM_FIELD_BRIGHTNESS);
+        if (want_help || want_preview) {
+            if (want_help) {
+                alarm_show_help_overlay();
+            } else {
+                alarm_preview_sunrise();
+                // Back to the user's levels; on the Brightness row the live
+                // preview below re-applies itself (prev_field forced off it).
+                lcd_led_duty_cycle    = lcd_target_brightness;
+                button_led_duty_cycle = button_target_brightness;
+                adjust_brightness(GPIO_LCD_LED, &lcd_led_duty_cycle, 0, true, false);
+                adjust_brightness(GPIO_BUTTON_LED, &button_led_duty_cycle, 0, true, false);
+            }
             ui = alarm_create_ui(&alarm, &cur, rtc_ok ? &rtc_now : NULL);
             last_rtc_refresh = to_ms_since_boot(get_absolute_time());
             if (!gpio_read(GPIO_IOX_nINT)) read_io_expander_states(0);
@@ -2423,7 +2546,7 @@ void run_alarm_clock(void) {
             btn_b     = prev_b     = gpio_read(IOX_B_B);
             btn_sel   = prev_sel   = gpio_read(GPIO_B_SELECT);
             rep_delta  = 0;
-            prev_field = cur.field;
+            prev_field = want_preview ? ALARM_FIELD_COUNT : cur.field;
             last_lvgl_tick = time_us_64();
             continue;
         }
@@ -2433,10 +2556,12 @@ void run_alarm_clock(void) {
         // Edge: only act on the falling edge (just pressed). In the list, U/D
         // moves and L/R edits, like every other menu. In the drum picker, L/R
         // picks the column and U/D spins it (Up = bigger number). A opens the
-        // picker from anywhere; A/B (or Right past AM/PM) close it. L/R on the Time row also opens
+        // picker (except on Sunrise/Brightness, where it previews the dawn);
+        // A/B, or Right past AM/PM, close it. L/R on the Time row also opens
         // it — "sideways into the time" is exactly what the hand expects there.
+        // B in the list goes back to the home screen.
         int move = 0, delta = 0;
-        bool open_picker = false;
+        bool open_picker = false, exit_home = false;
         if (cur.editing) {
             if ((!btn_a && prev_a) || (!btn_b && prev_b)) {
                 cur.editing = false;
@@ -2448,6 +2573,7 @@ void run_alarm_clock(void) {
             else if (!btn_down  && prev_down)  delta = -1;
         } else {
             if (!btn_a && prev_a)              open_picker = true;
+            else if (!btn_b && prev_b)         exit_home   = true;
             else if (!btn_up    && prev_up)    move  = -1;
             else if (!btn_down  && prev_down)  move  = +1;
             else if (!btn_left  && prev_left)  delta = -1;
@@ -2458,12 +2584,19 @@ void run_alarm_clock(void) {
             }
         }
 
-        // Ensure we have a valid starting point before anything is edited
-        if ((open_picker || delta != 0) && alarm.hour == 0xFF) {
-            disp_hour = 7; disp_min = 0; disp_pm = false;
-            alarm.magic  = ALARM_MAGIC;
-            alarm.hour   = to_24h(disp_hour, disp_pm);
-            alarm.minute = disp_min;
+        // B: home, WITHOUT arming. Edits are kept (saved only if something
+        // actually changed, same as Settings' B) so tweaking the sunrise and
+        // backing out doesn't throw the tweak away. Arming lives in the START
+        // path + RTC SRAM, never in alarm.bin, so saving here can't set it.
+        if (exit_home) {
+            alarm.brightness_preset = (uint8_t)g_alarm_brightness_preset;
+            alarm.window_idx        = alarm_window_min_to_idx(g_alarm_window_min);
+            alarm.sound_mode        = (uint8_t)g_alarm_sound_mode;
+            if (memcmp(&alarm, &alarm_at_entry, sizeof(alarm)) != 0) alarm_save(&alarm);
+            watchdog_update();
+            sleep_ms(20);
+            watchdog_reboot(0, 0, 0);
+            while (1) tight_loop_contents();
         }
 
         if (open_picker) {
