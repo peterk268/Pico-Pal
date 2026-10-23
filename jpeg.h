@@ -386,3 +386,187 @@ static bool jpg_load_rgb565(const char *path,
     return jpg_load_rgb565_fit(path, DISP_HOR_RES, DISP_VER_RES,
                                out_pixels, out_w, out_h, NULL, NULL);
 }
+
+#if JPG_BENCH
+#include "hardware/clocks.h"
+
+// ---------------------------------------------------------------
+// Decode benchmark: "could MJPEG video keep up?"
+//
+// The [jpg] time printed by jpg_load_rgb565_fit() is not a video number: it
+// includes 2KB f_read refills and the point-sampler, and a small source gets
+// descaled. A video player would pull a whole frame off the card in one read
+// and decode it 1:1 into a frame buffer, so this does exactly that:
+//
+//   1. the file is read into RAM with ONE f_read (timed separately: SD cost),
+//   2. it is decoded JPG_BENCH_RUNS times from memory at scale 1/1, first
+//      discarding the output (pure decoder cost), then storing every rect into
+//      a full-size RGB565 frame (decoder + the frame-buffer writes).
+//
+// prepare (header + tables parse) is counted per frame because every MJPEG
+// frame carries its own headers. Runs on whichever core calls it -- from the
+// photo viewer that is core0 with core1 scanning out, i.e. the real split.
+// ---------------------------------------------------------------
+#define JPG_BENCH_RUNS      10
+#define JPG_BENCH_MAX_FILE  (256 * 1024)   // a video frame, not a phone photo
+#define JPG_BENCH_MAX_DIM   640
+
+typedef struct {
+    const uint8_t *buf;
+    size_t         len, pos;
+    uint16_t      *dst;      // NULL = discard the decoded rects
+    int            stride;
+} jpg_bench_ctx_t;
+
+static size_t jpg_bench_in(JDEC *jd, uint8_t *buf, size_t nbyte) {
+    jpg_bench_ctx_t *c = (jpg_bench_ctx_t *)jd->device;
+    size_t left = c->len - c->pos;
+    if (nbyte > left) nbyte = left;
+    if (buf) memcpy(buf, c->buf + c->pos, nbyte);
+    c->pos += nbyte;
+    return nbyte;
+}
+
+static int jpg_bench_out(JDEC *jd, void *bitmap, JRECT *rect) {
+    jpg_bench_ctx_t *c = (jpg_bench_ctx_t *)jd->device;
+    if (!c->dst) return 1;
+    const uint16_t *src = (const uint16_t *)bitmap;
+    const int rw = (int)rect->right - (int)rect->left + 1;
+    for (int y = rect->top; y <= (int)rect->bottom; y++, src += rw)
+        memcpy(c->dst + (size_t)y * c->stride + rect->left, src, (size_t)rw * 2);
+    return 1;
+}
+
+// Which memory a buffer landed in -- a PSRAM frame buffer is a different number.
+static const char *jpg_bench_where(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    if (a >= 0x20000000u && a < 0x20082000u) return "SRAM";
+    if (a >= 0x11000000u && a < 0x12000000u) return "PSRAM";
+    return "?";
+}
+
+typedef struct { uint32_t prep_sum, dec_sum, dec_min, dec_max; } jpg_bench_stat_t;
+
+// JPG_BENCH_RUNS prepare+decomp passes over the in-RAM file. False on a decode
+// error or a power-switch flip between runs.
+static bool jpg_bench_pass(JDEC *jd, uint8_t *pool, jpg_bench_ctx_t *ctx,
+                           jpg_bench_stat_t *st) {
+    *st = (jpg_bench_stat_t){ 0, 0, UINT32_MAX, 0 };
+    for (int i = 0; i < JPG_BENCH_RUNS; i++) {
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown) return false;
+        watchdog_update();
+        ctx->pos = 0;
+        uint64_t t0 = time_us_64();
+        if (jd_prepare(jd, jpg_bench_in, pool, JPG_POOL_BYTES, ctx) != JDR_OK) return false;
+        uint64_t t1 = time_us_64();
+        if (jd_decomp(jd, jpg_bench_out, 0) != JDR_OK) return false;
+        uint32_t prep = (uint32_t)(t1 - t0), dec = (uint32_t)(time_us_64() - t1);
+        st->prep_sum += prep;
+        st->dec_sum  += dec;
+        if (dec < st->dec_min) st->dec_min = dec;
+        if (dec > st->dec_max) st->dec_max = dec;
+    }
+    return true;
+}
+
+static void jpg_bench_print(const char *label, const jpg_bench_stat_t *st) {
+    uint32_t prep  = st->prep_sum / JPG_BENCH_RUNS;
+    uint32_t dec   = st->dec_sum / JPG_BENCH_RUNS;
+    uint32_t frame = prep + dec;
+    uint32_t fps10 = frame ? 10000000u / frame : 0;
+    printf("[jpgbench] %s: prepare %luus + decomp avg %lu / min %lu / max %luus"
+           " = %lu.%02lums/frame -> %lu.%lu fps (%lu%% of a 24fps frame, %lu%% of 30fps)\n",
+           label, (unsigned long)prep, (unsigned long)dec,
+           (unsigned long)st->dec_min, (unsigned long)st->dec_max,
+           (unsigned long)(frame / 1000), (unsigned long)(frame % 1000 / 10),
+           (unsigned long)(fps10 / 10), (unsigned long)(fps10 % 10),
+           (unsigned long)(frame * 24u / 10000u), (unsigned long)(frame * 30u / 10000u));
+}
+
+// Bench `path`; writes a one-line result ("18.4ms = 54.3 fps", or why it could
+// not run) into `summary` for the caller to put on screen.
+static bool jpg_bench_file(const char *path, char *summary, size_t summary_sz) {
+    FIL      *fp   = (FIL *)malloc(sizeof(FIL));
+    JDEC     *jd   = (JDEC *)malloc(sizeof(JDEC));
+    uint8_t  *pool = (uint8_t *)malloc(JPG_POOL_BYTES);
+    uint8_t  *buf  = NULL;
+    uint16_t *dst  = NULL;
+    bool ok = false;
+    snprintf(summary, summary_sz, "Bench failed");
+    if (!fp || !jd || !pool) goto done_nofile;
+    if (f_open(fp, path, FA_READ) != FR_OK) goto done_nofile;
+
+    UINT len = (UINT)f_size(fp);
+    if (len == 0 || len > JPG_BENCH_MAX_FILE) {
+        printf("[jpgbench] %s: %lu B -- over the %u B video-frame cap\n",
+               path, (unsigned long)len, (unsigned)JPG_BENCH_MAX_FILE);
+        snprintf(summary, summary_sz, "File too big");
+        goto done;
+    }
+    buf = (uint8_t *)malloc(len);
+    if (!buf) goto done;
+
+    UINT br = 0;
+    uint64_t t0 = time_us_64();
+    FRESULT fr = f_read(fp, buf, len, &br);
+    uint32_t read_us = (uint32_t)(time_us_64() - t0);
+    if (fr != FR_OK || br != len) goto done;
+
+    jpg_bench_ctx_t ctx = { .buf = buf, .len = len, .pos = 0, .dst = NULL, .stride = 0 };
+    if (jd_prepare(jd, jpg_bench_in, pool, JPG_POOL_BYTES, &ctx) != JDR_OK) {
+        snprintf(summary, summary_sz, "Not baseline JPEG");
+        goto done;
+    }
+    int w = (int)jd->width, h = (int)jd->height;
+    if (w > JPG_BENCH_MAX_DIM || h > JPG_BENCH_MAX_DIM) {
+        printf("[jpgbench] %s: %dx%d -- bench wants <= %dpx (a video frame)\n",
+               path, w, h, JPG_BENCH_MAX_DIM);
+        snprintf(summary, summary_sz, "Max %dpx", JPG_BENCH_MAX_DIM);
+        goto done;
+    }
+    const char *sub = jd->ncomp == 1 ? "gray"
+                    : (jd->msx == 2 && jd->msy == 2) ? "4:2:0"
+                    : (jd->msx == 2) ? "4:2:2" : "4:4:4";
+
+    printf("[jpgbench] %s: %dx%d %s, %lu B/frame (= %lu KB/s at 24fps, %lu KB/s at 30fps)"
+           " clk_sys %lu MHz\n",
+           path, w, h, sub, (unsigned long)len,
+           (unsigned long)(len * 24u / 1024u), (unsigned long)(len * 30u / 1024u),
+           (unsigned long)(clock_get_hz(clk_sys) / 1000000u));
+    printf("[jpgbench] SD: one f_read %luus (%lu KB/s) into %s\n",
+           (unsigned long)read_us,
+           (unsigned long)(read_us ? (uint64_t)len * 1000000u / 1024u / read_us : 0),
+           jpg_bench_where(buf));
+
+    jpg_bench_stat_t st;
+    if (!jpg_bench_pass(jd, pool, &ctx, &st)) goto done;
+    jpg_bench_print("decode only ", &st);
+
+    // The video case: every rect lands in a full-size frame. Plain malloc, so a
+    // big frame may spill to PSRAM -- the line says where it went.
+    dst = (uint16_t *)malloc((size_t)w * h * sizeof(uint16_t));
+    if (dst) {
+        ctx.dst = dst; ctx.stride = w;
+        if (!jpg_bench_pass(jd, pool, &ctx, &st)) goto done;
+        char label[32];
+        snprintf(label, sizeof label, "decode+store (%s)", jpg_bench_where(dst));
+        jpg_bench_print(label, &st);
+    } else {
+        printf("[jpgbench] decode+store: skipped, no heap for a %dx%d frame\n", w, h);
+    }
+
+    uint32_t frame = (st.prep_sum + st.dec_sum) / JPG_BENCH_RUNS;
+    uint32_t fps10 = frame ? 10000000u / frame : 0;
+    snprintf(summary, summary_sz, "%lu.%lums = %lu.%lu fps",
+             (unsigned long)(frame / 1000), (unsigned long)(frame % 1000 / 100),
+             (unsigned long)(fps10 / 10), (unsigned long)(fps10 % 10));
+    ok = true;
+
+done:
+    f_close(fp);
+done_nofile:
+    free(dst); free(buf);
+    free(pool); free(jd); free(fp);
+    return ok;
+}
+#endif // JPG_BENCH
