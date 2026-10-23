@@ -24,7 +24,7 @@
 #define JD_TBLCLIP		1
 /* Table conversion for saturation arithmetic: ~1KB of flash, a bit faster. */
 
-#define JD_FASTDECODE	1
+#define JD_FASTDECODE	2
 /* 0: basic (8/16-bit MCUs)
 /  1: + 32-bit barrel shifter  <- RP2350
 /  2: + huffman decode LUTs (wants another ~6KB of the work pool)

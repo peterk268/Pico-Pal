@@ -3104,7 +3104,7 @@ static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
     return true;
 }
 
-bool __not_in_flash_func(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
+bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
 
     // A new ROM is a new session: whatever the last one redirected its saves to,

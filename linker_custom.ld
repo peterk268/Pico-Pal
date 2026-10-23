@@ -187,6 +187,32 @@ SECTIONS
 
     __etext = LOADADDR(.data);
 
+    /* Game-only RAM: one contiguous block holding the emulator's SRAM code
+     * (.game_code -- PGB_HOT / GAME_RAM_FUNC in settings.h) followed by its
+     * static state (.game_bss -- gb, the APU write queue). It sits OUTSIDE
+     * __data_start__..__data_end__ and __bss_start__..__bss_end__, so crt0
+     * neither copies nor zeroes it. The games path does both (load_game_ram in
+     * main.c) before the first emulator call; every other app hands the whole
+     * block to the SRAM heap instead (donate_game_ram_to_heap). */
+    .game_code : {
+        . = ALIGN(8);
+        __game_ram_start__ = .;
+        __game_code_start__ = .;
+        *(.game_code*)
+        . = ALIGN(4);
+        __game_code_end__ = .;
+    } > RAM AT> FLASH
+    __game_code_source__ = LOADADDR(.game_code);
+
+    .game_bss (NOLOAD) : {
+        . = ALIGN(8);
+        __game_bss_start__ = .;
+        *(.game_bss*)
+        . = ALIGN(8);
+        __game_bss_end__ = .;
+        __game_ram_end__ = .;
+    } > RAM
+
     .tbss (NOLOAD) : {
         . = ALIGN(4);
         __bss_start__ = .;

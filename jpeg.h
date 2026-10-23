@@ -42,11 +42,12 @@
 #include "hardware/watchdog.h"
 #include "tjpgd.h"
 
-// TJpgDec work pool. R0.03 needs ~3.1KB for a 4:2:0 image at JD_FASTDECODE=1
-// (input buffer + quant/huffman tables + MCU and output work buffers); 8KB
-// leaves room for the fattest table set a baseline file can carry. Heap, never
-// stack — the core stacks are 8KB [[feedback_big_buffers_heap]].
-#define JPG_POOL_BYTES 8192
+// TJpgDec work pool. R0.03 needs ~3.1KB for a 4:2:0 image (input buffer +
+// quant/huffman tables + MCU and output work buffers), and JD_FASTDECODE=2 adds
+// its huffman LUTs on top: 2KB per AC table + 1KB per DC table -- 6KB for the
+// usual 2+2, 12KB for the 4+4 a baseline file may carry. 16KB covers the worst
+// case. Heap, never stack — the core stacks are 8KB [[feedback_big_buffers_heap]].
+#define JPG_POOL_BYTES 16384
 
 // Sources bigger than this are refused outright rather than ground through a
 // multi-second decode. 8000x8000 covers any phone/camera JPEG (64MP).
