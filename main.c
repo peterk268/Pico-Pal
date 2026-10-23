@@ -121,23 +121,40 @@
 #include "pokewalker.h"
 #endif
 
-// Hand the emulator's static state to the SRAM heap for a non-game app. `gb`
-// (~49 KB) and the APU write queue (8 KB) are statics so a game always gets
-// them at a fixed SRAM address -- never malloc'd, so no heap state can push
-// them into PSRAM. Apps never return (every switch is a reboot), so once a
-// non-game app is chosen nothing touches them again this boot: everything that
-// does (gb_init, audio_init, audio_callback, save states, the FULL-scope
-// in-game menu rows) is on the Games path only. Call it right before the app's
-// run_*(), never on a path that can fall through to the games loop.
+// The game-only RAM block (linker_custom.ld): the emulator's SRAM code
+// (PGB_HOT / GAME_RAM_FUNC) followed by its static state (gb, the APU write
+// queue). crt0 neither copies nor zeroes it, so its contents are undefined until
+// one of the two functions below claims it -- exactly one runs per boot.
+extern char __game_ram_start__[], __game_ram_end__[];
+extern char __game_code_start__[], __game_code_end__[], __game_code_source__[];
+extern char __game_bss_start__[], __game_bss_end__[];
+
+// Games path: copy the emulator code in from flash and zero its state, as crt0
+// would have. Must run before the first emulator call, and is the reason the
+// code and state stay at fixed SRAM addresses -- nothing here is malloc'd, so no
+// heap state can ever push them into PSRAM.
+static void load_game_ram(void) {
+	memcpy(__game_code_start__, __game_code_source__,
+	       (size_t)(__game_code_end__ - __game_code_start__));
+	memset(__game_bss_start__, 0, (size_t)(__game_bss_end__ - __game_bss_start__));
+	__dsb();
+	__isb();   // the copied code is executed next; don't run ahead of the writes
+}
+
+// Every other app: hand the whole block to the SRAM heap as one contiguous run.
+// Apps never return (every switch is a reboot), so once a non-game app is chosen
+// nothing reaches the emulator again this boot: everything that does (gb_init,
+// audio_init, audio_callback, save states, ROM loading, the FULL-scope in-game
+// menu rows) is on the games path only. Call it right before the app's run_*(),
+// never on a path that can fall through to the games loop.
 static void donate_game_ram_to_heap(void) {
-	void  *apu_mem = NULL;
-	size_t apu_len = 0;
-	audio_game_only_region(&apu_mem, &apu_len);
-	bool gb_ok  = sfe_mem_sram_add_region(&gb, sizeof(gb));
-	bool apu_ok = apu_len && sfe_mem_sram_add_region(apu_mem, apu_len);
-	printf("[MEM] game-only RAM -> heap: gb %u B %s, apu queue %u B %s\n",
-	       (unsigned)sizeof(gb), gb_ok ? "ok" : "FAILED",
-	       (unsigned)apu_len, apu_ok ? "ok" : "FAILED");
+	size_t len = (size_t)(__game_ram_end__ - __game_ram_start__);
+	bool ok = sfe_mem_sram_add_region(__game_ram_start__, len);
+	printf("[MEM] game-only RAM -> heap: %u B (code %u + state %u) %s\n",
+	       (unsigned)len,
+	       (unsigned)(__game_code_end__ - __game_code_start__),
+	       (unsigned)(__game_bss_end__ - __game_bss_start__),
+	       ok ? "ok" : "FAILED");
 }
 
 int main(void)
@@ -803,6 +820,10 @@ int main(void)
 	// end of it. Idempotent -- normally already done.
 	startup_chime_finish();
 #endif
+
+// Every path that reaches the games loop passes here exactly once, before the
+// ROM picker, the battery resume or anything else can call into the emulator.
+load_game_ram();
 
 // MARK: - Infinite Loop
 while(true)

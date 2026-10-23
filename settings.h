@@ -107,8 +107,13 @@
 #include "settings_esp_link.h"
 #define WALNUT_GB_HIGH_LCD_ACCURACY 0
 #define WALNUT_FULL_GBC_SUPPORT 1
-// Place hot emulation functions in SRAM to avoid XIP flash cache misses
-#define PGB_HOT __attribute__((hot, section(".time_critical.walnut_cgb")))
+// Place hot emulation functions in SRAM to avoid XIP flash cache misses.
+// They go in the game-only RAM region (.game_code, linker_custom.ld), NOT the
+// always-copied .time_critical: crt0 leaves it alone, the games path copies it in
+// (load_game_ram in main.c) and every other app gets the RAM as heap instead.
+// Anything tagged this way must be reachable ONLY from the games loop.
+#define PGB_HOT __attribute__((hot, section(".game_code.walnut_cgb")))
+#define GAME_RAM_FUNC(name) __attribute__((section(".game_code." #name))) name
 /* Use DMA for all drawing to LCD. Benefits aren't fully realised at the moment
  * due to busy loops waiting for DMA completion. */
 #define USE_DMA		0

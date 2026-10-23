@@ -190,8 +190,10 @@ union core_cmd {
     uint32_t full;
 };
 
-/* Pixel data is stored in here. */
-static struct gb_s gb;
+/* Pixel data is stored in here. Game-only RAM (.game_bss, linker_custom.ld):
+ * crt0 does not zero it -- load_game_ram() in main.c does, on the games path --
+ * and every other app gets it as heap. Touch it ONLY from the games loop. */
+static struct gb_s gb __attribute__((section(".game_bss.gb")));
 
 #define putstdio(x) write(1, x, strlen(x))
 

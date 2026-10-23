@@ -8,7 +8,6 @@
 #pragma once
 
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 
 #define AUDIO_SAMPLE_RATE	44100
@@ -45,12 +44,6 @@ void audio_write(const uint16_t addr, const uint8_t val, uint32_t cycle);
  * Initialise audio driver.
  */
 void audio_init(void);
-
-/**
- * The game-only static buffer (the accurate engine's write queue), for a
- * non-game app to donate to the heap. NULL/0 when the engine has none.
- */
-void audio_game_only_region(void **mem, size_t *bytes);
 
 /**
  * Turbo fast-forward support. audio_extend_window() keeps a skipped frame's
