@@ -592,6 +592,12 @@
 // launcher background. (A runtime white-theme toggle is planned for settings.)
 #define LAUNCHER_ENABLE_BG 1
 
+// 1: in Photos, press SELECT to time a full-size decode of the JPEG on screen
+// (jpg_bench_file in jpeg.h) -- the "can MJPEG video keep up" number. Prints
+// [jpgbench] lines over serial and toasts the per-frame ms / fps. Keep it 0 for
+// normal builds.
+#define JPG_BENCH 0
+
 #include <malloc.h>
 
 

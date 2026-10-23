@@ -1143,10 +1143,19 @@ void run_photo_viewer(void) {
 
     // --- LVGL bring-up (same hand-off as G-Meter/Settings: the launcher tore
     // LVGL down before dispatching us). ---
-    if (lvgl_fb) {
-        for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t*)lvgl_fb)[i] = 0x0000;
-    }
     lv_init();
+
+    // Reclaim RAM like the Steps/G-Meter/Music apps: free the dedicated LVGL
+    // buffers and the spare GB framebuffer, and reuse the idle front_fb/write_fb
+    // as LVGL's display + draw buffers (see step_app.h for why the aliasing is
+    // safe through auto-sleep). fb_init() allocated fb2, lvgl_fb and lv_buf1
+    // back to back, so this hands ~138 KB back as one run -- without it the
+    // picture list's neighbours and every decode spilled to PSRAM.
+    lvgl_free_buffers();
+    if (free_fb) { free(free_fb); free_fb = NULL; }
+    lvgl_fb = front_fb->data;
+    lv_buf1 = (lv_color_t *)write_fb->data;
+    for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t*)lvgl_fb)[i] = 0x0000;
 
     static lv_disp_draw_buf_t draw_buf;
     lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
@@ -1282,6 +1291,9 @@ void run_photo_viewer(void) {
     pu = gpio_read(IOX_B_UP);   pd = gpio_read(IOX_B_DOWN);
     pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
     pa = gpio_read(IOX_B_A);    pb = gpio_read(IOX_B_B);
+#if JPG_BENCH
+    bool psel = gpio_get(GPIO_B_SELECT);
+#endif
     uint64_t last_tick = time_us_64();
 
     // Bottom-bar auto-fade: fully visible while the user interacts, then fades
@@ -1368,6 +1380,19 @@ void run_photo_viewer(void) {
         }
 
         pu=up; pd=down; pl=left; pr=right; pa=a; pb=b;
+
+#if JPG_BENCH
+        // SELECT -> time a full-size decode of the JPEG on screen (jpeg.h).
+        bool sel = gpio_get(GPIO_B_SELECT);
+        if (pressed_edge(psel, sel) && g_photo_count > 0 &&
+            jpg_is_jpeg_name(g_photos[g_photo_sel].path)) {
+            char msg[40];
+            jpg_bench_file(g_photos[g_photo_sel].path, msg, sizeof msg);
+            photo_toast(cont, msg, 2500);
+            sel = gpio_get(GPIO_B_SELECT);
+        }
+        psel = sel;
+#endif
 
         // Overlay auto-fade: bump the timer on activity, then ease bar_opa toward
         // full (recent activity) or transparent (idle > PHOTO_BAR_IDLE_MS). Both
