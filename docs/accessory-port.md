@@ -81,11 +81,12 @@ accessory mode.
   almost always means the I/O, and pin 1 is your supply — or feed your board
   from pin 1 through a 3.3 V regulator rated for at least 6 V input, so 5 V by
   mistake never reaches your parts.
-  Your signal pins can still see 5 V-level signals for a few milliseconds while
-  the console looks for a cartridge and gives up, so do not hang anything on
-  pins 3–5 or 22–29 that a brief overdrive through its protection diodes would
-  destroy. The usual way to get 5 V by mistake is an ID strap that did not make
-  contact (§3.3).
+  The console probes the slot at **3.3 V** and raises pin 1 to 5 V only after
+  it has read a valid Game Boy header (§3.3.1), so an accessory should never see
+  5 V. The guard is firmware, not hardware, which is why the rule above still
+  stands. During that probe pins 3–5 and 6–21 toggle at 3.3 V for a few
+  milliseconds before `ACC_EN` goes high (§3.2), so do not treat activity there
+  as a command until you are enabled.
 
 ### 3.2 Inputs, reset and interrupt
 
@@ -121,10 +122,14 @@ reads 1 through the console's pull-up.
 
 | Pin 2 (`ID0`) | Pin 31 (`ID1`) | Meaning | Console does |
 |---|---|---|---|
-| 1 (open) | 1 (open) | Empty slot, or a real cartridge | Cartridge path (5 V, header probe) |
+| 1 (open) | 1 (open) | Empty slot, a GB/GBC or GBA cartridge, or an accessory identified by probe (the camera) | 3.3 V probe ladder (§3.3.1) |
+| 1 | 0 | Probably a GBA cartridge (see the last rule below) | The same ladder, but **never 5 V** |
 | 0 | 1 | IR / link-port accessory | 3.3 V, link play and IR features become available |
-| 1 | 0 | Camera accessory | 3.3 V, Camera app — and at power-on, offers to open it straight away |
 | 0 | 0 | Battery pack | Never powers the slot; enables the back-feed path |
+
+**The camera has no strap code.** Leave both pins open; the console finds it by
+reading the sensor's ID register (§3.3.1). Code `1 0` used to be the camera's
+and was given up because a GBA cartridge may read as it.
 
 Rules:
 
@@ -136,10 +141,11 @@ Rules:
 - **A strap is a resistor, not a wire**, so a push-pull output can still drive
   that pin once you are powered if you ever need it to.
 - **A strap that does not make contact reads as 1.** Every contact fault moves
-  the code toward `1 1`, which is "cartridge" and therefore 5 V. That is why
-  §3.1 asks accessories to survive 5 V on pin 1.
+  the code toward `1 1`, which is the 3.3 V probe ladder. An accessory with a
+  bad strap gets probed at 3.3 V and never reaches 5 V, because it has no Game
+  Boy header to read.
 - **Battery pack: identified by its straps alone (decided — no voltage
-  sense).** Losing one of its two straps makes it read as the camera or IR
+  sense).** Losing one of its two straps makes it read as `1 0` or as the IR
   board, and the console would then turn its own 3.3 V rail on into the pack's
   5 V output. That is an accepted risk, so make the pack's straps its most
   reliable contacts. The console's slot power switch (TPS2116) limits the
@@ -148,8 +154,43 @@ Rules:
   impedance (datasheet SLVSFG1A §7.3.4, §7.6.1). So a 3.3 V selection into the
   pack's 5 V is blocked rather than fought.
 - An unpowered real cartridge sits on the pull-ups too: pin 2 is its PHI input,
-  pin 31 is unconnected on almost every cartridge. ~30 µA through a CMOS input's
-  protection diode is harmless.
+  pin 31 is unconnected on almost every GB/GBC cartridge. ~30 µA through a CMOS
+  input's protection diode is harmless.
+- **On a GBA cartridge pin 31 is IRQ, and it may be grounded** — that is how
+  a GBA notices a cartridge being pulled. **Not yet measured.** If it is, a GBA
+  cartridge reads `1 0`. Nothing depends on that: the ladder in §3.3.1 finds a
+  GBA cartridge by its header either way, and `1 0` only adds "never 5 V" on
+  top. Meter pin 31 on a real GBA cartridge before relying on the hint.
+
+#### 3.3.1 The probe ladder (codes `1 1` and `1 0`)
+
+The console powers the slot at **3.3 V** and walks these steps in order,
+stopping at the first one that answers:
+
+1. **GBA header.** Read the GBA cartridge protocol and look for the Nintendo logo
+   at 0x04 and the fixed byte 0x96 at 0xB2. Match → GBA cartridge, stays 3.3 V.
+2. **GB/GBC header.** Read 0x0104 for the Nintendo logo. Match → GB/GBC
+   cartridge; only now may the slot go to 5 V for the dump (never on `1 0`).
+3. **Accessory by ID.** Switch to accessory mode (still 3.3 V) and read a known
+   ID register over I²C. The camera is identified here; its sensor's address
+   must not be one in §4.2's taken list.
+4. **Nothing answered.** Empty slot. Power off.
+
+Steps 1–2 only read the bus. The flash-chip probe, which writes to it, runs only
+after a header matched, so an accessory never receives cartridge write cycles.
+
+**The ladder needs the v6 GBA rail split** (a `RAIL_SEL` pin, separate from
+`MODE_SELECT`; cart-dumping.md §3, §7.6). On a board without it, 3.3 V always
+routes the data pins to the console's buses rather than the cartridge logic, so
+steps 1–2 cannot run at 3.3 V and `1 1` keeps the old behaviour: header probe at
+5 V.
+
+**Not built yet.** The ESP reads the two levels (`ESP_LINK_CART_ACC_PIN_IN0/1`
+in `CART_STATUS`) but nothing acts on them.
+
+**The Camera app is always shown**, not gated on detection. When step 3 does not
+find the sensor it says the camera was not detected and asks for it to be
+inserted, the same way the alarm reports a missing sound file.
 
 ### 3.4 Hot-plug: don't
 
