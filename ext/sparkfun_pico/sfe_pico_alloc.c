@@ -98,6 +98,23 @@ static size_t _psram_size = 0;
 
 static bool _bInitalized = false;
 
+// LOCAL CHANGE RP2350-GBC -- extra on-chip SRAM pools added to _mem_heap at run
+// time (sfe_mem_sram_add_region). Used to hand a non-game app the emulator's
+// static state, which the game path keeps at its fixed address and never
+// mallocs. The SRAM stats below walk these too, so [MEM] and the spill trace
+// stay honest. Re-apply on any re-vendor of sparkfun_pico.
+#define SFE_SRAM_EXTRA_POOLS_MAX 4
+static pool_t _mem_sram_extra[SFE_SRAM_EXTRA_POOLS_MAX];
+static int _mem_sram_extra_count = 0;
+
+static void sfe_walk_sram(tlsf_walker walker, void *user)
+{
+    if (_mem_sram_pool)
+        tlsf_walk_pool(_mem_sram_pool, walker, user);
+    for (int i = 0; i < _mem_sram_extra_count; i++)
+        tlsf_walk_pool(_mem_sram_extra[i], walker, user);
+}
+
 // Bytes carved off the top of PSRAM for the explicit psram_malloc() heap. The
 // remainder stays in the main (auto) pool so large ROM allocations still spill
 // into PSRAM. Originally 384 KB, for the 32-bit stereo PCM double-buffer
@@ -283,6 +300,30 @@ void *sfe_mem_calloc(size_t num, size_t size)
     return ptr;
 }
 
+// LOCAL CHANGE RP2350-GBC -- give the SRAM heap an extra region (see
+// _mem_sram_extra). On-chip SRAM only: free() routes 0x20xxxxxx pointers to
+// _mem_heap, so a PSRAM region here would be freed into the wrong instance.
+// The region is never handed back; the caller must not touch it again.
+bool sfe_mem_sram_add_region(void *mem, size_t bytes)
+{
+    if (!sfe_pico_alloc_init() || !_mem_heap || !_mem_sram_pool || !mem)
+        return false;
+    if ((((uintptr_t)mem) & 0xFF000000u) != 0x20000000u)
+        return false;
+    if (_mem_sram_extra_count >= SFE_SRAM_EXTRA_POOLS_MAX)
+        return false;
+    const uintptr_t align = (uintptr_t)tlsf_align_size();
+    const uintptr_t start = ((uintptr_t)mem + align - 1) & ~(align - 1);
+    const uintptr_t end = (uintptr_t)mem + bytes;
+    if (end <= start)
+        return false;
+    pool_t pool = tlsf_add_pool(_mem_heap, (void *)start, end - start);
+    if (!pool)
+        return false;
+    _mem_sram_extra[_mem_sram_extra_count++] = pool;
+    return true;
+}
+
 static bool max_free_walker(void *ptr, size_t size, int used, void *user)
 {
     size_t *max_size = (size_t *)user;
@@ -299,8 +340,7 @@ size_t sfe_mem_max_free_size(void)
     size_t max_free = 0;
 
     // walk our pools
-    if (_mem_sram_pool)
-        tlsf_walk_pool(_mem_sram_pool, max_free_walker, &max_free);
+    sfe_walk_sram(max_free_walker, &max_free);
 
     if (_mem_psram_pool)
         tlsf_walk_pool(_mem_psram_pool, max_free_walker, &max_free);
@@ -317,7 +357,7 @@ size_t sfe_mem_sram_max_free_size(void)
     if (!sfe_pico_alloc_init() || !_mem_heap || !_mem_sram_pool)
         return 0;
     size_t max_free = 0;
-    tlsf_walk_pool(_mem_sram_pool, max_free_walker, &max_free);
+    sfe_walk_sram(max_free_walker, &max_free);
     return max_free;
 }
 
@@ -334,8 +374,7 @@ size_t sfe_mem_size(void)
     size_t total_size = 0;
 
     // walk our pools
-    if (_mem_sram_pool)
-        tlsf_walk_pool(_mem_sram_pool, memory_size_walker, &total_size);
+    sfe_walk_sram(memory_size_walker, &total_size);
 
     if (_mem_psram_pool)
         tlsf_walk_pool(_mem_psram_pool, memory_size_walker, &total_size);
@@ -357,8 +396,7 @@ size_t sfe_mem_used(void)
     size_t total_size = 0;
 
     // walk our pools
-    if (_mem_sram_pool)
-        tlsf_walk_pool(_mem_sram_pool, memory_used_walker, &total_size);
+    sfe_walk_sram(memory_used_walker, &total_size);
 
     if (_mem_psram_pool)
         tlsf_walk_pool(_mem_psram_pool, memory_used_walker, &total_size);
@@ -374,7 +412,7 @@ size_t sfe_mem_sram_size(void)
     if (!sfe_pico_alloc_init() || !_mem_sram_pool)
         return 0;
     size_t total = 0;
-    tlsf_walk_pool(_mem_sram_pool, memory_size_walker, &total);
+    sfe_walk_sram(memory_size_walker, &total);
     return total;
 }
 
@@ -383,7 +421,7 @@ size_t sfe_mem_sram_used(void)
     if (!sfe_pico_alloc_init() || !_mem_sram_pool)
         return 0;
     size_t total = 0;
-    tlsf_walk_pool(_mem_sram_pool, memory_used_walker, &total);
+    sfe_walk_sram(memory_used_walker, &total);
     return total;
 }
 

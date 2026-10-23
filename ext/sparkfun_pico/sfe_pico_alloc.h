@@ -48,6 +48,8 @@ extern "C"
     // Per-pool breakdown: on-chip SRAM vs external PSRAM.
     size_t sfe_mem_sram_size(void);
     size_t sfe_mem_sram_used(void);
+    // Add an on-chip SRAM region to the SRAM heap for the rest of the boot.
+    bool sfe_mem_sram_add_region(void *mem, size_t bytes);
     size_t sfe_mem_psram_size(void);
     size_t sfe_mem_psram_used(void);
     // Explicit PSRAM-only allocator (dedicated heap carved off the top of PSRAM).

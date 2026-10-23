@@ -121,6 +121,25 @@
 #include "pokewalker.h"
 #endif
 
+// Hand the emulator's static state to the SRAM heap for a non-game app. `gb`
+// (~49 KB) and the APU write queue (8 KB) are statics so a game always gets
+// them at a fixed SRAM address -- never malloc'd, so no heap state can push
+// them into PSRAM. Apps never return (every switch is a reboot), so once a
+// non-game app is chosen nothing touches them again this boot: everything that
+// does (gb_init, audio_init, audio_callback, save states, the FULL-scope
+// in-game menu rows) is on the Games path only. Call it right before the app's
+// run_*(), never on a path that can fall through to the games loop.
+static void donate_game_ram_to_heap(void) {
+	void  *apu_mem = NULL;
+	size_t apu_len = 0;
+	audio_game_only_region(&apu_mem, &apu_len);
+	bool gb_ok  = sfe_mem_sram_add_region(&gb, sizeof(gb));
+	bool apu_ok = apu_len && sfe_mem_sram_add_region(apu_mem, apu_len);
+	printf("[MEM] game-only RAM -> heap: gb %u B %s, apu queue %u B %s\n",
+	       (unsigned)sizeof(gb), gb_ok ? "ok" : "FAILED",
+	       (unsigned)apu_len, apu_ok ? "ok" : "FAILED");
+}
+
 int main(void)
 {
 	set_up_select();
@@ -702,7 +721,7 @@ int main(void)
 		// sound goes through the DAC, which a BT hand-over parks in reset.
 		bt_app_release_esp();
 #endif
-		run_alarm_clock();
+		donate_game_ram_to_heap(); run_alarm_clock();
 		while (1) { tight_loop_contents(); }
 	}
 	if (!gpio_read(IOX_B_DOWN)) {
@@ -714,13 +733,13 @@ int main(void)
 #if ENABLE_ESP
 		bt_app_release_esp();   // no audio here either — see the Alarm path above
 #endif
-		run_gmeter_dashboard();
+		donate_game_ram_to_heap(); run_gmeter_dashboard();
 		while (1) { tight_loop_contents(); }
 	}
 	if (is_mp3_app) {
 		last_used_app = APP_MUSIC;
 		// hyper_underclock_cpu(true); // ~52mA consumed, 62mA with regular underclock, 75mA with overclock
-		play_mp3_stream(NULL);
+		donate_game_ram_to_heap(); play_mp3_stream(NULL);
 		while (1) { tight_loop_contents(); }
 	}
 
@@ -747,7 +766,7 @@ int main(void)
 #if ENABLE_SOUND
 			i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
 #endif
-			run_alarm_clock();
+			donate_game_ram_to_heap(); run_alarm_clock();
 			while (1) { tight_loop_contents(); }
 		}
 		if (chosen == APP_MUSIC)  {
@@ -756,22 +775,22 @@ int main(void)
 #if ENABLE_SOUND
 			i2s_resize_dma(&i2s_config, PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME);
 #endif
-			play_mp3_stream(NULL);
+			donate_game_ram_to_heap(); play_mp3_stream(NULL);
 			while (1) { tight_loop_contents(); }
 		}
-		if (chosen == APP_GMETER) { underclock_cpu(true); run_gmeter_dashboard(); while (1) { tight_loop_contents(); } }
+		if (chosen == APP_GMETER) { underclock_cpu(true); donate_game_ram_to_heap(); run_gmeter_dashboard(); while (1) { tight_loop_contents(); } }
 		// Photos: full-screen SD screenshot/picture browser (B/Exit reboots home).
-		if (chosen == APP_PHOTOS) { run_photo_viewer(); while (1) { tight_loop_contents(); } }
+		if (chosen == APP_PHOTOS) { donate_game_ram_to_heap(); run_photo_viewer(); while (1) { tight_loop_contents(); } }
 		// Steps: pedometer dashboard (big daily total; sleeps in-pocket; B reboots home).
-		if (chosen == APP_STEPS)  { run_step_app(); while (1) { tight_loop_contents(); } }
+		if (chosen == APP_STEPS)  { donate_game_ram_to_heap(); run_step_app(); while (1) { tight_loop_contents(); } }
 		// Settings: edit prefs, then B saves (system.bin + mp3.bin) and reboots.
 		// Transfer: USB mass storage, plus Wi-Fi file drop where there is
 		// an ESP. USB needs no co-processor, so this is no longer ESP-gated.
-		if (chosen == APP_TRANSFER) { run_file_transfer_app(); while (1) { tight_loop_contents(); } }
-		if (chosen == APP_SETTINGS) { run_settings_app(); while (1) { tight_loop_contents(); } }
+		if (chosen == APP_TRANSFER) { donate_game_ram_to_heap(); run_file_transfer_app(); while (1) { tight_loop_contents(); } }
+		if (chosen == APP_SETTINGS) { donate_game_ram_to_heap(); run_settings_app(); while (1) { tight_loop_contents(); } }
 #if ENABLE_CART_PORT
 		// Cart: dump the cartridge in the slot / write a save back (B reboots home).
-		if (chosen == APP_CART) { run_cart_app(); while (1) { tight_loop_contents(); } }
+		if (chosen == APP_CART) { donate_game_ram_to_heap(); run_cart_app(); while (1) { tight_loop_contents(); } }
 #endif
 		// APP_GAMES -> fall through to the games loop below (normal ROM picker).
 	}

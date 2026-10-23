@@ -99,6 +99,7 @@ size_t sfe_mem_sram_max_free_size(void);
 size_t sfe_mem_used(void);
 size_t sfe_mem_sram_size(void);
 size_t sfe_mem_sram_used(void);
+bool   sfe_mem_sram_add_region(void *mem, size_t bytes);
 size_t sfe_mem_psram_size(void);
 size_t sfe_mem_psram_used(void);
 void  *psram_malloc(size_t size);
