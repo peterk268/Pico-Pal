@@ -770,6 +770,15 @@ bool audio_load_state(const minigb_apu_state_t *in)
 	return true;
 }
 
+/* LOCAL: the timed-write queue is game-only. A non-game app hands it to the
+ * SRAM heap at dispatch (main.c donate_game_ram_to_heap), after which nothing
+ * may call into the APU for the rest of that boot. */
+void audio_game_only_region(void **mem, size_t *bytes)
+{
+	*mem   = evq;
+	*bytes = sizeof(evq);
+}
+
 #else /* !MINIGB_APU_ACCURATE */
 /* ======================================================================== *
  *  Legacy engine (original minigb_apu, per-frame snapshot synthesis)        *
@@ -1420,6 +1429,13 @@ bool audio_load_state(const minigb_apu_state_t *in)
 	vol_r = s.vol_r;
 
 	return true;
+}
+
+/* The legacy engine has no write queue to give away. */
+void audio_game_only_region(void **mem, size_t *bytes)
+{
+	*mem   = NULL;
+	*bytes = 0;
 }
 
 #endif /* MINIGB_APU_ACCURATE */
