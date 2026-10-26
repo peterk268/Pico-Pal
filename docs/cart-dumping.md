@@ -136,8 +136,8 @@ Three details in that table are load-bearing and easy to miss:
 | 33 | `MODE_SELECT` | out | TPS2116 `PR1` (through an inverter after the §3.1 rework) + mux `SEL` |
 | 13 | `ACC_EN` | out | **active high** → mux U1 S1A → `CART_D0` (accessory mode only) |
 | 34 | `ACC_nINT` | in | **active low** ← mux U1 S2A ← `CART_D1` (accessory mode only) |
-| 36 | `ACC_IN0` | in | cart pin 2 (PHI). Input-only pad |
-| 35 | `ACC_IN1` | in | cart pin 31 (VIN/audio). Input-only pad |
+| 36 | `ACC_ID1` | in | cart pin 2 (PHI). Input-only pad |
+| 35 | `ACC_ID0` | in | cart pin 31 (VIN/audio). Input-only pad |
 
 **GPIO39 for MISO is the good kind of accident.** It is input-only, which is
 exactly what a master's MISO is, and it means no firmware bug, no strap and no
@@ -778,7 +778,7 @@ and **100 k works everywhere except where it has to beat an internal pull**:
 | mux `EN` | 100 k to 3V3 (**R1, exists**) | muxes disabled until `CART_EN` says otherwise |
 | `ACC_nINT` (ESP side, GPIO34) | 100 k to 3V3 (**R14/R15 — confirm polarity**) | GPIO34 has **no internal pull available at all**. Put it on the ESP side of the mux, not the connector side: then the pin is defined even with the port disabled, the accessory still gets its pull-up through the mux's 2 Ω, and the cart data bus is unloaded in cart mode. **Active low** |
 | `ACC_EN` (ESP side, GPIO13) | 100 k to GND (**R14/R15 — confirm polarity**) | GPIO13 floats until firmware drives it. **Active high**, so low = not enabled, which is where it must sit before firmware runs |
-| `ACC_IN0`/`ACC_IN1` (GPIO36/39... ) | 100 k to GND — **planned: 100 k to 3V3** | see below |
+| `ACC_ID1`/`ACC_ID0` (GPIO36/35) | 100 k to GND — **planned: 100 k to 3V3** | see below |
 
 One caveat on that last row: **GPIO39 is now MISO**, so only GPIO36 (cart pin 2)
 and GPIO35 (cart pin 31) are accessory inputs, and both are input-only pads with
