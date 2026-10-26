@@ -7197,6 +7197,67 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            strncmp(a->last_filename_raw, b->last_filename_raw, FILENAME_MAX_LEN) == 0;
 }
 
+// ============================================================================
+// Boot log (boot_stage.h): if the last run ended in a watchdog timeout or a
+// hardfault, append one line saying where. Call once per boot, after
+// sd_boot_gate() has proven the card. A clean boot writes nothing.
+// ============================================================================
+#include "pico/aon_timer.h"
+
+#define BOOT_LOG_PATH     SETTINGS_DIR "/boot_log.txt"
+#define BOOT_LOG_MAX_SIZE (64u * 1024u)   // past this, start the file over
+
+void boot_log_flush(void) {
+	const boot_prev_t p = g_boot_prev;
+	if (p.kind == BOOT_PREV_CLEAN) return;
+
+	char line[112];
+	char when[24] = "????-??-?? ??:??:??";   // AON timer not running = RTC unreadable
+	struct tm t;
+	if (aon_timer_get_time_calendar(&t))
+		snprintf(when, sizeof(when), "%04d-%02d-%02d %02d:%02d:%02d",
+		         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+	if (p.kind == BOOT_PREV_FAULT)
+		snprintf(line, sizeof(line), "%s  FAULT  stage=%s (%u)  pc=0x%08lX  core=%u\n",
+		         when, boot_stage_name(p.stage), p.stage, (unsigned long)p.pc, p.core);
+	else   // HANG or CUT. A CUT's time is when power came back, not when it stopped.
+		snprintf(line, sizeof(line), "%s  %-5s  stage=%s (%u)\n",
+		         when, boot_prev_kind_name(p.kind), boot_stage_name(p.stage), p.stage);
+	printf("[BOOTLOG] %s", line);
+
+	// The last boot hung WRITING this log: don't walk into it again, or a card
+	// that is slow to append becomes a reboot loop. The serial print is all it gets.
+	if (p.stage == BS_BOOT_LOG) return;
+
+	// sd_probe()'s window: an append can have to search the FAT for a free cluster,
+	// which can outlast the 750ms boot window on a big card.
+	watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+	hold_power();   // a switch-off mid-append must not cut the card mid-write
+
+	sd_card_t *pSD = sd_get_by_num(0);
+	if (f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+		if (ensure_settings_dir()) {
+			FIL fil;
+			FILINFO fno;
+			const BYTE mode = (f_stat(BOOT_LOG_PATH, &fno) == FR_OK && fno.fsize > BOOT_LOG_MAX_SIZE)
+			                  ? (FA_CREATE_ALWAYS | FA_WRITE) : (FA_OPEN_APPEND | FA_WRITE);
+			FRESULT fr = f_open(&fil, BOOT_LOG_PATH, mode);
+			if (fr == FR_OK) {
+				UINT bw;
+				f_write(&fil, line, (UINT)strlen(line), &bw);
+				f_close(&fil);
+			} else {
+				printf("E f_open boot log: %s (%d)\n", FRESULT_str(fr), fr);
+			}
+		}
+		f_unmount(pSD->pcName);
+	}
+
+	if (!gpio_read(GPIO_SW_OUT)) sd_settle_for_power_off();   // letting go cuts Vcc
+	release_power();
+	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);         // back to the boot tail's window
+}
+
 void save_system_settings_if_changed(uint16_t lcd_brightness, uint16_t button_brightness,
                                      uint16_t power_brightness, int8_t selected_palette,
                                      uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],

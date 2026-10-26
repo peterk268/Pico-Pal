@@ -718,8 +718,12 @@ void fade_in_leds_startup(void) {
     pwr_led_duty_cycle = MIN_BRIGHTNESS;
     button_led_duty_cycle = MIN_BRIGHTNESS;
 
+    BOOT_STAGE(BS_LED_PWM);
     config_leds(); // configure PWM channels at 0
 
+    // Its own mark: the cold-boot "blink, then dark" hang is suspected right here
+    // (the alarm-pool lock), and this is what the boot log will confirm or not.
+    BOOT_STAGE(BS_LED_TIMER);
     if (!add_repeating_timer_ms(RAMP_INTERVAL_MS, led_ramp_timer_callback, NULL, &led_ramp_timer)) {
         printf("Failed to add led ramp timer\n");
     }

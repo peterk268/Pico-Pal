@@ -159,12 +159,16 @@ static void donate_game_ram_to_heap(void) {
 
 int main(void)
 {
+	// Before ANY watchdog_enable(): it overwrites what says the last run timed out.
+	boot_stage_capture();
 	set_up_select();
+	BOOT_STAGE(BS_CLOCK);
 	overclock_cpu(UNDERCLOCK_CPU_IN_NORMAL_EMULATION);
 
 	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
 
 	/* Initialise USB serial connection for debugging. */
+	BOOT_STAGE(BS_STDIO);
 	setup_default_uart();
 	stdio_init_all();
 
@@ -180,8 +184,13 @@ int main(void)
 	sleep_ms(100); // this helps i2c to get things in order and prevent hangs
 #endif
 	// MARK: - I2C INIT
+	BOOT_STAGE(BS_I2C);
 	init_i2c();
+	// Reads how the last boot ended in the RTC's battery-backed SRAM, then lets
+	// every mark from here on be copied there.
+	boot_stage_load_persisted();
 
+	BOOT_STAGE(BS_RTC_WAKE);
 #if BOARD_HAS_RTC_WAKE
 	// Did the RTC alarm power us up? Recorded this early because the switch is
 	// OFF on such a boot; the RTC itself keeps the rail up until the alarm
@@ -201,6 +210,7 @@ int main(void)
 	watchdog_update();
 
 	// MARK: - Battery Monitor Config
+	BOOT_STAGE(BS_BATTERY);
 	config_battery_monitor();
 
 	// Makes LED blink on power up with the phase in, I like it.
@@ -212,8 +222,12 @@ int main(void)
 	// with the [HARDFAULT] dump: a fault prints its PC; a hang prints nothing and
 	// just shows up here as wdt_reboot=1 on the next boot.
 	printf("\n=== BOOT (wdt_reboot=%d) ===\n", (int)watchdog_caused_reboot());
+	if (g_boot_prev.kind != BOOT_PREV_CLEAN)
+		printf("=== last run: %s at stage %s ===\n",
+		       boot_prev_kind_name(g_boot_prev.kind), boot_stage_name(g_boot_prev.stage));
 
     // MARK: - Initialise GPIO
+	BOOT_STAGE(BS_IOX);
 	config_iox_ports();
 	// Set up sleep interrupt asap.
 	// #warning "We'll come back to this at some point... well not really cause now we got power hold"
@@ -240,6 +254,7 @@ int main(void)
 	// can show an "Updating Co-Processor" screen. LCD config uses SPI0 then frees
 	// it (setup_dpi deinits the SPI0 pins); the ESP link only uses uart1 + the
 	// I2C IO-expander, so there is no bus conflict.
+	BOOT_STAGE(BS_LCD);
 	lcd_power_on_reset();
 	init_spi_lcd();
 	gpio_write(IOX_LCD_nCS, 0);
@@ -254,6 +269,7 @@ int main(void)
 
 	/* Start Core1, which processes requests to the LCD. */
 	putstdio("CORE1 ");
+	BOOT_STAGE(BS_CORE1);
 	multicore_launch_core1(main_core1);
 	putstdio("LCD ");
 #endif
@@ -275,6 +291,7 @@ int main(void)
 	// on the no-flash / up-to-date / fail paths so a switched-off board can still
 	// shut down. The battery timer callback only sets a flag (its I2C read runs
 	// later in the main loop), so it can't contend with the ESP's IOX strap writes.
+	BOOT_STAGE(BS_ESP);
 	hold_power();
 	esp_link_set_ui_cb(esp_link_ui_event);
 	esp_link_bringup_test();
@@ -283,6 +300,7 @@ int main(void)
 #endif
 
 	// Enable Audio and SD Card
+	BOOT_STAGE(BS_AUDIO_EN);
 #if ENABLE_SDCARD || ENABLE_SOUND
 	printf("Enabling Audio and SD Card\n");
 #if ENABLE_ESP
@@ -303,12 +321,14 @@ int main(void)
 
 	last_filename_init();
 	watchdog_update();
+	BOOT_STAGE(BS_SETTINGS);
 	read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode, &battery_resume_pending, &last_used_app);
 #if TIE_PWR_LED_TO_LCD
 	pwr_target_brightness = lcd_target_brightness;
 #endif
 	// mcp7940n_init(RTC_I2C_PORT);
 	// Doesn't work :P will crash.. sike changing i2c pull up to 1k from 5.1k fixed it :)
+	BOOT_STAGE(BS_RTC_SET);
 	printf("Setting RTC\n");
 	mcp7940n_set_time_if_unset(RTC_I2C_PORT, &default_rtc);
 	sync_aon_from_mcp7940n();  // FatFs reads aon_timer for SD file timestamps
@@ -319,6 +339,7 @@ int main(void)
 
 	// Start the hardware pedometer counting and resume today's step total from
 	// SD (RTC is set + SD is usable by here). Best-effort: no-op if IMU/SD absent.
+	BOOT_STAGE(BS_STEPS);
 	step_counter_load();
 
 	watchdog_update();
@@ -346,6 +367,7 @@ int main(void)
     assert(stream!=NULL);
     memset(stream,0,AUDIO_BUFFER_SIZE_BYTES);  // Zero out the stream buffer
 	
+	BOOT_STAGE(BS_DAC);
 	setup_dac();
 
 	// If the mp3 application is selected we need to switch dma_trans_count to 2048.
@@ -377,6 +399,7 @@ int main(void)
 	i2s_config.mclk_mult = DAC_MCLK_FS_RATIO;
 
 	i2s_volume(&i2s_config,0);
+	BOOT_STAGE(BS_I2S);
 	i2s_init(&i2s_config);
 
 	volume_lut_init();	
@@ -422,6 +445,7 @@ int main(void)
 	// on-screen prompt (insert/re-check, or erase+format to FAT32) until the card
 	// is usable. Runs before alarm-resume and the held-button shortcuts so every
 	// path is gated. (LCD, core1 and the LVGL buffers are all up by now.)
+	BOOT_STAGE(BS_SD_GATE);
 	sd_boot_gate();
 	// sd_probe() owns the watchdog for the duration of the mount and DISABLES it
 	// on the way out (deliberately -- the gate's on-screen prompts block on user
@@ -434,6 +458,10 @@ int main(void)
 	// exceed 750ms this will reboot on a healthy board -- add a watchdog_update()
 	// between them rather than widening the window.
 	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
+
+	// The card is proven: write down how the last run ended, if it ended badly.
+	BOOT_STAGE(BS_BOOT_LOG);
+	boot_log_flush();
 #endif
 
 #if ESP_LINK_ENABLE
@@ -442,6 +470,7 @@ int main(void)
 	// spi_init()'d by the SD driver (we only re-set baud/format + toggle
 	// IOX_ESP_nCS per transaction). The ESP stays powered from the UART bring-up
 	// above, and its SPI slave task is already armed.
+	BOOT_STAGE(BS_ESP_SPI);
 	esp_link_spi_init();
 
 #if ESP_SPI_BRINGUP_TEST
@@ -712,6 +741,7 @@ int main(void)
 	// alarm-resume shows a cancel prompt, the launcher waits for a button, the
 	// apps run their own loops -- and none of them pet the dog, so it cannot stay
 	// armed any further than here.
+	BOOT_STAGE(BS_DISPATCH);
 	//
 	// Except on an RTC wake: that path never waits on the user (both prompts are
 	// skipped for it) and goes straight into the sleep loop / sunrise, which arm
