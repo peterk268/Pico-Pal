@@ -517,6 +517,38 @@ bool sync_aon_from_mcp7940n(void) {
 	return aon_timer_start_calendar(&t);
 }
 
+/* boot_stage.h's power-loss-proof copy of the boot stage: 2 bytes of RTC SRAM.
+ * Bounded I2C only -- this runs inside every boot. */
+#define BOOT_STAGE_SRAM_OFFSET 0x30u    /* alarm.h owns 0x00-0x0C (ALARM_ARM_SRAM_OFFSET) */
+#define BOOT_STAGE_SRAM_MAGIC  0xB5u
+#define BOOT_STAGE_I2C_TO_US   5000u
+
+static bool s_boot_stage_rtc = false;   /* the last boot's record has been read */
+
+/* Right after init_i2c(): did the last boot stop part-way and lose power? Only
+ * fills g_boot_prev when scratch had nothing (a HANG/FAULT there is the same
+ * boot, told better). Enables boot_stage_persist() for the rest of this boot. */
+void boot_stage_load_persisted(void) {
+	uint8_t reg = (uint8_t)(MCP7940N_SRAM_BASE + BOOT_STAGE_SRAM_OFFSET), rec[2];
+	if (i2c_write_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, &reg, 1, true, BOOT_STAGE_I2C_TO_US) != 1 ||
+	    i2c_read_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, rec, 2, false, BOOT_STAGE_I2C_TO_US) != 2)
+		return;   // RTC not answering: scratch-only marks this boot
+	s_boot_stage_rtc = true;
+	if (g_boot_prev.kind == BOOT_PREV_CLEAN && rec[0] == BOOT_STAGE_SRAM_MAGIC &&
+	    rec[1] != BS_NONE && rec[1] != BS_DISPATCH && rec[1] < BS_COUNT) {
+		g_boot_prev.kind  = BOOT_PREV_CUT;
+		g_boot_prev.stage = rec[1];
+	}
+}
+
+void boot_stage_persist(uint8_t stage) {
+	if (!s_boot_stage_rtc) return;
+	const uint8_t buf[3] = { (uint8_t)(MCP7940N_SRAM_BASE + BOOT_STAGE_SRAM_OFFSET),
+	                         BOOT_STAGE_SRAM_MAGIC, stage };
+	if (i2c_write_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, buf, 3, false, BOOT_STAGE_I2C_TO_US) != 3)
+		s_boot_stage_rtc = false;   // stop paying the timeout on every later mark
+}
+
 /* ===========================================================================
  * Alarm wake from fully off (BOARD_HAS_RTC_WAKE, board_rev.h)
  *

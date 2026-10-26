@@ -645,6 +645,8 @@ void print_memory_usage() {
 //     self-recovers instead of bricking into a frozen, can't-power-off state.
 #define HARDFAULT_HOLD 0
 
+#include "boot_stage.h"   // the handler leaves its PC for the next boot's log
+
 void hardfault_handler_c(uint32_t *sp); // fwd decl (referenced from asm)
 void release_power(void);               // defined in gpio.h (included later)
 void rtc_wake_drop_latch(void);         // defined in rtc.h (included later)
@@ -706,7 +708,9 @@ void hardfault_handler_c(uint32_t *sp) {
     while (1) { watchdog_update(); }
 #else
     // Self-recover: drop the power hold (so a switched-off device can die here)
-    // and reboot. Both are register-only ops, safe in a fault context.
+    // and reboot. Both are register-only ops, safe in a fault context. So is the
+    // note for the next boot's /settings/boot_log.txt line.
+    boot_stage_note_fault(pc, get_core_num());
     release_power();
     watchdog_reboot(0, 0, 0);
     while (1) { tight_loop_contents(); } // wait for the reboot to land
