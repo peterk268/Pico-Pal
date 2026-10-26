@@ -38,7 +38,7 @@ whether the slot is a cartridge port or an accessory port.
 | Pin | Cart name | Accessory function | Direction (console's view) | Notes |
 |-----|-----------|--------------------|----------------------------|-------|
 | 1 | VCC | **+3.3 V** | supply out | switched; off until the console enables the port |
-| 2 | PHI | `ACC_IN0` / `ID0` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
+| 2 | PHI | `ACC_ID1` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
 | 3 | /WR | `ACC_OUT1` | out | buffered push-pull |
 | 4 | /RD | `ACC_OUT0` | out | buffered push-pull |
 | 5 | /CS | `ACC_OUT2` | out | buffered push-pull |
@@ -52,7 +52,7 @@ whether the slot is a cartridge port or an accessory port.
 | 28 | D6 | `SPI_MOSI` | out | system SPI, **shared** |
 | 29 | D7 | `SPI_MISO` | **in** | system SPI, **shared** — you must Hi-Z it when deselected |
 | 30 | /RES | — | — | pulled to VCC through 10 kΩ; do not drive |
-| 31 | VIN | `ACC_IN1` / `ID1` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
+| 31 | VIN | `ACC_ID0` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
 | 32 | GND | GND | — | |
 
 Everything is **3.3 V CMOS**. Nothing on this connector is 5 V tolerant in
@@ -81,16 +81,17 @@ accessory mode.
   almost always means the I/O, and pin 1 is your supply — or feed your board
   from pin 1 through a 3.3 V regulator rated for at least 6 V input, so 5 V by
   mistake never reaches your parts.
-  The console probes the slot at **3.3 V** and raises pin 1 to 5 V only after
-  it has read a valid Game Boy header (§3.3.1), so an accessory should never see
-  5 V. The guard is firmware, not hardware, which is why the rule above still
-  stands. During that probe pins 3–5 and 6–21 toggle at 3.3 V for a few
+  The console probes the slot at **3.3 V** first and identifies accessories
+  there (§3.3.1). Pin 1 goes to 5 V only for the last step, a Game Boy header
+  read, which an accessory reaches only if it answered neither its ID probe nor
+  its straps. The guard is firmware, not hardware, which is why the rule above
+  still stands. During that probe pins 3–5 and 6–21 toggle at 3.3 V for a few
   milliseconds before `ACC_EN` goes high (§3.2), so do not treat activity there
   as a command until you are enabled.
 
 ### 3.2 Inputs, reset and interrupt
 
-`ACC_IN0` (pin 2) and `ACC_IN1` (pin 31) land on input-only pads that have **no
+`ACC_ID1` (pin 2) and `ACC_ID0` (pin 31) land on input-only pads that have **no
 internal pull of any kind**, so the console carries weak (100 kΩ) pull-ups for
 them. They do two jobs: before power they are your **ID straps** (§3.3), and
 once you are powered either one that you did *not* strap is a general input.
@@ -120,10 +121,10 @@ allowed to get.
 Strap a pin with **10 kΩ to GND (pin 32)**. A strapped pin reads 0; an open pin
 reads 1 through the console's pull-up.
 
-| Pin 2 (`ID0`) | Pin 31 (`ID1`) | Meaning | Console does |
+| Pin 2 (`ACC_ID1`) | Pin 31 (`ACC_ID0`) | Meaning | Console does |
 |---|---|---|---|
 | 1 (open) | 1 (open) | Empty slot, a GB/GBC or GBA cartridge, or an accessory identified by probe (the camera) | 3.3 V probe ladder (§3.3.1) |
-| 1 | 0 | Probably a GBA cartridge (see the last rule below) | The same ladder, but **never 5 V** |
+| 1 | 0 | Probably a GBA cartridge (see the last rule below) | The same ladder, but step 3 (5 V) is skipped |
 | 0 | 1 | IR / link-port accessory | 3.3 V, link play and IR features become available |
 | 0 | 0 | Battery pack | Never powers the slot; enables the back-feed path |
 
@@ -137,13 +138,13 @@ Rules:
   low against the console's pull-up, and a weak driver (an IR receiver
   module's open-collector output, say) cannot lift it back. So an accessory's
   data input goes on whichever ID pin it leaves open. That is the only reason
-  the table puts IR on `ID0`: it keeps pin 31 free for the receiver (§4.3).
+  the table straps IR on pin 2: it keeps pin 31 free for the receiver (§4.3).
 - **A strap is a resistor, not a wire**, so a push-pull output can still drive
   that pin once you are powered if you ever need it to.
 - **A strap that does not make contact reads as 1.** Every contact fault moves
-  the code toward `1 1`, which is the 3.3 V probe ladder. An accessory with a
-  bad strap gets probed at 3.3 V and never reaches 5 V, because it has no Game
-  Boy header to read.
+  the code toward `1 1`, which is the probe ladder. An accessory with a bad
+  strap is still found by its ID probe at 3.3 V if it has one; one with neither
+  reaches the ladder's 5 V step.
 - **Battery pack: identified by its straps alone (decided — no voltage
   sense).** Losing one of its two straps makes it read as `1 0` or as the IR
   board, and the console would then turn its own 3.3 V rail on into the pack's
@@ -156,39 +157,64 @@ Rules:
 - An unpowered real cartridge sits on the pull-ups too: pin 2 is its PHI input,
   pin 31 is unconnected on almost every GB/GBC cartridge. ~30 µA through a CMOS
   input's protection diode is harmless.
-- **On a GBA cartridge pin 31 is IRQ, and it may be grounded** — that is how
-  a GBA notices a cartridge being pulled. **Not yet measured.** If it is, a GBA
-  cartridge reads `1 0`. Nothing depends on that: the ladder in §3.3.1 finds a
-  GBA cartridge by its header either way, and `1 0` only adds "never 5 V" on
-  top. Meter pin 31 on a real GBA cartridge before relying on the hint.
+- **On a GBA cartridge pin 31 is /REQ (IRQ), and many carts probably ground
+  it.** GBATEK (GBA Cart Backup SRAM/FRAM) says SRAM/FRAM carts make pin 31
+  slightly shorter so that pulling the cart fires the Game Pak IRQ first. That
+  only works if the cart holds the line low against the GBA's pull-up.
+  Homebrew references say it "can be left unconnected or grounded", and a
+  ROM-only cart has no need for it. So expect save carts to read `1 0` and
+  some carts to read `1 1`. **Not yet measured on our carts.** A grounded pin 31
+  also draws ~33 µA through the console's 100 kΩ pull-up while 3V3 is up. Nothing depends on that: the ladder in §3.3.1 finds a
+  GBA cartridge by its header either way, and `1 0` only adds "skip the 5 V
+  step" on top. Meter pin 31 on a real GBA cartridge before relying on the hint.
 
 #### 3.3.1 The probe ladder (codes `1 1` and `1 0`)
 
-The console powers the slot at **3.3 V** and walks these steps in order,
-stopping at the first one that answers:
+The console walks these steps in order and stops at the first one that answers.
+The first two run at **3.3 V**:
 
-1. **GBA header.** Read the GBA cartridge protocol and look for the Nintendo logo
-   at 0x04 and the fixed byte 0x96 at 0xB2. Match → GBA cartridge, stays 3.3 V.
-2. **GB/GBC header.** Read 0x0104 for the Nintendo logo. Match → GB/GBC
-   cartridge; only now may the slot go to 5 V for the dump (never on `1 0`).
-3. **Accessory by ID.** Switch to accessory mode (still 3.3 V) and read a known
-   ID register over I²C. The camera is identified here; its sensor's address
-   must not be one in §4.2's taken list.
+1. **GBA header (cart mode, 3.3 V).** Read the GBA cartridge protocol and look
+   for the Nintendo logo at 0x04 and the fixed byte 0x96 at 0xB2. Match → GBA
+   cartridge, stays 3.3 V.
+2. **Accessory by ID (accessory mode, 3.3 V).** Read a known ID register over
+   I²C. The camera is identified here; its sensor's address must not be one in
+   §4.2's taken list.
+3. **GB/GBC header (cart mode, 5 V).** Read 0x0104 for the Nintendo logo.
+   Match → GB/GBC cartridge. **Skipped on code `1 0`.**
 4. **Nothing answered.** Empty slot. Power off.
 
-Steps 1–2 only read the bus. The flash-chip probe, which writes to it, runs only
-after a header matched, so an accessory never receives cartridge write cycles.
+**Why the GB read comes last, at 5 V.** On the v6 board the data-out register's
+enable is `(RAIL_SELECT OR CS_SRAM2) AND nWR` (cart-dumping.md §7.6). At 3.3 V it
+drives pins 22–29 continuously, which a GBA ROM read needs and a GB read cannot
+tolerate. The only 3.3 V way round it asserts pin 30, which is a GB cartridge's
+/RES. So a GB cartridge is only ever read at 5 V, and an accessory gets a chance
+to identify itself before that.
 
-**The ladder needs the v6 GBA rail split** (a `RAIL_SEL` pin, separate from
+**Step 1 is safe with a GB cartridge inserted** because of a pull-up on
+`CART_A15`. While the address bus is released for the GBA read, A15 floats high
+and the GB ROM stays deselected, so it never drives pins 22–29 against the
+data-out register. Firmware waits a few µs after releasing the bus before the
+first /RD. Pin 5 also goes low during step 1. On a GB cartridge that is the SRAM
+select, but MBC cartridges power up with SRAM disabled.
+
+**Fallback if GBA detection proves unreliable:** when step 1 does not answer, the
+dumping screen asks whether the cartridge is Game Boy / Color or GBA before
+running step 3, instead of going to 5 V on its own.
+
+Steps 1 and 3 only read the bus. The flash-chip probe, which writes to it, runs
+only after a header matched, so an accessory never receives cartridge write
+cycles.
+
+**The ladder needs the v6 GBA rail split** (`RAIL_SELECT`, separate from
 `MODE_SELECT`; cart-dumping.md §3, §7.6). On a board without it, 3.3 V always
 routes the data pins to the console's buses rather than the cartridge logic, so
-steps 1–2 cannot run at 3.3 V and `1 1` keeps the old behaviour: header probe at
-5 V.
+step 1 cannot run and `1 1` keeps the old behaviour: header probe at 5 V.
 
 **Not built yet.** The ESP reads the two levels (`ESP_LINK_CART_ACC_PIN_IN0/1`
-in `CART_STATUS`) but nothing acts on them.
+in `CART_STATUS`) but nothing acts on them. Those firmware names predate the
+schematic's: `IN0` is pin 2 (`ACC_ID1`) and `IN1` is pin 31 (`ACC_ID0`).
 
-**The Camera app is always shown**, not gated on detection. When step 3 does not
+**The Camera app is always shown**, not gated on detection. When step 2 does not
 find the sensor it says the camera was not detected and asks for it to be
 inserted, the same way the alarm reports a missing sound file.
 
@@ -242,14 +268,14 @@ frozen console.
 **co-processor pins behind a level-shifting buffer**, which means any peripheral
 inside that chip can be routed onto them — a UART, a hardware IrDA SIR encoder,
 PWM, a pulse generator — with about 5 ns of buffer delay and no software in the
-loop. `ACC_IN0` or `ACC_IN1` (pins 2 / 31) can be that peripheral's input the
+loop. `ACC_ID1` or `ACC_ID0` (pins 2 / 31) can be that peripheral's input the
 same way.
 
 So an accessory needing a serial link, or an IR emitter, does not need to
 bit-bang it and does not need a bridge chip: one buffered output plus one input
 is a full-duplex UART, IrDA included.
 
-**Use pin 31 (`ACC_IN1`, ESP GPIO35) for that input, not pin 2.** Pin 2 lands on
+**Use pin 31 (`ACC_ID0`, ESP GPIO35) for that input, not pin 2.** Pin 2 lands on
 GPIO36, which an ESP32 hardware erratum pulls low for ~80 ns whenever the ADC
 or certain sensor blocks power up, and that has been reported with the radios
 active too. A UART receiver can read that as a false start bit. GPIO35 is not
@@ -305,7 +331,7 @@ latency:
 | Signal | Terminates at | Latency |
 |--------|---------------|---------|
 | `I2C_*`, `SPI_*` | **RP2350** (the main CPU) | direct, microseconds |
-| `ACC_OUT0/1/2`, `ACC_A0–A15`, `ACC_EN`, `ACC_nINT`, `ACC_IN0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
+| `ACC_OUT0/1/2`, `ACC_A0–A15`, `ACC_EN`, `ACC_nINT`, `ACC_ID0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
 
 The ESP32 is **normally powered down** to save battery and is woken only when
 something needs it. So:
@@ -327,7 +353,7 @@ something needs it. So:
 
 | Not available | Why |
 |---------------|-----|
-| Cartridge clock (pin 2 as PHI) | reassigned to `ACC_IN0`. This is why the MBC3 cartridge clock is read-only and an MBC7's own accelerometer is unused (its ROM and save still work) |
+| Cartridge clock (pin 2 as PHI) | reassigned to `ACC_ID1`. This is why the MBC3 cartridge clock is read-only and an MBC7's own accelerometer is unused (its ROM and save still work) |
 | The address lines (pins 6–21) on v5 boards, or as **inputs** on any board | §4.5 |
 | 5 V | accessory mode selects the 3.3 V rail |
 | Analog in/out | no ADC or DAC is routed to this connector |
