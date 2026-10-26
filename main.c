@@ -162,11 +162,12 @@ int main(void)
 	set_up_select();
 	overclock_cpu(UNDERCLOCK_CPU_IN_NORMAL_EMULATION);
 
+	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
+
 	/* Initialise USB serial connection for debugging. */
 	setup_default_uart();
 	stdio_init_all();
 
-	watchdog_enable(WATCHDOG_STARTUP_TIMEOUT_MS, true);
 	watchdog_update();
 #if ENABLE_PSRAM
 	enable_psram_cs1();
@@ -711,6 +712,14 @@ int main(void)
 	// alarm-resume shows a cancel prompt, the launcher waits for a button, the
 	// apps run their own loops -- and none of them pet the dog, so it cannot stay
 	// armed any further than here.
+	//
+	// Except on an RTC wake: that path never waits on the user (both prompts are
+	// skipped for it) and goes straight into the sleep loop / sunrise, which arm
+	// their own. A hang in between with the latch up would never end.
+#if BOARD_HAS_RTC_WAKE
+	if (g_rtc_woke) watchdog_enable(ALARM_WDT_TIMEOUT_MS, true);
+	else
+#endif
 	watchdog_disable();
 
 	// Crash/brownout resume: if an alarm was armed and we lost power UNEXPECTEDLY
@@ -719,6 +728,11 @@ int main(void)
 	// With BOARD_HAS_RTC_WAKE this is also where an RTC power-up becomes the
 	// sunrise, and where an early switch-on is offered the chance to cancel.
 	alarm_resume_if_pending();
+#if BOARD_HAS_RTC_WAKE
+	// Back here = a normal boot: a wake it discarded with the switch ON (the
+	// switch-off case powers down inside). Don't take the dog into the launcher.
+	watchdog_disable();
+#endif
 
 	// Held-button fast-boot shortcuts BYPASS the home screen entirely:
 	//   UP = Alarm, DOWN = G-Meter, B = Music, A = Games, START = resume state.

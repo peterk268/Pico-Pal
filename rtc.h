@@ -553,6 +553,22 @@ bool sync_aon_from_mcp7940n(void) {
 #define RTC_WAKE_I2C_TO_US  50000u
 #define RTC_WAKE_MIN_LEAD_S 120         /* refuse a wake closer than this: it could pass unseen */
 
+/* Boots in a row with the switch OFF, i.e. boots the latch is keeping alive.
+ * Kept in watchdog scratch: it survives the watchdog reset of a hung boot (the
+ * latch never lets power drop) and real power loss wipes it. A woken session
+ * that keeps dying before the alarm code can count its own retries would
+ * otherwise reboot under the latch until the battery is flat -- or, if it hangs
+ * somewhere unwatched, sit there until the battery is pulled. Past the cap the
+ * very first I2C access of boot drops the latch instead. The alarm's own cap
+ * (ALARM_RESUME_MAX_RETRIES, 3 attempts) fires first when boot gets that far. */
+#define RTC_WAKE_BOOTS_SCRATCH 1        /* watchdog_hw->scratch[] index; [4..7] are the SDK's */
+#define RTC_WAKE_BOOTS_MAGIC   0x52570000u
+#define RTC_WAKE_MAX_BOOTS     3
+
+static void rtc_wake_boots_reset(void) {
+	watchdog_hw->scratch[RTC_WAKE_BOOTS_SCRATCH] = 0;
+}
+
 /* This boot was powered up by the RTC alarm, and the RTC is still latching the
  * rail. Set once at boot by rtc_wake_boot_check(), cleared when the latch drops. */
 bool g_rtc_woke = false;
@@ -592,6 +608,7 @@ bool rtc_wake_disarm(void) {
 		if (!rtc_wake_write(MCP7940N_REG_CONTROL, &ctrl, 1)) continue;
 		const uint8_t wk = 0x01;   /* any write to ALM0WKDAY clears ALM0IF */
 		if (!rtc_wake_write(MCP7940N_REG_ALM0WKDAY, &wk, 1)) continue;
+		rtc_wake_boots_reset();
 		return true;
 	}
 	return false;
@@ -669,8 +686,30 @@ bool rtc_wake_arm(uint32_t wake_epoch) {
 
 /* Early boot, right after I2C is up: did the RTC power us on? Only records it --
  * the latch is deliberately left holding the rail (see the block comment) until
- * the alarm session finishes. Also re-asserts the OUT invariant. */
+ * the alarm session finishes -- unless boots under the latch keep failing (see
+ * RTC_WAKE_MAX_BOOTS), and then it lets go right here. Also re-asserts the OUT
+ * invariant. Needs setup_hold_power() first: GPIO_SW_OUT set up, PWR_HOLD low. */
 void rtc_wake_boot_check(void) {
+	// PWR_HOLD was just driven low, so running with the switch OFF means the RTC
+	// is holding the rail. Counted before any I2C, so a bus that won't answer
+	// still counts toward the cap.
+	if (!gpio_get(GPIO_SW_OUT)) {
+		const uint32_t v = watchdog_hw->scratch[RTC_WAKE_BOOTS_SCRATCH];
+		const uint32_t n = (((v & 0xFFFF0000u) == RTC_WAKE_BOOTS_MAGIC) ? (v & 0xFFFFu) : 0u) + 1u;
+		watchdog_hw->scratch[RTC_WAKE_BOOTS_SCRATCH] = RTC_WAKE_BOOTS_MAGIC | n;
+		if (n > RTC_WAKE_MAX_BOOTS) {
+			printf("=== BOOT: %u boots under the RTC latch, dropping it ===\n", (unsigned)n);
+			// Only a FIRED alarm is the latch. One still waiting to fire isn't
+			// holding anything, so it stays armed. Unreadable: try anyway.
+			const int st = rtc_wake_state();
+			if (st < 0 || (st & RTC_WAKE_FIRED)) rtc_wake_disarm();   // the rail drops here
+			g_rtc_woke = false;
+			return;
+		}
+	} else {
+		rtc_wake_boots_reset();
+	}
+
 	uint8_t ctrl, wk;
 	if (!rtc_wake_read(MCP7940N_REG_CONTROL, &ctrl, 1)) return;
 	if (!(ctrl & MCP7940N_CTRL_OUT) || (ctrl & (MCP7940N_CTRL_SQWEN | MCP7940N_CTRL_ALM1EN))) {
