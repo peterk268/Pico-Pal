@@ -299,23 +299,26 @@ int main(void)
 	release_power();
 #endif
 
-	// Enable Audio and SD Card
+	// Enable Audio and SD Card -- ONE rail at a time, each switched on once.
+	// This used to turn SD and audio on in a single IOX write, then cycle audio
+	// off and on again: three inrush hits in 20ms, the first one doubled. A cold
+	// boot on a low (3.52V), cold battery browned out right here and sat dark until
+	// the switch was toggled (boot_log.txt 2026-10-27: CUT at AUDIO_EN). The off/on
+	// cycle bought nothing: config_iox_ports() has held both rails off since
+	// BS_IOX, on a warm reboot too, and setup_dac() soft-resets the codec anyway.
 	BOOT_STAGE(BS_AUDIO_EN);
 #if ENABLE_SDCARD || ENABLE_SOUND
 	printf("Enabling Audio and SD Card\n");
-#if ENABLE_ESP
-	// New HW: SD is hardwired-enabled and IOX P16 is the ESP32 boot strap, so
-	// leave that bit alone (NO_UPDATE) — driving it low would force ESP download.
-	write_iox_port1(NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, 1, NO_UPDATE, NO_UPDATE);
-#else
-	write_iox_port1(NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, 1, 0, NO_UPDATE);
+#if !ENABLE_ESP
+	// SD power first, on its own. (New HW, ENABLE_ESP: SD is hardwired-enabled
+	// and IOX P16 is the ESP32 boot strap, so that bit is left alone -- driving it
+	// low would force ESP download.)
+	write_iox_port1(NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, NO_UPDATE, 0, NO_UPDATE);
+	sleep_ms(10);   // let the card's inrush finish before the next load lands
 #endif
-	sleep_ms(10);
-	gpio_write(IOX_AUDIO_EN, 0);
 # if ENABLE_SOUND
-	sleep_ms(10);
-	gpio_write(IOX_AUDIO_EN, 1);
-	sleep_ms(10); // this is needed or audio won't work sometimes
+	gpio_write(IOX_AUDIO_EN, 1);   // DAC LDO + amp
+	sleep_ms(10); // this is needed or audio won't work sometimes (LDO settle)
 # endif
 #endif
 
