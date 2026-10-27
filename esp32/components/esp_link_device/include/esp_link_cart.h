@@ -52,11 +52,38 @@ extern "C" {
 #define CART_PIN_CS_SRAM    10   /* -> U4C -> cart pin 5                      */
 #define CART_PIN_CART_EN    32   /* TPS2116 MODE + (inverted) mux EN          */
 #define CART_PIN_MODE_SEL   33   /* TPS2116 PR1 (inverted on reworked boards, */
-                                 /* ESP_LINK_CART_PWRF_PR1_INV) + mux SEL     */
+                                 /* ESP_LINK_CART_PWRF_PR1_INV) + mux SEL.    */
+                                 /* With CART_RAIL_SPLIT: mux SEL ONLY        */
+
+/* The real v6 board's GBA rail split (docs/cart-dumping.md 7.6). A BUILD
+ * property of this image, not just a CART_POWER flag like PR1_INV and OTG: the
+ * fat-pipe CS moves from GPIO27 to GPIO38 with it (esp_link_spi.h), and that
+ * pin is claimed at boot, before the console has said anything. Build the real
+ * v6 image with `idf.py -DCART_RAIL_SPLIT=1`. The console sends
+ * ESP_LINK_CART_PWRF_RAIL_SPLIT on every CART_POWER and this image refuses any
+ * that disagrees (ERR_BOARD), so a mismatched image never drives a moved pin. */
+#ifndef CART_RAIL_SPLIT
+#define CART_RAIL_SPLIT 0
+#endif
+
+#if CART_RAIL_SPLIT
+/* ACC_EN and LATCH_OUT share a pin: the mux puts each one's target out of
+ * reach in the other's mode (ACC_EN is CART_D0 on the A side, LATCH_OUT is U6's
+ * RCLK, which only matters with the B side selected). */
+#define CART_PIN_ACC_EN     22   /* == CART_PIN_LATCH_OUT                     */
+#define CART_PIN_RAIL_SEL   13   /* -> Q4 -> TPS2116 PR1. High = 5 V, low =   */
+                                 /* 3.3 V; OFF = low (PR1 pulled up behind Q4) */
+#define CART_PIN_ADD_OE     15   /* U7/U8 OE, ACTIVE LOW. Reset pull-UP (the  */
+                                 /* MTDO strap) = address bus released        */
+#define CART_PIN_CS_SRAM2   27   /* -> Q5 -> cart pin 30 (GBA /CS2), ACTIVE   */
+                                 /* HIGH, 100k pull-down. Also U6's OE gate:  */
+                                 /* OE = (RAIL_SEL | CS_SRAM2) & nWR          */
+#else
 #define CART_PIN_ACC_EN     13   /* accessory mode only, via mux -> CART_D0.  */
                                  /* ACTIVE HIGH: low = accessory not enabled, */
                                  /* which is where the 100k pull-down parks   */
                                  /* it before firmware runs                   */
+#endif
 #define CART_PIN_ACC_nINT   34   /* accessory mode only, via mux <- CART_D1.  */
                                  /* ACTIVE LOW, 100k pull-up on the ESP side  */
 #define CART_PIN_ACC_IN0    36   /* cart pin 2 (PHI), input-only pad          */
@@ -103,6 +130,12 @@ extern "C" {
 #define CART_SPLIT_MISO 1
 #endif
 
+/* The GBA read path is three '165s chained into one MISO wire; there is no
+ * shared-wire version of it. */
+#if CART_RAIL_SPLIT && !CART_SPLIT_MISO
+#error "CART_RAIL_SPLIT needs CART_SPLIT_MISO=1"
+#endif
+
 /* Default shift-register clock. Deliberately slow: the first life of this bus
  * is bodge wires. Overridable per session by esp_link_cart_power()'s clock_hz
  * so the ceiling can be found without a lockstep firmware bump on both chips. */
@@ -142,6 +175,13 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out);
  * regardless of outcome (so a failure still reports what was seen); returns 0
  * only if the Nintendo logo matched. */
 int32_t esp_link_cart_probe(esp_link_cart_info_t *out);
+
+/* Read + check a GBA cartridge's header with the GBA protocol. Requires GBA
+ * mode, which only a CART_RAIL_SPLIT image on a rail-split board reaches. Fills
+ * `out` regardless; returns 0 only if hdr_ok. Read-only: no write cycle ever
+ * reaches the cartridge, because whatever is in the slot has not been
+ * identified yet. */
+int32_t esp_link_cart_gba_probe(esp_link_cart_gba_info_t *out);
 
 /* Start a background dump to the SD card. Requires CART mode AND a mounted SD
  * lease. Returns immediately; poll esp_link_cart_status(). */

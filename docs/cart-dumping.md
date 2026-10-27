@@ -139,6 +139,11 @@ Three details in that table are load-bearing and easy to miss:
 | 36 | `ACC_ID1` | in | cart pin 2 (PHI). Input-only pad |
 | 35 | `ACC_ID0` | in | cart pin 31 (VIN/audio). Input-only pad |
 
+The **real v6** board moves four of these. GPIO13 becomes `RAIL_SELECT`,
+`ACC_EN` moves onto GPIO22 beside `LATCH_OUT`, GPIO15 becomes `ADD_OE`, and
+GPIO27 becomes `CS_SRAM2`, which moves the fat-pipe CS to GPIO38. The table
+above is v5 and the mockup; §7.6.1 has the v6 map.
+
 **GPIO39 for MISO is the good kind of accident.** It is input-only, which is
 exactly what a master's MISO is, and it means no firmware bug, no strap and no
 reset state can ever make this board drive that wire — the pad physically
@@ -788,6 +793,9 @@ accessory reads as a stable zero rather than as noise.
 **Planned change: make both pull-UPS.** The two pins become accessory ID straps
 read with the rail off (accessory-port.md §3.3): an unpowered accessory can only
 strap a pin to GND, which a pull-down cannot tell apart from an empty slot.
+**The v6 firmware assumes the pull-ups.** With pull-downs still fitted, every
+slot reads `0 0`, the battery pack, and the console never powers the slot. That
+fails safe, but it means nothing works.
 
 ### N1 — the 3.3 V mux passing 5 V is fine (do not "fix" this)
 
@@ -1024,11 +1032,12 @@ Deliberately out of scope even then: anything that writes a cartridge the user
 did not ask to be written. `CART_POKE` is a debug tool and must not grow into a
 flasher.
 
-### 7.6 GBA cartridges (not supported — would need a board revision)
+### 7.6 GBA cartridges (v5 and the mockup: no; real v6: detection built, dumping not yet)
 
 Assessed 2026-10-02 on the question "can we dump GBA games by just taking the
 shell off?". **The shell is the easy part; the bus is the problem.** Nothing
-here is a firmware or pin-remap fix.
+here is a firmware or pin-remap fix on v5 or the mockup. The real v6 board
+fixes all five blockers below; §7.6.1 describes how.
 
 **What already lines up.** The GBA edge is the same 32-pin, 1.5 mm pitch as
 DMG/CGB (that is how a GBA takes GB carts), so a shell-less GBA PCB makes
@@ -1080,10 +1089,47 @@ the next 16-bit halfword, auto-incrementing within a 128 KB block.
 SRAM-path access asserts pin 5, which on a GBA cart is ROM /CS. The ROM then
 drives AD0–AD15 into the always-enabled '595s.
 
-**If it is ever built:** auto-increment makes GBA reads cheap — one /RD pulse
-and one 16-bit read per halfword, no address re-shift — so at roughly today's
+**Dump speed:** auto-increment makes GBA reads cheap. Each halfword is one /RD
+pulse and one 24-bit read, with no address re-shift. At roughly today's
 ~414 KB/s a 32 MB cart is on the order of 80 s. The console emulates GB/GBC
 only, so a `.gba` dump is for a PC or another device.
+
+#### 7.6.1 The v6 rail split (as drawn 2026-10-26)
+
+| ESP pin | Net | Does |
+|---------|-----|------|
+| 13 | `RAIL_SELECT` | → Q4 → TPS2116 `PR1` (R93 pull-up). High = 5 V, low = 3.3 V; OFF = low with `CART_EN` low. Took `ACC_EN`'s pin |
+| 33 | `MODE_SELECT` | mux `SEL` **only** now: high = shift registers, low = RP2350 buses |
+| 15 | `ADD_OE` | U7/U8 `OE`, **active low**. The strap pull-up idles it **high = address bus released**, so firmware drives it low for every GB access and for the accessory's A0–A15 (R61 removed) |
+| 27 | `CS_SRAM2` | **active high**, 100 k pull-down → Q5 → cart pin 30 (GBA /CS2), R2 10 k is the pull-up. U4D stays spare |
+| 22 | `ACC_EN` + `LATCH_OUT` | one pin: the mux takes each one's target out of reach in the other's mode |
+| 38 | `SPI_nCS` | the fat-pipe slave's CS, moved off GPIO27. 37 is spare |
+
+- **U6's enable:** U23 (SN74LVC1G3208) makes U6 `OE` = `(RAIL_SELECT OR
+  CS_SRAM2) AND nWR`. At 5 V it reduces to `nWR`, which is today's behaviour. At
+  3.3 V with `CS_SRAM2` low, U6 drives pins 22–29 continuously, which is A16–A23
+  for a GBA ROM read. `CS_SRAM2` high hands those pins to a GBA save chip, and
+  gates U6 off while idle.
+- **AD0–AD15 read path:** U24 (AD0–7) → U25 (AD8–15) → U5's `DS`. One 24-bit
+  read returns D7..D0 (U6's own A16–A23 here), AD15..AD8, AD7..AD0. The firmware
+  assumes each '165's H input carries its highest bit, as on U5. A
+  byte-swapped or mirrored `word0` in the `[esp_link] GBA:` log line on hardware
+  means that assumption is wrong.
+- **A15 pull-up (10–22 k to `CART_VCC`):** makes the 3.3 V GBA probe safe with a
+  GB cart in the slot (accessory-port.md §3.3.1). It is needed only because
+  `ADD_OE` can now release the bus.
+- **Firmware guard, no hardware interlock (decided):** RAIL_SELECT is never
+  raised outside CART mode and is parked low on OFF. Every CART-mode request
+  first runs the probe ladder (accessory-port.md §3.3.1), so 5 V never goes on
+  unseen.
+- **Build:** the ESP image is board-specific because the fat-pipe CS moved:
+  `idf.py -DCART_RAIL_SPLIT=1` for the real v6, and 0 or unset for everything
+  else. The console build fails if the embedded image disagrees with
+  `BOARD_CART_RAIL_SPLIT`, and the ESP refuses any CART_POWER whose
+  `PWRF_RAIL_SPLIT` bit disagrees with its build.
+- **Status (fw 1.61):** GBA mode, the GBA header probe and the ladder are
+  written. Nothing has run on hardware. GBA ROM dumping, ROM size detection and
+  GBA saves are **not** written yet.
 
 ---
 

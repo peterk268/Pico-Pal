@@ -271,9 +271,48 @@ void esp_link_dump_sd_status(void);
  * a lockstep firmware bump on both chips. */
 bool esp_link_cart_power(uint8_t mode, uint32_t clock_hz,
                          uint8_t settle_us, uint8_t access_us, int32_t *err);
-/* Same, with ESP_LINK_CART_PWRF_* flags (fw 1.57+; an older ESP ignores them). */
+/* Same, with ESP_LINK_CART_PWRF_* flags (fw 1.57+; an older ESP ignores them).
+ *
+ * On a rail-split board (board_rev.h BOARD_CART_RAIL_SPLIT, the real v6) a
+ * request for CART mode first runs esp_link_cart_identify() and only sends the
+ * CART_POWER if the slot came back SLOT_GB_CLEARED. Otherwise it returns true
+ * with *err = ESP_LINK_CART_ERR_NOT_GB and the slot never sees 5 V;
+ * esp_link_cart_slot_last() says what was there. */
 bool esp_link_cart_power_ex(uint8_t mode, uint8_t flags, uint32_t clock_hz,
                             uint8_t settle_us, uint8_t access_us, int32_t *err);
+
+#if BOARD_CART_RAIL_SPLIT
+/* What the probe ladder found (docs/accessory-port.md 3.3.1). */
+enum {
+    ESP_LINK_SLOT_UNKNOWN = 0,  /* a step was refused: could not look        */
+    ESP_LINK_SLOT_GB_CLEARED,   /* nothing answered at 3.3 V: 5 V may go on  */
+    ESP_LINK_SLOT_GBA,          /* a GBA header read at 3.3 V                */
+    ESP_LINK_SLOT_GBA_HINT,     /* strap code 10, no header: never 5 V       */
+    ESP_LINK_SLOT_CAMERA,       /* ACKed the accessory ID probe              */
+    ESP_LINK_SLOT_IR,           /* strap code 01                             */
+    ESP_LINK_SLOT_BATTERY,      /* strap code 00                             */
+};
+
+typedef struct {
+    uint8_t kind;               /* ESP_LINK_SLOT_*                           */
+    uint8_t straps;             /* bit1 = ACC_ID1 (pin 2), bit0 = ACC_ID0 (pin 31) */
+    esp_link_cart_gba_info_t gba;  /* step 1's read; hdr_ok iff kind == GBA  */
+} esp_link_cart_slot_t;
+
+/* Run the ladder: straps with the rail off, GBA header at 3.3 V, accessory ID
+ * at 3.3 V (only with ACC_CAMERA_I2C_ADDR defined). Leaves the slot OFF. False
+ * only if the LINK failed. Does not itself apply 5 V: that is the CART_POWER
+ * the result clears. Called by esp_link_cart_power_ex(); callable alone to ask
+ * what is in the slot. */
+bool esp_link_cart_identify(esp_link_cart_slot_t *out);
+
+/* The most recent ladder's result (all-zero = SLOT_UNKNOWN before the first). */
+const esp_link_cart_slot_t *esp_link_cart_slot_last(void);
+
+/* Read the GBA header. Needs ESP_LINK_CART_PWR_GBA. hdr_ok IS the detect. */
+bool esp_link_cart_gba_probe(esp_link_cart_gba_info_t *out);
+void esp_link_dump_cart_gba_info(const esp_link_cart_gba_info_t *g);
+#endif
 
 /* Loopback the shift-register path with NO CARTRIDGE INSERTED. Run it in
  * ACCESSORY mode: the mux then points the connector's data pins at the RP2350

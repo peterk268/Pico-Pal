@@ -84,6 +84,9 @@ static bool     s_pr1_inv;                /* board has the PR1 inverter       */
 static bool     s_mode_sel_ready;         /* MODE_SEL is an output yet        */
 static uint32_t s_nrd_bit;                /* 1u << nRD's pin; 0 until known   */
 static bool     s_otg;                    /* board has the boost on GPIO4     */
+#if CART_RAIL_SPLIT
+static bool     s_rail_ready;             /* RAIL_SEL/ADD_OE/CS_SRAM2 driven  */
+#endif
 static bool     s_sram_enabled;           /* we wrote 0x0A to 0x0000          */
 static uint8_t  s_mbc = ESP_LINK_CART_MBC_NONE;
 static uint32_t s_clock_hz = CART_DEFAULT_CLOCK_HZ;
@@ -144,6 +147,9 @@ static inline __attribute__((always_inline)) void bus_delay_us(uint32_t us)
     CART_PIN_nWR >= 32 || CART_PIN_CS_SRAM >= 32
 #error "hot-loop pins must be < 32 for the W1TS/W1TC fast path"
 #endif
+#if CART_RAIL_SPLIT && (CART_PIN_ADD_OE >= 32 || CART_PIN_CS_SRAM2 >= 32)
+#error "GBA bus pins must be < 32 for the W1TS/W1TC fast path"
+#endif
 
 /* The parked state, and the ONLY state the bus may be in when CART_VCC moves.
  * Strobes deasserted, latches low, so nothing is asserted into a rail that is
@@ -179,7 +185,13 @@ static void pins_init(void)
      * either revision.
      * NOT nRD either, for the same reason with a worse failure: on a v6 board
      * GPIO4 is the boost's OTG enable, so "parking nRD high" there would turn
-     * the 5 V boost on (nrd_init). */
+     * the 5 V boost on (nrd_init).
+     * NOT the rail-split pins (RAIL_SEL, ADD_OE, CS_SRAM2) either: on a board
+     * that is not the one this image was built for, GPIO27 is the fat-pipe CS
+     * the IO expander drives. They wait for a CART_POWER that confirms the
+     * board (rail_split_init). With CART_RAIL_SPLIT, ACC_EN below IS LATCH_OUT,
+     * so it is in the mask twice and parked low once -- the same level both
+     * want. */
 
     /* Levels BEFORE direction: an output pin briefly driving its reset level is
      * a glitch on the cart connector, and CART_EN's glitch is "5 V for a few
@@ -599,6 +611,74 @@ static void cart_read_block(uint16_t base, uint32_t n, uint8_t *dst, bool sram)
     }
 #endif
 }
+
+#if CART_RAIL_SPLIT
+/* ----------------------------------------------------------- GBA bus -- *
+ * docs/cart-dumping.md 7.6. A GBA ROM read: the halfword address on AD0-AD15
+ * (U7/U8) and A16-A23 (U6, pins 22-29), /CS (pin 5) falls and the ROM latches
+ * it, AD0-AD15 are RELEASED (ADD_OE high), and each /RD pulse then returns the
+ * next halfword on AD0-AD15, auto-incrementing on /RD's rising edge within a
+ * 128 KB block.
+ *
+ * U6 is only on the bus for the burst. Its OE gate is (RAIL_SEL | CS_SRAM2) &
+ * nWR, so at 3.3 V it drives whenever CS_SRAM2 is low; GBA mode idles with
+ * CS_SRAM2 HIGH to keep it off pins 22-29 while nothing has been identified.
+ * The price is cart pin 30 held low while idle, through Q5: a GBA cart's /CS2
+ * selected with no strobe, a GB cart's /RES (which only resets the MBC).
+ *
+ * Read back through three chained '165s: U5 (pins 22-29, here just U6's own
+ * A16-A23), then U25 (AD8-AD15), then U24 (AD0-AD7). ASSUMED, NOT YET SEEN ON
+ * HARDWARE: each '165's H input carries its highest bit, as SHIFT_D7 does on
+ * U5, so the 24-bit word arrives A23..A16, AD15..AD8, AD7..AD0. A swapped or
+ * mirrored result in esp_link_cart_gba_probe()'s first_word is this. */
+
+/* ADD_OE released -> first /RD. A GB cartridge in the slot sees AD15 as its
+ * A15, and its ROM only stays off pins 22-29 (which U6 is driving) once the
+ * board's pull-up has lifted A15 past VIH. 10-47k into ~40 pF of cart and
+ * '595 output is <= ~2 us per time constant; this is 5 of the slowest. */
+#define GBA_RELEASE_US 10u
+#define GBA_HDR_BYTES  0xC0u
+
+/* The data-out register's 8 bits, latched. On the GB bus they reach the cart
+ * only under nWR; here they are A16-A23. */
+static void data_out_set(uint8_t v)
+{
+    bus_write(&v, 8);
+    PIN_HI(CART_PIN_LATCH_OUT);
+    PIN_LO(CART_PIN_LATCH_OUT);
+}
+
+/* `n` halfwords from halfword address `hw` (byte address / 2). The caller keeps
+ * the burst inside one 128 KB block: the cart's counter does not carry into
+ * A16. */
+static void gba_read_rom(uint32_t hw, uint32_t n, uint16_t *dst)
+{
+    data_out_set((uint8_t)(hw >> 16));       /* A16-A23 into U6's storage    */
+    addr_set((uint16_t)hw);                  /* AD0-AD15 latched, still Hi-Z */
+    PIN_LO(CART_PIN_CS_SRAM2);               /* U6 onto pins 22-29           */
+    PIN_LO(CART_PIN_ADD_OE);                 /* AD0-AD15 onto pins 6-21      */
+    bus_delay_us(s_settle_us);
+    PIN_LO(CART_PIN_CS_SRAM);                /* pin 5 = ROM /CS: latches     */
+    bus_delay_us(s_settle_us);
+    PIN_HI(CART_PIN_ADD_OE);                 /* the cart owns AD0-AD15 now   */
+    bus_delay_us(GBA_RELEASE_US);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        NRD_LO();
+        bus_delay_us(s_access_us);
+        PIN_LO(CART_PIN_LATCH_IN);           /* snapshot all 24 bits         */
+        PIN_HI(CART_PIN_LATCH_IN);
+        NRD_HI();                            /* rising edge: next halfword   */
+        /* Zeros out shift junk through the '595 chains; nothing is latched,
+         * so the pins do not move. */
+        const uint32_t w = bus_word(0, 24);
+        dst[i] = (uint16_t)((((w >> 8) & 0xFFu) << 8) | ((w >> 16) & 0xFFu));
+    }
+
+    PIN_HI(CART_PIN_CS_SRAM);
+    PIN_HI(CART_PIN_CS_SRAM2);               /* U6 off the bus again         */
+}
+#endif
 
 static void cart_write(uint16_t addr, uint8_t val, bool sram)
 {
@@ -1085,14 +1165,62 @@ static void otg_init(bool present)
     s_otg = true;
 }
 
+#if CART_RAIL_SPLIT
+/* The pins the rail split moved, taken over at the levels the board's own pulls
+ * already hold them at, so the hand-over is glitch-free: RAIL_SEL low (OFF, PR1
+ * pulled up behind Q4), ADD_OE high (the MTDO strap's pull-up: address bus
+ * released), CS_SRAM2 low (100k pull-down: pin 30 left to R2). Only after a
+ * CART_POWER has confirmed the board -- see pins_init(). Latched once. */
+static void rail_split_init(void)
+{
+    if (s_rail_ready) {
+        return;
+    }
+    gpio_set_level(CART_PIN_RAIL_SEL, 0);    /* levels before direction     */
+    gpio_set_level(CART_PIN_ADD_OE,   1);
+    gpio_set_level(CART_PIN_CS_SRAM2, 0);
+    gpio_config_t oc = {
+        .pin_bit_mask = (1ULL << CART_PIN_RAIL_SEL) |
+                        (1ULL << CART_PIN_ADD_OE)   |
+                        (1ULL << CART_PIN_CS_SRAM2),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&oc);
+    s_rail_ready = true;
+}
+#endif
+
 int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 {
-    if (!req || req->mode > ESP_LINK_CART_PWR_CART) {
+    if (!req || req->mode > ESP_LINK_CART_PWR_GBA) {
         return ESP_LINK_CART_ERR_WRONG_MODE;
     }
+    /* The board check comes before ANY pin is touched: an image built for the
+     * other board must not drive a single moved pin (esp_link_cart.h). */
+    const bool split = (req->flags & ESP_LINK_CART_PWRF_RAIL_SPLIT) != 0;
+    if (split != (CART_RAIL_SPLIT != 0)) {
+        return ESP_LINK_CART_ERR_BOARD;
+    }
+#if CART_RAIL_SPLIT
+    /* RAIL_SEL reaches PR1 through the inverter; without it, "OFF" is 5 V. */
+    if (!(req->flags & ESP_LINK_CART_PWRF_PR1_INV)) {
+        return ESP_LINK_CART_ERR_BOARD;
+    }
+#else
+    /* 3.3 V with the shift registers on the slot needs the split. */
+    if (req->mode == ESP_LINK_CART_PWR_GBA) {
+        return ESP_LINK_CART_ERR_WRONG_MODE;
+    }
+#endif
     pins_init();
     s_pr1_inv = (req->flags & ESP_LINK_CART_PWRF_PR1_INV) != 0;
     mode_sel_init();
+#if CART_RAIL_SPLIT
+    rail_split_init();
+#endif
     nrd_init((req->flags & ESP_LINK_CART_PWRF_OTG) != 0);
     otg_init((req->flags & ESP_LINK_CART_PWRF_OTG) != 0);
 
@@ -1128,9 +1256,23 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
          * lands, instead of dipping it to 3.3 V through a switchover. From
          * ACCESSORY on an unreworked board it passes MODE low + PR1 low for
          * two register writes -- far inside the break-before-make delay. */
+#if CART_RAIL_SPLIT
+        PIN_HI(CART_PIN_ADD_OE);           /* address drivers off the slot    */
+#endif
         gpio_set_level(CART_PIN_CART_EN, 0);
         gpio_set_level(CART_PIN_MODE_SEL, mode_sel_off());
+#if CART_RAIL_SPLIT
+        /* The same order with the rail on its own pin: MODE (CART_EN) low,
+         * then PR1 high. MODE_SEL above is only the mux now. */
+        gpio_set_level(CART_PIN_RAIL_SEL, 0);
+#endif
         vTaskDelay(pdMS_TO_TICKS(CART_RAIL_SETTLE_MS));
+#if CART_RAIL_SPLIT
+        /* GBA mode idles with CS_SRAM2 high (gba_read_rom); back to the pull's
+         * level only once the rail is down, so U6 cannot come on into a slot
+         * that is still powered. */
+        PIN_LO(CART_PIN_CS_SRAM2);
+#endif
         /* The boost is upstream of the TPS2116, so it goes LAST: the slot is
          * already shut down, and the cart never sees VBUS sag under it. */
         if (s_otg) {
@@ -1167,10 +1309,25 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
         gpio_set_level(CART_PIN_OTG, 1);
         vTaskDelay(pdMS_TO_TICKS(CART_BOOST_SETTLE_MS));
     }
+#if CART_RAIL_SPLIT
+    /* RAIL_SEL picks the rail (high = 5 V) and MODE_SEL the mux (high = B side,
+     * the shift registers) -- GBA is the combination the split exists for. In
+     * GBA mode CS_SRAM2 goes high FIRST: at 3.3 V that is the only thing
+     * keeping U6, powering up with junk in it, off pins 22-29 (pin 22 is an
+     * accessory's ACC_EN). */
+    if (req->mode == ESP_LINK_CART_PWR_GBA) {
+        PIN_HI(CART_PIN_CS_SRAM2);
+    }
+    gpio_set_level(CART_PIN_RAIL_SEL,
+                   req->mode == ESP_LINK_CART_PWR_CART ? 1 : 0);
+    gpio_set_level(CART_PIN_MODE_SEL,
+                   req->mode == ESP_LINK_CART_PWR_ACCESSORY ? 0 : 1);
+#else
     /* PR1 high selects VIN1 (5 V, cart); low selects VIN2 (3.3 V, accessory).
      * The mux SEL rides along: high = B side = shift registers. */
     gpio_set_level(CART_PIN_MODE_SEL,
                    req->mode == ESP_LINK_CART_PWR_CART ? 1 : 0);
+#endif
     gpio_set_level(CART_PIN_CART_EN, 1);
     vTaskDelay(pdMS_TO_TICKS(CART_RAIL_SETTLE_MS));
 
@@ -1187,8 +1344,18 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
      * accessory mode it turns 16 undefined pins on the connector into 16 pins
      * sitting at 0 V. They are still not part of the accessory contract
      * (docs/cart-dumping.md F3) -- this just makes "not part of the contract"
-     * mean a defined level rather than a leftover one. */
+     * mean a defined level rather than a leftover one.
+     * With CART_RAIL_SPLIT the drivers sat released (ADD_OE high) through the
+     * rail coming up, so the zero is in their storage BEFORE they reach the
+     * pins. GBA mode keeps them released: an access drives them. */
     addr_set(0x0000);
+#if CART_RAIL_SPLIT
+    if (req->mode == ESP_LINK_CART_PWR_GBA) {
+        data_out_set(0x00);                  /* A16-A23 for the first burst  */
+    } else {
+        PIN_LO(CART_PIN_ADD_OE);
+    }
+#endif
 #if CART_SPLIT_MISO && CART_BUS_TUNE
     if (req->mode == ESP_LINK_CART_PWR_CART) {
         bus_tune(s_clock_hz);
@@ -1255,6 +1422,11 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
             out->mismatches++;
         }
     }
+#if CART_RAIL_SPLIT
+    /* LATCH_OUT is ACC_EN's pin here, so the strobes above pulsed it at the
+     * accessory and left it low. Put back what the session asked for. */
+    gpio_set_level(CART_PIN_ACC_EN, s_acc_en ? 1 : 0);
+#endif
     return out->mismatches ? ESP_LINK_CART_ERR_VERIFY : 0;
 }
 
@@ -1515,6 +1687,60 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
 
     s_st.stage_flags |= ESP_LINK_CART_F_PROBED;
     return 0;
+}
+
+#if CART_RAIL_SPLIT
+/* The first eight bytes of the logo at 0x04. The whole 156 would be a stronger
+ * match but adds nothing the complement and the fixed byte do not already
+ * catch on a bus that is reading at all. */
+static const uint8_t k_gba_logo_head[8] = { 0 /* the logo's bytes are not published */ };
+#endif
+
+int32_t esp_link_cart_gba_probe(esp_link_cart_gba_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+#if CART_RAIL_SPLIT
+    uint16_t hw[GBA_HDR_BYTES / 2];
+#define GBA_B(i) ((uint8_t)(((i) & 1u) ? (hw[(i) >> 1] >> 8) : hw[(i) >> 1]))
+
+    if (s_power != ESP_LINK_CART_PWR_GBA) {
+        return ESP_LINK_CART_ERR_WRONG_MODE;
+    }
+    gba_read_rom(0, GBA_HDR_BYTES / 2, hw);
+
+    out->first_word = (uint32_t)hw[0] | ((uint32_t)hw[1] << 16);
+    out->fixed_96   = GBA_B(0xB2u);
+    out->complement = GBA_B(0xBDu);
+    out->version    = GBA_B(0xBCu);
+    for (unsigned i = 0; i < sizeof(out->title); ++i) {
+        out->title[i] = (char)GBA_B(0xA0u + i);
+    }
+    for (unsigned i = 0; i < sizeof(out->code); ++i) {
+        out->code[i] = (char)GBA_B(0xACu + i);
+    }
+    out->maker[0] = (char)GBA_B(0xB0u);
+    out->maker[1] = (char)GBA_B(0xB1u);
+
+    /* GBATEK: chk = 0; chk -= [i] for 0xA0..0xBC; chk -= 0x19. */
+    uint8_t chk = 0;
+    for (unsigned i = 0xA0u; i <= 0xBCu; ++i) {
+        chk = (uint8_t)(chk - GBA_B(i));
+    }
+    out->complement_calc = (uint8_t)(chk - 0x19u);
+
+    out->logo_ok = 1;
+    for (unsigned i = 0; i < sizeof(k_gba_logo_head); ++i) {
+        if (GBA_B(0x04u + i) != k_gba_logo_head[i]) {
+            out->logo_ok = 0;
+        }
+    }
+#undef GBA_B
+    out->hdr_ok = out->logo_ok && out->fixed_96 == 0x96u &&
+                  out->complement == out->complement_calc;
+    return out->hdr_ok ? 0 : ESP_LINK_CART_ERR_NO_CART;
+#else
+    return ESP_LINK_CART_ERR_WRONG_MODE;
+#endif
 }
 
 /* ----------------------------------------------------------- SD naming -- *

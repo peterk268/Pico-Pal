@@ -774,7 +774,30 @@ typedef struct {
     sd_card_t *pSD;
     uint32_t   unix_time;
     bool       unmounted, leased, powered;
+    bool       not_gb;      // the probe ladder kept 5 V off (rail-split boards)
 } cart_sess_t;
+
+#if BOARD_CART_RAIL_SPLIT
+// What the 3.3 V probe ladder found instead of a GB cartridge
+// (docs/accessory-port.md 3.3.1), as a screen heading and a line under it. Like
+// every other heading here, it is the thing to DO where there is one.
+static void cart_slot_words(const char **why, const char **detail) {
+    switch (esp_link_cart_slot_last()->kind) {
+    case ESP_LINK_SLOT_GBA:
+        *why = "GBA cartridge";          *detail = "GBA dumping isn't supported yet"; break;
+    case ESP_LINK_SLOT_GBA_HINT:
+        *why = "Reseat the cartridge";   *detail = "It looks like a GBA cartridge";   break;
+    case ESP_LINK_SLOT_CAMERA:
+        *why = "Camera attached";        *detail = "Remove it to use a cartridge";    break;
+    case ESP_LINK_SLOT_IR:
+        *why = "Link adapter attached";  *detail = "Remove it to use a cartridge";    break;
+    case ESP_LINK_SLOT_BATTERY:
+        *why = "Battery pack attached";  *detail = "Remove it to use a cartridge";    break;
+    default:
+        *why = "Could not check the slot"; *detail = "";                              break;
+    }
+}
+#endif
 
 // Open a cart session: our filesystem away, the card leased to the ESP, the slot
 // at 5 V. `why` is set to a short screen-ready reason on failure. On failure the
@@ -816,6 +839,14 @@ static bool cart_sess_open(cart_sess_t *s, const char **why) {
         *why = "Co-processor not responding";
         return false;
     }
+#if BOARD_CART_RAIL_SPLIT
+    if (err == ESP_LINK_CART_ERR_NOT_GB) {
+        const char *detail;
+        cart_slot_words(why, &detail);
+        s->not_gb = true;
+        return false;
+    }
+#endif
     if (err != 0) {
         printf("[cart_app] cart power REFUSED (err=%ld)\n", (long)err);
         *why = "Could not power the slot";
@@ -2133,6 +2164,14 @@ static bool cart_probe_session(esp_link_cart_info_t *info, const char **why,
             *why = "Reinsert the cartridge";
         }
     }
+#if BOARD_CART_RAIL_SPLIT
+    // The ladder looked and found something that is not a GB cart: the slot
+    // was checked, so this is an answer, not "could not look".
+    if (s.not_gb) {
+        cart_slot_words(why, detail);
+        *opened = esp_link_cart_slot_last()->kind != ESP_LINK_SLOT_UNKNOWN;
+    }
+#endif
     s_cart_span = 0;
     if (s_cart_ui) cart_bar_show(s_cart_ui, false);
     cart_sess_close(&s);
@@ -3444,11 +3483,28 @@ static int cart_play_prompt(cart_ui_t *ui, const esp_link_cart_info_t *info, boo
 // The rail comes straight back down on every path -- that is the SRAM lock --
 // and the jobs that follow open sessions of their own. `*answered` false = the
 // co-processor never got as far as the cartridge.
-static bool cart_play_probe(esp_link_cart_info_t *info, bool *answered) {
+// `*why_slot`: non-NULL when the rail-split probe ladder found something that is
+// not a GB cartridge and kept 5 V off -- the screen's reason, ready to show.
+static bool cart_play_probe(esp_link_cart_info_t *info, bool *answered,
+                            const char **why_slot) {
     int32_t err = 0;
+    *why_slot = NULL;
     *answered = esp_link_cart_power(ESP_LINK_CART_PWR_CART, ESP_CART_CLOCK_HZ,
                                     ESP_CART_SETTLE_US, ESP_CART_ACCESS_US, &err) &&
                 err == 0;
+#if BOARD_CART_RAIL_SPLIT
+    if (err == ESP_LINK_CART_ERR_NOT_GB) {
+        // Nothing was powered at 5 V, so there is nothing to switch off.
+        switch (esp_link_cart_slot_last()->kind) {
+        case ESP_LINK_SLOT_GBA:      *why_slot = CART_PLAY_WHY_UNSUP;   break;
+        case ESP_LINK_SLOT_GBA_HINT: *why_slot = CART_PLAY_WHY_RESEAT;  break;
+        case ESP_LINK_SLOT_UNKNOWN:  *why_slot = CART_PLAY_WHY_PORT;    break;
+        default:                     *why_slot = CART_PLAY_WHY_NO_CART; break;
+        }
+        printf("[cart_play] the 3.3 V probe kept 5 V off: %s\n", *why_slot);
+        return false;
+    }
+#endif
     const bool read = *answered && esp_link_cart_probe(info);
     if (!esp_link_cart_power(ESP_LINK_CART_PWR_OFF, 0, 0, 0, &err) || err != 0) {
         printf("[cart_play] WARNING: slot power-off did not confirm (err=%ld)\n",
@@ -3522,8 +3578,10 @@ bool cart_play_launch(const char **why_out) {
     // Pressing A on this row is the user saying "use the slot", which is what
     // puts 5 V on the connector -- the thing the Cart app's gate screen asks for.
     if (!cart_5v_ok()) { why = CART_WHY_BATTERY; goto out; }
-    if (!cart_play_probe(&c->info, &opened)) {
-        why = !opened            ? CART_PLAY_WHY_PORT
+    const char *why_slot;
+    if (!cart_play_probe(&c->info, &opened, &why_slot)) {
+        why = why_slot           ? why_slot
+            : !opened            ? CART_PLAY_WHY_PORT
             : !c->info.logo_ok   ? CART_PLAY_WHY_NO_CART
                                  : CART_PLAY_WHY_RESEAT;
         goto out;

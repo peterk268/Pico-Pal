@@ -173,6 +173,25 @@ file(APPEND ${ESP_TESTAPP_HDR}
      "const uint8_t  esp_link_testapp_fw_minor = ${ESP_IMG_FW_MINOR};\n")
 message(STATUS "esp_link: embedded app reports itself as fw ${ESP_IMG_FW_MAJOR}.${ESP_IMG_FW_MINOR}")
 
+# Which BOARD the embedded app was built for. CART_RAIL_SPLIT moves the ESP's
+# fat-pipe CS and cart pins (esp32/.../esp_link_cart.h), so an image for the
+# other board is not just stale but wrong; esp_link.c compares this against
+# board_rev.h BOARD_CART_RAIL_SPLIT and fails the build on a mismatch. Read from
+# the same CMakeCache as the version, where an idf.py -D persists. Never set
+# there = the default, 0. No app image at all = -1, nothing to compare.
+set(ESP_IMG_RAIL_SPLIT 0)
+if(NOT EXISTS ${ESP_IMG_DIR}/esp-link.bin)
+    set(ESP_IMG_RAIL_SPLIT -1)
+elseif(EXISTS ${_esp_cache})
+    file(STRINGS ${_esp_cache} _rs REGEX "^CART_RAIL_SPLIT:[^=]*=")
+    if(_rs)
+        string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_RAIL_SPLIT "${_rs}")
+    endif()
+endif()
+file(APPEND ${ESP_TESTAPP_HDR}
+     "#define ESP_LINK_TESTAPP_RAIL_SPLIT ${ESP_IMG_RAIL_SPLIT}\n")
+message(STATUS "esp_link: embedded app built for CART_RAIL_SPLIT=${ESP_IMG_RAIL_SPLIT}")
+
 pico_set_program_name(RP2350_GBC "RP2350_GBC")
 pico_set_program_version(RP2350_GBC "0.1")
 

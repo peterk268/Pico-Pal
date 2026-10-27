@@ -463,6 +463,15 @@ static void handle_cart_probe(void)
     send_frame(ESP_LINK_RESP_CART_PROBE, (const uint8_t *)&info, sizeof(info));
 }
 
+static void handle_cart_gba_probe(void)
+{
+    esp_link_cart_gba_info_t info;
+    /* The block goes back even on failure, like CART_PROBE's: first_word says
+     * whether the bus read anything at all. */
+    esp_link_cart_gba_probe(&info);
+    send_frame(ESP_LINK_RESP_CART_GBA_PROBE, (const uint8_t *)&info, sizeof(info));
+}
+
 static void handle_cart_dump_start(const uint8_t *payload, uint8_t len)
 {
     if (len < sizeof(esp_link_cart_dump_t)) {
@@ -721,6 +730,9 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_CART_POKE:
             handle_cart_poke(payload, len);
+            break;
+        case ESP_LINK_CMD_CART_GBA_PROBE:
+            handle_cart_gba_probe();
             break;
         default:
             send_frame(ESP_LINK_RESP_NACK, NULL, 0);

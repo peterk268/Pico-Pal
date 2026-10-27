@@ -38,7 +38,8 @@
  *     ESP, cart port and accessory port, but not every v6 rework.
  * 0 = the REAL v6 board, every rework fitted as designed.
  * This only picks the reworks marked "mockup:" below (PR1 inverter, OTG
- * boost, SD_nCS, RTC wake), each mockup value written next to its flag. A
+ * boost, SD_nCS, RTC wake, GBA rail split), each mockup value written next to
+ * its flag. A
  * one-off -DFLAG=x still beats it. Ignored when BOARD_REV_6 is 0.
  */
 #ifndef BOARD_V6_MOCKUP
@@ -143,6 +144,26 @@
 #endif
 #endif
 
+/* 1 = the GBA rail split (docs/cart-dumping.md 7.6): RAIL_SELECT on ESP GPIO13
+ * picks the slot's rail through the PR1 inverter and MODE_SELECT only steers the
+ * data mux, so the slot can sit at 3.3 V with the shift registers on it -- the
+ * GBA bus. Comes with ADD_OE (GPIO15) on the address drivers, CS_SRAM2 (GPIO27)
+ * on cart pin 30, ACC_EN moved onto GPIO22 beside LATCH_OUT, the AD0-AD15 read
+ * chain into U5, and the ESP's fat-pipe CS moved from GPIO27 to GPIO38.
+ * With it, nothing puts 5 V on the slot until the probe ladder in
+ * esp_link_cart_identify() has looked at 3.3 V first (docs/accessory-port.md
+ * 3.3.1). Sent to the ESP with every CART_POWER, AND compiled into the ESP image
+ * (idf.py -DCART_RAIL_SPLIT=1): the build fails if the embedded image disagrees.
+ * 1 = v6 as designed.
+ * mockup: 0 -- the bench board has none of it. */
+#ifndef BOARD_CART_RAIL_SPLIT
+#if BOARD_V6_MOCKUP
+#define BOARD_CART_RAIL_SPLIT 0
+#else
+#define BOARD_CART_RAIL_SPLIT 1
+#endif
+#endif
+
 #endif /* BOARD_REV_6 */
 
 /* ---------------------------------------------------- defaults, every board
@@ -209,6 +230,11 @@
 #define BOARD_SD_nCS 0
 #endif
 
+/* No rail split: MODE_SELECT is the rail and the mux at once. */
+#ifndef BOARD_CART_RAIL_SPLIT
+#define BOARD_CART_RAIL_SPLIT 0
+#endif
+
 /* ------------------------------------------------------------ sanity checks
  * Combinations that describe no board that exists. Caught here rather than as
  * a link error or, worse, a runtime failure on a pin that is not connected.
@@ -237,6 +263,15 @@
 /* OTG is GPIO4 on the ESP, and only the ESP's CART_POWER ever raises it. */
 #if BOARD_HAS_OTG && !ENABLE_ESP
 #error "BOARD_HAS_OTG needs ENABLE_ESP: the boost's OTG pin is ESP GPIO4 (docs/usb-c-otg.md)"
+#endif
+
+/* The rail split is part of the cart port, and its RAIL_SELECT reaches PR1
+ * through the inverter: without it, RAIL_SELECT's OFF level is the 5 V one. */
+#if BOARD_CART_RAIL_SPLIT && !ENABLE_CART_PORT
+#error "BOARD_CART_RAIL_SPLIT needs ENABLE_CART_PORT (docs/cart-dumping.md 7.6)"
+#endif
+#if BOARD_CART_RAIL_SPLIT && !BOARD_CART_PR1_INVERTED
+#error "BOARD_CART_RAIL_SPLIT needs BOARD_CART_PR1_INVERTED: RAIL_SELECT drives PR1 through the inverter (docs/cart-dumping.md 7.6)"
 #endif
 
 #endif /* BOARD_REV_H */
