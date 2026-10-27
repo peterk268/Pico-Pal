@@ -163,60 +163,113 @@ void test_hold_power() {
     release_power();
 }
 
+// ============================================================================
+// i2c1 hardening. Everything shares this one bus (IOX, gauge, RTC, DAC, IMU),
+// so one slave stuck holding SDA low takes ALL of them out -- and the SDK's
+// i2c_*_blocking() then waits forever. That was the cold-boot "blink, then dark"
+// hang (2026-10-27): the rail inrush at the AUDIO_EN IOX write knocked a slave
+// out of sync mid-byte; the watchdog reset only the RP2350, the slave stayed
+// stuck, and every reboot hung again in config_battery_monitor() -- a watchdog
+// loop (USB CDC flapping, PWR LED dark) only the power switch could break.
+// Two halves: clear the bus at every boot, and bound + self-heal every transfer.
+// ============================================================================
 #define I2C_RECOVERY_CLOCKS 9
+#define I2C1_BAUD_HZ        (400 * 1000)
+#define I2C_XFER_TIMEOUT_US 50000u   // >> any real transfer (32B @400kHz ~0.8ms)
 
-static void i2c_recover_bus(uint sda_pin, uint scl_pin) {
-    gpio_set_function(sda_pin, GPIO_FUNC_SIO);
-    gpio_set_function(scl_pin, GPIO_FUNC_SIO);
-    gpio_pull_down(sda_pin);
-    gpio_pull_down(scl_pin);
-    gpio_set_dir(sda_pin, true);
-    gpio_set_dir(scl_pin, true);
-    gpio_put(sda_pin, 0);
-    gpio_put(scl_pin, 0);
-    sleep_ms(1);
-    gpio_put(sda_pin, 1);
-    gpio_put(scl_pin, 1);
-    sleep_ms(1);
+// Open-drain by hand: a line is either driven LOW (output, latch 0) or released
+// (input, pulled up). Never driven high -- the stuck slave is pulling SDA low,
+// and a push-pull high would fight it.
+static inline void i2c_line_low(uint pin)     { gpio_set_dir(pin, GPIO_OUT); }
+static inline void i2c_line_release(uint pin) { gpio_set_dir(pin, GPIO_IN); }
+
+typedef enum { I2C_BUS_FREE = 0, I2C_BUS_CLEARED, I2C_BUS_STILL_STUCK } i2c_bus_state_t;
+
+// Bus clear: clock SCL until the slave lets go of SDA (at most 9 -- one byte
+// plus its ACK), then STOP. Busy-waits only, so it's safe anywhere. Leaves both
+// pins as SIO inputs; the caller hands them back to the I2C block.
+static i2c_bus_state_t i2c_recover_bus(uint sda_pin, uint scl_pin) {
+    gpio_init(sda_pin);   // SIO, input, output latch 0
+    gpio_init(scl_pin);
     gpio_pull_up(sda_pin);
     gpio_pull_up(scl_pin);
+    busy_wait_us(5);
+    const bool was_stuck = !gpio_get(sda_pin) || !gpio_get(scl_pin);
 
-    // Send 9 clock pulses to free the bus
-    for (int i = 0; i < I2C_RECOVERY_CLOCKS; i++) {
-        gpio_put(scl_pin, 0);
-        sleep_us(5);
-        gpio_put(scl_pin, 1);
-        sleep_us(5);
+    for (int i = 0; i < I2C_RECOVERY_CLOCKS && !gpio_get(sda_pin); i++) {
+        i2c_line_low(scl_pin);
+        busy_wait_us(5);
+        i2c_line_release(scl_pin);
+        for (int t = 0; t < 1000 && !gpio_get(scl_pin); t++) busy_wait_us(1);   // clock stretch
+        busy_wait_us(5);
     }
 
-    // Generate a STOP condition
-    gpio_put(sda_pin, 0);
-    sleep_us(5);
-    gpio_put(scl_pin, 1);
-    sleep_us(5);
-    gpio_put(sda_pin, 1);
-    sleep_us(5);
+    // STOP: SDA rises while SCL is high.
+    i2c_line_low(scl_pin);     busy_wait_us(5);
+    i2c_line_low(sda_pin);     busy_wait_us(5);
+    i2c_line_release(scl_pin); busy_wait_us(5);
+    i2c_line_release(sda_pin); busy_wait_us(5);
 
-    // Restore I²C function
-    gpio_set_function(sda_pin, GPIO_FUNC_I2C);
-    gpio_set_function(scl_pin, GPIO_FUNC_I2C);
+    if (!gpio_get(sda_pin) || !gpio_get(scl_pin)) return I2C_BUS_STILL_STUCK;
+    return was_stuck ? I2C_BUS_CLEARED : I2C_BUS_FREE;
 }
 
-void init_i2c() {
-#if I2C_HAS_TROUBLES
-    i2c_recover_bus(GPIO_I2C1_SDA, GPIO_I2C1_SCL);
-#endif
-
+static void i2c1_attach_pins(void) {
     gpio_set_function(GPIO_I2C1_SDA, GPIO_FUNC_I2C);
     gpio_set_function(GPIO_I2C1_SCL, GPIO_FUNC_I2C);
     gpio_pull_up(GPIO_I2C1_SDA);
     gpio_pull_up(GPIO_I2C1_SCL);
+}
+
+i2c_bus_state_t g_i2c_boot_bus = I2C_BUS_FREE;   // for boot_log_flush()
+uint32_t g_i2c_bus_recoveries = 0;               // runtime clears since boot
+
+// After a failed transfer: if a slave is holding a line, clear the bus; after a
+// timeout, also restart the controller (it can still be mid-transfer). A plain
+// NACK -- a device that isn't there -- leaves both lines high and costs nothing.
+static void i2c1_unstick(int result) {
+    const bool held = !gpio_get(GPIO_I2C1_SDA) || !gpio_get(GPIO_I2C1_SCL);
+    if (!held && result != PICO_ERROR_TIMEOUT) return;
+    if (held && i2c_recover_bus(GPIO_I2C1_SDA, GPIO_I2C1_SCL) != I2C_BUS_FREE)
+        g_i2c_bus_recoveries++;
+    i2c_init(i2c1, I2C1_BAUD_HZ);
+    i2c1_attach_pins();
+}
+
+int i2c_bounded_write(i2c_inst_t *i2c, uint8_t addr, const uint8_t *src, size_t len, bool nostop) {
+    const int r = i2c_write_timeout_us(i2c, addr, src, len, nostop, I2C_XFER_TIMEOUT_US);
+    if (r < 0 && i2c == i2c1) i2c1_unstick(r);
+    return r;
+}
+
+int i2c_bounded_read(i2c_inst_t *i2c, uint8_t addr, uint8_t *dst, size_t len, bool nostop) {
+    const int r = i2c_read_timeout_us(i2c, addr, dst, len, nostop, I2C_XFER_TIMEOUT_US);
+    if (r < 0 && i2c == i2c1) i2c1_unstick(r);
+    return r;
+}
+
+// Every i2c_*_blocking() call from here on -- this file, battery.h, audio.h,
+// rtc.h, imu.h, all in this one translation unit -- becomes bounded. Variadic
+// on purpose: several callers pass compound literals, whose braces don't
+// protect their commas from the preprocessor. Same return contract as the SDK
+// (byte count, or negative), so no caller changes.
+#define i2c_write_blocking(...) i2c_bounded_write(__VA_ARGS__)
+#define i2c_read_blocking(...)  i2c_bounded_read(__VA_ARGS__)
+
+void init_i2c() {
+    // Every boot, before the first transfer: a watchdog reset leaves every
+    // slave powered, so one stuck mid-byte is still stuck here.
+    g_i2c_boot_bus = i2c_recover_bus(GPIO_I2C1_SDA, GPIO_I2C1_SCL);
+    i2c1_attach_pins();
 
     sleep_us(100);
 
-    i2c_init(IOX_I2C_PORT, 400 * 1000); // 400 kHz
+    i2c_init(IOX_I2C_PORT, I2C1_BAUD_HZ); // 400 kHz
 
     sleep_ms(1);
+    if (g_i2c_boot_bus != I2C_BUS_FREE)
+        printf("[I2C] bus was stuck at boot: %s\n",
+               g_i2c_boot_bus == I2C_BUS_CLEARED ? "cleared" : "STILL STUCK (SCL held?)");
 }
 
 // Waits until the I2C bus is idle and optionally checks if a device ACKs.

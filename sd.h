@@ -7209,20 +7209,32 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
 
 void boot_log_flush(void) {
 	const boot_prev_t p = g_boot_prev;
-	if (p.kind == BOOT_PREV_CLEAN) return;
+	// init_i2c() found a slave holding the bus: worth a line even after a clean
+	// power-up, since it's the direct evidence for the stuck-bus boot loop.
+	const bool bus = (g_i2c_boot_bus != I2C_BUS_FREE);
+	if (p.kind == BOOT_PREV_CLEAN && !bus) return;
 
-	char line[112];
+	char line[160];
 	char when[24] = "????-??-?? ??:??:??";   // AON timer not running = RTC unreadable
 	struct tm t;
 	if (aon_timer_get_time_calendar(&t))
 		snprintf(when, sizeof(when), "%04d-%02d-%02d %02d:%02d:%02d",
 		         t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+	int n;
 	if (p.kind == BOOT_PREV_FAULT)
-		snprintf(line, sizeof(line), "%s  FAULT  stage=%s (%u)  pc=0x%08lX  core=%u\n",
-		         when, boot_stage_name(p.stage), p.stage, (unsigned long)p.pc, p.core);
+		n = snprintf(line, sizeof(line), "%s  FAULT  stage=%s (%u)  pc=0x%08lX  core=%u",
+		             when, boot_stage_name(p.stage), p.stage, (unsigned long)p.pc, p.core);
+	else if (p.kind == BOOT_PREV_CLEAN)
+		n = snprintf(line, sizeof(line), "%s  I2C   ", when);
 	else   // HANG or CUT. A CUT's time is when power came back, not when it stopped.
-		snprintf(line, sizeof(line), "%s  %-5s  stage=%s (%u)\n",
-		         when, boot_prev_kind_name(p.kind), boot_stage_name(p.stage), p.stage);
+		n = snprintf(line, sizeof(line), "%s  %-5s  stage=%s (%u)",
+		             when, boot_prev_kind_name(p.kind), boot_stage_name(p.stage), p.stage);
+	if (bus && n > 0 && n < (int)sizeof(line))
+		n += snprintf(line + n, sizeof(line) - (size_t)n, "  i2c bus stuck at boot: %s",
+		              g_i2c_boot_bus == I2C_BUS_CLEARED ? "cleared" : "STILL STUCK");
+	if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
+	line[n] = '\n';
+	line[n + 1] = '\0';
 	printf("[BOOTLOG] %s", line);
 
 	// The last boot hung WRITING this log: don't walk into it again, or a card
