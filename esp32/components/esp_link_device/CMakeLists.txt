@@ -19,3 +19,12 @@ endif()
 if(DEFINED CART_SPLIT_MISO)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE CART_SPLIT_MISO=${CART_SPLIT_MISO})
 endif()
+
+# The real v6 board's GBA rail split (docs/cart-dumping.md 7.6). Moves the cart
+# pins AND the fat-pipe CS (GPIO27 -> GPIO38), so it is a property of the image:
+#   idf.py -DCART_RAIL_SPLIT=1 build
+# The RP2350 build reads this back out of the CMakeCache and refuses to embed an
+# image whose value disagrees with board_rev.h BOARD_CART_RAIL_SPLIT.
+if(DEFINED CART_RAIL_SPLIT)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE CART_RAIL_SPLIT=${CART_RAIL_SPLIT})
+endif()

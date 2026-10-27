@@ -113,6 +113,7 @@
 #define ESP_LINK_CMD_CART_PEEK          0x22u  /* payload: esp_link_cart_peek_t    */
 #define ESP_LINK_CMD_CART_POKE          0x23u  /* payload: esp_link_cart_poke_t    */
 #define ESP_LINK_CMD_CART_FLASH_START   0x24u  /* payload: esp_link_cart_dump_t    */
+#define ESP_LINK_CMD_CART_GBA_PROBE     0x25u  /* -> esp_link_cart_gba_info_t (fw 1.61+) */
 
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
@@ -150,6 +151,7 @@
 #define ESP_LINK_RESP_CART_PEEK     (ESP_LINK_CMD_CART_PEEK     | ESP_LINK_RESP_FLAG) /* 0xA2 */
 #define ESP_LINK_RESP_CART_POKE     (ESP_LINK_CMD_CART_POKE     | ESP_LINK_RESP_FLAG) /* 0xA3 */
 #define ESP_LINK_RESP_CART_FLASH    (ESP_LINK_CMD_CART_FLASH_START | ESP_LINK_RESP_FLAG) /* 0xA4 */
+#define ESP_LINK_RESP_CART_GBA_PROBE (ESP_LINK_CMD_CART_GBA_PROBE | ESP_LINK_RESP_FLAG) /* 0xA5 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -471,14 +473,20 @@ typedef struct {
 } esp_link_info_payload_t;
 
 /* ---- Cartridge dumper types (docs/cart-dumping.md) -------------------------
- * Rail/mux state. There are only three reachable states, because MODE_SELECT
- * drives BOTH the TPS2116 rail select and the data-bus mux select -- one pin,
- * two jobs, welded together in hardware (cart-dumping.md §3). So there is no
- * "cart at 3.3 V" and no "powered but isolated"; asking for one is a bug, not a
- * configuration. */
+ * Rail/mux state. Before v6 there are only three reachable states, because
+ * MODE_SELECT drives BOTH the TPS2116 rail select and the data-bus mux select --
+ * one pin, two jobs, welded together in hardware (cart-dumping.md §3). So there
+ * is no "cart at 3.3 V" and no "powered but isolated"; asking for one is a bug,
+ * not a configuration.
+ *
+ * The real v6 board splits the rail onto its own pin (RAIL_SELECT,
+ * ESP_LINK_CART_PWRF_RAIL_SPLIT), which adds the fourth: 3.3 V with the data
+ * pins on the shift registers, the GBA cartridge bus (cart-dumping.md §7.6). An
+ * ESP or a board without the split refuses it with ERR_WRONG_MODE. */
 #define ESP_LINK_CART_PWR_OFF       0u  /* TPS2116 shutdown, mux disabled      */
 #define ESP_LINK_CART_PWR_ACCESSORY 1u  /* 3.3 V, D0-D7 -> RP2350 SPI + I2C    */
 #define ESP_LINK_CART_PWR_CART      2u  /* 5.0 V, D0-D7 -> shift registers     */
+#define ESP_LINK_CART_PWR_GBA       3u  /* 3.3 V, D0-D7 -> shift registers (fw 1.61+, rail split only) */
 
 /* CART_POWER payload (8 bytes, little-endian). `clock_hz` tunes the shift
  * register SPI clock at RUNTIME on purpose: this bus is bodge-wired for its
@@ -499,6 +507,18 @@ typedef struct {
  * pin until the first one arrives. Was ESP_LINK_CART_PWRF_NRD_GPIO5; same bit,
  * so a 1.59 ESP still places nRD from it (it just never boosts). */
 #define ESP_LINK_CART_PWRF_OTG      0x04u
+/* fw 1.61+: the real v6 board. RAIL_SELECT (ESP GPIO13, through the PR1
+ * inverter) picks the rail and MODE_SELECT only steers the mux; ADD_OE (GPIO15)
+ * gates the address drivers; CS_SRAM2 (GPIO27) drives cart pin 30; ACC_EN shares
+ * GPIO22 with LATCH_OUT; the fat-pipe CS moved to GPIO38. A board constant
+ * (board_rev.h BOARD_CART_RAIL_SPLIT), sent on EVERY CART_POWER.
+ *
+ * Unlike PR1_INV and OTG this one is ALSO compiled into the ESP image
+ * (idf.py -DCART_RAIL_SPLIT=1), because the fat-pipe CS is claimed at boot,
+ * before any CART_POWER can say which board this is. The ESP refuses every
+ * CART_POWER whose flag disagrees with its build (ERR_BOARD) and drives none of
+ * the moved pins until one agrees. */
+#define ESP_LINK_CART_PWRF_RAIL_SPLIT 0x08u
 
 typedef struct {
     uint8_t  mode;       /* ESP_LINK_CART_PWR_*                               */
@@ -572,6 +592,30 @@ typedef struct {
                                 * Coins" overseas, "6-tsu no Kinka" in Japan) */
     uint8_t  reserved1[3];     /* pads to 48 */
 } esp_link_cart_info_t;
+
+/* CART_GBA_PROBE response (28 bytes, fw 1.61+). Requires PWR_GBA. The first
+ * 0xC0 bytes of a GBA cartridge, read with the GBA protocol at 3.3 V
+ * (cart-dumping.md §7.6, accessory-port.md §3.3.1 step 1).
+ *
+ * `hdr_ok` IS the GBA cart-detect, as logo_ok is for a GB cart: the fixed 0x96
+ * at 0xB2, the header complement at 0xBD (which the GBA BIOS itself refuses to
+ * boot without) and the first eight logo bytes, all three. An empty slot reads
+ * open bus, and a GB cartridge reads nothing at all (its ROM stays deselected,
+ * A15 floats high), so neither passes by accident. */
+typedef struct {
+    uint8_t  hdr_ok;           /* 1 = all three checks below passed           */
+    uint8_t  fixed_96;         /* 0xB2 as read (must be 0x96)                 */
+    uint8_t  complement;       /* 0xBD as read                                */
+    uint8_t  complement_calc;  /* recomputed over 0xA0-0xBC                   */
+    char     title[12];        /* 0xA0, NOT null-terminated, NUL padded       */
+    char     code[4];          /* 0xAC game code, e.g. "BPEE"                 */
+    char     maker[2];         /* 0xB0                                        */
+    uint8_t  version;          /* 0xBC                                        */
+    uint8_t  logo_ok;          /* first 8 bytes at 0x04 matched               */
+    uint32_t first_word;       /* bytes 0x00-0x03 raw: a diagnosis aid -- the
+                                * ARM branch over the header on a good read,
+                                * all-ones or an address pattern on open bus */
+} esp_link_cart_gba_info_t;
 
 /* 0 is "nobody said" -- an ESP older than 1.50 -- so it cannot also mean Japan,
  * which is what the header's own 0x00 means. */
@@ -734,8 +778,10 @@ typedef struct {
 
 #define ESP_LINK_CART_ACC_PIN_EN     0x0001u  /* ACC_EN as driven (D0, pin 22)   */
 #define ESP_LINK_CART_ACC_PIN_nINT   0x0002u  /* ACC_nINT level (D1, pin 23)     */
-#define ESP_LINK_CART_ACC_PIN_IN0    0x0004u  /* ACC_IN0 level (pin 2)           */
-#define ESP_LINK_CART_ACC_PIN_IN1    0x0008u  /* ACC_IN1 level (pin 31)          */
+/* Named before the schematic settled; the schematic (and the docs) call pin 2
+ * ACC_ID1 and pin 31 ACC_ID0, so the strap code "ID1 ID0" reads IN0 then IN1. */
+#define ESP_LINK_CART_ACC_PIN_IN0    0x0004u  /* ACC_ID1 level (pin 2)           */
+#define ESP_LINK_CART_ACC_PIN_IN1    0x0008u  /* ACC_ID0 level (pin 31)          */
 #define ESP_LINK_CART_ACC_PIN_VALID  0x8000u  /* the ESP sampled these at all    */
 
 #define ESP_LINK_CART_TUNE_RAN       0x01u  /* the ladder ran (max clock > 10 MHz) */
@@ -805,6 +851,11 @@ typedef struct {
 #define ESP_LINK_CART_ERR_ERASE       (-13)  /* sector erase did not complete  */
 #define ESP_LINK_CART_ERR_PROGRAM     (-14)  /* a byte never settled           */
 #define ESP_LINK_CART_ERR_TOO_BIG     (-15)  /* ROM exceeds flash or the MBC   */
+#define ESP_LINK_CART_ERR_BOARD       (-16)  /* PWRF_* disagree with the ESP build (fw 1.61+) */
+/* CONSOLE-side only, never sent by the ESP: on a rail-split board the probe
+ * ladder (esp_link_cart_identify) did not clear the slot for 5 V, so the
+ * console never sent the CART_POWER. esp_link_cart_slot_last() says why. */
+#define ESP_LINK_CART_ERR_NOT_GB      (-17)
 
 /* CRC-8, poly 0x07, init 0x00 (a.k.a. CRC-8/SMBus minus the final XOR). */
 static inline uint8_t esp_link_crc8(const uint8_t *data, size_t len)

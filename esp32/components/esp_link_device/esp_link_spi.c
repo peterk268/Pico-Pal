@@ -82,11 +82,19 @@ void esp_link_spi_get_stats(esp_link_spi_stats_payload_t *out)
  * CS is low ~100us before the first SCK edge, far longer than ISR latency, so
  * MISO is reconnected before the first bit ships. A future direct/fast CS line
  * would need HW CS-gating or a master setup delay. */
-#if ESP_SPI_SLAVE_MISO_GPIO >= 32 || ESP_SPI_SLAVE_CS_GPIO >= 32
-#error "esp_link_spi MISO/CS tri-state gating assumes GPIO < 32 (low W1TS/IN reg)"
+#if ESP_SPI_SLAVE_MISO_GPIO >= 32
+#error "esp_link_spi MISO tri-state gating assumes GPIO < 32 (low W1TS/ENABLE reg)"
 #endif
 #define ESP_SPI_MISO_BIT (1u << ESP_SPI_SLAVE_MISO_GPIO)
-#define ESP_SPI_CS_BIT   (1u << ESP_SPI_SLAVE_CS_GPIO)
+/* CS is only ever READ here, so it may sit on either input register: GPIO38 on
+ * the real v6 board (esp_link_spi.h). */
+#if ESP_SPI_SLAVE_CS_GPIO >= 32
+#define ESP_SPI_CS_IN_REG GPIO_IN1_REG
+#define ESP_SPI_CS_BIT    (1u << (ESP_SPI_SLAVE_CS_GPIO - 32))
+#else
+#define ESP_SPI_CS_IN_REG GPIO_IN_REG
+#define ESP_SPI_CS_BIT    (1u << ESP_SPI_SLAVE_CS_GPIO)
+#endif
 
 /* The SPI-slave Q (MISO) output signal index the driver routed to the MISO pad,
  * captured once at init so we can reconnect it on every select. */
@@ -119,7 +127,7 @@ static volatile bool s_parked;
 static void IRAM_ATTR cs_edge_isr(void *arg)
 {
     (void)arg;
-    if (REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT) {
+    if (REG_READ(ESP_SPI_CS_IN_REG) & ESP_SPI_CS_BIT) {
         miso_release();   /* CS high -> deselected -> let SD own MISO */
         s_dbg_cs_rises++;
     } else {
@@ -228,7 +236,7 @@ static void spi_slave_task(void *arg)
          * or a whole audio burst (up to ESP_SPI_SLAVE_BUF) both complete when the
          * master deasserts CS; trans_len tells us how many bits actually arrived.
          * One arm per CS = no between-transaction re-arm for the master to race. */
-        while (!s_parked && !(REG_READ(GPIO_IN_REG) & ESP_SPI_CS_BIT)) {
+        while (!s_parked && !(REG_READ(ESP_SPI_CS_IN_REG) & ESP_SPI_CS_BIT)) {
             spi_slave_transaction_t t = {0};
             t.length    = ESP_SPI_SLAVE_BUF * 8;  /* in bits (max; CS ends early) */
             t.tx_buffer = s_txbuf;

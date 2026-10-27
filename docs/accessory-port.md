@@ -87,7 +87,10 @@ accessory mode.
   its straps. The guard is firmware, not hardware, which is why the rule above
   still stands. During that probe pins 3–5 and 6–21 toggle at 3.3 V for a few
   milliseconds before `ACC_EN` goes high (§3.2), so do not treat activity there
-  as a command until you are enabled.
+  as a command until you are enabled. For the same few milliseconds the console
+  also **drives pins 22–29 low** (pin 22 is `ACC_EN`, so you stay disabled) and
+  **pulls pin 30 low**. Until `ACC_EN` goes high, leave pins 23–29 undriven
+  (high-impedance), including `ACC_nINT`.
 
 ### 3.2 Inputs, reset and interrupt
 
@@ -163,28 +166,34 @@ Rules:
   only works if the cart holds the line low against the GBA's pull-up.
   Homebrew references say it "can be left unconnected or grounded", and a
   ROM-only cart has no need for it. So expect save carts to read `1 0` and
-  some carts to read `1 1`. **Not yet measured on our carts.** A grounded pin 31
-  also draws ~33 µA through the console's 100 kΩ pull-up while 3V3 is up. Nothing depends on that: the ladder in §3.3.1 finds a
-  GBA cartridge by its header either way, and `1 0` only adds "skip the 5 V
-  step" on top. Meter pin 31 on a real GBA cartridge before relying on the hint.
+  some carts to read `1 1`. **Not yet measured on our carts.** Nothing depends
+  on that: the ladder in §3.3.1 finds a GBA cartridge by its header either way,
+  and `1 0` only adds "skip the 5 V step" on top. Meter pin 31 on a real GBA
+  cartridge before relying on the hint. A grounded pin 31 draws ~33 µA through
+  the console's 100 kΩ pull-up while 3V3 is up.
 
 #### 3.3.1 The probe ladder (codes `1 1` and `1 0`)
 
 The console walks these steps in order and stops at the first one that answers.
 The first two run at **3.3 V**:
 
-1. **GBA header (cart mode, 3.3 V).** Read the GBA cartridge protocol and look
-   for the Nintendo logo at 0x04 and the fixed byte 0x96 at 0xB2. Match → GBA
-   cartridge, stays 3.3 V.
-2. **Accessory by ID (accessory mode, 3.3 V).** Read a known ID register over
-   I²C. The camera is identified here; its sensor's address must not be one in
-   §4.2's taken list.
+1. **GBA header (GBA mode, 3.3 V).** Read the first 0xC0 bytes with the GBA
+   cartridge protocol. A GBA cartridge needs all three of these: the first 8
+   bytes of the Nintendo logo at 0x04, the fixed byte 0x96 at 0xB2, and the
+   header complement at 0xBD. The GBA BIOS refuses to boot a cart whose
+   complement is wrong. Match → GBA cartridge, stays 3.3 V.
+2. **Accessory by ID (accessory mode, 3.3 V).** Power the slot, raise `ACC_EN`,
+   and see whether the camera's sensor ACKs its I²C address. Its address must
+   not be one in §4.2's taken list. Pins 3, 4 and 5 stay high for the whole
+   step, so a cartridge that reaches it sees no read and no write cycle. Its
+   ROM never drives the shared I²C or SPI lines, and its mapper never sees I²C
+   traffic as a register write that could unlock the save RAM.
 3. **GB/GBC header (cart mode, 5 V).** Read 0x0104 for the Nintendo logo.
    Match → GB/GBC cartridge. **Skipped on code `1 0`.**
 4. **Nothing answered.** Empty slot. Power off.
 
 **Why the GB read comes last, at 5 V.** On the v6 board the data-out register's
-enable is `(RAIL_SELECT OR CS_SRAM2) AND nWR` (cart-dumping.md §7.6). At 3.3 V it
+enable is `(RAIL_SELECT OR CS_SRAM2) AND nWR` (cart-dumping.md §7.6.1). At 3.3 V it
 drives pins 22–29 continuously, which a GBA ROM read needs and a GB read cannot
 tolerate. The only 3.3 V way round it asserts pin 30, which is a GB cartridge's
 /RES. So a GB cartridge is only ever read at 5 V, and an accessory gets a chance
@@ -193,9 +202,17 @@ to identify itself before that.
 **Step 1 is safe with a GB cartridge inserted** because of a pull-up on
 `CART_A15`. While the address bus is released for the GBA read, A15 floats high
 and the GB ROM stays deselected, so it never drives pins 22–29 against the
-data-out register. Firmware waits a few µs after releasing the bus before the
-first /RD. Pin 5 also goes low during step 1. On a GB cartridge that is the SRAM
-select, but MBC cartridges power up with SRAM disabled.
+data-out register. Any working GB cartridge must deselect its ROM when A15 is
+high, or it would collide with SRAM reads in a real Game Boy. Firmware waits
+10 µs after releasing the bus before the first /RD. That is five time constants
+of a 47 kΩ pull-up into about 40 pF, so fit **10–22 kΩ** for margin, not 47 kΩ.
+Pin 5 also goes low during step 1. On a GB cartridge that is the SRAM select,
+but MBC cartridges power up with SRAM disabled.
+
+The data-out register drives pins 22–29 only during the read bursts. Between
+them, GBA mode holds `CS_SRAM2` high, which gates the register off. The cost is
+pin 30 pulled low while idle. On a GBA cart that selects the save chip with no
+strobe. On a GB cart it is /RES, which only resets the mapper.
 
 **Fallback if GBA detection proves unreliable:** when step 1 does not answer, the
 dumping screen asks whether the cartridge is Game Boy / Color or GBA before
@@ -206,13 +223,20 @@ only after a header matched, so an accessory never receives cartridge write
 cycles.
 
 **The ladder needs the v6 GBA rail split** (`RAIL_SELECT`, separate from
-`MODE_SELECT`; cart-dumping.md §3, §7.6). On a board without it, 3.3 V always
+`MODE_SELECT`; cart-dumping.md §7.6.1). On a board without it, 3.3 V always
 routes the data pins to the console's buses rather than the cartridge logic, so
-step 1 cannot run and `1 1` keeps the old behaviour: header probe at 5 V.
+step 1 cannot run. Such a board reads no straps and keeps the old behaviour:
+header probe at 5 V.
 
-**Not built yet.** The ESP reads the two levels (`ESP_LINK_CART_ACC_PIN_IN0/1`
-in `CART_STATUS`) but nothing acts on them. Those firmware names predate the
-schematic's: `IN0` is pin 2 (`ACC_ID1`) and `IN1` is pin 31 (`ACC_ID0`).
+**Firmware: written, not yet run on hardware** (ESP fw 1.61, real v6 only:
+`BOARD_CART_RAIL_SPLIT`). `esp_link_cart_identify()` in `esp_link.c` runs the
+ladder. Every request for 5 V goes through it, from the Cart app, Play
+Cartridge, the dump jobs and the bench tests alike. Anything other than "nothing
+answered on code `1 1`" keeps 5 V off and reports what it found. Step 2 is
+skipped until the camera's address is set (`ACC_CAMERA_I2C_ADDR` in
+`settings_esp_link.h`). The strap levels come from `CART_STATUS` as
+`ESP_LINK_CART_ACC_PIN_IN0/1`. Those names predate the schematic's: `IN0` is
+pin 2 (`ACC_ID1`) and `IN1` is pin 31 (`ACC_ID0`).
 
 **The Camera app is always shown**, not gated on detection. When step 2 does not
 find the sensor it says the camera was not detected and asks for it to be
