@@ -395,7 +395,9 @@
  * and powers down). Never goes to 5 V: ACCESSORY mode only, then OFF.
  * Steps: rail-off ID read (PHI/AUD), 3.3 V + ACC_EN, D0..D5 static levels with
  * D1/PHI/AUD printed live, I2C scan, SPI nCS/MOSI held at 0x00 then 0xFF, a
- * D6->D7 jumper loopback, ACC_EN back low, OFF.
+ * D6->D7 jumper loopback, ACC_EN back low, OFF. On v6 (BOARD_CART_RAIL_SPLIT)
+ * the enable is pin 30, active low, and D0 is ACC_GPIO, a console input, so
+ * step 3 meters pin 30 and checks pin 22 reads back 0/1.
  *
  * It only runs if p arrives within ESP_ACC_PORT_START_WAIT_MS of the
  * prompt -- with no terminal attached it costs that much boot time and nothing

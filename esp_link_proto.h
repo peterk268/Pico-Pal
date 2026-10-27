@@ -775,7 +775,9 @@ typedef struct {
     uint16_t reg_ns;
     /* Accessory-port pin levels, sampled when the status is built (fw 1.57+,
      * was `reserved2`, so a 1.56 ESP answers 0 -- i.e. ACC_PIN_VALID clear).
-     * Raw logic levels, NOT asserted-ness: ACC_nINT reads 1 when idle. */
+     * Raw logic levels, NOT asserted-ness: ACC_nINT reads 1 when idle. The
+     * one exception is ACC_PIN_EN, which means "accessory enabled" whichever
+     * pin and polarity the board uses (v6: pin 30 LOW). */
     uint16_t acc_pins;
 } esp_link_cart_status_t;
 

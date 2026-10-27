@@ -57,15 +57,15 @@ Build: ESP `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=61
 | P0.1 | Boot. The ESP reflashes to 1.61. Use BT or WiFi transfer so the fat pipe runs, and use the SD card while the ESP is powered | The CS on GPIO38 works: SPI stats count CS edges. SD works with the ESP up, so MISO isn't fighting the bus |
 | P0.2 | Meter the slot in each mode (OFF / ACCESSORY / GBA / CART), and with the ESP held in reset. Scope `CART_EN`, `RAIL_SELECT`, `ADD_OE`, `nCS_SRAM2` and `DATA_OE` from power-up | 0 / 3.3 / 3.3 / 5.0 V, and 0 V in reset. Pins sit at their pull levels until the first CART_POWER. `CART_EN` is the GPIO12 (MTDI) strap: it must read low at every ESP reset, or the ESP boot-loops on 1.8 V flash. Watch it through a few ESP resets with the slot powered |
 | P0.3 | Straps: empty slot, then a jig with 10 k to GND on pin 31, pin 2, and both | `11`, `10`, `01`, `00` in the `ladder: straps` log line. `00` and `01` never power the slot |
-| P0.4 | Step B self-test in ACCESSORY mode | 16 patterns, 0 mismatches. U6 drives only while `WR_LO()` holds nWR and `DATA_OE` low, as on v5 |
+| P0.4 | Step B self-test in ACCESSORY mode, accessory disabled | 16 patterns, 0 mismatches. U6 drives only while `WR_LO()` holds nWR and `DATA_OE` low, as on v5. Pin 22 pulses during the test and is an input again after |
 | P0.5 | GB regression: Red repro dump, save round trip (step F), Play Cartridge, on battery (OTG) and on a charger | `crc32=709214AE`, F passes, the game plays. The ladder logs `straps 11` and no GBA header before every 5 V session |
 | P0.6 | A real GBA cart in the slot, probed 20 times | `[esp_link] GBA: OK` with the right title and code every time. `word0` is the ARM branch at 0x00. If it comes back byte-swapped or bit-mirrored, fix the unpack in `gba_read_rom()`, not the hardware |
 | P0.7 | A GB cart with a save in the slot: dump the save, run the ladder 50 times, dump again. Scope A15 and pins 22–29 during step 1 | The save CRC is identical. A15 crosses VIH well inside 10 µs, and pins 22–29 show no mid-rail fighting |
 | P0.8 | Meter pin 31 to GND on every GBA cart you own | Write down which read `10` and which `11`. Only then does the `1 0` hint count for anything |
-| P0.9 | Accessory regression: `ESP_ACC_PORT_TEST`, `ESP_ACC_OLED_TEST` | Both pass. A0–A15 read 0 V while enabled (accessory-port.md §4.5) |
+| P0.9 | Accessory regression: `ESP_ACC_PORT_TEST`, `ESP_ACC_OLED_TEST` | Both pass. A0–A15 read 0 V while enabled (accessory-port.md §4.5). The enable is now pin 30: 0 V enabled, 3.3 V released. Pin 22 (`ACC_GPIO`) reads 0 V, and the log flips `D0/ACC_GPIO(22)` to 1 with pin 22 tied to pin 1. A Step B self-test sent with the accessory enabled is refused |
 | P0.10 | Empty slot through the Cart app | "Reinsert the cartridge". The only 5 V exposure is the step 3 header read, and then OFF |
 
-**Gate:** P0.1–P0.7 must pass. P0.8 is information. If P0.6 is unreliable
+**Gate:** P0.1–P0.7 and P0.9 must pass. P0.8 is information. If P0.6 is unreliable
 (misses on a seated cart), turn on the fallback in F2 before going further.
 
 ---
