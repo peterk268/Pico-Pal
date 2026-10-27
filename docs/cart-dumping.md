@@ -139,10 +139,12 @@ Three details in that table are load-bearing and easy to miss:
 | 36 | `ACC_ID1` | in | cart pin 2 (PHI). Input-only pad |
 | 35 | `ACC_ID0` | in | cart pin 31 (VIN/audio). Input-only pad |
 
-The **real v6** board moves four of these. GPIO13 becomes `RAIL_SELECT`,
-`ACC_EN` moves onto GPIO22 beside `LATCH_OUT`, GPIO15 becomes `ADD_OE`, and
-GPIO27 becomes `CS_SRAM2`, which moves the fat-pipe CS to GPIO38. The table
-above is v5 and the mockup; §7.6.1 has the v6 map.
+The **real v6** board moves several of these. GPIO13 becomes `RAIL_SELECT`,
+GPIO15 becomes `ADD_OE`, `CART_EN` moves to GPIO12, GPIO32 becomes `nCS_SRAM2`
+(cart pin 30, which is also the accessory enable `nACC_EN`, active low), cart
+pin 22 becomes the bidirectional accessory line `ACC_GPIO` on GPIO22 beside `LATCH_OUT`, and
+GPIO27 becomes `DATA_OE` (U6's enable), which moves the fat-pipe CS to GPIO38. The table above is v5 and the mockup; §7.6.1
+has the v6 map.
 
 **GPIO39 for MISO is the good kind of accident.** It is input-only, which is
 exactly what a master's MISO is, and it means no firmware bug, no strap and no
@@ -166,11 +168,15 @@ plugged in.
 
 That leaves **15** free as an output (GPIO2 was free too, but it is now the
 `BACK_FEED` enable of the second TPS2116 for the battery accessory; GPIO5 is
-`nRD` on v6) (GPIO12 is MTDI and selects
-`VDD_SDIO` — on a module with in-package flash, getting it wrong at boot is a
-brick-until-repower, so count it unusable), plus **GPIO37 and GPIO38** free as
-inputs. ESP32-MINI-1 does break 37/38 out, unlike WROOM-32; they are input-only
-ADC1 pads with no internal pulls, same as 34–36 and 39.
+`nRD` on v6), plus **GPIO37 and GPIO38** free as inputs. GPIO12 is MTDI: it
+selects `VDD_SDIO` at reset, and high there runs the in-package flash at 1.8 V,
+which boot-loops the ESP until it is repowered. So it can carry an **output whose
+safe idle is low, with no pull-up anywhere on its net**. The internal pull-down
+then sets the strap. v6 spends it on `CART_EN` (§7.6.1), whose net carries only
+pull-downs. The datasheet (v5.3, IO_MUX table) has MTDI at `oe=0, ie=1, wpd`
+both during and right after reset, so the ESP itself never drives it before
+firmware does. ESP32-MINI-1 does break 37/38 out, unlike WROOM-32; they are
+input-only ADC1 pads with no internal pulls, same as 34–36 and 39.
 
 Nothing on the cart port needs them, and they are not routed to the connector —
 the only signals that reach a cartridge are the eight muxed data lines, the
@@ -195,7 +201,7 @@ during ESP reset, flashing or power-down is undefined.
 | 5 | /CS | SRAM chip select | ESP GPIO10 out, buffered |
 | 6–21 | A0–A15 | address bus | 16 static outputs (see accessory-port.md) |
 | 22–29 | D0–D7 | data bus | ACC_EN, ACC_nINT, I2C_SCL, I2C_SDA, SPI_nCS, SPI_CLK, SPI_MOSI, SPI_MISO |
-| 30 | /RES | tied high through R2 10 k to `CART_VCC` | same |
+| 30 | /RES | tied high through R2 10 k to `CART_VCC` (v6: driven high by U4D, §7.6.1) | same |
 | 31 | VIN (audio) | unused | ESP GPIO39 input |
 | 32 | GND | GND | GND |
 
@@ -625,8 +631,8 @@ worth not relearning.
 | `U4A` pin 1, `U4B` pin 4, `U4C` pin 10 (`OE`) | **low** (GND) | the buffers never reliably enable — `nRD`/`nWR`/`CS` never reach the cart | tied |
 | `U6/U7/U8` pin 10 `SRCLR` | **high** (`CART_VCC`) | shift registers clear at random; address glitches that read like flaky ROM | tied |
 | `U5` pin 10 `DS` | either rail | floating CMOS input: excess supply current, occasional oscillation | tied |
-| `U4D` pin 12 (`A`) | GND | unused gate, floating input, same | tied |
-| `U4D` pin 13 (`OE`) | `CART_VCC` | keeps the unused output off | tied |
+| `U4D` pin 12 (`A`) | GND (v6: `nCS_SRAM2`) | unused gate, floating input, same | tied |
+| `U4D` pin 13 (`OE`) | `CART_VCC` (v6: GND) | keeps the unused output off | tied |
 
 The reason this was worth raising despite the '125 enables being drawn as
 active-low `nOE`: active-low means the
@@ -776,7 +782,7 @@ and **100 k works everywhere except where it has to beat an internal pull**:
 |-----|----------|-----|
 | TPS2116 `MODE` (`CART_EN`) | **10–100 k to GND** (R4's 100 k is already on this net) | **The critical one.** GPIO32 has no reset pull, so without this the rail state is undefined whenever the ESP is unpowered, in reset, or being flashed. `MODE` low is shutdown |
 | TPS2116 `PR1` (`MODE_SELECT`) | **10–100 k to 3V3** | `MODE` low + `PR1` low is *auto* mode = **whichever input is higher = 5 V**. The pull-up keeps the shutdown corner. **To 3V3, not 5 V**: a 5 V pull-up sits 5 V on GPIO33 whenever the ESP is not driving it low, and no ESP32 pad is 5 V tolerant — its absolute max is VDD+0.3 |
-| `LATCH_ADD`, `LATCH_OUT` | 10 k to GND | idle low = no spurious `RCLK` edge latching garbage onto the address bus before firmware runs |
+| `LATCH_ADD`, `LATCH_OUT` | 10 k to GND | idle low = no spurious `RCLK` edge latching garbage onto the address bus before firmware runs. On v6 `LATCH_OUT`'s is **required**: the same net is `ACC_GPIO`, an ESP input all through accessory mode |
 | `LATCH_IN` | 10 k to 3V3 (**R3, exists**) | `PL` is active low; high = "not loading" |
 | `SHF_CLK` | 10 k to GND | matches SPI mode 0's idle level |
 | `nRD`, `nWR`, `CS_SRAM` | **10 k** (`nRD`) / 10–100 k to 3V3 | deasserted by default. `nRD` on GPIO4 (pre-v6) resets with an internal *pull-down*, i.e. the read strobe asserted; the external 10 k beats the ~45 k internal comfortably. On v6 (GPIO5) it agrees with the internal pull-up. `nWR`'s pull-up also holds U6's `OE` high, keeping the data-out register off the bus |
@@ -1101,15 +1107,46 @@ only, so a `.gba` dump is for a PC or another device.
 | 13 | `RAIL_SELECT` | → Q4 → TPS2116 `PR1` (R93 pull-up). High = 5 V, low = 3.3 V; OFF = low with `CART_EN` low. Took `ACC_EN`'s pin |
 | 33 | `MODE_SELECT` | mux `SEL` **only** now: high = shift registers, low = RP2350 buses |
 | 15 | `ADD_OE` | U7/U8 `OE`, **active low**. The strap pull-up idles it **high = address bus released**, so firmware drives it low for every GB access and for the accessory's A0–A15 (R61 removed) |
-| 27 | `CS_SRAM2` | **active high**, 100 k pull-down → Q5 → cart pin 30 (GBA /CS2), R2 10 k is the pull-up. U4D stays spare |
-| 22 | `ACC_EN` + `LATCH_OUT` | one pin: the mux takes each one's target out of reach in the other's mode |
+| 12 | `CART_EN` | moved off GPIO32. TPS2116 `MODE` + Q1 gate, unchanged: **active high**, 10 k pull-down on `MODE`, R4 100 k on Q1's gate. GPIO12 is the MTDI strap, and "rail off" and "3.3 V flash" are the same level, so they agree. `MODE` leaks ≤ 0.1 µA (SLVSFG1A), so nothing on the net pulls up. **Never put a pull-up on this net** |
+| 32 | `nCS_SRAM2` | **active low**, **10 k pull-up** to 3V3 → U4D `A` (pin 12) → U4D `Y` → cart pin 30 (GBA /CS2). U4D `OE` (pin 13) → GND. Q5, its gate pull-down and R2 are **removed**: U4D drives pin 30 at the cart's own level, like the other strobes. Above GPIO31, so `GPIO_OUT1` set/clear, never the hot loop. In ACCESSORY mode the same line is the accessory enable, `nACC_EN` (low = enabled) |
+| 27 | `DATA_OE` | U6 `OE`, **active low**, **10 k pull-up** = U6 off the bus whenever the ESP is in reset or not yet driving. Replaces U23 |
+| 22 | `ACC_GPIO` + `LATCH_OUT` | one pin: the mux takes each one's target out of reach in the other's mode. `ACC_GPIO` is cart pin 22 in accessory mode, **bidirectional**: GPIO22 is an input for the whole accessory session (LATCH_OUT's 10 k pull-down, **required** on v6, holds it low) and LATCH_OUT, an output, in every other mode. The self-test claims it back for its strobes and refuses while an accessory is enabled. The accessory enable moved to pin 30 (`nACC_EN` = the `nCS_SRAM2` line, active low), which freed it |
 | 38 | `SPI_nCS` | the fat-pipe slave's CS, moved off GPIO27. 37 is spare |
 
-- **U6's enable:** U23 (SN74LVC1G3208) makes U6 `OE` = `(RAIL_SELECT OR
-  CS_SRAM2) AND nWR`. At 5 V it reduces to `nWR`, which is today's behaviour. At
-  3.3 V with `CS_SRAM2` low, U6 drives pins 22–29 continuously, which is A16–A23
-  for a GBA ROM read. `CS_SRAM2` high hands those pins to a GBA save chip, and
-  gates U6 off while idle.
+- **U6's enable:** its own pin, `DATA_OE` (GPIO27), with no gate. Firmware
+  drives it low with `nWR` in ONE register write on both edges (`WR_LO()` /
+  `WR_HI()`), so on the GB bus U6 drives exactly while `nWR` is low, as the old
+  hardwired `OE = nWR` did. For a GBA ROM read it goes low for the burst
+  (A16–A23) and high after. `nCS_SRAM2` doesn't gate anything, so an idle GBA
+  slot leaves pin 30 deasserted. The trade: "U6 only drives during a write" at
+  5 V is now enforced by firmware, not gates.
+- **Reserve: the U23 gate gets back one ESP output.** v6 has no spare outputs.
+  If a revision ever needs one, put the gate back and free GPIO27:
+  - **Hardware:** U23 (SN74LVC1G3208, SOT-23-6) makes U6 `OE` =
+    `(RAIL_SELECT OR NOT nCS_SRAM2) AND nWR`. `nCS_SRAM2` is active low now
+    (through U4D), so the gate wants /CS2 *asserted* as its "U6 off" term:
+    either an inverter in front of that input or a gate with an inverting
+    input. `nWR` goes to U6's OE again through the gate, and the 10 k
+    `DATA_OE` pull-up goes away.
+  - **Behaviour:** at 5 V it reduces to `OE = nWR`, so the "U6 only drives during
+    a write" rule is back in hardware. At 3.3 V with /CS2 deasserted, U6 drives
+    pins 22–29 continuously (A16–A23 for a GBA ROM read). /CS2 asserted gates
+    U6 off and hands those pins to a GBA save chip.
+  - **The cost:** to keep U6 off pins 22–29 while idle, GBA mode has to hold
+    pin 30 low (`nCS_SRAM2` low): on a GBA cart, /CS2 is selected with no
+    strobe; on a GB cart it's /RES, which only resets the mapper. In ACCESSORY
+    mode (3.3 V, /CS2 deasserted) U6 drives into the mux's unselected B side
+    the whole session.
+  - **Firmware:** this was ESP fw 1.61 as first written (commit `8c041ee`,
+    `esp_link_cart.c`), when the signal was active-high `CS_SRAM2` on GPIO27
+    through Q5. `gba_read_rom()` dropped `CS_SRAM2` for the burst and raised
+    it after. `esp_link_cart_power()` raised `CS_SRAM2` before the rail in
+    GBA mode and dropped it only after the rail was down. Writes strobed `nWR`
+    alone. To revert, restore those two functions from that commit with the
+    polarity flipped for `nCS_SRAM2`, make `WR_MASK` `nWR` only, and delete
+    `CART_PIN_DATA_OE`.
+  - **Where the freed pin can go:** GPIO27 has no strap, so it takes any
+    polarity and any pull.
 - **AD0–AD15 read path:** U24 (AD0–7) → U25 (AD8–15) → U5's `DS`. One 24-bit
   read returns D7..D0 (U6's own A16–A23 here), AD15..AD8, AD7..AD0. The firmware
   assumes each '165's H input carries its highest bit, as on U5. A
@@ -1251,15 +1288,17 @@ Five things have to be true for it to work:
    it.
 2. **Hold the port in accessory mode through sleep.** `ACC_nINT` only reaches
    GPIO34 through the TMUX1574 in accessory mode. Before
-   `esp_deep_sleep_start()`, `gpio_hold_en()` these three:
+   `esp_deep_sleep_start()`, `gpio_hold_en()` these three (four on v6):
 
    | Pin | Signal | RTC pad | Held at |
    |-----|--------|---------|---------|
-   | GPIO32 | `CART_EN` | RTC_GPIO9 | its accessory-mode level |
+   | GPIO32 (v6: GPIO12) | `CART_EN` | RTC_GPIO9 (v6: RTC_GPIO15) | its accessory-mode level |
    | GPIO33 | `MODE_SEL` | RTC_GPIO8 | its accessory-mode level (mind `ESP_LINK_CART_PWRF_PR1_INV`) |
    | GPIO13 | `ACC_EN` | RTC_GPIO14 | high, so the accessory stays enabled |
+   | v6: GPIO32 | `nACC_EN` (pin 30) | RTC_GPIO9 | **low**, so the accessory stays enabled. Replaces the GPIO13 row: v6's enable is no longer on pin 22, whose GPIO22 is not an RTC pad |
+   | v6: GPIO13 | `RAIL_SELECT` | RTC_GPIO14 | low (3.3 V) |
 
-   All three are RTC pads, so the holds survive deep sleep. This is the same
+   All of them are RTC pads, so the holds survive deep sleep. This is the same
    mechanism the USB-C plan uses for GPIO4/GPIO2.
 3. **Deep sleep, not powered off.** If the RP2350 cuts the ESP with
    `IOX_ESP_EN` (CHIP_PU low), the holds are lost and nothing can wake it. The
@@ -1701,5 +1740,7 @@ Recorded so they are not relitigated:
 - **A0–A15 are accessory outputs on v6 only** (F3, decided 2026-10-13 with the
   LVxT switch). Output-only; v5's AHCT parts keep them unofficial.
 - **`ACC_nINT` is active low, `ACC_EN` is active high**, both biased on the ESP
-  side so they park inactive before firmware runs (§6.1).
+  side so they park inactive before firmware runs (§6.1). On v6 the enable is
+  `nACC_EN` on pin 30, active low, parked by `nCS_SRAM2`'s 10 k pull-up, and
+  pin 22 is `ACC_GPIO` (§7.6.1).
 - **RTC in the `.sav` ships in v1** (§7.3.1).

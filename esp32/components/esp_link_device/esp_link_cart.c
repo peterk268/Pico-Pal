@@ -79,13 +79,13 @@
 static bool     s_pins_ready;
 static bool     s_bus_up;                 /* SPI3 claimed                     */
 static uint8_t  s_power = ESP_LINK_CART_PWR_OFF;
-static bool     s_acc_en;                 /* ACC_EN driven high (accessory)   */
+static bool     s_acc_en;                 /* accessory enabled (acc_en_set)   */
 static bool     s_pr1_inv;                /* board has the PR1 inverter       */
 static bool     s_mode_sel_ready;         /* MODE_SEL is an output yet        */
 static uint32_t s_nrd_bit;                /* 1u << nRD's pin; 0 until known   */
 static bool     s_otg;                    /* board has the boost on GPIO4     */
 #if CART_RAIL_SPLIT
-static bool     s_rail_ready;             /* RAIL_SEL/ADD_OE/CS_SRAM2 driven  */
+static bool     s_rail_ready;             /* the rail-split pins driven       */
 #endif
 static bool     s_sram_enabled;           /* we wrote 0x0A to 0x0000          */
 static uint8_t  s_mbc = ESP_LINK_CART_MBC_NONE;
@@ -126,6 +126,19 @@ static esp_link_cart_status_t s_st;
 #define NRD_HI() REG_WRITE(GPIO_OUT_W1TS_REG, s_nrd_bit)
 #define NRD_LO() REG_WRITE(GPIO_OUT_W1TC_REG, s_nrd_bit)
 
+/* The write strobe. Before v6, nWR IS U6's OE. With CART_RAIL_SPLIT U6 has its
+ * own DATA_OE pin (no U23 gate), so both bits go in ONE register write on both
+ * edges: U6 drives exactly while nWR is low, as the hardwired OE did, and the
+ * cart still owns the data bus at every other instant. Same bank, so no skew,
+ * and the §4.4 hold on the release is unchanged. */
+#if CART_RAIL_SPLIT
+#define WR_MASK ((1u << CART_PIN_nWR) | (1u << CART_PIN_DATA_OE))
+#else
+#define WR_MASK (1u << CART_PIN_nWR)
+#endif
+#define WR_HI() REG_WRITE(GPIO_OUT_W1TS_REG, WR_MASK)
+#define WR_LO() REG_WRITE(GPIO_OUT_W1TC_REG, WR_MASK)
+
 /* esp_rom_delay_us()'s own wait -- the CPU cycle counter against ticks-per-us
  * -- inlined, because the per-byte path pays it twice a byte and the call is a
  * visible slice of a 1 us delay. Never shorter than asked. */
@@ -147,7 +160,7 @@ static inline __attribute__((always_inline)) void bus_delay_us(uint32_t us)
     CART_PIN_nWR >= 32 || CART_PIN_CS_SRAM >= 32
 #error "hot-loop pins must be < 32 for the W1TS/W1TC fast path"
 #endif
-#if CART_RAIL_SPLIT && (CART_PIN_ADD_OE >= 32 || CART_PIN_CS_SRAM2 >= 32)
+#if CART_RAIL_SPLIT && (CART_PIN_ADD_OE >= 32 || CART_PIN_DATA_OE >= 32)
 #error "GBA bus pins must be < 32 for the W1TS/W1TC fast path"
 #endif
 
@@ -160,7 +173,7 @@ static inline __attribute__((always_inline)) void bus_delay_us(uint32_t us)
 static void bus_park(void)
 {
     NRD_HI();
-    PIN_HI(CART_PIN_nWR);          /* also floats U6's outputs (OE = nWR)     */
+    WR_HI();                       /* also floats U6's outputs (its OE)       */
     PIN_HI(CART_PIN_CS_SRAM);
     PIN_HI(CART_PIN_LATCH_IN);     /* '165 PL is active low: high = shifting  */
     PIN_LO(CART_PIN_LATCH_ADD);
@@ -177,8 +190,11 @@ static void pins_init(void)
                           (1ULL << CART_PIN_LATCH_OUT) |
                           (1ULL << CART_PIN_nWR)       |
                           (1ULL << CART_PIN_CS_SRAM)   |
-                          (1ULL << CART_PIN_CART_EN)   |
-                          (1ULL << CART_PIN_ACC_EN);
+                          (1ULL << CART_PIN_CART_EN)
+#if !CART_RAIL_SPLIT
+                        | (1ULL << CART_PIN_ACC_EN)
+#endif
+                          ;
     /* NOT MODE_SEL: its OFF level depends on the board (mode_sel_init), and
      * this runs from CART_STATUS too, before the console has said which board
      * it is. Left as an input, the board's own pull holds the rail off on
@@ -186,18 +202,28 @@ static void pins_init(void)
      * NOT nRD either, for the same reason with a worse failure: on a v6 board
      * GPIO4 is the boost's OTG enable, so "parking nRD high" there would turn
      * the 5 V boost on (nrd_init).
-     * NOT the rail-split pins (RAIL_SEL, ADD_OE, CS_SRAM2) either: on a board
-     * that is not the one this image was built for, GPIO27 is the fat-pipe CS
-     * the IO expander drives. They wait for a CART_POWER that confirms the
-     * board (rail_split_init). With CART_RAIL_SPLIT, ACC_EN below IS LATCH_OUT,
-     * so it is in the mask twice and parked low once -- the same level both
-     * want. */
+     * NOT the rail-split pins (RAIL_SEL, ADD_OE, nCS_SRAM2, DATA_OE) either:
+     * on a board that is not the one this image was built for, GPIO27 is the
+     * fat-pipe CS the IO expander drives. They wait for a CART_POWER that
+     * confirms the board (rail_split_init).
+     * CART_EN itself moves with the split (GPIO12 on v6, 32 before) and IS
+     * driven here, low. On the wrong board that lands on the other image's
+     * pin: v6's GPIO12 is unconnected on older boards, and older images'
+     * GPIO32 is v6's nCS_SRAM2, which reaches the slot only through U4, on a
+     * rail that CART_EN's pull-down is holding off.
+     * With CART_RAIL_SPLIT, ACC_GPIO below IS LATCH_OUT, already in the mask,
+     * and both want low; ACCESSORY mode turns it into an input (acc_gpio_*). The v6 accessory enable is nCS_SRAM2's pin, so it
+     * waits for rail_split_init with the others (acc_en_set). */
 
     /* Levels BEFORE direction: an output pin briefly driving its reset level is
      * a glitch on the cart connector, and CART_EN's glitch is "5 V for a few
      * microseconds".  Same ordering rule as the RP2350 side's LED bring-up. */
     gpio_set_level(CART_PIN_CART_EN,  0);   /* TPS2116 MODE low  = shutdown   */
+#if CART_RAIL_SPLIT
+    gpio_set_level(CART_PIN_ACC_GPIO, 0);   /* LATCH_OUT's idle level         */
+#else
     gpio_set_level(CART_PIN_ACC_EN,   0);   /* active high: not enabled       */
+#endif
 
     gpio_config_t oc = {
         .pin_bit_mask = outs,
@@ -620,11 +646,10 @@ static void cart_read_block(uint16_t base, uint32_t n, uint8_t *dst, bool sram)
  * next halfword on AD0-AD15, auto-incrementing on /RD's rising edge within a
  * 128 KB block.
  *
- * U6 is only on the bus for the burst. Its OE gate is (RAIL_SEL | CS_SRAM2) &
- * nWR, so at 3.3 V it drives whenever CS_SRAM2 is low; GBA mode idles with
- * CS_SRAM2 HIGH to keep it off pins 22-29 while nothing has been identified.
- * The price is cart pin 30 held low while idle, through Q5: a GBA cart's /CS2
- * selected with no strobe, a GB cart's /RES (which only resets the MBC).
+ * U6 is only on the bus for the burst: DATA_OE low for its length, high
+ * otherwise. nCS_SRAM2 is not involved and stays at its pull's level (high =
+ * pin 30 driven high through U4D, /CS2 deasserted), so an idle GBA slot
+ * selects nothing.
  *
  * Read back through three chained '165s: U5 (pins 22-29, here just U6's own
  * A16-A23), then U25 (AD8-AD15), then U24 (AD0-AD7). ASSUMED, NOT YET SEEN ON
@@ -655,7 +680,7 @@ static void gba_read_rom(uint32_t hw, uint32_t n, uint16_t *dst)
 {
     data_out_set((uint8_t)(hw >> 16));       /* A16-A23 into U6's storage    */
     addr_set((uint16_t)hw);                  /* AD0-AD15 latched, still Hi-Z */
-    PIN_LO(CART_PIN_CS_SRAM2);               /* U6 onto pins 22-29           */
+    PIN_LO(CART_PIN_DATA_OE);                /* U6 onto pins 22-29           */
     PIN_LO(CART_PIN_ADD_OE);                 /* AD0-AD15 onto pins 6-21      */
     bus_delay_us(s_settle_us);
     PIN_LO(CART_PIN_CS_SRAM);                /* pin 5 = ROM /CS: latches     */
@@ -676,7 +701,7 @@ static void gba_read_rom(uint32_t hw, uint32_t n, uint16_t *dst)
     }
 
     PIN_HI(CART_PIN_CS_SRAM);
-    PIN_HI(CART_PIN_CS_SRAM2);               /* U6 off the bus again         */
+    PIN_HI(CART_PIN_DATA_OE);                /* U6 off the bus again         */
 }
 #endif
 
@@ -693,13 +718,13 @@ static void cart_write(uint16_t addr, uint8_t val, bool sram)
     }
     bus_delay_us(s_settle_us);
 
-    /* nWR is U6's output enable as well as the cart's write strobe, so this one
-     * edge both presents the data and asks the cart to take it.  The buffer
-     * delay in front of the cart is what buys the (thin, ~7 ns) hold time on
-     * the release -- see §4.4. */
-    PIN_LO(CART_PIN_nWR);
+    /* nWR and U6's output enable move together (WR_LO), so this one edge both
+     * presents the data and asks the cart to take it.  The buffer delay in
+     * front of the cart is what buys the (thin, ~7 ns) hold time on the
+     * release -- see §4.4. */
+    WR_LO();
     bus_delay_us(s_access_us);
-    PIN_HI(CART_PIN_nWR);
+    WR_HI();
 
     if (sram) {
         PIN_HI(CART_PIN_CS_SRAM);
@@ -1169,8 +1194,9 @@ static void otg_init(bool present)
 /* The pins the rail split moved, taken over at the levels the board's own pulls
  * already hold them at, so the hand-over is glitch-free: RAIL_SEL low (OFF, PR1
  * pulled up behind Q4), ADD_OE high (the MTDO strap's pull-up: address bus
- * released), CS_SRAM2 low (100k pull-down: pin 30 left to R2). Only after a
- * CART_POWER has confirmed the board -- see pins_init(). Latched once. */
+ * released), nCS_SRAM2 high (10k pull-up: U4D holds pin 30 deasserted),
+ * DATA_OE high (10k pull-up: U6 off the bus). Only after a CART_POWER has
+ * confirmed the board -- see pins_init(). Latched once. */
 static void rail_split_init(void)
 {
     if (s_rail_ready) {
@@ -1178,11 +1204,13 @@ static void rail_split_init(void)
     }
     gpio_set_level(CART_PIN_RAIL_SEL, 0);    /* levels before direction     */
     gpio_set_level(CART_PIN_ADD_OE,   1);
-    gpio_set_level(CART_PIN_CS_SRAM2, 0);
+    gpio_set_level(CART_PIN_nCS_SRAM2, 1);
+    gpio_set_level(CART_PIN_DATA_OE,   1);
     gpio_config_t oc = {
         .pin_bit_mask = (1ULL << CART_PIN_RAIL_SEL) |
                         (1ULL << CART_PIN_ADD_OE)   |
-                        (1ULL << CART_PIN_CS_SRAM2),
+                        (1ULL << CART_PIN_nCS_SRAM2) |
+                        (1ULL << CART_PIN_DATA_OE),
         .mode         = GPIO_MODE_OUTPUT,
         .pull_up_en   = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -1190,6 +1218,37 @@ static void rail_split_init(void)
     };
     gpio_config(&oc);
     s_rail_ready = true;
+}
+#endif
+
+/* The accessory enable. Before v6 it is ACC_EN, cart pin 22 through the mux,
+ * active high. On v6 it is nACC_EN, cart pin 30 through U4D, active LOW
+ * (esp_link_cart.h), which frees pin 22 as ACC_GPIO. Either way "off" is the
+ * pin's pull level, so a call before the pin is an output changes nothing. */
+static void acc_en_set(bool on)
+{
+#if CART_RAIL_SPLIT
+    gpio_set_level(CART_PIN_nACC_EN, on ? 0 : 1);
+#else
+    gpio_set_level(CART_PIN_ACC_EN, on ? 1 : 0);
+#endif
+    s_acc_en = on;
+}
+
+#if CART_RAIL_SPLIT
+/* GPIO22 is ACC_GPIO (cart pin 22, bidirectional) in ACCESSORY mode and
+ * LATCH_OUT everywhere else. Released to an input before CART_EN connects the
+ * mux, so the console never drives pin 22 at an accessory it hasn't been told
+ * to; claimed back, low, only once the rail and the mux are off again. */
+static void acc_gpio_release(void)
+{
+    gpio_set_direction(CART_PIN_ACC_GPIO, GPIO_MODE_INPUT);
+}
+
+static void acc_gpio_claim(void)
+{
+    PIN_LO(CART_PIN_LATCH_OUT);              /* level before direction       */
+    gpio_set_direction(CART_PIN_LATCH_OUT, GPIO_MODE_OUTPUT);
 }
 #endif
 
@@ -1226,15 +1285,14 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 
     const uint32_t want_hz = req->clock_hz ? req->clock_hz
                                           : CART_DEFAULT_CLOCK_HZ;
-    /* ACC_EN is only ever high in ACCESSORY mode, and only when asked for:
+    /* The accessory is only ever enabled in ACCESSORY mode, and only when asked:
      * the accessory contract (docs/accessory-port.md 3.2) is "not enabled
      * until the console says so". */
     const bool want_acc_en = req->mode == ESP_LINK_CART_PWR_ACCESSORY &&
                              (req->flags & ESP_LINK_CART_PWRF_ACC_EN);
     if (req->mode == s_power && s_power != ESP_LINK_CART_PWR_OFF &&
         want_hz == s_clock_hz) {
-        gpio_set_level(CART_PIN_ACC_EN, want_acc_en ? 1 : 0);
-        s_acc_en = want_acc_en;
+        acc_en_set(want_acc_en);
         return 0;
     }
 
@@ -1248,8 +1306,7 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
         }
         /* Disable the accessory BEFORE its rail goes, so it sees a clean
          * enable-then-power ordering in both directions. */
-        gpio_set_level(CART_PIN_ACC_EN, 0);
-        s_acc_en = false;
+        acc_en_set(false);
         bus_park();
         /* MODE first, then PR1 high. From CART that order keeps 5 V on the
          * cart (MODE low + PR1 low = the higher input) until the shutdown
@@ -1268,10 +1325,7 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 #endif
         vTaskDelay(pdMS_TO_TICKS(CART_RAIL_SETTLE_MS));
 #if CART_RAIL_SPLIT
-        /* GBA mode idles with CS_SRAM2 high (gba_read_rom); back to the pull's
-         * level only once the rail is down, so U6 cannot come on into a slot
-         * that is still powered. */
-        PIN_LO(CART_PIN_CS_SRAM2);
+        acc_gpio_claim();                  /* mux off: LATCH_OUT again        */
 #endif
         /* The boost is upstream of the TPS2116, so it goes LAST: the slot is
          * already shut down, and the cart never sees VBUS sag under it. */
@@ -1311,12 +1365,11 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
     }
 #if CART_RAIL_SPLIT
     /* RAIL_SEL picks the rail (high = 5 V) and MODE_SEL the mux (high = B side,
-     * the shift registers) -- GBA is the combination the split exists for. In
-     * GBA mode CS_SRAM2 goes high FIRST: at 3.3 V that is the only thing
-     * keeping U6, powering up with junk in it, off pins 22-29 (pin 22 is an
-     * accessory's ACC_EN). */
-    if (req->mode == ESP_LINK_CART_PWR_GBA) {
-        PIN_HI(CART_PIN_CS_SRAM2);
+     * the shift registers) -- GBA is the combination the split exists for. U6
+     * powers up with junk in it but DATA_OE is high (bus_park), so in every
+     * mode it stays off pins 22-29, where an accessory may be listening. */
+    if (req->mode == ESP_LINK_CART_PWR_ACCESSORY) {
+        acc_gpio_release();                  /* before CART_EN opens the mux */
     }
     gpio_set_level(CART_PIN_RAIL_SEL,
                    req->mode == ESP_LINK_CART_PWR_CART ? 1 : 0);
@@ -1363,8 +1416,7 @@ int32_t esp_link_cart_power(const esp_link_cart_power_t *req)
 #endif
     /* Last, once the rail has settled: enable after power. */
     if (want_acc_en) {
-        gpio_set_level(CART_PIN_ACC_EN, 1);
-        s_acc_en = true;
+        acc_en_set(true);
     }
     s_st.power_mode = req->mode;
     s_st.stage_flags |= ESP_LINK_CART_F_POWERED;
@@ -1392,6 +1444,17 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
         out->last_err = ESP_LINK_CART_ERR_WRONG_MODE;
         return ESP_LINK_CART_ERR_WRONG_MODE;
     }
+#if CART_RAIL_SPLIT
+    /* The LATCH_OUT strobes below drive GPIO22, which in this mode reaches cart
+     * pin 22 (ACC_GPIO). Only a DISABLED accessory promises to leave that pin
+     * undriven (accessory-port.md 3.1), so an enabled one could be fighting
+     * them: refuse rather than guess. */
+    if (s_acc_en) {
+        out->last_err = ESP_LINK_CART_ERR_WRONG_MODE;
+        return ESP_LINK_CART_ERR_WRONG_MODE;
+    }
+    acc_gpio_claim();
+#endif
 
     addr_set(0x2000);
 
@@ -1403,13 +1466,13 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
         PIN_HI(CART_PIN_LATCH_OUT);
         PIN_LO(CART_PIN_LATCH_OUT);
 
-        /* nWR low is what enables U6's outputs onto SHIFT_D0..D7 -- there is no
-         * other way to make the data-out register drive. */
-        PIN_LO(CART_PIN_nWR);
+        /* The write strobe is what enables U6's outputs onto SHIFT_D0..D7 --
+         * the selftest drives the data-out register the way a write does. */
+        WR_LO();
         esp_rom_delay_us(s_access_us);
         PIN_LO(CART_PIN_LATCH_IN);
         PIN_HI(CART_PIN_LATCH_IN);
-        PIN_HI(CART_PIN_nWR);
+        WR_HI();
 
         bus_read(&got, 8);
 
@@ -1423,9 +1486,7 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
         }
     }
 #if CART_RAIL_SPLIT
-    /* LATCH_OUT is ACC_EN's pin here, so the strobes above pulsed it at the
-     * accessory and left it low. Put back what the session asked for. */
-    gpio_set_level(CART_PIN_ACC_EN, s_acc_en ? 1 : 0);
+    acc_gpio_release();                /* ACC_GPIO again, for the session   */
 #endif
     return out->mismatches ? ESP_LINK_CART_ERR_VERIFY : 0;
 }
@@ -3171,7 +3232,12 @@ void esp_link_cart_status(esp_link_cart_status_t *out)
             (s_acc_en                          ? ESP_LINK_CART_ACC_PIN_EN   : 0) |
             (gpio_get_level(CART_PIN_ACC_nINT) ? ESP_LINK_CART_ACC_PIN_nINT : 0) |
             (gpio_get_level(CART_PIN_ACC_IN0)  ? ESP_LINK_CART_ACC_PIN_IN0  : 0) |
-            (gpio_get_level(CART_PIN_ACC_IN1)  ? ESP_LINK_CART_ACC_PIN_IN1  : 0);
+            (gpio_get_level(CART_PIN_ACC_IN1)  ? ESP_LINK_CART_ACC_PIN_IN1  : 0)
+#if CART_RAIL_SPLIT
+          | ((s_power == ESP_LINK_CART_PWR_ACCESSORY &&
+              gpio_get_level(CART_PIN_ACC_GPIO)) ? ESP_LINK_CART_ACC_PIN_GPIO : 0)
+#endif
+            ;
     }
 }
 

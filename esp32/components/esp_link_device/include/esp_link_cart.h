@@ -50,7 +50,6 @@ extern "C" {
 #define CART_PIN_nRD_SWAPPED 5   /* ... or here on v6: see below              */
 #define CART_PIN_nWR         9   /* -> U4B -> cart pin 3, AND U6's OE         */
 #define CART_PIN_CS_SRAM    10   /* -> U4C -> cart pin 5                      */
-#define CART_PIN_CART_EN    32   /* TPS2116 MODE + (inverted) mux EN          */
 #define CART_PIN_MODE_SEL   33   /* TPS2116 PR1 (inverted on reworked boards, */
                                  /* ESP_LINK_CART_PWRF_PR1_INV) + mux SEL.    */
                                  /* With CART_RAIL_SPLIT: mux SEL ONLY        */
@@ -67,18 +66,37 @@ extern "C" {
 #endif
 
 #if CART_RAIL_SPLIT
-/* ACC_EN and LATCH_OUT share a pin: the mux puts each one's target out of
- * reach in the other's mode (ACC_EN is CART_D0 on the A side, LATCH_OUT is U6's
- * RCLK, which only matters with the B side selected). */
-#define CART_PIN_ACC_EN     22   /* == CART_PIN_LATCH_OUT                     */
+/* Cart pin 22 (CART_D0 on the mux A side) is ACC_GPIO, a BIDIRECTIONAL line to
+ * the accessory. It shares GPIO22 with LATCH_OUT: the mux puts each one's
+ * target out of reach in the other's mode (U6's RCLK only matters with the B
+ * side selected). So GPIO22 is an INPUT for the whole ACCESSORY session --
+ * LATCH_OUT's 10k pull-down holds it low until something drives it -- and an
+ * output (LATCH_OUT, low) in every other mode (acc_gpio_release/claim). */
+#define CART_PIN_ACC_GPIO   22   /* == CART_PIN_LATCH_OUT                     */
 #define CART_PIN_RAIL_SEL   13   /* -> Q4 -> TPS2116 PR1. High = 5 V, low =   */
                                  /* 3.3 V; OFF = low (PR1 pulled up behind Q4) */
 #define CART_PIN_ADD_OE     15   /* U7/U8 OE, ACTIVE LOW. Reset pull-UP (the  */
                                  /* MTDO strap) = address bus released        */
-#define CART_PIN_CS_SRAM2   27   /* -> Q5 -> cart pin 30 (GBA /CS2), ACTIVE   */
-                                 /* HIGH, 100k pull-down. Also U6's OE gate:  */
-                                 /* OE = (RAIL_SEL | CS_SRAM2) & nWR          */
+#define CART_PIN_CART_EN    12   /* TPS2116 MODE + (inverted) mux EN. GPIO12  */
+                                 /* is the MTDI strap (high at reset = 1.8 V  */
+                                 /* flash); this net carries only pull-DOWNS  */
+                                 /* (MODE's 10k, Q1's R4), so the strap and   */
+                                 /* "rail off" are the same level             */
+#define CART_PIN_nCS_SRAM2  32   /* -> U4D -> cart pin 30 (GBA /CS2), ACTIVE  */
+                                 /* LOW, 10k pull-up = deselected. Above 31:  */
+                                 /* GPIO_OUT1, so not for the hot loop        */
+/* The accessory enable is the same line: cart pin 30, ACTIVE LOW. Its resting
+ * level (high) is GB /RES and GBA /CS2 deasserted, which is also "accessory
+ * not enabled". U4D is outside the mux and runs from CART_VCC, so it reaches a
+ * battery pack that is powering CART_VCC itself, with CART_EN low and the mux
+ * off -- and GPIO32 is an RTC pad, so the level holds through deep sleep. */
+#define CART_PIN_nACC_EN    CART_PIN_nCS_SRAM2
+#define CART_PIN_DATA_OE    27   /* U6 OE, ACTIVE LOW, 10k pull-up = U6 off   */
+                                 /* the bus. Replaces the U23 gate: firmware  */
+                                 /* drives it low with nWR on every write and */
+                                 /* for the GBA burst (A16-A23), else high    */
 #else
+#define CART_PIN_CART_EN    32   /* TPS2116 MODE + (inverted) mux EN          */
 #define CART_PIN_ACC_EN     13   /* accessory mode only, via mux -> CART_D0.  */
                                  /* ACTIVE HIGH: low = accessory not enabled, */
                                  /* which is where the 100k pull-down parks   */
@@ -90,7 +108,8 @@ extern "C" {
 #define CART_PIN_ACC_IN1    35   /* cart pin 31 (VIN/audio), input-only pad   */
 
 /* GPIO32 and 33 are RTC pads with no internal pull at reset, so CART_EN floats
- * until firmware runs. That is safe ONLY because the TPS2116's MODE pin carries
+ * until firmware runs (on v6 it is GPIO12, whose reset pull-down helps, but the
+ * rule is the same). That is safe ONLY because the TPS2116's MODE pin carries
  * a 10k pull-down: without it a floating MODE is an undefined rail. Same for
  * PR1, which must sit HIGH: on the board as built that is a pull-up on
  * MODE_SELECT; after the inverter rework it is PR1's own pull-up to VBAT, with

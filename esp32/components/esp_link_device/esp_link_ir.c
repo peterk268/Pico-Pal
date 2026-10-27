@@ -59,8 +59,15 @@
 
 /* The board this file describes no longer exists: the emitter and the TSOP came
  * off, and their pads are the cart port's now. Repoint these before enabling.
- * GPIO32 is CART_EN -- an IrDA transmit on it cuts cartridge power mid-dump. */
-#if IR_TX_GPIO == CART_PIN_CART_EN || IR_TX_GPIO == CART_PIN_MODE_SEL || \
+ * GPIO32 is CART_EN -- an IrDA transmit on it cuts cartridge power mid-dump --
+ * or, on the real v6, nCS_SRAM2, where it would strobe a GBA save chip. */
+#if CART_RAIL_SPLIT
+#define IR_TX_ON_CART (IR_TX_GPIO == CART_PIN_CART_EN || \
+                       IR_TX_GPIO == CART_PIN_nCS_SRAM2)
+#else
+#define IR_TX_ON_CART (IR_TX_GPIO == CART_PIN_CART_EN)
+#endif
+#if IR_TX_ON_CART || IR_TX_GPIO == CART_PIN_MODE_SEL || \
     IR_RX_GPIO == CART_PIN_ACC_IN1 || IR_RX_GPIO == CART_PIN_ACC_IN0
 #error "esp_link_ir.c still points at the removed on-board IR hardware, whose \
 pads are now cart-port pins. Repoint IR_TX_GPIO/IR_RX_GPIO at the accessory \
