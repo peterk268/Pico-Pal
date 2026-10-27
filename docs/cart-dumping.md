@@ -793,9 +793,9 @@ accessory reads as a stable zero rather than as noise.
 **Planned change: make both pull-UPS.** The two pins become accessory ID straps
 read with the rail off (accessory-port.md §3.3): an unpowered accessory can only
 strap a pin to GND, which a pull-down cannot tell apart from an empty slot.
-**The v6 firmware assumes the pull-ups.** With pull-downs still fitted, every
-slot reads `0 0`, the battery pack, and the console never powers the slot. That
-fails safe, but it means nothing works.
+**The v6 firmware assumes the pull-ups**, and the v6 schematic has them
+(confirmed 2026-10-27). On a board with pull-downs still fitted, every slot
+would read `0 0`, the battery pack, and the console would never power the slot.
 
 ### N1 — the 3.3 V mux passing 5 V is fine (do not "fix" this)
 
@@ -1129,7 +1129,8 @@ only, so a `.gba` dump is for a PC or another device.
   `PWRF_RAIL_SPLIT` bit disagrees with its build.
 - **Status (fw 1.61):** GBA mode, the GBA header probe and the ladder are
   written. Nothing has run on hardware. GBA ROM dumping, ROM size detection and
-  GBA saves are **not** written yet.
+  GBA saves are **not** written yet. `docs/gba-dumping.md` has the plan: P0
+  validates this foundation on the real v6 before any of the rest is built.
 
 ---
 
