@@ -70,7 +70,7 @@ Each signal moves to the pin whose reset state is already its safe state, so nei
   - 1.60: `otg_init()` latches `CART_PIN_OTG` (4) as an output, low first, only with the flag. `esp_link_cart_power()` drives it; see "Cart sessions" below.
   - With the flag at 0, nothing changes: the slot's 5V is USB VBUS, so the console has to be plugged in to touch a cart, exactly as before.
 
-Other ESP outputs considered: GPIO12 (MTDI) picks the flash voltage at boot, so it's unusable. GPIO37/38 are input-only. Driving OTG straight from GPIO5 would need a ~4.7k pull-down to beat its reset pull-up. Doing it through an NMOS inverter would cost a SOT-23 near the crowded USB-C port. The swap avoids both.
+Other ESP outputs considered: GPIO12 (MTDI) picks the flash voltage at boot, so it can only carry a net that idles low with no pull-up on it; v6 spends it on `CART_EN` (cart-dumping.md §7.6.1). GPIO37/38 are input-only. Driving OTG straight from GPIO5 would need a ~4.7k pull-down to beat its reset pull-up. Doing it through an NMOS inverter would cost a SOT-23 near the crowded USB-C port. The swap avoids both.
 
 ## Interlock: boost vs. back-feed
 

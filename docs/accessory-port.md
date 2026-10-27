@@ -23,10 +23,10 @@ everything you are allowed to rely on is below.
 ## 1. The one-paragraph version
 
 You get a **3.3 V rail**, the console's **SPI bus** (with a dedicated chip
-select), its **I²C bus**, **3 buffered outputs**, on v6 boards **16 latched
-outputs** on the old address pins, **2 ID/input pins** that tell
-the console what you are before it powers anything, and an
-**enable out / active-low interrupt in** pair. You do not get a clock, 5 V,
+select), its **I²C bus**, **3 buffered outputs**, on v6 boards a
+**bidirectional GPIO** on pin 22 and **16 latched outputs** on the old address pins,
+**2 ID/input pins** that tell the console what you are before it powers
+anything, and an **enable out / active-low interrupt in** pair. You do not get a clock, 5 V,
 hot-plug, or anything analog. The connector is a standard 32-pin
 Game Boy cartridge edge connector, and the console decides — in software —
 whether the slot is a cartridge port or an accessory port.
@@ -43,7 +43,7 @@ whether the slot is a cartridge port or an accessory port.
 | 4 | /RD | `ACC_OUT0` | out | buffered push-pull |
 | 5 | /CS | `ACC_OUT2` | out | buffered push-pull |
 | 6–21 | A0–A15 | `ACC_A0`–`ACC_A15` (**v6 only**) | out | 16 latched push-pull outputs, updated as one word (§4.5). On v5: not part of this interface — do not connect |
-| 22 | D0 | `ACC_EN` | out | **active high**, held low (not enabled) until firmware raises it |
+| 22 | D0 | `ACC_GPIO` (**v6**) | **bidir** | general-purpose, console input with a 10 kΩ pull-down by default (§4.4). On earlier boards this pin is `ACC_EN`, active high |
 | 23 | D1 | `ACC_nINT` | **in** | **active low**, pulled up console-side |
 | 24 | D2 | `I2C_SCL` | bidir | system I²C, 400 kHz, **shared** |
 | 25 | D3 | `I2C_SDA` | bidir | system I²C, 400 kHz, **shared** |
@@ -51,7 +51,7 @@ whether the slot is a cartridge port or an accessory port.
 | 27 | D5 | `SPI_SCK` | out | system SPI, **shared** |
 | 28 | D6 | `SPI_MOSI` | out | system SPI, **shared** |
 | 29 | D7 | `SPI_MISO` | **in** | system SPI, **shared** — you must Hi-Z it when deselected |
-| 30 | /RES | — | — | pulled to VCC through 10 kΩ; do not drive |
+| 30 | /RES | `nACC_EN` (**v6**) | out | **active low** enable, held high (not enabled) until firmware pulls it low (§3.2). Do not drive it. On earlier boards it is pulled up through 10 kΩ and means nothing |
 | 31 | VIN | `ACC_ID0` | **in** | ID strap or general input, weak console-side pull-up (§3.3) |
 | 32 | GND | GND | — | |
 
@@ -86,10 +86,10 @@ accessory mode.
   read, which an accessory reaches only if it answered neither its ID probe nor
   its straps. The guard is firmware, not hardware, which is why the rule above
   still stands. During that probe pins 3–5 and 6–21 toggle at 3.3 V for a few
-  milliseconds before `ACC_EN` goes high (§3.2), so do not treat activity there
-  as a command until you are enabled. For the same few milliseconds the console
-  also **drives pins 22–29 low** (pin 22 is `ACC_EN`, so you stay disabled) and
-  **pulls pin 30 low**. Until `ACC_EN` goes high, leave pins 23–29 undriven
+  milliseconds before you are enabled (§3.2), so do not treat activity there
+  as a command until you are. For the same few milliseconds the console also
+  **drives pins 22–29 low** during each read burst, while pin 30 stays high, so
+  you stay disabled. Until you are enabled, leave pins 22–29 undriven
   (high-impedance), including `ACC_nINT`.
 
 ### 3.2 Inputs, reset and interrupt
@@ -104,11 +104,18 @@ Drive a data input push-pull, or open-drain against the console's pull-up.
 low to get attention and **hold it until you are acknowledged** — see §5 for why
 it is not a fast interrupt. Open-drain is the natural fit.
 
-**`ACC_EN` (pin 22) is active high and starts low.** The console holds it low
-from power-on until firmware deliberately raises it, so you are *not* enabled by
-default rather than running before the console knows you exist. Treat it as your
-enable, your reset-release, or ignore it — but do not repurpose the pin, and do
-not come up doing anything irreversible before it goes high.
+**`nACC_EN` (pin 30) is active LOW and starts high.** The console holds it high
+from power-on until firmware deliberately pulls it low, so you are *not* enabled
+by default rather than running before the console knows you exist. Treat it as
+your enable, your reset-release (it sits where a Game Boy cartridge has /RES, and
+low-then-high reads the same way), or ignore it — but never drive it, and do not
+come up doing anything irreversible before it goes low. It is driven through a
+buffer that runs from pin 1, so it is only defined while pin 1 is powered.
+
+*Earlier boards (v5, and the v6 bench mockup)* put the enable on **pin 22 as
+`ACC_EN`, active high**, and leave pin 30 pulled up. An accessory that has to
+work on both counts itself enabled when **pin 22 is high OR pin 30 is low**
+(and then gives up `ACC_GPIO`); one built for v6 alone needs only pin 30.
 
 If your accessory can leave any input floating — including while it is still in
 its own reset — put a pull resistor on your board too. The console's are sized
@@ -157,6 +164,20 @@ Rules:
   sits 42 mV above the selected input, and in shutdown the output is high
   impedance (datasheet SLVSFG1A §7.3.4, §7.6.1). So a 3.3 V selection into the
   pack's 5 V is blocked rather than fought.
+- **Battery pack control line: pin 30 (v6).** The console never powers the
+  slot with a pack in, so the data mux stays off and pins 22–29 never reach it.
+  Pin 30 does: its buffer runs from pin 1, which the pack itself is driving.
+  While the pack outputs, pin 30 is a console-to-pack signal at the **pack's 5 V
+  level**, resting high, and the console can hold it through its own deep
+  sleep. Two consequences for a pack design:
+  - **It must come up outputting by default.** Pin 30 cannot turn it on: with
+    the pack's output off, the console's buffer has no power and pin 30 floats.
+  - **If pin 30 switches its output off, the pack must latch off** (until it is
+    re-inserted or its button is pressed). Its output dropping floats pin 30,
+    and a pack that read that as "on" again would cycle.
+
+  What pin 30 low *means* to a pack (stop, change charge current, …) is for the
+  pack's design to define; no console firmware drives it yet.
 - An unpowered real cartridge sits on the pull-ups too: pin 2 is its PHI input,
   pin 31 is unconnected on almost every GB/GBC cartridge. ~30 µA through a CMOS
   input's protection diode is harmless.
@@ -182,8 +203,11 @@ The first two run at **3.3 V**:
    bytes of the Nintendo logo at 0x04, the fixed byte 0x96 at 0xB2, and the
    header complement at 0xBD. The GBA BIOS refuses to boot a cart whose
    complement is wrong. Match → GBA cartridge, stays 3.3 V.
-2. **Accessory by ID (accessory mode, 3.3 V).** Power the slot, raise `ACC_EN`,
-   and see whether the camera's sensor ACKs its I²C address. Its address must
+2. **Accessory by ID (accessory mode, 3.3 V).** Power the slot, enable the
+   accessory (pin 30 low), and see whether the camera's sensor ACKs its I²C
+   address. If a GB cartridge reached this step, pin 30 low is its /RES and only
+   resets the mapper; a GBA cartridge that slipped past step 1 sees /CS2 with no
+   read or write strobe. Its address must
    not be one in §4.2's taken list. Pins 3, 4 and 5 stay high for the whole
    step, so a cartridge that reaches it sees no read and no write cycle. Its
    ROM never drives the shared I²C or SPI lines, and its mapper never sees I²C
@@ -192,12 +216,11 @@ The first two run at **3.3 V**:
    Match → GB/GBC cartridge. **Skipped on code `1 0`.**
 4. **Nothing answered.** Empty slot. Power off.
 
-**Why the GB read comes last, at 5 V.** On the v6 board the data-out register's
-enable is `(RAIL_SELECT OR CS_SRAM2) AND nWR` (cart-dumping.md §7.6.1). At 3.3 V it
-drives pins 22–29 continuously, which a GBA ROM read needs and a GB read cannot
-tolerate. The only 3.3 V way round it asserts pin 30, which is a GB cartridge's
-/RES. So a GB cartridge is only ever read at 5 V, and an accessory gets a chance
-to identify itself before that.
+**Why the GB read comes last, at 5 V.** A GB cartridge is a 5 V part, so it is
+only ever read at 5 V, and an accessory gets a chance to identify itself before
+that. On the v6 board the data-out register has its own enable, `DATA_OE` (ESP
+GPIO27, cart-dumping.md §7.6.1), so its drive no longer depends on the rail or on
+pin 30.
 
 **Step 1 is safe with a GB cartridge inserted** because of a pull-up on
 `CART_A15`. While the address bus is released for the GBA read, A15 floats high
@@ -210,9 +233,8 @@ Pin 5 also goes low during step 1. On a GB cartridge that is the SRAM select,
 but MBC cartridges power up with SRAM disabled.
 
 The data-out register drives pins 22–29 only during the read bursts. Between
-them, GBA mode holds `CS_SRAM2` high, which gates the register off. The cost is
-pin 30 pulled low while idle. On a GBA cart that selects the save chip with no
-strobe. On a GB cart it is /RES, which only resets the mapper.
+them `DATA_OE` is high and pin 30 stays high, so an idle slot has nothing
+selected.
 
 **Fallback if GBA detection proves unreliable:** when step 1 does not answer, the
 dumping screen asks whether the cartridge is Game Boy / Color or GBA before
@@ -312,12 +334,32 @@ the SPI or I²C bus instead, which means it talks to the **main CPU** rather tha
 the co-processor — so it works without keeping the co-processor awake (§5). For
 anything battery-sensitive that is the better trade.
 
-### 4.4 The three general-purpose outputs
+### 4.4 The general-purpose outputs
 
 `ACC_OUT0/1/2` (pins 4, 3, 5) are ordinary buffered push-pull outputs with
 individually-timed edges — chip selects, mode straps, an LED, a strobe. They are
 driven by the co-processor, so see §5 on latency before designing a protocol
 around toggling them.
+
+**`ACC_GPIO` (pin 22, v6 boards only)** is a bidirectional line, freed when the
+enable moved to pin 30. It is a co-processor pin reaching the slot through the
+data mux (a ~2 Ω analog switch), **not** through the level-shifting buffer, so
+it is always 3.3 V and nothing sits between your board and the co-processor.
+
+- **By default the console reads it.** It is an input with a 10 kΩ pull-down for
+  the whole accessory session, so it reads 0 until you drive it. Once you are
+  enabled you may drive it push-pull, or pull it up open-drain-style (3.3 V
+  max). Its level is reported with the other accessory pins (§5 for latency).
+- **The console can drive it instead**, as a fourth general-purpose output, but
+  only for an accessory that has agreed to that: if both ends drive pin 22, they
+  fight. Pick one direction per accessory design.
+- **Until you are enabled, leave it undriven** (§3.1). The console's bring-up
+  self-test strobes it as a cartridge-register clock, and it refuses to run
+  while an accessory is enabled.
+
+> **Status: firmware not built yet** for setting `ACC_OUT0/1/2` or driving
+> `ACC_GPIO` from a command; the outputs sit at their parked levels and
+> `ACC_GPIO` is input-only for now.
 
 ### 4.5 The sixteen latched outputs (v6 boards only)
 
@@ -355,7 +397,7 @@ latency:
 | Signal | Terminates at | Latency |
 |--------|---------------|---------|
 | `I2C_*`, `SPI_*` | **RP2350** (the main CPU) | direct, microseconds |
-| `ACC_OUT0/1/2`, `ACC_A0–A15`, `ACC_EN`, `ACC_nINT`, `ACC_ID0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
+| `ACC_OUT0/1/2`, `ACC_GPIO`, `ACC_A0–A15`, `nACC_EN`, `ACC_nINT`, `ACC_ID0/1`, pin 1 | **ESP32 co-processor** | a link round trip, ~1 ms, and only while the ESP is powered |
 
 The ESP32 is **normally powered down** to save battery and is woken only when
 something needs it. So:
@@ -392,7 +434,8 @@ something needs it. So:
 - [ ] ID straps set for your accessory, 10 kΩ to GND, and none on a pin you read data from (§3.3)
 - [ ] Recommended: survives 5 V on pin 1 — supply-tolerant parts, or a ≥ 6 V-input 3.3 V regulator (§3.1)
 - [ ] Pull resistors on every line you may leave floating (§3.2)
-- [ ] `ACC_nINT` treated as **active low**, `ACC_EN` as **active high** (§3.2)
+- [ ] `ACC_nINT` treated as **active low**, `nACC_EN` (pin 30) as **active low** — or `ACC_EN` (pin 22) as active high if you also target earlier boards (§3.2)
+- [ ] Pin 30 never driven by you (§2); pin 22 driven only once enabled, and only if your design owns its direction (§4.4)
 - [ ] Pins 6–21 used only as inputs to your board, v6 only, within the drive limits — or not connected at all (§4.5)
 - [ ] `SPI_MISO` tri-states when `SPI_nCS` is high (§4.1)
 - [ ] I²C address does not collide (§4.2) and preferably is selectable

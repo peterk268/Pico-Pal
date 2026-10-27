@@ -493,9 +493,10 @@ typedef struct {
  * first life, and finding its ceiling must not cost a lockstep firmware version
  * bump on both chips (same reasoning as esp_link_sd_take_t.clock_hz). 0 => the
  * ESP default. Ignored for PWR_OFF. */
-/* CART_POWER flags (fw 1.57+; an older ESP ignores the byte, so ACC_EN simply
- * stays low on one). */
-#define ESP_LINK_CART_PWRF_ACC_EN   0x01u  /* ACCESSORY mode: raise ACC_EN (D0)  */
+/* CART_POWER flags (fw 1.57+; an older ESP ignores the byte, so the accessory
+ * simply stays disabled on one). ACC_EN is the accessory enable, whichever pin
+ * carries it: D0 (pin 22) high before v6, nACC_EN (pin 30) LOW on v6. */
+#define ESP_LINK_CART_PWRF_ACC_EN   0x01u  /* ACCESSORY mode: enable accessory   */
 /* fw 1.58+: the board has the PR1 inverter rework, so MODE_SELECT LOW (not
  * high) parks the TPS2116 in shutdown. A board constant (board_rev.h
  * BOARD_CART_PR1_INVERTED), sent on EVERY CART_POWER. */
@@ -509,8 +510,10 @@ typedef struct {
 #define ESP_LINK_CART_PWRF_OTG      0x04u
 /* fw 1.61+: the real v6 board. RAIL_SELECT (ESP GPIO13, through the PR1
  * inverter) picks the rail and MODE_SELECT only steers the mux; ADD_OE (GPIO15)
- * gates the address drivers; CS_SRAM2 (GPIO27) drives cart pin 30; ACC_EN shares
- * GPIO22 with LATCH_OUT; the fat-pipe CS moved to GPIO38. A board constant
+ * gates the address drivers; CART_EN moved to GPIO12; nCS_SRAM2 (GPIO32,
+ * through U4D) drives cart pin 30, which is also the accessory enable (active
+ * low); DATA_OE (GPIO27) enables U6; pin 22 is ACC_GPIO (bidirectional) on
+ * GPIO22, shared with LATCH_OUT; the fat-pipe CS moved to GPIO38. A board constant
  * (board_rev.h BOARD_CART_RAIL_SPLIT), sent on EVERY CART_POWER.
  *
  * Unlike PR1_INV and OTG this one is ALSO compiled into the ESP image
@@ -776,12 +779,15 @@ typedef struct {
     uint16_t acc_pins;
 } esp_link_cart_status_t;
 
-#define ESP_LINK_CART_ACC_PIN_EN     0x0001u  /* ACC_EN as driven (D0, pin 22)   */
+#define ESP_LINK_CART_ACC_PIN_EN     0x0001u  /* accessory ENABLED, as driven:   */
+                                               /* pin 22 high, v6 pin 30 low    */
 #define ESP_LINK_CART_ACC_PIN_nINT   0x0002u  /* ACC_nINT level (D1, pin 23)     */
 /* Named before the schematic settled; the schematic (and the docs) call pin 2
  * ACC_ID1 and pin 31 ACC_ID0, so the strap code "ID1 ID0" reads IN0 then IN1. */
 #define ESP_LINK_CART_ACC_PIN_IN0    0x0004u  /* ACC_ID1 level (pin 2)           */
 #define ESP_LINK_CART_ACC_PIN_IN1    0x0008u  /* ACC_ID0 level (pin 31)          */
+#define ESP_LINK_CART_ACC_PIN_GPIO   0x0010u  /* ACC_GPIO level (pin 22): v6, in */
+                                               /* ACCESSORY mode only, else 0   */
 #define ESP_LINK_CART_ACC_PIN_VALID  0x8000u  /* the ESP sampled these at all    */
 
 #define ESP_LINK_CART_TUNE_RAN       0x01u  /* the ladder ran (max clock > 10 MHz) */

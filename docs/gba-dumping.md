@@ -24,8 +24,8 @@ accessory contract: `docs/accessory-port.md` §3.3.1.
   if the embedded image is for the other board, and the ESP refuses any
   CART_POWER whose board flag disagrees with its build.
 - `ESP_LINK_CART_PWR_GBA`: 3.3 V with the shift registers on the slot.
-  `CS_SRAM2` stays high between bursts, so U6 only drives pins 22–29 during a
-  read.
+  `DATA_OE` (U6's own enable, GPIO27) is low only for a burst, so U6 only
+  drives pins 22–29 during a read. `nCS_SRAM2` stays high (pin 30 deasserted).
 - `CART_GBA_PROBE` reads the first 0xC0 bytes. It checks the first 8 logo
   bytes, the fixed 0x96 at 0xB2 and the header complement.
 - `esp_link_cart_identify()` runs in front of every 5 V request: straps, then
@@ -55,9 +55,9 @@ Build: ESP `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=61
 | Step | What | Pass |
 |---|---|---|
 | P0.1 | Boot. The ESP reflashes to 1.61. Use BT or WiFi transfer so the fat pipe runs, and use the SD card while the ESP is powered | The CS on GPIO38 works: SPI stats count CS edges. SD works with the ESP up, so MISO isn't fighting the bus |
-| P0.2 | Meter the slot in each mode (OFF / ACCESSORY / GBA / CART), and with the ESP held in reset. Scope `RAIL_SELECT`, `ADD_OE` and `CS_SRAM2` from power-up | 0 / 3.3 / 3.3 / 5.0 V, and 0 V in reset. Pins sit at their pull levels until the first CART_POWER |
+| P0.2 | Meter the slot in each mode (OFF / ACCESSORY / GBA / CART), and with the ESP held in reset. Scope `CART_EN`, `RAIL_SELECT`, `ADD_OE`, `nCS_SRAM2` and `DATA_OE` from power-up | 0 / 3.3 / 3.3 / 5.0 V, and 0 V in reset. Pins sit at their pull levels until the first CART_POWER. `CART_EN` is the GPIO12 (MTDI) strap: it must read low at every ESP reset, or the ESP boot-loops on 1.8 V flash. Watch it through a few ESP resets with the slot powered |
 | P0.3 | Straps: empty slot, then a jig with 10 k to GND on pin 31, pin 2, and both | `11`, `10`, `01`, `00` in the `ladder: straps` log line. `00` and `01` never power the slot |
-| P0.4 | Step B self-test in ACCESSORY mode | 16 patterns, 0 mismatches. U6 is always on in ACCESSORY mode on v6, so this is a new condition |
+| P0.4 | Step B self-test in ACCESSORY mode | 16 patterns, 0 mismatches. U6 drives only while `WR_LO()` holds nWR and `DATA_OE` low, as on v5 |
 | P0.5 | GB regression: Red repro dump, save round trip (step F), Play Cartridge, on battery (OTG) and on a charger | `crc32=709214AE`, F passes, the game plays. The ladder logs `straps 11` and no GBA header before every 5 V session |
 | P0.6 | A real GBA cart in the slot, probed 20 times | `[esp_link] GBA: OK` with the right title and code every time. `word0` is the ARM branch at 0x00. If it comes back byte-swapped or bit-mirrored, fix the unpack in `gba_read_rom()`, not the hardware |
 | P0.7 | A GB cart with a save in the slot: dump the save, run the ladder 50 times, dump again. Scope A15 and pins 22–29 during step 1 | The save CRC is identical. A15 crosses VIH well inside 10 µs, and pins 22–29 show no mid-rail fighting |
@@ -159,7 +159,7 @@ passes:
 
 | Type | Size | How on this bus |
 |---|---|---|
-| SRAM / FRAM | 32 KB (64 KB rare) | `CS_SRAM2` high (pin 30 = /CS2 low), address on AD0–AD15 with `ADD_OE` low, data on pins 22–29 through U5, /RD strobe. The U6 gate takes itself off the bus when `CS_SRAM2` is high, so this needs no hardware change |
+| SRAM / FRAM | 32 KB (64 KB rare) | `nCS_SRAM2` low (pin 30 = /CS2 low), address on AD0–AD15 with `ADD_OE` low, data on pins 22–29 through U5, /RD strobe. `DATA_OE` stays high so U6 is off pins 22–29; a save write drives them through U6 with `DATA_OE` and nWR low together (`WR_LO()`) |
 | Flash | 64 KB, 128 KB banked | Reads like SRAM. A 128 KB part switches banks with 0x5555=AA, 0x2AAA=55, 0x5555=B0, 0x0000=bank. Known IDs: Atmel 1F3D, Macronix C21C / C209, Panasonic 321B, SST BFD4, Sanyo 6213 |
 | EEPROM | 512 B / 8 KB | A bit-serial protocol on AD0 over the **ROM** bus. It's selected by a high ROM address: A23 on carts up to 16 MB, the last 256 bytes on 32 MB carts (GBATEK). Read: request `11` + address + `0`, then 68 bits, of which the first 4 are ignored. This needs ROM-bus WRITES with data on AD0, i.e. `ADD_OE` low during /WR |
 
@@ -167,7 +167,7 @@ passes:
 order against mGBA before calling it done.
 
 **Write side (restore) is a later sub-phase, P2b.** It copies the GB §5.2
-discipline: Flash is never left in command mode, and `CS_SRAM2` is dropped
+discipline: Flash is never left in command mode, and `nCS_SRAM2` is raised
 before the rail goes. It starts with a round trip on a cart you don't care
 about, as GB step F did.
 

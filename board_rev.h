@@ -147,9 +147,11 @@
 /* 1 = the GBA rail split (docs/cart-dumping.md 7.6): RAIL_SELECT on ESP GPIO13
  * picks the slot's rail through the PR1 inverter and MODE_SELECT only steers the
  * data mux, so the slot can sit at 3.3 V with the shift registers on it -- the
- * GBA bus. Comes with ADD_OE (GPIO15) on the address drivers, CS_SRAM2 (GPIO27)
- * on cart pin 30, ACC_EN moved onto GPIO22 beside LATCH_OUT, the AD0-AD15 read
- * chain into U5, and the ESP's fat-pipe CS moved from GPIO27 to GPIO38.
+ * GBA bus. Comes with ADD_OE (GPIO15) on the address drivers, CART_EN moved to
+ * GPIO12, nCS_SRAM2 (GPIO32, via U4D) on cart pin 30 -- also the accessory
+ * enable, active low -- DATA_OE (GPIO27) on U6 in place of a gate, cart pin 22
+ * freed as ACC_GPIO (GPIO22, shared with LATCH_OUT), the AD0-AD15 read chain
+ * into U5, and the ESP's fat-pipe CS moved from GPIO27 to GPIO38.
  * With it, nothing puts 5 V on the slot until the probe ladder in
  * esp_link_cart_identify() has looked at 3.3 V first (docs/accessory-port.md
  * 3.3.1). Sent to the ESP with every CART_POWER, AND compiled into the ESP image

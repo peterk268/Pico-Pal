@@ -1774,6 +1774,33 @@ static uint16_t acc_pins_now(void)
     return st.acc_pins;
 }
 
+/* Where the accessory enable is: D0 (pin 22) HIGH before v6; on v6 nACC_EN,
+ * pin 30, LOW, and pin 22 is ACC_GPIO, bidirectional and a console INPUT until
+ * a command says otherwise (docs/accessory-port.md 3.2, 4.4). The status bit is
+ * "enabled", whichever pin and polarity carries it. */
+#if BOARD_CART_RAIL_SPLIT
+#define ACC_EN_NAME      "nACC_EN(30)"
+#define ACC_EN_ON_TXT    "LOW(enabled)"
+#define ACC_EN_OFF_TXT   "high(off)"
+#define ACC_EN_STEP      "pin 30 = nACC_EN, D0 = ACC_GPIO"
+#define ACC_EN_METER_ON  "/RES (pin 30) = 0 V    (nACC_EN, driven low = enabled)\n" \
+                         "[acc]   METER: D0 (pin 22) = 0 V      (ACC_GPIO, an input: " \
+                         "10k pull-down)\n" \
+                         "[acc]   Then tie D0 (pin 22) to VDD (pin 1): the log must " \
+                         "print D0/ACC_GPIO(22)=1,\n" \
+                         "[acc]   and 0 again when you let go.\n"
+#define ACC_EN_METER_OFF "/RES (pin 30) = 3.3 V  (nACC_EN must come back HIGH)\n"
+#define ACC_OFF_METER    "VDD (pin 1) = 0 V, /RES (pin 30) = 0 V, D0 (pin 22) = 0 V\n"
+#else
+#define ACC_EN_NAME      "D0/ACC_EN(22)"
+#define ACC_EN_ON_TXT    "HIGH"
+#define ACC_EN_OFF_TXT   "low"
+#define ACC_EN_STEP      "D0 = ACC_EN"
+#define ACC_EN_METER_ON  "D0 (pin 22) = 3.3 V  (ACC_EN, driven high)\n"
+#define ACC_EN_METER_OFF "D0 (pin 22) = 0 V    (ACC_EN must come back DOWN)\n"
+#define ACC_OFF_METER    "VDD (pin 1) = 0 V, D0 (pin 22) = 0 V\n"
+#endif
+
 static void acc_print_pins(const char *tag, uint16_t p)
 {
     if (p == 0xFFFFu) {
@@ -1785,13 +1812,21 @@ static void acc_print_pins(const char *tag, uint16_t p)
                tag);
         return;
     }
-    printf("[acc]   %s: D0/ACC_EN(22)=%s  D1/ACC_nINT(23)=%s  "
-           "PHI/IN0(2)=%u  AUD/IN1(31)=%u\n",
+    printf("[acc]   %s: " ACC_EN_NAME "=%s  D1/ACC_nINT(23)=%s  "
+           "PHI/IN0(2)=%u  AUD/IN1(31)=%u"
+#if BOARD_CART_RAIL_SPLIT
+           "  D0/ACC_GPIO(22)=%u"
+#endif
+           "\n",
            tag,
-           (p & ESP_LINK_CART_ACC_PIN_EN)   ? "HIGH" : "low",
+           (p & ESP_LINK_CART_ACC_PIN_EN)   ? ACC_EN_ON_TXT : ACC_EN_OFF_TXT,
            (p & ESP_LINK_CART_ACC_PIN_nINT) ? "high(idle)" : "LOW(asserted)",
            !!(p & ESP_LINK_CART_ACC_PIN_IN0),
-           !!(p & ESP_LINK_CART_ACC_PIN_IN1));
+           !!(p & ESP_LINK_CART_ACC_PIN_IN1)
+#if BOARD_CART_RAIL_SPLIT
+           , !!(p & ESP_LINK_CART_ACC_PIN_GPIO)
+#endif
+           );
 }
 
 /* Swallow whatever is queued -- a terminal's CR+LF, or keys mashed while a
@@ -2009,12 +2044,12 @@ void esp_link_acc_port_test(void)
     acc_print_pins("now", last);
     ACC_NEXT(true, -1, &last);
 
-    ACC_STEP(3, "D0 = ACC_EN");
-    ACC_METER("D0 (pin 22) = 3.3 V  (ACC_EN, driven high)\n");
+    ACC_STEP(3, ACC_EN_STEP);
+    ACC_METER(ACC_EN_METER_ON);
     if (last != 0xFFFFu && (last & ESP_LINK_CART_ACC_PIN_VALID) &&
         !(last & ESP_LINK_CART_ACC_PIN_EN)) {
-        printf("[acc]   FAIL: the ESP reports ACC_EN low after being asked to "
-               "raise it\n");
+        printf("[acc]   FAIL: the ESP reports the accessory NOT enabled after "
+               "being asked to enable it\n");
     }
     ACC_NEXT(true, -1, &last);
 
@@ -2092,7 +2127,7 @@ void esp_link_acc_port_test(void)
 
     ACC_STEP(12, "ACC_EN released, slot still on");
     if (acc_power(ESP_LINK_CART_PWR_ACCESSORY, 0, "ACC_EN low")) {
-        ACC_METER("D0 (pin 22) = 0 V    (ACC_EN must come back DOWN)\n");
+        ACC_METER(ACC_EN_METER_OFF);
         ACC_METER("VDD (pin 1) still 3.3 V\n");
         last = acc_pins_now();
         acc_print_pins("now", last);
@@ -2105,7 +2140,7 @@ quit:
         printf("[acc] *** WARNING: the slot may still be POWERED.\n");
     }
     esp_link_dump_cart_status();
-    ACC_METER("VDD (pin 1) = 0 V, D0 (pin 22) = 0 V\n");
+    ACC_METER(ACC_OFF_METER);
     acc_wait(false, -1, false, NULL);
     printf("===== ACCESSORY PORT TEST DONE =====\n\n");
 }

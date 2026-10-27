@@ -48,7 +48,7 @@ void esp_link_spi_get_stats(esp_link_spi_stats_payload_t *out);
 #define ESP_SPI_SLAVE_MISO_GPIO 26      /* RP2350 GPIO4 (MISO) */
 #endif
 /* The real v6 board (idf.py -DCART_RAIL_SPLIT=1, esp_link_cart.h) gives GPIO27
- * to the cart's CS_SRAM2 and moves this CS to GPIO38, an input-only pad -- which
+ * to the cart's DATA_OE (U6) and moves this CS to GPIO38, an input-only pad -- which
  * a slave's CS only ever needs to be. Above 31, so its level is in GPIO_IN1. */
 #ifndef ESP_SPI_SLAVE_CS_GPIO
 #if defined(CART_RAIL_SPLIT) && CART_RAIL_SPLIT

@@ -25,10 +25,20 @@ CART_AUDIO    I35      I    J1.31  (VIN, accessory input only)
 Do NOT use for this sheet:
   IO0, IO1, IO3, IO14, IO25, IO26, IO27   link, SPI slave, boot strap
   IO6, IO7, IO8, IO11, IO16, IO17         in-package flash
-  IO12                                    MTDI / VDD_SDIO select
+  IO12                                    MTDI / VDD_SDIO select (v6: CART_EN
+                                          ONLY -- idles low, NO pull-up ever)
 Taken off this sheet:  IO2 = BACK_FEED (2nd TPS2116 EN), IO4 = BQ25616J OTG
                        (active high; 100k to GND at the BQ pin).
 Spare after this sheet: IO15 (out), I37, I38 (in only).
+v6 rail split (cart-dumping.md 7.6.1) re-assigns: IO13 RAIL_SELECT, IO15 ADD_OE,
+IO12 CART_EN (moved off IO32; same net, MODE 10k + R4 pull-downs only),
+IO32 nCS_SRAM2 (10k pull-up to 3V3) -> U4D A pin 12 -> U4D Y -> J1.30, U4D OE
+pin 13 -> GND (Q5, its 100k and R2 REMOVED), IO27 DATA_OE -> U6 pin 13 (10k
+pull-up; nWR no longer goes to U6 OE, and there is NO U23 gate), IO22 ACC_GPIO
+(J1.22, bidirectional accessory GPIO) + LATCH_OUT, the accessory enable is J1.30 =
+nACC_EN (the nCS_SRAM2 line, active low), fat-pipe CS -> I38.
+Spare on v6: I37 (in only). No ESP outputs left; accessories gain J1.22.
+Reserve if desperate: put U23 back to free IO27 (cart-dumping.md 7.6.1).
 
 --- TO RP2350 / SYSTEM BUSES ---------------------------------------------------
 NET           GOES TO                              NOTE
@@ -103,6 +113,7 @@ U6, U7, U8  pin 10  SRCLR  -> CART_VCC     (done) floating = random clears
 U4A pin 1, U4B pin 4, U4C pin 10  (OE) -> GND      (already done)
 U4D pin 13  (OE)           -> CART_VCC     (done) unused gate, output off
 U4D pin 12  (A)            -> GND          (done) no floating input
+  v6: U4D is nCS_SRAM2 -> J1.30. OE -> GND, A <- IO32 (10k pull-up to 3V3).
 U5  pin 10  DS             -> tied         unused serial input, either rail
 U5  pin 15  CE             -> GND          (already done)
 U7, U8      pin 13  OE     -> GND          address outputs always enabled
@@ -116,7 +127,8 @@ noise margin at 5 V.
 BIAS RESISTORS
 ================================================================================
 NET               R              WHY
-U3 MODE           10k-100k GND   CRITICAL. IO32 has no reset pull. Without it
+U3 MODE           10k-100k GND   CRITICAL. IO32 has no reset pull (v6: IO12,
+                                 whose MTDI strap ALSO needs this net low). Without it
   (= CART_EN)                    the rail is undefined whenever the ESP is in
                                  reset or being flashed. MODE low = shutdown.
                                  R4 (100k on Q1's gate) is already on this net.
@@ -130,7 +142,9 @@ nRD               10k 3V3        On IO5 its reset pull-UP agrees; the 10k holds
                                  with a ~45k pull-DOWN.)
 nWR, CS_SRAM      10k-100k 3V3   IO9/IO10 reset with internal pull-ups already
 LATCH_ADD         10k-100k GND   no spurious RCLK before firmware runs
-LATCH_OUT         10k-100k GND   same
+LATCH_OUT         10k-100k GND   same. v6: 10k, REQUIRED -- the same net is
+                                 ACC_GPIO (J1.22), an ESP INPUT all through
+                                 accessory mode, and this is its only pull
 SHF_CLK           10k-100k GND   matches SPI mode 0 idle
 LATCH_IN          10k 3V3        R3, already fitted. PL idles high
 ACC_nINT  (I34)   100k 3V3       ACTIVE LOW. I34 has NO internal pull available.
@@ -161,7 +175,7 @@ J1 PIN USE
  27 D5          data                         SPI_CLK
  28 D6          data                         SPI_MOSI
  29 D7          data                         SPI_MISO
- 30 /RES        held high via R2 10k to CART_VCC
+ 30 /RES        held high via R2 10k to CART_VCC (v6: driven high by U4D)
  31 VIN         unused                       ESP I35 input
  32 GND         GND
 
