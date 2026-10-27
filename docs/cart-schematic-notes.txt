@@ -54,7 +54,7 @@ SPI_nCS       IO expander P17 (IOX_ACCESSORY_nCS)  active low. NOT an RP2350
 --- POWER ----------------------------------------------------------------------
 5V        -> U3 pin 3 (VIN1)
 3V3       -> U3 pin 1 (VIN2), U1 + U2 pin 16 (VDD), U5 pin 16 (VCC)
-CART_VCC  <- U3 pin 2 (VOUT)  -> J1.1, U4 pin 14, U6/U7/U8 pin 16, R2
+CART_VCC  <- U3 pin 2 (VOUT)  -> J1.1, U4 pin 14, U6/U7/U8 pin 16, R2 (not v6)
 
 U1/U2 VDD is 3V3 ON PURPOSE even though they pass 5V: TMUX1574 is specified
 for beyond-supply operation, 0 V to VDD x 2 capped at 5.5 V, with RON spec'd
@@ -153,6 +153,15 @@ ACC_nINT  (I34)   100k 3V3       ACTIVE LOW. I34 has NO internal pull available.
 ACC_EN    (IO13)  100k GND       ACTIVE HIGH. Low = accessory not enabled,
                                  which is where it must sit before firmware
                                  runs. CHECK THE POLARITY OF R14/R15.
+                                 (v5/mockup only. On v6 this net is ACC_GPIO,
+                                 covered by LATCH_OUT's 10k.)
+v6: nCS_SRAM2     10k 3V3        REQUIRED. IO32 has no reset pull. High = GBA
+  (IO32 = nACC_EN)               /CS2 deselected, GB /RES released AND
+                                 accessory not enabled, through U4D.
+v6: DATA_OE (IO27) 10k 3V3       REQUIRED. U6 OE, active low: high = U6 off
+                                 the bus while the ESP is in reset/flashing.
+v6: CART_EN (IO12) NO PULL-UP    MTDI strap. Only the MODE/R4 pull-downs.
+                                 Anything pulling up = ESP boot-loops.
 CART_CLK  (I36)   100k GND       input-only pad, no internal pull
 CART_AUDIO (I35)  100k GND       input-only pad, no internal pull
 

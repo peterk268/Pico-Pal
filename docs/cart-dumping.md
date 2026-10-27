@@ -780,15 +780,17 @@ and **100 k works everywhere except where it has to beat an internal pull**:
 
 | Net | Resistor | Why |
 |-----|----------|-----|
-| TPS2116 `MODE` (`CART_EN`) | **10–100 k to GND** (R4's 100 k is already on this net) | **The critical one.** GPIO32 has no reset pull, so without this the rail state is undefined whenever the ESP is unpowered, in reset, or being flashed. `MODE` low is shutdown |
+| TPS2116 `MODE` (`CART_EN`) | **10–100 k to GND** (R4's 100 k is already on this net) | **The critical one.** GPIO32 has no reset pull, so without this the rail state is undefined whenever the ESP is unpowered, in reset, or being flashed. `MODE` low is shutdown. On v6 `CART_EN` is GPIO12, the MTDI strap: this pull-down also sets the 3.3 V flash, so **nothing on this net may pull up** |
 | TPS2116 `PR1` (`MODE_SELECT`) | **10–100 k to 3V3** | `MODE` low + `PR1` low is *auto* mode = **whichever input is higher = 5 V**. The pull-up keeps the shutdown corner. **To 3V3, not 5 V**: a 5 V pull-up sits 5 V on GPIO33 whenever the ESP is not driving it low, and no ESP32 pad is 5 V tolerant — its absolute max is VDD+0.3 |
 | `LATCH_ADD`, `LATCH_OUT` | 10 k to GND | idle low = no spurious `RCLK` edge latching garbage onto the address bus before firmware runs. On v6 `LATCH_OUT`'s is **required**: the same net is `ACC_GPIO`, an ESP input all through accessory mode |
 | `LATCH_IN` | 10 k to 3V3 (**R3, exists**) | `PL` is active low; high = "not loading" |
 | `SHF_CLK` | 10 k to GND | matches SPI mode 0's idle level |
-| `nRD`, `nWR`, `CS_SRAM` | **10 k** (`nRD`) / 10–100 k to 3V3 | deasserted by default. `nRD` on GPIO4 (pre-v6) resets with an internal *pull-down*, i.e. the read strobe asserted; the external 10 k beats the ~45 k internal comfortably. On v6 (GPIO5) it agrees with the internal pull-up. `nWR`'s pull-up also holds U6's `OE` high, keeping the data-out register off the bus |
+| `nRD`, `nWR`, `CS_SRAM` | **10 k** (`nRD`) / 10–100 k to 3V3 | deasserted by default. `nRD` on GPIO4 (pre-v6) resets with an internal *pull-down*, i.e. the read strobe asserted; the external 10 k beats the ~45 k internal comfortably. On v6 (GPIO5) it agrees with the internal pull-up. `nWR`'s pull-up also holds U6's `OE` high, keeping the data-out register off the bus (v6: `DATA_OE`'s own pull-up does, row below) |
 | mux `EN` | 100 k to 3V3 (**R1, exists**) | muxes disabled until `CART_EN` says otherwise |
 | `ACC_nINT` (ESP side, GPIO34) | 100 k to 3V3 (**R14/R15 — confirm polarity**) | GPIO34 has **no internal pull available at all**. Put it on the ESP side of the mux, not the connector side: then the pin is defined even with the port disabled, the accessory still gets its pull-up through the mux's 2 Ω, and the cart data bus is unloaded in cart mode. **Active low** |
-| `ACC_EN` (ESP side, GPIO13) | 100 k to GND (**R14/R15 — confirm polarity**) | GPIO13 floats until firmware drives it. **Active high**, so low = not enabled, which is where it must sit before firmware runs |
+| `ACC_EN` (ESP side, GPIO13) | 100 k to GND (**R14/R15 — confirm polarity**) | GPIO13 floats until firmware drives it. **Active high**, so low = not enabled, which is where it must sit before firmware runs. v5/mockup only: on v6 this net is `ACC_GPIO`, covered by `LATCH_OUT`'s 10 k |
+| v6: `nCS_SRAM2` = `nACC_EN` (GPIO32) | **10 k to 3V3, required** | GPIO32 has no reset pull. High through U4D = GBA /CS2 deselected, GB /RES released, accessory not enabled |
+| v6: `DATA_OE` (GPIO27) | **10 k to 3V3, required** | U6 `OE`, active low. High = data-out register off pins 22–29 whenever the ESP is in reset or being flashed |
 | `ACC_ID1`/`ACC_ID0` (GPIO36/35) | 100 k to GND — **planned: 100 k to 3V3** | see below |
 
 One caveat on that last row: **GPIO39 is now MISO**, so only GPIO36 (cart pin 2)
@@ -1084,7 +1086,7 @@ the next 16-bit halfword, auto-incrementing within a 128 KB block.
    only drives during a write strobe. It needs its own enable.
 4. **Pin 30 (/CS2) is tied high through R2.** Fine for ROM dumps and for EEPROM
    saves (those go over the ROM bus). SRAM and Flash saves need it driven — the
-   unused U4D gate is the obvious buffer.
+   unused U4D gate is the obvious buffer. (v6: done that way, §7.6.1.)
 5. **GPIO budget.** That is ~4 new control lines (rail select, U7/U8 `OE`, U6
    `OE`, /CS2) against one free output (GPIO15 — §2.1; GPIO5 is `nRD` on v6). The enables
    only change once per 128 KB block, so a control '595 or an I/O expander is

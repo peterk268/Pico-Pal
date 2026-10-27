@@ -2033,8 +2033,8 @@ void esp_link_acc_port_test(void)
     acc_print_pins("now", last);
     ACC_NEXT(true, -1, &last);
 
-    /* ---- Rail ON + ACC_EN, then the static levels one at a time --------- */
-    ACC_STEP(2, "slot ON at 3.3 V, ACC_EN raised");
+    /* ---- Rail ON + enable, then the static levels one at a time --------- */
+    ACC_STEP(2, "slot ON at 3.3 V, accessory enabled");
     if (!acc_power(ESP_LINK_CART_PWR_ACCESSORY, ESP_LINK_CART_PWRF_ACC_EN,
                    "accessory mode")) {
         goto quit;
@@ -2125,8 +2125,8 @@ void esp_link_acc_port_test(void)
         printf("[acc]   Remove the jumper.\n");
     }
 
-    ACC_STEP(12, "ACC_EN released, slot still on");
-    if (acc_power(ESP_LINK_CART_PWR_ACCESSORY, 0, "ACC_EN low")) {
+    ACC_STEP(12, "accessory disabled, slot still on");
+    if (acc_power(ESP_LINK_CART_PWR_ACCESSORY, 0, "accessory disabled")) {
         ACC_METER(ACC_EN_METER_OFF);
         ACC_METER("VDD (pin 1) still 3.3 V\n");
         last = acc_pins_now();

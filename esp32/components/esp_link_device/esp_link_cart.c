@@ -212,8 +212,9 @@ static void pins_init(void)
      * GPIO32 is v6's nCS_SRAM2, which reaches the slot only through U4, on a
      * rail that CART_EN's pull-down is holding off.
      * With CART_RAIL_SPLIT, ACC_GPIO below IS LATCH_OUT, already in the mask,
-     * and both want low; ACCESSORY mode turns it into an input (acc_gpio_*). The v6 accessory enable is nCS_SRAM2's pin, so it
-     * waits for rail_split_init with the others (acc_en_set). */
+     * and both want low; ACCESSORY mode turns it into an input (acc_gpio_*).
+     * The v6 accessory enable is nCS_SRAM2's pin, so it waits for
+     * rail_split_init with the others (acc_en_set). */
 
     /* Levels BEFORE direction: an output pin briefly driving its reset level is
      * a glitch on the cart connector, and CART_EN's glitch is "5 V for a few
