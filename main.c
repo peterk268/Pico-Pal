@@ -235,7 +235,6 @@ int main(void)
 	// Set up sleep interrupt asap.
 	// #warning "We'll come back to this at some point... well not really cause now we got power hold"
 	// setup_switch_sleep();
-	sleep_ms(10);
 
 	watchdog_update();
 
