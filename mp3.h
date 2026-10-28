@@ -110,15 +110,14 @@
 // the reaction time alone overshot by a letter (J on screen -> release on K).
 #define NAV_LETTER_REPEAT_MS         500
 // The iPod-style letter box shown over the list while letters are jumping: the
-// letter in the 28px UI font on the music accent. The border keeps it apart
-// from the selected row's highlight (the same accent) when it sits over it.
-// For a white box instead: BG 0xFFFFFF, FG ACCENT_COLOR, BORDER ACCENT_COLOR.
+// letter in the 28px UI font on a translucent music accent, no border (a solid
+// frame over a see-through fill read as text being cut off).
+// For a white box instead: BG 0xFFFFFF, FG ACCENT_COLOR.
 // It stays up LINGER after the button is let go, then goes.
 #define MP3_LETTER_BOX_SIZE           60
 #define MP3_LETTER_BOX_BG             ACCENT_COLOR
-#define MP3_LETTER_BOX_OPA            LV_OPA_80   // fill only; letter + border stay solid
+#define MP3_LETTER_BOX_OPA            LV_OPA_80   // fill only; the letter stays solid
 #define MP3_LETTER_BOX_FG             0xFFFFFF
-#define MP3_LETTER_BOX_BORDER         0xFFFFFF
 #define MP3_LETTER_BOX_LINGER_MS     500
 
 // Maximum playlist size and path length.
@@ -4095,8 +4094,6 @@ static void mp3_letter_box_show(char key)
         lv_obj_set_style_radius(box, 10, 0);
         lv_obj_set_style_bg_color(box, lv_color_hex(MP3_LETTER_BOX_BG), 0);
         lv_obj_set_style_bg_opa(box, MP3_LETTER_BOX_OPA, 0);
-        lv_obj_set_style_border_width(box, 2, 0);
-        lv_obj_set_style_border_color(box, lv_color_hex(MP3_LETTER_BOX_BORDER), 0);
         lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(box, mp3_letter_box_deleted_cb, LV_EVENT_DELETE, NULL);
 
