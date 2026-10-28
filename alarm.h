@@ -678,7 +678,7 @@ static alarm_ui_t alarm_create_ui(const alarm_settings_t *s,
     lv_obj_align(ui.countdown_lbl, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT1);
 
     lv_obj_t *hint = lv_label_create(scr);
-    lv_label_set_text(hint, "START: set   SELECT: help");
+    lv_label_set_text(hint, "SELECT: help   START: set");
     lv_obj_set_style_text_color(hint, lv_color_hex(ALARM_COLOR_DIM), 0);
     lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, ALARM_Y_HINT2);
 
