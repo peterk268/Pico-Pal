@@ -3104,8 +3104,14 @@ static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
     return true;
 }
 
+// Set by load_cart_rom_file() when the ROM isn't on the card at all (deleted or
+// moved since it was last played), as opposed to a card that failed to read it.
+// Only the first means the resume pointer is dead -- see rom_resume_forget().
+static bool g_rom_load_missing = false;
+
 bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
+    g_rom_load_missing = false;
 
     // A new ROM is a new session: whatever the last one redirected its saves to,
     // or wrote them back to, stops here. Play Cartridge sets its session up
@@ -3135,17 +3141,24 @@ bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) 
     UINT br;
     sd_card_t *pSD = sd_get_by_num(0);
 
+    // Every early return below brings the panel back, like the short-read abort
+    // further down: the callers (picker, battery resume) stay up and report into
+    // it. Returning with the panel shut down left the picker running blind --
+    // which read as a crash when START resumed a game that had been deleted.
     // Mount SD card
     fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
     if (fr != FR_OK) {
         printf("E f_mount error: %s (%d)\n", FRESULT_str(fr), fr);
+        start_lcd(false, false);
         return false;
     }
 
     fr = f_open(&fil, filename, FA_READ);
     if (fr != FR_OK) {
         printf("E f_open(%s) error: %s (%d)\n", filename, FRESULT_str(fr), fr);
+        g_rom_load_missing = (fr == FR_NO_FILE || fr == FR_NO_PATH);
         f_unmount(pSD->pcName);
+        start_lcd(false, false);
         return false;
     }
 
@@ -3163,6 +3176,7 @@ bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) 
         printf("Big block built in allocation failed\n");
         f_close(&fil);
         f_unmount(pSD->pcName);
+        start_lcd(false, false);
         watchdog_enable(WATCHDOG_TIMEOUT_MS, true);   // re-arm: we disabled it above
         return false;
     }
@@ -4688,7 +4702,10 @@ void update_bottom_bar(lv_obj_t *left, lv_obj_t *right, bool show_settings) {
         lv_label_set_text(right,  "Start: Save");
     } else {
         lv_label_set_text(left,  "A: Load");
-        lv_label_set_text(right, "Start: Resume");
+        // Only offer START when it has a game to resume. The pointer is empty
+        // on a fresh card, and after the resumed game was archived or found
+        // missing (rom_resume_forget).
+        lv_label_set_text(right, last_filename_raw[0] ? "Start: Resume" : "");
     }
 }
 
@@ -6246,6 +6263,31 @@ static void rom_selector_no_games_idle(void) {
     }
 }
 
+void save_system_settings_if_changed(uint16_t lcd_brightness, uint16_t button_brightness,
+                                     uint16_t power_brightness, int8_t selected_palette,
+                                     uint8_t wash_out_level, char last_filename_raw[FILENAME_MAX_LEN],
+                                     bool auto_load_state, uint8_t in_crt_mode,
+                                     bool battery_resume_pending,
+                                     uint8_t last_used_app,
+                                     bool hold_sd_busy);
+
+// The resume pointer names a ROM that is no longer on the card (deleted or moved
+// over USB / WiFi, or from a PC): forget it ON THE CARD too, so neither START in
+// the picker, a power-on hold-START nor a battery resume keeps reaching for it.
+// Call only after load_cart_rom_file() failed with g_rom_load_missing set -- a
+// card that merely failed to read must keep the pointer for the retry.
+// Same arguments as the Settings app's save; hold_sd_busy=false brings the panel
+// back after the write.
+static void rom_resume_forget(void) {
+    printf("W resume ROM '%s' is gone -- clearing the resume pointer\n", last_filename_raw);
+    last_filename_raw[0] = '\0';
+    battery_resume_pending = false;
+    save_system_settings_if_changed(lcd_led_duty_cycle, button_led_duty_cycle,
+                                    pwr_led_duty_cycle, manual_palette_selected,
+                                    wash_out_level, last_filename_raw, auto_load_state,
+                                    crt_mode, battery_resume_pending, last_used_app, false);
+}
+
 void rom_file_selector() {
     // Latch power + arm the watchdog for the WHOLE picker session (like gameplay
     // and music do). With the latch held, flipping the switch can't cut Vcc on
@@ -6517,13 +6559,26 @@ void rom_file_selector() {
                     // the card and brought the panel back, so we stay in the
                     // picker with a message instead of running a hole.
                     launched = load_cart_rom_file(last_filename_raw, true);
-                    if (!launched) {
+                    if (!launched && g_rom_load_missing) {
+                        force_auto_load = false;
+                        rom_resume_forget();
+                        lv_label_set_text(hint_left,  "Game not found");
+                        lv_label_set_text(hint_right, "");
+                        hint_err_row = (int32_t)num_page * MAX_FILES + selected;
+                        draw_rom_list(list, filename, num_file, selected, page_start);
+                    } else if (!launched) {
                         force_auto_load = false;   // don't force a state load later
                         lv_label_set_text(hint_left,  "SD read failed");
                         lv_label_set_text(hint_right, "A: Retry");
                         hint_err_row = (int32_t)num_page * MAX_FILES + selected;
                         draw_rom_list(list, filename, num_file, selected, page_start);
                     }
+                } else {
+                    // The hint isn't offered, but START used to do nothing at
+                    // all here, which reads as a hang.
+                    lv_label_set_text(hint_left,  "Nothing to resume");
+                    lv_label_set_text(hint_right, "");
+                    hint_err_row = (int32_t)num_page * MAX_FILES + selected;
                 }
 #endif
                 if (launched || ROM_FLASH) break;

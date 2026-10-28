@@ -871,6 +871,16 @@ typedef struct {
     //     Restoring this is what makes a power cycle feel like a sleep/wake
     //     rather than a relaunch -- see 4.3. ---
     uint8_t  screen_now_playing;
+    // --- v5: the BASENAME hash of every track the fields above name by playlist
+    //     INDEX. An index only means something against the exact playlist it was
+    //     saved with, and that list changes whenever a file is added, archived or
+    //     the Sort pref flips -- every later index shifts by one and resume opens
+    //     a different song at the old one's byte offset. The hashes let the load
+    //     find each track again (mp3_resume_remap_by_name). 0 = no track. ---
+    uint32_t track_hash;                         // g_playlist[track_index]
+    uint32_t override_hash;                      // g_playlist[manual_override]
+    uint32_t view_sel_hash;                      // g_playlist[view_sel_track]
+    uint32_t queue_track_hash[MP3_QUEUE_MAX];    // g_playlist[queue[i]]
 } mp3_resume_t;
 
 #define RESUME_MAGIC 0x504D3352   // "PM3R"
@@ -893,22 +903,22 @@ typedef struct {
 #define RESUME_END_OF(f) \
     ((UINT)(offsetof(mp3_resume_t, f) + sizeof(((mp3_resume_t *)0)->f)))
 #define RESUME_V4_BYTES  RESUME_END_OF(screen_now_playing)
+#define RESUME_V5_BYTES  RESUME_END_OF(queue_track_hash)
 // The CURRENT full data length: what the writer emits, and always the newest
-// version's trailing constant. Re-point it when a v5 block is appended.
-#define RESUME_BYTES     RESUME_V4_BYTES
+// version's trailing constant. Re-point it when a v6 block is appended.
+#define RESUME_BYTES     RESUME_V5_BYTES
 
 // Cards written before that fix carry 132 bytes -- sizeof, padding and all --
-// for 129 bytes of data. The writer now emits exactly RESUME_V4_BYTES, so a file
+// for 129 bytes of data. The writer now emits exactly RESUME_BYTES, so a file
 // of exactly this length is unambiguously one of those and its length is fixed
-// up on read. The assert fires the day a real layout reaches 132 bytes, which is
-// the point at which this fixup would start swallowing a genuine field.
+// up on read. That holds only while NO version's real length is 132: v1-v4 all
+// end at or before 129, and v5 (whose uint32s start at 132, past the padding)
+// ends well after it. A future version must keep clear of 132 the same way.
 #define RESUME_LEGACY_PADDED_BYTES  ((UINT)132)
 #define RESUME_LEGACY_DATA_BYTES    ((UINT)129)
-_Static_assert(RESUME_BYTES < RESUME_LEGACY_PADDED_BYTES,
-               "the trailing RESUME_V*_BYTES has reached the legacy padded "
-               "length -- a real file is now 132 bytes and the fixup above "
-               "would swallow its last fields; drop the fixup or version the "
-               "file explicitly before appending this block");
+_Static_assert(RESUME_V5_BYTES > RESUME_LEGACY_PADDED_BYTES,
+               "the v5 block ends at the legacy padded length -- a real v5 file "
+               "would be fixed up as a v4 one and lose its name hashes");
 _Static_assert(RESUME_V4_BYTES == RESUME_LEGACY_DATA_BYTES,
                "RESUME_LEGACY_DATA_BYTES must be the v4 data length; if the v4 "
                "layout moved, every card written before that move is misread");
@@ -923,11 +933,16 @@ static bool g_resume_has_view = false;
 // which screen was up, and the answer that reproduces its old behaviour is
 // "Now Playing".
 static bool g_resume_has_screen = false;
+// ...and whether it carried the v5 name hashes. Without them the saved indices
+// can't be checked against the playlist and are taken as they are, as before.
+static bool g_resume_has_names = false;
 
 // Fill the v3 view/context block from the live view + context state. Defined
 // down with the view layer (~2000 lines below); forward-declared here because
 // mp3_save_resume() is the one writer and sits well above it.
 static void mp3_resume_fill_view(mp3_resume_t *r);
+// Same, for the v5 name hashes. Must run AFTER every index field is written.
+static void mp3_resume_fill_names(mp3_resume_t *r);
 
 static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_busy, uint32_t byte_offset) {
     shutdown_lcd(false, false);
@@ -946,6 +961,7 @@ static void mp3_save_resume(int track_index, uint32_t position_ms, bool hold_sd_
     for (uint8_t i = 0; i < MP3_QUEUE_MAX; i++)
         g_resume.queue[i] = (i < g_queue_len) ? g_queue[i] : -1;
     mp3_resume_fill_view(&g_resume);
+    mp3_resume_fill_names(&g_resume);
 
     if (f_open(&wf, RESUME_FILE, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
         // The EXACT data length, never sizeof -- see RESUME_END_OF above.
@@ -3084,6 +3100,83 @@ static void mp3_resume_fill_view(mp3_resume_t *r)
         r->queue_nav[i]  = live ? g_queue_ctx[i].nav        : 0u;
         r->queue_hash[i] = live ? g_queue_ctx[i].group_hash : 0u;
     }
+}
+
+// ── Resume v5: track identity by name ──────────────────────────────────────
+
+// FNV-1a 32 over the track's BASENAME, exact bytes. The basename, not the path,
+// so a song restored from music/Archive into music/ (or tidied out of the card
+// root) is still the same song. 0 is reserved for "no track".
+static uint32_t mp3_track_name_hash(int idx)
+{
+    if (!g_playlist || idx < 0 || idx >= g_track_count) return 0u;
+    uint32_t h = 2166136261u;
+    for (const char *s = basename_from_path(g_playlist[idx]); *s; s++) {
+        h ^= (uint8_t)*s; h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static void mp3_resume_fill_names(mp3_resume_t *r)
+{
+    r->track_hash    = mp3_track_name_hash(r->track_index);
+    r->override_hash = mp3_track_name_hash(r->manual_override);
+    r->view_sel_hash = mp3_track_name_hash(r->view_sel_track);
+    for (uint8_t i = 0; i < MP3_QUEUE_MAX; i++)
+        r->queue_track_hash[i] = (i < r->queue_len) ? mp3_track_name_hash(r->queue[i]) : 0u;
+}
+
+// Re-point every saved index at the track its hash names, against the playlist
+// as it is NOW. Runs once the playlist is built and sorted, before anything
+// reads an index out of g_resume. The common case -- nothing changed -- costs
+// one hash per field. Otherwise one pass over the playlist resolves them all.
+//
+// A track that is gone (archived, deleted) comes back as -1: the queue drops
+// it, the view falls back to what is playing, and the playing track itself
+// starts the list over from the top at 0:00 -- shuffle, repeat and the queue
+// survive, a byte offset into some other file does not.
+static void mp3_resume_remap_by_name(void)
+{
+    if (!g_resume_has_names || g_resume.magic != RESUME_MAGIC) return;
+
+    enum { N_FIXED = 3, N_REFS = N_FIXED + MP3_QUEUE_MAX };
+    int      *idx[N_REFS];
+    uint32_t  want[N_REFS];
+    int n = 0;
+    idx[n] = &g_resume.track_index;     want[n++] = g_resume.track_hash;
+    idx[n] = &g_resume.manual_override; want[n++] = g_resume.override_hash;
+    idx[n] = &g_resume.view_sel_track;  want[n++] = g_resume.view_sel_hash;
+    for (uint8_t k = 0; k < g_resume.queue_len && k < MP3_QUEUE_MAX; k++) {
+        idx[n] = &g_resume.queue[k]; want[n++] = g_resume.queue_track_hash[k];
+    }
+
+    // Which refs don't hold up as saved. A 0 hash names no track (-1 saved),
+    // so there is nothing to find.
+    bool lost[N_REFS];
+    int n_lost = 0;
+    for (int r = 0; r < n; r++) {
+        lost[r] = (want[r] != 0u && mp3_track_name_hash(*idx[r]) != want[r]);
+        if (lost[r]) n_lost++;
+    }
+    if (n_lost == 0) return;
+
+    int moved = 0;
+    for (int i = 0; i < g_track_count && moved < n_lost; i++) {
+        uint32_t h = mp3_track_name_hash(i);
+        for (int r = 0; r < n; r++) {
+            if (lost[r] && want[r] == h) { *idx[r] = i; lost[r] = false; moved++; }
+        }
+        if ((i & 1023) == 0) watchdog_update();
+    }
+    for (int r = 0; r < n; r++) if (lost[r]) *idx[r] = -1;
+
+    if (g_resume.track_index < 0) {
+        g_resume.track_index = 0;
+        g_resume.position_ms = 0;
+        g_resume.byte_offset = 0;
+    }
+    printf("Resume remap: %d of %d saved tracks moved, %d gone\n",
+           moved, n_lost, n_lost - moved);
 }
 
 // Point the view at WHAT IS PLAYING: the track itself in Songs, or the group it
@@ -8556,6 +8649,7 @@ void play_mp3_stream(const char *start_filename) {
     memset(&g_resume, 0, sizeof(g_resume));
     g_resume_has_view   = false;
     g_resume_has_screen = false;
+    g_resume_has_names  = false;
 
     static FIL rf;
     static UINT br;
@@ -8576,6 +8670,7 @@ void play_mp3_stream(const char *start_filename) {
             // for a library it never needs.
             g_resume_has_view   = (br >= RESUME_V3_BYTES);
             g_resume_has_screen = (br >= RESUME_V4_BYTES);
+            g_resume_has_names  = (br >= RESUME_V5_BYTES);
             printf("Resume loaded: track=%d pos=%ums view=%s screen=%s\n",
                 g_resume.track_index, g_resume.position_ms,
                 g_resume_has_view ? "yes" : "no (older file)",
@@ -8652,6 +8747,11 @@ void play_mp3_stream(const char *start_filename) {
     // full scan on first run, so MUSIC_LIB_SELFTEST must be 0 for normal use.
     lib_selftest();
 #endif
+
+    // The saved indices were taken against the playlist of the LAST session;
+    // put them back on the same tracks before the view/context restore and the
+    // resume block below read any of them.
+    mp3_resume_remap_by_name();
 
     // Songs is the baseline; a saved view/context is layered back on top of it.
     // Both run BEFORE the resume block because shuffle_load_state() validates the

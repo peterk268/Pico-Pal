@@ -11,6 +11,7 @@
 //   Music Settings ->            the now-playing menu's audio prefs (MENU_SCOPE_PREFS)
 //   Startup Chime                power-on chime on/off (lives ONLY here)
 //   Hide Apps ->                 per-app home-screen visibility toggles
+//   Archive ->                   move games / songs to an Archive folder and back (archive.h)
 //   Hotkeys ->                   read-only button-combo reference (Games/Music/G-Meter)
 //
 // B saves everything (system.bin + mp3.bin) and reboots via the watchdog.
@@ -32,7 +33,10 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    18
+#define SETTINGS_HUB_MAX    19
+
+// archive.h is included after this file (it runs on run_prefs_submenu below).
+static void run_archive_hub(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right);
 
 // --- Display Offset: vertical top padding. render_loop() reads g_top_padding
 //     every frame, so adjusting this shifts the whole image (UI + game) down
@@ -511,6 +515,8 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){ "Reset Wallpaper", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_wallpaper, IG_ACT_NONE }));
     // Which apps appear on the home-screen carousel (Settings itself is always shown).
     SET_PUT(((ig_menu_item_t){ "Hide Apps ->",     IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HIDE_APPS }));
+    // Move games / songs out of the picker and the playlist (and back).
+    SET_PUT(((ig_menu_item_t){ "Archive ->",       IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_ARCHIVE }));
 #if ENABLE_ESP
     // The only place BT is reachable without a game or track running -- pairing a
     // new sink from the home screen goes through here. Kept directly above the
@@ -724,6 +730,10 @@ void run_settings_app(void) {
                     break;
                 case IG_ACT_HIDE_APPS:
                     run_hide_apps_screen(list, hint_left, hint_right, SETTINGS_APP_ACCENT);
+                    opened_sub = true;
+                    break;
+                case IG_ACT_ARCHIVE:
+                    run_archive_hub(list, hint_left, hint_right);
                     opened_sub = true;
                     break;
 #if ENABLE_ESP

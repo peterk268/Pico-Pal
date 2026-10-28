@@ -139,7 +139,8 @@ typedef enum {
     IG_ACT_MUSIC_BG,        // opens the per-filetype Now Playing background picker
     IG_ACT_HOTKEYS,         // opens the read-only hotkeys reference (Settings app)
     IG_ACT_BLUETOOTH,       // opens the BT device screen (bluetooth.h), all 3 menus
-    IG_ACT_HIDE_APPS        // opens the home-screen app visibility toggles (Settings app)
+    IG_ACT_HIDE_APPS,       // opens the home-screen app visibility toggles (Settings app)
+    IG_ACT_ARCHIVE          // opens the Archive hub: games / music (Settings app, archive.h)
 } ig_menu_action_t;
 
 // Which slice of a menu to build. FULL is the normal live menu (in-game /
