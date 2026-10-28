@@ -1062,7 +1062,20 @@ static void dac3101_clock_from_bclk_autotrack(void)
     dac_i2c_write(0, 0x0E, 0x80);  // :contentReference[oaicite:12]{index=12}
 }
 
+// IOX_AUDIO_EN rising -> DAC out of reset and initialised, worst case. RESET is
+// released by the DVDD LDO's power-good, then a 100k/47nF RC. The LDO's soft-start
+// (100nF on NR/SS, SS_CTRL = GND) is 8.9-20ms, PG lets go ~90% of the way
+// up, the RC adds ~5.6ms, and the DAC then needs <=1ms to load its defaults:
+// ~25ms worst case. Before that rework (RESET tied to the enable) this still
+// helps, because it lets DVDD finish ramping before the first write.
+#define DAC_POWERUP_MS 30
+
 void setup_dac() {
+    // Most callers are far past this already (boot runs the SD + RTC + IMU steps
+    // in between), so it usually costs nothing.
+    const int64_t wait_us = (int64_t)(g_audio_en_rise_us + DAC_POWERUP_MS * 1000ull - time_us_64());
+    if (wait_us > 0) sleep_us((uint64_t)wait_us);
+
     dac_i2c_write(0, 0x01, 0x01); // Soft-reset the DAC
     sleep_ms(20); // Wait for reset to complete
 

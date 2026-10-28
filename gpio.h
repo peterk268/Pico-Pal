@@ -572,7 +572,18 @@ void write_iox_port0(int8_t new_dvi_detect_state, int8_t new_b_start_state, int8
     write_io_expander_states(0, states);
 }
 
+// When IOX_AUDIO_EN last went 0 -> 1. The DAC's RESET is released by that rail's
+// LDO power-good (plus an RC), so setup_dac() waits out DAC_POWERUP_MS from here
+// before its first write. Kept here rather than at each caller so every path
+// that brings the rail up is covered.
+uint64_t g_audio_en_rise_us = 0;
+
+static inline void note_audio_en(bool value) {
+    if (value && !audio_en_state) g_audio_en_rise_us = time_us_64();
+}
+
 void write_iox_port1(int8_t new_sd_cs_state, int8_t new_lcd_ncs_state, int8_t new_esp_ncs_state, int8_t new_lcd_rst_state, int8_t new_esp_en_state, int8_t new_audio_en_state, int8_t new_sd_nen_state, int8_t new_accessory_ncs_state) {
+    if (new_audio_en_state != NO_UPDATE) note_audio_en(new_audio_en_state);
     if (new_sd_cs_state != NO_UPDATE) sd_cs_state = new_sd_cs_state;
     if (new_lcd_ncs_state != NO_UPDATE) lcd_ncs_state = new_lcd_ncs_state;
     if (new_esp_ncs_state != NO_UPDATE) esp_ncs_state = new_esp_ncs_state;
@@ -598,6 +609,7 @@ void gpio_write(uint8_t gpio_num, bool value) {
     if (gpio_num < 48) {
         gpio_put(gpio_num, value);
     } else {
+        if (gpio_num == IOX_AUDIO_EN) note_audio_en(value);
         iox_state_set(gpio_num, value);
         uint8_t pin = gpio_num - 48;
         bool port = (pin >= 10);  // pins 48-57 port0, 58+ port1
