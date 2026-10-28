@@ -530,8 +530,8 @@ static bool s_boot_stage_rtc = false;   /* the last boot's record has been read 
  * boot, told better). Enables boot_stage_persist() for the rest of this boot. */
 void boot_stage_load_persisted(void) {
 	uint8_t reg = (uint8_t)(MCP7940N_SRAM_BASE + BOOT_STAGE_SRAM_OFFSET), rec[2];
-	if (i2c_write_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, &reg, 1, true, BOOT_STAGE_I2C_TO_US) != 1 ||
-	    i2c_read_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, rec, 2, false, BOOT_STAGE_I2C_TO_US) != 2)
+	if (i2c_bounded_write_to(RTC_I2C_PORT, MCP7940N_I2C_ADDR, &reg, 1, true, BOOT_STAGE_I2C_TO_US) != 1 ||
+	    i2c_bounded_read_to(RTC_I2C_PORT, MCP7940N_I2C_ADDR, rec, 2, false, BOOT_STAGE_I2C_TO_US) != 2)
 		return;   // RTC not answering: scratch-only marks this boot
 	s_boot_stage_rtc = true;
 	if (g_boot_prev.kind == BOOT_PREV_CLEAN && rec[0] == BOOT_STAGE_SRAM_MAGIC &&
@@ -541,12 +541,17 @@ void boot_stage_load_persisted(void) {
 	}
 }
 
+/* Every mark is attempted, even after one fails. This used to give up for the
+ * rest of the boot on the first failure, so a bus that died at one step pinned
+ * the record there: every CUT at AUDIO_EN only ever said "the first write after
+ * AUDIO_EN failed", never how far boot really got. A failure costs at most the
+ * 5ms timeout plus a bus clear, and it is the bounded path, so a slave holding
+ * the bus gets cleared (and recorded) here too. */
 void boot_stage_persist(uint8_t stage) {
 	if (!s_boot_stage_rtc) return;
 	const uint8_t buf[3] = { (uint8_t)(MCP7940N_SRAM_BASE + BOOT_STAGE_SRAM_OFFSET),
 	                         BOOT_STAGE_SRAM_MAGIC, stage };
-	if (i2c_write_timeout_us(RTC_I2C_PORT, MCP7940N_I2C_ADDR, buf, 3, false, BOOT_STAGE_I2C_TO_US) != 3)
-		s_boot_stage_rtc = false;   // stop paying the timeout on every later mark
+	i2c_bounded_write_to(RTC_I2C_PORT, MCP7940N_I2C_ADDR, buf, 3, false, BOOT_STAGE_I2C_TO_US);
 }
 
 /* ===========================================================================

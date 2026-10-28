@@ -83,6 +83,12 @@ static inline void boot_stage_set(uint8_t s) {
 
 #define BOOT_STAGE(s) boot_stage_set((uint8_t)(s))
 
+/* The step running right now (BS_NONE before the first mark). */
+static inline uint8_t boot_stage_current(void) {
+	const uint32_t st = watchdog_hw->scratch[BOOT_STAGE_SCRATCH];
+	return ((st & 0xFFFFFF00u) == BOOT_STAGE_MAGIC) ? (uint8_t)st : BS_NONE;
+}
+
 typedef enum { BOOT_PREV_CLEAN = 0, BOOT_PREV_HANG, BOOT_PREV_FAULT, BOOT_PREV_CUT } boot_prev_kind_t;
 
 typedef struct {
