@@ -99,6 +99,28 @@
 #define NAV_REPEAT_FAST_INTERVAL_MS   55   // steady-state scroll rate (~18 rows/s)
 #define NAV_REPEAT_RAMP_MS             0   // 0 = no ramp
 
+// Third stage of the same hold: keep UP/DOWN down this long (from the press)
+// and the row scroll turns into a jump to the previous/next LETTER, one every
+// NAV_LETTER_REPEAT_MS. Same letter rule as Settings > Archive. Only where the
+// list is in name order (mp3_view_is_alphabetical) -- elsewhere the hold just
+// keeps scrolling rows. NAV_LETTER_JUMP 0 compiles the stage out.
+#define NAV_LETTER_JUMP                1
+#define NAV_LETTER_HOLD_MS          1500
+// Long enough to see the letter and let go before the next one lands: at 250
+// the reaction time alone overshot by a letter (J on screen -> release on K).
+#define NAV_LETTER_REPEAT_MS         500
+// The iPod-style letter box shown over the list while letters are jumping: the
+// letter in the 28px UI font on the music accent. The border keeps it apart
+// from the selected row's highlight (the same accent) when it sits over it.
+// For a white box instead: BG 0xFFFFFF, FG ACCENT_COLOR, BORDER ACCENT_COLOR.
+// It stays up LINGER after the button is let go, then goes.
+#define MP3_LETTER_BOX_SIZE           60
+#define MP3_LETTER_BOX_BG             ACCENT_COLOR
+#define MP3_LETTER_BOX_OPA            LV_OPA_80   // fill only; letter + border stay solid
+#define MP3_LETTER_BOX_FG             0xFFFFFF
+#define MP3_LETTER_BOX_BORDER         0xFFFFFF
+#define MP3_LETTER_BOX_LINGER_MS     500
+
 // Maximum playlist size and path length.
 //
 // 20000 = an 80 GB iPod's worth. The fixed 256 B path rows cost ~5 MB of the
@@ -4019,6 +4041,115 @@ static inline void mp3_select_relative(int delta, lv_obj_t *mp3_list_obj)
     mp3_draw_view(mp3_list_obj);
 }
 
+// ── Letter jump (the third stage of a held UP/DOWN) ─────────────────────────
+
+// The lowercased first letter of a row, or one shared key for anything else --
+// the same rule as arc_key() in archive.h, so both lists group alike.
+// Non-letters sort on both sides of the letters, which only means a few
+// separate '#' runs.
+static char mp3_row_key(int row)
+{
+    unsigned char c = (unsigned char)mp3_row_text(row)[0];
+    if (c >= 'A' && c <= 'Z') c += 32;
+    return (c >= 'a' && c <= 'z') ? (char)c : '#';
+}
+
+// Letters only mean something where the rows are in name order: Songs sorted by
+// Name (row text = basename, the mp3_name_cmp key) and the Albums/Artists lists
+// (lib_order_cmp; "Unknown ..." pinned last just forms its own run). Not inside
+// a group (track-number order) and not under the Newest sort.
+static bool mp3_view_is_alphabetical(void)
+{
+    if (g_view.nav == MP3_NAV_SONGS || !lib_ready()) return !g_music_sort_newest;
+    return !g_view.in_group;
+}
+
+static int mp3_row_run_start(int row)
+{
+    char k = mp3_row_key(row);
+    while (row > 0 && mp3_row_key(row - 1) == k) row--;
+    return row;
+}
+
+// The letter box. A child of the SCREEN, not the list: every list redraw cleans
+// the list's children. The delete hook NULLs the handles, so a screen teardown
+// that takes the box with it can't leave them dangling.
+static lv_obj_t *g_mp3_letter_box     = NULL;
+static lv_obj_t *g_mp3_letter_lbl     = NULL;
+static uint64_t  g_mp3_letter_hide_us = 0;   // 0 = still held, stay up
+
+static void mp3_letter_box_deleted_cb(lv_event_t *e)
+{
+    (void)e;
+    g_mp3_letter_box = NULL;
+    g_mp3_letter_lbl = NULL;
+}
+
+static void mp3_letter_box_show(char key)
+{
+    if (!g_mp3_letter_box) {
+        lv_obj_t *box = lv_obj_create(lv_scr_act());
+        lv_obj_remove_style_all(box);
+        lv_obj_set_size(box, MP3_LETTER_BOX_SIZE, MP3_LETTER_BOX_SIZE);
+        lv_obj_center(box);
+        lv_obj_set_style_radius(box, 10, 0);
+        lv_obj_set_style_bg_color(box, lv_color_hex(MP3_LETTER_BOX_BG), 0);
+        lv_obj_set_style_bg_opa(box, MP3_LETTER_BOX_OPA, 0);
+        lv_obj_set_style_border_width(box, 2, 0);
+        lv_obj_set_style_border_color(box, lv_color_hex(MP3_LETTER_BOX_BORDER), 0);
+        lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(box, mp3_letter_box_deleted_cb, LV_EVENT_DELETE, NULL);
+
+        lv_obj_t *lbl = lv_label_create(box);
+        lv_obj_set_style_text_font(lbl, UI_FONT_28, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(MP3_LETTER_BOX_FG), 0);
+        lv_obj_center(lbl);
+
+        g_mp3_letter_box = box;
+        g_mp3_letter_lbl = lbl;
+    }
+    char txt[2] = { (key >= 'a' && key <= 'z') ? (char)(key - 32) : '#', '\0' };
+    lv_label_set_text(g_mp3_letter_lbl, txt);
+    g_mp3_letter_hide_us = 0;
+}
+
+// The button came up: start the linger. Called every pass while released, so
+// only the first call after a show sets the deadline.
+static void mp3_letter_box_release(uint64_t now_us)
+{
+    if (g_mp3_letter_box && g_mp3_letter_hide_us == 0)
+        g_mp3_letter_hide_us = now_us + (uint64_t)MP3_LETTER_BOX_LINGER_MS * 1000;
+}
+
+static void mp3_letter_box_tick(uint64_t now_us)
+{
+    if (g_mp3_letter_box && g_mp3_letter_hide_us && now_us >= g_mp3_letter_hide_us)
+        lv_obj_del(g_mp3_letter_box);   // the delete hook clears the handles
+}
+
+// Forward: the first row of the next letter (wrapping to the top). Back: the
+// top of this letter, or of the previous one when already there (wrapping to
+// the last letter).
+static void mp3_select_letter(int dir, lv_obj_t *mp3_list_obj)
+{
+    const int n = mp3_rows_count();
+    if (n <= 0) return;
+    const int sel = (g_view.sel >= 0 && g_view.sel < n) ? g_view.sel : 0;
+    int to = 0;
+    if (dir > 0) {
+        char k = mp3_row_key(sel);
+        for (int i = sel + 1; i < n; i++)
+            if (mp3_row_key(i) != k) { to = i; break; }
+    } else {
+        int s = mp3_row_run_start(sel);
+        to = (s < sel) ? s : mp3_row_run_start(s > 0 ? s - 1 : n - 1);
+    }
+    g_view.sel = to;
+    mp3_view_sync_selected();
+    mp3_draw_view(mp3_list_obj);
+    mp3_letter_box_show(mp3_row_key(to));
+}
+
 #define MP3_RESUME_SEEKBACK_BYTES (56u * 1024u)
 
 // Byte offset of the current decode position, used as the resume point.
@@ -6246,10 +6377,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
     static uint64_t up_press_us        = 0;
     static uint64_t up_last_page_us    = 0;
     static bool     up_held_paging     = false;
+    static uint64_t up_letter_us       = 0;      // last letter jump, 0 = none yet
 
     static uint64_t down_press_us      = 0;
     static uint64_t down_last_page_us  = 0;
     static bool     down_held_paging   = false;
+    static uint64_t down_letter_us     = 0;
 
     // Inactivity tracking
     uint64_t last_interaction_us = time_us_64();
@@ -7423,6 +7556,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     up_press_us     = now_us;
                     up_last_page_us = now_us;
                     up_held_paging  = false;
+                    up_letter_us    = 0;
 
                     if (show_now_playing) {
                         // First UP just exits Now Playing
@@ -7443,6 +7577,17 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 up_held_paging = true;
                                 mp3_select_relative(-1, mp3_list_obj);
                                 up_last_page_us = now_us;
+                            } else if (NAV_LETTER_JUMP && held_ms >= NAV_LETTER_HOLD_MS &&
+                                       mp3_view_is_alphabetical()) {
+                                // Stage 3: letters. The first jump lands the
+                                // moment the threshold is crossed.
+                                if (up_letter_us == 0) {
+                                    mp3_select_letter(-1, mp3_list_obj);
+                                    up_letter_us = now_us;
+                                } else if (now_us - up_letter_us >= (uint64_t)NAV_LETTER_REPEAT_MS * 1000) {
+                                    mp3_select_letter(-1, mp3_list_obj);
+                                    nav_repeat_advance(&up_letter_us, NAV_LETTER_REPEAT_MS, now_us);
+                                }
                             } else {
                                 uint32_t iv_ms = nav_repeat_interval_ms(held_ms);
                                 // Compared in us, not ms: nav_repeat_advance()
@@ -7459,6 +7604,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
             } else {
                 // Released
                 up_held_paging = false;
+                mp3_letter_box_release(now_us);
             }
 
             // =================== DOWN (single step + page on hold) =====================
@@ -7468,6 +7614,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
                     down_press_us     = now_us;
                     down_last_page_us = now_us;
                     down_held_paging  = false;
+                    down_letter_us    = 0;
 
                     if (show_now_playing) {
                         // First DOWN just exits Now Playing
@@ -7488,6 +7635,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                 down_held_paging = true;
                                 mp3_select_relative(+1, mp3_list_obj);
                                 down_last_page_us = now_us;
+                            } else if (NAV_LETTER_JUMP && held_ms >= NAV_LETTER_HOLD_MS &&
+                                       mp3_view_is_alphabetical()) {
+                                if (down_letter_us == 0) {
+                                    mp3_select_letter(+1, mp3_list_obj);
+                                    down_letter_us = now_us;
+                                } else if (now_us - down_letter_us >= (uint64_t)NAV_LETTER_REPEAT_MS * 1000) {
+                                    mp3_select_letter(+1, mp3_list_obj);
+                                    nav_repeat_advance(&down_letter_us, NAV_LETTER_REPEAT_MS, now_us);
+                                }
                             } else {
                                 uint32_t iv_ms = nav_repeat_interval_ms(held_ms);
                                 if (now_us - down_last_page_us >= (uint64_t)iv_ms * 1000) {
@@ -7500,7 +7656,9 @@ static play_result_t mp3_play_single_track(const char *filepath,
                 }
             } else {
                 down_held_paging = false;
+                mp3_letter_box_release(now_us);
             }
+            mp3_letter_box_tick(now_us);
 
             // START → Shuffle toggle (global flag ONLY; playlist will rebuild order)
             if (!prev_btn_start && btn_start) {
