@@ -224,28 +224,74 @@ static void i2c1_attach_pins(void) {
 i2c_bus_state_t g_i2c_boot_bus = I2C_BUS_FREE;   // for boot_log_flush()
 uint32_t g_i2c_bus_recoveries = 0;               // runtime clears since boot
 
+// The FIRST time this run a slave held the bus after init_i2c(): which boot step
+// was running, which line was down, and whether the bus clear freed it. This is
+// the evidence boot_log_flush() is after -- the cold-boot hang has the bus going
+// dead right after the AUDIO_EN rail (DAC DVDD + its RESET) comes up.
+#define I2C_HELD_SDA 0x01u
+#define I2C_HELD_SCL 0x02u
+uint8_t         g_i2c_held_stage  = BS_NONE;   // BS_NONE = never held
+uint8_t         g_i2c_held_lines  = 0;         // I2C_HELD_*, sampled before the clear
+i2c_bus_state_t g_i2c_held_result = I2C_BUS_FREE;
+uint32_t        g_i2c_held_count  = 0;         // every time a line was found held
+
+static inline uint8_t i2c1_held_lines(void) {
+    return (gpio_get(GPIO_I2C1_SDA) ? 0 : I2C_HELD_SDA) | (gpio_get(GPIO_I2C1_SCL) ? 0 : I2C_HELD_SCL);
+}
+
+// Bus clear, recording the first occurrence. No printf: transfers can run from
+// IRQ context at runtime, and boot_log_flush() reports it anyway.
+static void i2c1_clear_held(uint8_t lines) {
+    const i2c_bus_state_t r = i2c_recover_bus(GPIO_I2C1_SDA, GPIO_I2C1_SCL);
+    if (r != I2C_BUS_FREE) g_i2c_bus_recoveries++;
+    if (g_i2c_held_count++ == 0) {
+        g_i2c_held_stage  = boot_stage_current();
+        g_i2c_held_lines  = lines;
+        g_i2c_held_result = r;
+    }
+}
+
 // After a failed transfer: if a slave is holding a line, clear the bus; after a
 // timeout, also restart the controller (it can still be mid-transfer). A plain
 // NACK -- a device that isn't there -- leaves both lines high and costs nothing.
 static void i2c1_unstick(int result) {
-    const bool held = !gpio_get(GPIO_I2C1_SDA) || !gpio_get(GPIO_I2C1_SCL);
+    const uint8_t held = i2c1_held_lines();
     if (!held && result != PICO_ERROR_TIMEOUT) return;
-    if (held && i2c_recover_bus(GPIO_I2C1_SDA, GPIO_I2C1_SCL) != I2C_BUS_FREE)
-        g_i2c_bus_recoveries++;
+    if (held) i2c1_clear_held(held);
     i2c_init(i2c1, I2C1_BAUD_HZ);
     i2c1_attach_pins();
 }
 
-int i2c_bounded_write(i2c_inst_t *i2c, uint8_t addr, const uint8_t *src, size_t len, bool nostop) {
-    const int r = i2c_write_timeout_us(i2c, addr, src, len, nostop, I2C_XFER_TIMEOUT_US);
+// Idle-bus check with no transfer: both lines must be high between transfers, so
+// a low one is a slave holding it. For right after a rail switches on, so a
+// device that powers up holding the bus is caught (and named) at that step
+// rather than at whichever transfer happens to fail next.
+static void i2c1_check_idle(void) {
+    const uint8_t held = i2c1_held_lines();
+    if (!held) return;
+    i2c1_clear_held(held);
+    i2c_init(i2c1, I2C1_BAUD_HZ);
+    i2c1_attach_pins();
+}
+
+int i2c_bounded_write_to(i2c_inst_t *i2c, uint8_t addr, const uint8_t *src, size_t len, bool nostop, uint32_t timeout_us) {
+    const int r = i2c_write_timeout_us(i2c, addr, src, len, nostop, timeout_us);
     if (r < 0 && i2c == i2c1) i2c1_unstick(r);
     return r;
 }
 
-int i2c_bounded_read(i2c_inst_t *i2c, uint8_t addr, uint8_t *dst, size_t len, bool nostop) {
-    const int r = i2c_read_timeout_us(i2c, addr, dst, len, nostop, I2C_XFER_TIMEOUT_US);
+int i2c_bounded_read_to(i2c_inst_t *i2c, uint8_t addr, uint8_t *dst, size_t len, bool nostop, uint32_t timeout_us) {
+    const int r = i2c_read_timeout_us(i2c, addr, dst, len, nostop, timeout_us);
     if (r < 0 && i2c == i2c1) i2c1_unstick(r);
     return r;
+}
+
+int i2c_bounded_write(i2c_inst_t *i2c, uint8_t addr, const uint8_t *src, size_t len, bool nostop) {
+    return i2c_bounded_write_to(i2c, addr, src, len, nostop, I2C_XFER_TIMEOUT_US);
+}
+
+int i2c_bounded_read(i2c_inst_t *i2c, uint8_t addr, uint8_t *dst, size_t len, bool nostop) {
+    return i2c_bounded_read_to(i2c, addr, dst, len, nostop, I2C_XFER_TIMEOUT_US);
 }
 
 // Every i2c_*_blocking() call from here on -- this file, battery.h, audio.h,
@@ -355,10 +401,19 @@ bool iox_state_lookup(uint8_t gpio_num);
 void iox_state_set(uint8_t gpio_num, bool value);
 uint8_t get_iox_port_states(bool port);
 
+// One TCA9535 register write, retried once: a failed transfer has already had
+// the bus cleared and the controller restarted by i2c_bounded_write(), so the
+// second try is on a fresh bus. Dropping it instead would leave a rail or chip
+// select where it was while the shadow says otherwise.
+static bool iox_write_reg(uint8_t reg, uint8_t value) {
+    const uint8_t buf[2] = {reg, value};
+    for (int attempt = 0; attempt < 2; attempt++)
+        if (i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, buf, 2, false) == 2) return true;
+    return false;
+}
+
 void config_iox_port(bool port, uint8_t config_data) {
-    uint8_t reg = (port == 0) ? IOX_CONFIG_0_REG : IOX_CONFIG_1_REG;
-    uint8_t write_buffer[2] = {reg, config_data};
-    i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, write_buffer, 2, false);
+    iox_write_reg((port == 0) ? IOX_CONFIG_0_REG : IOX_CONFIG_1_REG, config_data);
 }
 
 // Configures pins as I/O and sets default values.
@@ -394,8 +449,13 @@ void read_io_expander_states(int8_t port) {
     uint8_t read_buffer = 0;
     uint8_t reg = (port == 0) ? IOX_INPUT_0_REG : IOX_INPUT_1_REG;
 
-    i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, &reg, 1, true);
-    i2c_read_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, &read_buffer, 1, false);
+    // A failed read keeps the last good states. Decoding the untouched 0 instead
+    // reads as every button held (active-low) on Port0, and on Port1 zeroes every
+    // output shadow, so the next Port1 write would pull LCD_nRST low, drop
+    // AUDIO_EN and power the SD card.
+    if (i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, &reg, 1, true) != 1 ||
+        i2c_read_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, &read_buffer, 1, false) != 1)
+        return;
 
     if (port == 0) {
         b_a_state        = read_buffer & (1 << (IOX_B_A - 48));
@@ -488,15 +548,13 @@ bool esp_event_poll(void) {
 #endif // ENABLE_ESP
 
 void write_io_polarity(bool port, uint8_t polarity_data) {
-    uint8_t reg = (port == 0) ? IOX_POLARITY_0_REG : IOX_POLARITY_1_REG;
-    uint8_t write_buffer[2] = {reg, polarity_data};
-    i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, write_buffer, 2, false);
+    iox_write_reg((port == 0) ? IOX_POLARITY_0_REG : IOX_POLARITY_1_REG, polarity_data);
 }
 
+// Writes are always the whole port from the shadows, so if even the retry fails
+// the next successful write of that port still lands every pin where it belongs.
 void write_io_expander_states(bool port, uint8_t data) {
-    const uint8_t reg = (port == 0) ? IOX_OUTPUT_0_REG : IOX_OUTPUT_1_REG;
-    uint8_t write_buffer[2] = {reg, data};
-    i2c_write_blocking(IOX_I2C_PORT, IOX_I2C_ADDR, write_buffer, 2, false);
+    iox_write_reg((port == 0) ? IOX_OUTPUT_0_REG : IOX_OUTPUT_1_REG, data);
 }
 
 #define NO_UPDATE -1

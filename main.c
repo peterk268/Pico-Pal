@@ -323,6 +323,12 @@ int main(void)
 	gpio_write(IOX_AUDIO_EN, 1);   // DAC LDO + amp
 	sleep_ms(10); // this is needed or audio won't work sometimes (LDO settle)
 # endif
+	// The DAC's I2C pins are on IOVDD (3V3, always up) but its RESET is tied to
+	// this same LDO enable, so it leaves reset while DVDD is still ramping. A
+	// core that wakes up scrambled can hold SDA, and since the IOX is on the same
+	// bus, AUDIO_EN can then never be dropped again. Look at the bus right here so
+	// the boot log names this step if that happens.
+	i2c1_check_idle();
 #endif
 
 	last_filename_init();

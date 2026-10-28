@@ -7267,9 +7267,12 @@ void boot_log_flush(void) {
 	// init_i2c() found a slave holding the bus: worth a line even after a clean
 	// power-up, since it's the direct evidence for the stuck-bus boot loop.
 	const bool bus = (g_i2c_boot_bus != I2C_BUS_FREE);
-	if (p.kind == BOOT_PREV_CLEAN && !bus) return;
+	// ...and a slave grabbing it later in THIS boot, before this line: the
+	// AUDIO_EN check in main(), or any transfer that failed on a held line.
+	const bool held = (g_i2c_held_count != 0);
+	if (p.kind == BOOT_PREV_CLEAN && !bus && !held) return;
 
-	char line[160];
+	char line[200];
 	char when[24] = "????-??-?? ??:??:??";   // AON timer not running = RTC unreadable
 	struct tm t;
 	if (aon_timer_get_time_calendar(&t))
@@ -7287,6 +7290,13 @@ void boot_log_flush(void) {
 	if (bus && n > 0 && n < (int)sizeof(line))
 		n += snprintf(line + n, sizeof(line) - (size_t)n, "  i2c bus stuck at boot: %s",
 		              g_i2c_boot_bus == I2C_BUS_CLEARED ? "cleared" : "STILL STUCK");
+	if (held && n > 0 && n < (int)sizeof(line))
+		n += snprintf(line + n, sizeof(line) - (size_t)n, "  i2c held at %s (%s%s): %s x%lu",
+		              boot_stage_name(g_i2c_held_stage),
+		              (g_i2c_held_lines & I2C_HELD_SDA) ? "SDA" : "",
+		              (g_i2c_held_lines & I2C_HELD_SCL) ? " SCL" : "",
+		              g_i2c_held_result == I2C_BUS_STILL_STUCK ? "STILL STUCK" : "cleared",
+		              (unsigned long)g_i2c_held_count);
 	if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
 	line[n] = '\n';
 	line[n + 1] = '\0';
