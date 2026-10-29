@@ -4844,6 +4844,9 @@ static void mp3_apply_rescan(bool showing_now_playing, int cur_idx,
         !was_browsing_lib ? 0u
                           : lib_group_hash(mp3_nav_kind(),
                                            was_in_group ? g_view.group : g_view.sel);
+    // Inside a group the selected TRACK is the identity -- a playlist index,
+    // which the rescan never moves. -1 on the Back row.
+    const int sel_track = g_selected_file;
 
     const bool ok = mp3_library_build(true, cur_idx, played_frames, rate, stream, mp3);
 
@@ -4860,6 +4863,19 @@ static void mp3_apply_rescan(bool showing_now_playing, int cur_idx,
         if (was_in_group) {
             if (p >= 0) {
                 g_view.group = (uint16_t)p;     // same album, new row number
+                // Re-read tags can reorder the album's tracks (that is what
+                // editing a track number DOES), so the row alone may now name a
+                // different song. Follow the track; Back stays on Back, and a
+                // track retagged out of the album leaves the row to the clamp.
+                if (sel_track >= 0) {
+                    const int n = lib_group_track_count(mp3_nav_kind(), p);
+                    for (int i = 0; i < n; i++) {
+                        if (lib_group_track(mp3_nav_kind(), p, i) == sel_track) {
+                            g_view.sel = i + 1;     // +1 = past the Back row
+                            break;
+                        }
+                    }
+                }
             } else {
                 // The group is gone: its files were retagged into other groups,
                 // or its name changed. Pop out to the group list rather than sit
