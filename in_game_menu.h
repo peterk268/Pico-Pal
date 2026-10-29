@@ -341,12 +341,18 @@ static void ig_toggle_cam_screenshot(void) {
 }
 
 static void ig_get_tilt_dpad_text(char *out, size_t out_sz) {
-    snprintf(out, out_sz, "%s", g_tilt_dpad ? "ON" : "OFF");
+    // "L/R+U/D" puts the row at exactly 130px, the most an unselected row can
+    // show; anything longer clips.
+    static const char *names[TILT_MODE_COUNT] = { "OFF", "L/R", "L/R+U/D" };
+    snprintf(out, out_sz, "%s", names[g_tilt_dpad % TILT_MODE_COUNT]);
 }
-// Tilt D-Pad (this game only, not persisted): roll the device to press D-pad
-// LEFT/RIGHT (imu_tilt_poll in imu.h). Resets OFF at the next game launch.
-static void ig_toggle_tilt_dpad(void) {
-    g_tilt_dpad = !g_tilt_dpad;
+// Tilt D-Pad (this game; comes back on resume): roll steers D-pad LEFT/RIGHT,
+// and L/R+U/D adds UP/DOWN on tipping the top edge away/toward you (imu_tilt_poll in imu.h).
+static void ig_tilt_dpad_next(void) {
+    g_tilt_dpad = (uint8_t)((g_tilt_dpad + 1) % TILT_MODE_COUNT);
+}
+static void ig_tilt_dpad_prev(void) {
+    g_tilt_dpad = (uint8_t)((g_tilt_dpad + TILT_MODE_COUNT - 1) % TILT_MODE_COUNT);
 }
 
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
@@ -712,11 +718,11 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
-    // Tilt D-Pad (this game only): roll steers LEFT/RIGHT. Not on MBC7 carts,
+    // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not on MBC7 carts,
     // which already read the accelerometer as their own tilt sensor.
     if (full && gb.mbc != 7) IG_PUT(((ig_menu_item_t){
-        "Tilt D-Pad          ", IG_ITEM_TOGGLE, ig_get_tilt_dpad_text,
-        ig_toggle_tilt_dpad, ig_toggle_tilt_dpad, ig_toggle_tilt_dpad, IG_ACT_NONE }));
+        "Tilt D-Pad          ", IG_ITEM_VALUE, ig_get_tilt_dpad_text,
+        ig_tilt_dpad_next, ig_tilt_dpad_prev, ig_tilt_dpad_next, IG_ACT_NONE }));
 
     // --- Persistent emulation prefs (FULL + PREFS) ---
     IG_PUT(((ig_menu_item_t){

@@ -7,6 +7,8 @@
  * - Port: IMU_I2C_PORT (your define, default i2c1)
  */
 
+#include <math.h>
+
 #ifndef IMU_I2C_ADDRESS
 #define IMU_I2C_ADDRESS 0x6B
 #endif
@@ -1054,59 +1056,160 @@ static inline void imu_cam_shutter_used(void) {
  *     it is the steering-wheel angle no matter how far back the screen leans;
  *   - held flat (no usable in-plane gravity): share of TOTAL gravity, i.e. a
  *     bank about the device's long axis.
- * Squared ratios throughout, so accel range doesn't matter. Hysteresis between
- * the ON and OFF angles keeps the edge from chattering in a steady curve.
+ * Hysteresis between the ON and OFF angles keeps the edge from chattering in a
+ * steady curve. Steering is PROPORTIONAL: past ON the direction is pressed for
+ * a share of frames (duty) that grows to a full hold at IMU_TILT_FULL_DEG, so a
+ * light tilt is a gentle curve. The caller turns duty into frame presses.
+ *
+ * Optional UP/DOWN: tipping the top edge back away from you (the screen faces
+ * up more) presses UP, tipping it toward you (more upright) presses DOWN.
+ * There is no fixed "neutral" for that — everyone holds it at their own lean —
+ * so it is measured against a BASELINE that slowly follows the grip and
+ * freezes while either is pressed. The lean is the screen's angle to the
+ * horizontal, |Z| against the in-plane gravity, which a steering roll about Z
+ * doesn't change, so steering never presses UP or DOWN.
+ *
  * Power-up is imu_cam_ensure_ready() (it only makes sure the accel runs).
  * ============================================================ */
 
-/* sin^2 of the roll that presses the direction: 0.0302 = 10°. (15° was too far:
- * reaching it pulled the screen out of view; 7° was stepped back up to this.) */
-#ifndef IMU_TILT_ON_SIN2
-#define IMU_TILT_ON_SIN2          0.0302f
+/* Roll that starts steering. (15° was too far: reaching it pulled the screen
+ * out of view; 7° was stepped back up to this.) */
+#ifndef IMU_TILT_ON_DEG
+#define IMU_TILT_ON_DEG           10.0f
 #endif
-/* sin^2 of the roll that releases it again: 0.0109 = 6°. */
-#ifndef IMU_TILT_OFF_SIN2
-#define IMU_TILT_OFF_SIN2         0.0109f
+/* Roll that stops steering again. */
+#ifndef IMU_TILT_OFF_DEG
+#define IMU_TILT_OFF_DEG          6.0f
+#endif
+/* Roll that holds the direction every frame. Duty ramps from OFF up to here. */
+#ifndef IMU_TILT_FULL_DEG
+#define IMU_TILT_FULL_DEG         18.0f
+#endif
+/* Lowest duty while steering at all, so a light tilt still turns. */
+#ifndef IMU_TILT_MIN_DUTY
+#define IMU_TILT_MIN_DUTY         0.25f
 #endif
 /* Which IMU Y sign means LEFT. +1 matches the camera gesture's HW-verified
  * "landscape-left is y>0"; flip to -1 if steering comes out mirrored. */
 #ifndef IMU_TILT_LEFT_SIGN
 #define IMU_TILT_LEFT_SIGN        (+1)
 #endif
+/* Tip past the baseline that presses UP/DOWN / that releases it. */
+#ifndef IMU_PITCH_ON_DEG
+#define IMU_PITCH_ON_DEG          12.0f
+#endif
+#ifndef IMU_PITCH_OFF_DEG
+#define IMU_PITCH_OFF_DEG         6.0f
+#endif
+/* -1: top edge tipped back AWAY from you presses UP (toward you = DOWN).
+ * +1 swaps them. (+1 was tried first; UP felt backwards.) */
+#ifndef IMU_PITCH_UP_SIGN
+#define IMU_PITCH_UP_SIGN         (-1)
+#endif
+/* How fast the baseline follows a change of grip (time constant). */
+#ifndef IMU_PITCH_BASE_TAU_US
+#define IMU_PITCH_BASE_TAU_US     1500000ULL
+#endif
+/* UP/DOWN held longer than this is taken as a new grip: release it and use
+ * this lean as the new baseline. 0 = never: a held tip is held for as long as
+ * you keep it (boost down a whole straight). Was 1.5s, which cut boost off. */
+#ifndef IMU_PITCH_MAX_HOLD_US
+#define IMU_PITCH_MAX_HOLD_US     0ULL
+#endif
 /* Accel runs at 104Hz; sampling every 20ms is a frame or so of steering lag. */
 #ifndef IMU_TILT_POLL_US
 #define IMU_TILT_POLL_US          (20ULL * 1000ULL)
 #endif
-/* Serial debug: prints every direction change with the raw accel. */
+/* Serial debug: prints steering/UP changes with the angles and raw accel. */
 #ifndef IMU_TILT_DEBUG
 #define IMU_TILT_DEBUG            0
 #endif
 
-/* Sample the accel; returns -1 = LEFT, +1 = RIGHT, 0 = centred. */
-static inline int imu_tilt_poll(void) {
-    static int s_dir = 0;
+#define IMU_RAD_TO_DEG            57.29578f
+
+typedef struct {
+    int8_t steer;   // -1 = LEFT, +1 = RIGHT, 0 = centred
+    float  duty;    // 0..1 share of frames to press `steer` for
+    int8_t pitch;   // +1 = UP, -1 = DOWN, 0 = neither (only when asked for)
+} imu_tilt_t;
+
+/* Sample the accel and update *t. want_pitch = false keeps UP/DOWN off and lets
+ * the baseline re-seed the next time it is wanted. */
+static inline void imu_tilt_poll(imu_tilt_t *t, bool want_pitch) {
+    static int      s_dir     = 0;
+    static float    s_base    = -1.0f;   // < 0 = re-seed from the next sample
+    static int      s_pitch   = 0;
+    static uint64_t s_pitch_since = 0;
+    static uint64_t s_last_us = 0;
+
     int16_t ax, ay, az;
     imu_read_accel_raw(&ax, &ay, &az);
+    uint64_t now = time_us_64();
+    uint64_t dt  = now - s_last_us;
+    s_last_us = now;
+
     float x2 = (float)ax * ax, y2 = (float)ay * ay, z2 = (float)az * az;
     float inplane2 = x2 + y2, total2 = inplane2 + z2;
     float ref2 = (inplane2 >= IMU_CAM_INPLANE2 * total2) ? inplane2 : total2;
 
+    // --- Steering ---
+    float roll = (ref2 > 0.0f) ? asinf(sqrtf(y2 / ref2)) * IMU_RAD_TO_DEG : 0.0f;
     int side = ((ay > 0) == (IMU_TILT_LEFT_SIGN > 0)) ? -1 : +1;
     int dir;
-    if (y2 >= IMU_TILT_ON_SIN2 * ref2)
+    if (roll >= IMU_TILT_ON_DEG)
         dir = side;
-    else if (s_dir == side && y2 >= IMU_TILT_OFF_SIN2 * ref2)
+    else if (s_dir == side && roll >= IMU_TILT_OFF_DEG)
         dir = s_dir;                        // still inside the hysteresis band
     else
         dir = 0;
+    float duty = 0.0f;
+    if (dir) {
+        duty = (roll - IMU_TILT_OFF_DEG) / (IMU_TILT_FULL_DEG - IMU_TILT_OFF_DEG);
+        if (duty < IMU_TILT_MIN_DUTY) duty = IMU_TILT_MIN_DUTY;
+        if (duty > 1.0f) duty = 1.0f;
+    }
+
+    // --- UP / DOWN ---
+    float lean = atan2f(sqrtf(z2), sqrtf(inplane2)) * IMU_RAD_TO_DEG;   // 0 = upright, 90 = flat
+    int was_pitch = s_pitch;
+    if (!want_pitch) {
+        s_base  = -1.0f;
+        s_pitch = 0;
+    } else if (s_base < 0.0f || dt > 500000ULL) {
+        s_base  = lean;                     // first sample, or polling was paused
+        s_pitch = 0;
+    } else {
+        float tip = IMU_PITCH_UP_SIGN * (s_base - lean);   // + toward UP, - toward DOWN
+        if (s_pitch) {
+            if (IMU_PITCH_MAX_HOLD_US && now - s_pitch_since >= IMU_PITCH_MAX_HOLD_US) {
+                s_pitch = 0;
+                s_base  = lean;
+            } else if (s_pitch * tip < IMU_PITCH_OFF_DEG) {
+                s_pitch = 0;
+            }
+        } else if (tip >= IMU_PITCH_ON_DEG || -tip >= IMU_PITCH_ON_DEG) {
+            s_pitch       = tip > 0 ? +1 : -1;
+            s_pitch_since = now;
+        } else {
+            float k = (float)dt / (float)IMU_PITCH_BASE_TAU_US;
+            if (k > 1.0f) k = 1.0f;
+            s_base += (lean - s_base) * k;
+        }
+    }
 
 #if IMU_TILT_DEBUG
-    if (dir != s_dir)
-        printf("[TILT] %s x=%d y=%d z=%d\n",
-               dir < 0 ? "LEFT" : dir > 0 ? "RIGHT" : "centre", ax, ay, az);
+    if (dir != s_dir || s_pitch != was_pitch)
+        printf("[TILT] %s %s duty=%.2f roll=%.1f lean=%.1f base=%.1f x=%d y=%d z=%d\n",
+               dir < 0 ? "LEFT" : dir > 0 ? "RIGHT" : "centre",
+               s_pitch > 0 ? "UP" : s_pitch < 0 ? "DOWN" : "level", (double)duty,
+               (double)roll, (double)lean, (double)s_base, ax, ay, az);
+#else
+    (void)was_pitch;
 #endif
-    s_dir = dir;
-    return dir;
+    s_dir    = dir;
+    t->steer = (int8_t)dir;
+    t->duty  = duty;
+    t->pitch = (int8_t)s_pitch;
 }
 
 /* ============================================================

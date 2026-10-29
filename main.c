@@ -1043,7 +1043,7 @@ restart_rom:
 		// Tilt D-Pad is for the game it was switched on in: a fresh launch
 		// starts with it off, Restart Game keeps it, and resuming the state0
 		// the resume pointer names brings back what that state was saved with.
-		g_tilt_dpad = false;
+		g_tilt_dpad = TILT_OFF;
 #if ENABLE_CART_PORT
 		// Play Cartridge resolved which save this session plays before we got
 		// here. Its auto-state is resumed like any other -- but only when the
@@ -1058,9 +1058,9 @@ restart_rom:
 			if (!cart_session || save_state_matches_sav(&gb, 0))
 				load_success = read_cart_save_state(&gb, 0, false);
 
-			if (load_success && g_resume_tilt && active_rom_filename &&
+			if (load_success && g_resume_tilt != TILT_OFF && active_rom_filename &&
 			    strncmp(active_rom_filename, last_filename_raw, FILENAME_MAX_LEN) == 0)
-				g_tilt_dpad = true;
+				g_tilt_dpad = g_resume_tilt;
 
 			// If auto-load fails, fall back to battery save
 			if (!load_success) {
@@ -1114,10 +1114,12 @@ restart_rom:
 	uint8_t save_wait_counter = 0;
 #endif
 	sync_gb_rtc(&gb);
-	// Tilt D-Pad overlay state: the real LEFT/RIGHT it covered this frame.
+	// Tilt D-Pad overlay state: the real D-pad bits it covered this frame.
 	bool tilt_overlaid = false;
 	bool tilt_real_left = true, tilt_real_right = true;
-	int  tilt_dir = 0;
+	bool tilt_real_up = true, tilt_real_down = true;
+	imu_tilt_t tilt = { 0 };
+	float tilt_pwm_acc = 1.0f;
 	uint64_t last_tilt_poll_us = 0;
     // MARK: - Game Play
 	while(1)
@@ -1359,11 +1361,13 @@ restart_rom:
 
 		// MARK: - Update buttons state
 		// Take back last frame's Tilt D-Pad press first, so the edges and
-		// hotkeys below only ever see the real D-pad. (LEFT/RIGHT are only
+		// hotkeys below only ever see the real D-pad. (The D-pad is only
 		// re-read when the IOX raises nINT, so the overlay must not stick.)
 		if (tilt_overlaid) {
 			gb.direct.joypad_bits.left  = tilt_real_left;
 			gb.direct.joypad_bits.right = tilt_real_right;
+			gb.direct.joypad_bits.up    = tilt_real_up;
+			gb.direct.joypad_bits.down  = tilt_real_down;
 			tilt_overlaid = false;
 		}
 		// Store previous joypad states
@@ -1400,7 +1404,7 @@ restart_rom:
 #endif
 		}
 
-		const bool tilt_active = g_tilt_dpad && gb.mbc != 7;
+		const bool tilt_active = g_tilt_dpad != TILT_OFF && gb.mbc != 7;
 
 		// MARK: - Idle check-in ("Still playing?")
 		// After GAME_CHECKIN_TIMEOUT_US with no button input, prompt the user;
@@ -1607,21 +1611,48 @@ restart_rom:
 		}
 
 		// MARK: - Tilt D-Pad
-		// Rolling the device presses LEFT/RIGHT for the game. Applied after the
-		// hotkeys so no SELECT/START combo sees a tilt, and taken back at the
-		// top of the next button read. A real LEFT or RIGHT held wins outright.
+		// Rolling the device steers LEFT/RIGHT for the game (and tipping it
+		// presses UP/DOWN in L/R+U/D). Applied after the hotkeys so no SELECT/START
+		// combo sees a tilt, and taken back at the top of the next button read.
+		// A real D-pad press on the same axis wins outright.
 		if (tilt_active) {
 			uint64_t tilt_now = time_us_64();
 			if (tilt_now - last_tilt_poll_us >= IMU_TILT_POLL_US) {
 				last_tilt_poll_us = tilt_now;
-				tilt_dir = imu_cam_ensure_ready() ? imu_tilt_poll() : 0;
+				if (imu_cam_ensure_ready())
+					imu_tilt_poll(&tilt, g_tilt_dpad == TILT_STEER_UD);
+				else
+					tilt = (imu_tilt_t){ 0 };
 			}
-			if (tilt_dir && gb.direct.joypad_bits.left && gb.direct.joypad_bits.right) {
+			// Proportional steering: press on `duty` of the frames, spread
+			// evenly (accumulate, press on each whole one). Starts full so the
+			// first frame of a turn always presses.
+			bool steer_press = false;
+			if (tilt.steer) {
+				tilt_pwm_acc += tilt.duty;
+				if (tilt_pwm_acc >= 1.0f) {
+					tilt_pwm_acc -= 1.0f;
+					steer_press = true;
+				}
+			} else {
+				tilt_pwm_acc = 1.0f;
+			}
+			bool real_lr = !gb.direct.joypad_bits.left || !gb.direct.joypad_bits.right;
+			bool real_ud = !gb.direct.joypad_bits.up   || !gb.direct.joypad_bits.down;
+			if ((steer_press && !real_lr) || (tilt.pitch && !real_ud)) {
 				tilt_real_left  = gb.direct.joypad_bits.left;
 				tilt_real_right = gb.direct.joypad_bits.right;
+				tilt_real_up    = gb.direct.joypad_bits.up;
+				tilt_real_down  = gb.direct.joypad_bits.down;
 				tilt_overlaid   = true;
-				if (tilt_dir < 0) gb.direct.joypad_bits.left  = false;
-				else              gb.direct.joypad_bits.right = false;
+				if (steer_press && !real_lr) {
+					if (tilt.steer < 0) gb.direct.joypad_bits.left  = false;
+					else                gb.direct.joypad_bits.right = false;
+				}
+				if (tilt.pitch && !real_ud) {
+					if (tilt.pitch > 0) gb.direct.joypad_bits.up   = false;
+					else                gb.direct.joypad_bits.down = false;
+				}
 			}
 		}
 
