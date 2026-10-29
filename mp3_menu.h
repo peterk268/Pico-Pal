@@ -537,6 +537,15 @@ static bool mp3_menu_items_init(void) {
     return true;
 }
 
+// Index of the built row with this label, or -1. Labels are unique, and they
+// are what stays put when a conditional row shifts the indices around it.
+static int mp3_menu_row_of(const char *label) {
+    if (!label) return -1;
+    for (int i = 0; i < mp3_menu_count; i++)
+        if (strcmp(mp3_menu_items[i].label, label) == 0) return i;
+    return -1;
+}
+
 static void mp3_menu_items_free(void) {
     if (mp3_menu_items) { free(mp3_menu_items); mp3_menu_items = NULL; }
     mp3_menu_count = 0;
@@ -863,11 +872,32 @@ void open_mp3_menu(void) {
     s_mp3_menu_close_req = false;
     mp3_menu_items_init();
 
-    // Preserve cursor position across opens
-    static uint8_t mp3_sel  = 0;
-    static uint8_t mp3_page = 0;
+    // Preserve cursor position across opens -- by ROW, not by index. The
+    // conditional "Now Playing" row shifts every row below it whenever it comes
+    // or goes, so a saved index lands on a neighbour: pressing Jump hides it,
+    // and the next track (or a scroll) brings it back. Remember WHICH row the
+    // cursor was on, plus the one above it as the fallback for a row that is no
+    // longer built -- for the Jump row that is Navigation, the row the jump was
+    // about.
+    static uint8_t     mp3_sel  = 0;
+    static uint8_t     mp3_page = 0;
+    static const char *mp3_sel_label   = NULL;
+    static const char *mp3_above_label = NULL;
 
-    if (mp3_sel >= mp3_menu_count) mp3_sel = 0;   // guard stale cursor across builds
+    int row = mp3_menu_row_of(mp3_sel_label);
+    if (row < 0) row = mp3_menu_row_of(mp3_above_label);
+    if (row < 0) row = 0;                 // first open, or neither row is built
+    mp3_sel = (uint8_t)row;
+    // The row count can differ from the last open, so the saved page can hang
+    // past the end (a blank last line) or no longer contain the cursor.
+    {
+        int max_page = (mp3_menu_count > IG_VISIBLE_ITEMS) ? (mp3_menu_count - IG_VISIBLE_ITEMS) : 0;
+        if (mp3_page > (uint8_t)max_page) mp3_page = (uint8_t)max_page;
+        if (mp3_sel < mp3_page)
+            mp3_page = mp3_sel;
+        else if (mp3_sel >= mp3_page + IG_VISIBLE_ITEMS)
+            mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
+    }
     draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
     mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
 
@@ -1014,15 +1044,6 @@ void open_mp3_menu(void) {
 #endif
             } else if (it->press_a) {
                 it->press_a();
-                // "Now Playing" is a CONDITIONAL row, and pressing it is exactly
-                // what makes it stop qualifying -- it is gone from the next
-                // build, so the saved cursor would come back on Shuffle, the row
-                // that slid up into the gap. Step onto Navigation instead: it
-                // sits directly above, and it is what the jump was about.
-                if (it->press_a == mp3_menu_jump_now_playing && mp3_sel > 0) {
-                    mp3_sel--;
-                    if (mp3_page > mp3_sel) mp3_page = mp3_sel;
-                }
             }
         }
 
@@ -1096,6 +1117,12 @@ void open_mp3_menu(void) {
         if (g_mp3_audio_ctx) sleep_us(10);
         else                 sleep_ms(5);
         tight_loop_contents();
+    }
+
+    // Which row the cursor is on, for the next open's restore (see above).
+    if (mp3_menu_count > 0) {
+        mp3_sel_label   = mp3_menu_items[mp3_sel].label;
+        mp3_above_label = (mp3_sel > 0) ? mp3_menu_items[mp3_sel - 1].label : NULL;
     }
 
     // Remove overlay — existing MP3 LVGL objects become visible again
