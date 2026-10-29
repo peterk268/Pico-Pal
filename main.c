@@ -1040,6 +1040,10 @@ restart_rom:
 	// the game straight back where it was (the opposite of restarting), and the
 	// battery save on the card is older than the cart RAM we just kept.
 	if (!rom_restarting) {
+		// Tilt D-Pad is for the game it was switched on in: a fresh launch
+		// starts with it off, Restart Game keeps it, and resuming the state0
+		// the resume pointer names brings back what that state was saved with.
+		g_tilt_dpad = false;
 #if ENABLE_CART_PORT
 		// Play Cartridge resolved which save this session plays before we got
 		// here. Its auto-state is resumed like any other -- but only when the
@@ -1053,6 +1057,10 @@ restart_rom:
 			bool load_success = false;
 			if (!cart_session || save_state_matches_sav(&gb, 0))
 				load_success = read_cart_save_state(&gb, 0, false);
+
+			if (load_success && g_resume_tilt && active_rom_filename &&
+			    strncmp(active_rom_filename, last_filename_raw, FILENAME_MAX_LEN) == 0)
+				g_tilt_dpad = true;
 
 			// If auto-load fails, fall back to battery save
 			if (!load_success) {
@@ -1106,6 +1114,11 @@ restart_rom:
 	uint8_t save_wait_counter = 0;
 #endif
 	sync_gb_rtc(&gb);
+	// Tilt D-Pad overlay state: the real LEFT/RIGHT it covered this frame.
+	bool tilt_overlaid = false;
+	bool tilt_real_left = true, tilt_real_right = true;
+	int  tilt_dir = 0;
+	uint64_t last_tilt_poll_us = 0;
     // MARK: - Game Play
 	while(1)
 	{
@@ -1345,6 +1358,14 @@ restart_rom:
 #endif
 
 		// MARK: - Update buttons state
+		// Take back last frame's Tilt D-Pad press first, so the edges and
+		// hotkeys below only ever see the real D-pad. (LEFT/RIGHT are only
+		// re-read when the IOX raises nINT, so the overlay must not stick.)
+		if (tilt_overlaid) {
+			gb.direct.joypad_bits.left  = tilt_real_left;
+			gb.direct.joypad_bits.right = tilt_real_right;
+			tilt_overlaid = false;
+		}
 		// Store previous joypad states
 		prev_joypad_bits.up      = gb.direct.joypad_bits.up;
 		prev_joypad_bits.down    = gb.direct.joypad_bits.down;
@@ -1378,6 +1399,8 @@ restart_rom:
 			esp_event_poll();
 #endif
 		}
+
+		const bool tilt_active = g_tilt_dpad && gb.mbc != 7;
 
 		// MARK: - Idle check-in ("Still playing?")
 		// After GAME_CHECKIN_TIMEOUT_US with no button input, prompt the user;
@@ -1430,7 +1453,9 @@ restart_rom:
 			// When enabled, a quick wrist-twist of the device opens the in-game
 			// menu (alternative to SELECT+START). Polled ~40ms so the short gyro
 			// twist peak isn't missed.
-			if (g_imu_menu_gesture) {
+			// Off while steering by tilt: a sharp flick of the wheel is
+			// the same gyro-Z roll. SELECT+START still opens the menu.
+			if (g_imu_menu_gesture && !tilt_active) {
 				static uint64_t last_twist_poll_us = 0;
 				if (ig_now - last_twist_poll_us >= IMU_MENU_GESTURE_POLL_US) {
 					last_twist_poll_us = ig_now;
@@ -1467,8 +1492,9 @@ restart_rom:
 			// MARK: - Camera screenshot gesture
 			// Portrait -> landscape turn opens a 1s shutter; a bare A press in it
 			// takes one screenshot. The A is swallowed so the game never sees it
-			// (same edge invalidation as the menu paths).
-			if (g_cam_screenshot) {
+			// (same edge invalidation as the menu paths). Off while steering
+			// by tilt, where a hard left turn + A for gas would trip it.
+			if (g_cam_screenshot && !tilt_active) {
 				static uint64_t last_cam_poll_us = 0;
 				if (ig_now - last_cam_poll_us >= IMU_MENU_GESTURE_POLL_US) {
 					last_cam_poll_us = ig_now;
@@ -1577,6 +1603,25 @@ restart_rom:
 			// Screenshot
 			if (!gb.direct.joypad_bits.b && prev_joypad_bits.b) {
 				in_game_screenshot();
+			}
+		}
+
+		// MARK: - Tilt D-Pad
+		// Rolling the device presses LEFT/RIGHT for the game. Applied after the
+		// hotkeys so no SELECT/START combo sees a tilt, and taken back at the
+		// top of the next button read. A real LEFT or RIGHT held wins outright.
+		if (tilt_active) {
+			uint64_t tilt_now = time_us_64();
+			if (tilt_now - last_tilt_poll_us >= IMU_TILT_POLL_US) {
+				last_tilt_poll_us = tilt_now;
+				tilt_dir = imu_cam_ensure_ready() ? imu_tilt_poll() : 0;
+			}
+			if (tilt_dir && gb.direct.joypad_bits.left && gb.direct.joypad_bits.right) {
+				tilt_real_left  = gb.direct.joypad_bits.left;
+				tilt_real_right = gb.direct.joypad_bits.right;
+				tilt_overlaid   = true;
+				if (tilt_dir < 0) gb.direct.joypad_bits.left  = false;
+				else              gb.direct.joypad_bits.right = false;
 			}
 		}
 
