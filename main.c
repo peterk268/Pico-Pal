@@ -1120,6 +1120,7 @@ restart_rom:
 	bool tilt_real_up = true, tilt_real_down = true;
 	imu_tilt_t tilt = { 0 };
 	float tilt_pwm_acc = 1.0f;
+	bool tilt_recenter = false;
 	uint64_t last_tilt_poll_us = 0;
     // MARK: - Game Play
 	while(1)
@@ -1616,13 +1617,19 @@ restart_rom:
 		// combo sees a tilt, and taken back at the top of the next button read.
 		// A real D-pad press on the same axis wins outright.
 		if (tilt_active) {
+			// A real UP/DOWN press re-centres tilt UP/DOWN on the current grip.
+			// Latched: the press may land between two IMU polls.
+			if ((!gb.direct.joypad_bits.up   && prev_joypad_bits.up) ||
+			    (!gb.direct.joypad_bits.down && prev_joypad_bits.down))
+				tilt_recenter = true;
 			uint64_t tilt_now = time_us_64();
 			if (tilt_now - last_tilt_poll_us >= IMU_TILT_POLL_US) {
 				last_tilt_poll_us = tilt_now;
 				if (imu_cam_ensure_ready())
-					imu_tilt_poll(&tilt, g_tilt_dpad == TILT_STEER_UD);
+					imu_tilt_poll(&tilt, g_tilt_dpad == TILT_STEER_UD, tilt_recenter);
 				else
 					tilt = (imu_tilt_t){ 0 };
+				tilt_recenter = false;
 			}
 			// Proportional steering: press on `duty` of the frames, spread
 			// evenly (accumulate, press on each whole one). Starts full so the
