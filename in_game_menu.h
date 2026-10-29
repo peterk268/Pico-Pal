@@ -88,6 +88,7 @@ void in_game_save_auto_state(bool hold_sd_busy) {
     if (active_rom_filename && active_rom_filename[0] != '\0') {
         strncpy(last_filename_raw, active_rom_filename, FILENAME_MAX_LEN - 1);
         last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
+        g_resume_tilt = g_tilt_dpad;   // resuming this state brings tilt back too
     }
     // Also dump the last game frame as the rom-selector backdrop so the
     // launcher shows the scene the Start = resume button will jump back to.
@@ -337,6 +338,15 @@ static void ig_get_cam_screenshot_text(char *out, size_t out_sz) {
 // and press A within 1s for a screenshot (imu_cam_* in imu.h). Persisted in system.bin.
 static void ig_toggle_cam_screenshot(void) {
     g_cam_screenshot = !g_cam_screenshot;
+}
+
+static void ig_get_tilt_dpad_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_tilt_dpad ? "ON" : "OFF");
+}
+// Tilt D-Pad (this game only, not persisted): roll the device to press D-pad
+// LEFT/RIGHT (imu_tilt_poll in imu.h). Resets OFF at the next game launch.
+static void ig_toggle_tilt_dpad(void) {
+    g_tilt_dpad = !g_tilt_dpad;
 }
 
 static void ig_get_crt_mode_text(char *out, size_t out_sz) {
@@ -664,7 +674,7 @@ static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
 // Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 27
+#define IG_MENU_MAX 28
 
 // Build the in-game menu rows into a caller-provided array. Returns the count.
 //
@@ -702,6 +712,11 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
+    // Tilt D-Pad (this game only): roll steers LEFT/RIGHT. Not on MBC7 carts,
+    // which already read the accelerometer as their own tilt sensor.
+    if (full && gb.mbc != 7) IG_PUT(((ig_menu_item_t){
+        "Tilt D-Pad          ", IG_ITEM_TOGGLE, ig_get_tilt_dpad_text,
+        ig_toggle_tilt_dpad, ig_toggle_tilt_dpad, ig_toggle_tilt_dpad, IG_ACT_NONE }));
 
     // --- Persistent emulation prefs (FULL + PREFS) ---
     IG_PUT(((ig_menu_item_t){

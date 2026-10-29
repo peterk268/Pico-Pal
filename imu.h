@@ -1045,6 +1045,71 @@ static inline void imu_cam_shutter_used(void) {
 }
 
 /* ============================================================
+ * Tilt D-pad, POLLED (accel only).
+ *
+ * Steering by rolling the device left/right, for games that never had a tilt
+ * sensor (F1 Race, ...). The roll is read from the in-screen horizontal axis
+ * (IMU Y), as a share of gravity:
+ *   - held up (screen tilted toward you): share of the IN-PLANE gravity, so
+ *     it is the steering-wheel angle no matter how far back the screen leans;
+ *   - held flat (no usable in-plane gravity): share of TOTAL gravity, i.e. a
+ *     bank about the device's long axis.
+ * Squared ratios throughout, so accel range doesn't matter. Hysteresis between
+ * the ON and OFF angles keeps the edge from chattering in a steady curve.
+ * Power-up is imu_cam_ensure_ready() (it only makes sure the accel runs).
+ * ============================================================ */
+
+/* sin^2 of the roll that presses the direction: 0.0302 = 10°. (15° was too far:
+ * reaching it pulled the screen out of view; 7° was stepped back up to this.) */
+#ifndef IMU_TILT_ON_SIN2
+#define IMU_TILT_ON_SIN2          0.0302f
+#endif
+/* sin^2 of the roll that releases it again: 0.0109 = 6°. */
+#ifndef IMU_TILT_OFF_SIN2
+#define IMU_TILT_OFF_SIN2         0.0109f
+#endif
+/* Which IMU Y sign means LEFT. +1 matches the camera gesture's HW-verified
+ * "landscape-left is y>0"; flip to -1 if steering comes out mirrored. */
+#ifndef IMU_TILT_LEFT_SIGN
+#define IMU_TILT_LEFT_SIGN        (+1)
+#endif
+/* Accel runs at 104Hz; sampling every 20ms is a frame or so of steering lag. */
+#ifndef IMU_TILT_POLL_US
+#define IMU_TILT_POLL_US          (20ULL * 1000ULL)
+#endif
+/* Serial debug: prints every direction change with the raw accel. */
+#ifndef IMU_TILT_DEBUG
+#define IMU_TILT_DEBUG            0
+#endif
+
+/* Sample the accel; returns -1 = LEFT, +1 = RIGHT, 0 = centred. */
+static inline int imu_tilt_poll(void) {
+    static int s_dir = 0;
+    int16_t ax, ay, az;
+    imu_read_accel_raw(&ax, &ay, &az);
+    float x2 = (float)ax * ax, y2 = (float)ay * ay, z2 = (float)az * az;
+    float inplane2 = x2 + y2, total2 = inplane2 + z2;
+    float ref2 = (inplane2 >= IMU_CAM_INPLANE2 * total2) ? inplane2 : total2;
+
+    int side = ((ay > 0) == (IMU_TILT_LEFT_SIGN > 0)) ? -1 : +1;
+    int dir;
+    if (y2 >= IMU_TILT_ON_SIN2 * ref2)
+        dir = side;
+    else if (s_dir == side && y2 >= IMU_TILT_OFF_SIN2 * ref2)
+        dir = s_dir;                        // still inside the hysteresis band
+    else
+        dir = 0;
+
+#if IMU_TILT_DEBUG
+    if (dir != s_dir)
+        printf("[TILT] %s x=%d y=%d z=%d\n",
+               dir < 0 ? "LEFT" : dir > 0 ? "RIGHT" : "centre", ax, ay, az);
+#endif
+    s_dir = dir;
+    return dir;
+}
+
+/* ============================================================
  * Step counter (hardware pedometer), POLLED.
  *
  * The LSM6DSO counts steps itself in its embedded-function block; the MCU just
