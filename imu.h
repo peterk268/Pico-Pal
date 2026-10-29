@@ -1065,7 +1065,11 @@ static inline void imu_cam_shutter_used(void) {
  * up more) presses UP, tipping it toward you (more upright) presses DOWN.
  * There is no fixed "neutral" for that — everyone holds it at their own lean —
  * so it is measured against a BASELINE that slowly follows the grip and
- * freezes while either is pressed. The lean is the screen's angle to the
+ * freezes while either is pressed. If the grip drifts mid-hold and UP/DOWN
+ * sticks, a real UP/DOWN button press re-centres it on the current grip.
+ * (Re-centring by itself on every release was tried and felt wrong: the next
+ * tip started from wherever the last swing back happened to stop.)
+ * The lean is the screen's angle to the
  * horizontal, |Z| against the in-plane gravity, which a steering roll about Z
  * doesn't change, so steering never presses UP or DOWN.
  *
@@ -1134,8 +1138,9 @@ typedef struct {
 } imu_tilt_t;
 
 /* Sample the accel and update *t. want_pitch = false keeps UP/DOWN off and lets
- * the baseline re-seed the next time it is wanted. */
-static inline void imu_tilt_poll(imu_tilt_t *t, bool want_pitch) {
+ * the baseline re-seed the next time it is wanted; recenter = take the current
+ * lean as neutral now (and drop any UP/DOWN). */
+static inline void imu_tilt_poll(imu_tilt_t *t, bool want_pitch, bool recenter) {
     static int      s_dir     = 0;
     static float    s_base    = -1.0f;   // < 0 = re-seed from the next sample
     static int      s_pitch   = 0;
@@ -1175,8 +1180,8 @@ static inline void imu_tilt_poll(imu_tilt_t *t, bool want_pitch) {
     if (!want_pitch) {
         s_base  = -1.0f;
         s_pitch = 0;
-    } else if (s_base < 0.0f || dt > 500000ULL) {
-        s_base  = lean;                     // first sample, or polling was paused
+    } else if (recenter || s_base < 0.0f || dt > 500000ULL) {
+        s_base  = lean;                     // asked to, first sample, or polling was paused
         s_pitch = 0;
     } else {
         float tip = IMU_PITCH_UP_SIGN * (s_base - lean);   // + toward UP, - toward DOWN
