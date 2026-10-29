@@ -352,17 +352,19 @@ bool g_imu_menu_gesture = true;
 // Default ON, so it is persisted INVERTED in system.bin's idle_flags byte
 // (SETTINGS_CAMSS_DISABLED) — existing files zeroed that bit and read back ON.
 bool g_cam_screenshot = true;
-// "Tilt D-Pad": rolling the device presses D-pad LEFT/RIGHT (imu_tilt_poll in
-// imu.h), for games with no tilt sensor of their own. Wrong for almost every
+// "Tilt D-Pad": rolling the device steers D-pad LEFT/RIGHT, and in TILT_STEER_UD
+// tipping the top edge away/toward you presses UP/DOWN (imu_tilt_poll in imu.h), for
+// games with no tilt sensor of their own. Wrong for almost every
 // other game, so it is not a global setting: OFF at every fresh game launch,
 // kept through Restart Game, and brought back when the game is RESUMED from its
 // auto-state (g_resume_tilt). Never applies to MBC7 carts (they read the accel
 // themselves).
-bool g_tilt_dpad = false;
+enum { TILT_OFF = 0, TILT_STEER, TILT_STEER_UD, TILT_MODE_COUNT };
+uint8_t g_tilt_dpad = TILT_OFF;
 // g_tilt_dpad as it was when the resume pointer (last_filename_raw) last moved,
 // i.e. it belongs to that game's state0. Persisted with the pointer in
-// system.bin (SETTINGS_TILT_RESUME).
-bool g_resume_tilt = false;
+// system.bin (SETTINGS_TILT_RESUME / SETTINGS_TILT_RESUME_UD).
+uint8_t g_resume_tilt = TILT_OFF;
 // Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
 #define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
 

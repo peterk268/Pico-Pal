@@ -6890,7 +6890,8 @@ typedef struct {
 // INVERTED too: the tilt-left camera screenshot defaults to ON.
 #define SETTINGS_CAMSS_DISABLED    0x20  // !g_cam_screenshot (Tilt Left+A to SS off)
 // Not inverted: defaults off. Belongs to the game last_filename_raw names.
-#define SETTINGS_TILT_RESUME       0x40  // g_resume_tilt (resume game had Tilt D-Pad on)
+#define SETTINGS_TILT_RESUME       0x40  // g_resume_tilt != TILT_OFF (resume game had Tilt D-Pad on)
+#define SETTINGS_TILT_RESUME_UD    0x80  // g_resume_tilt == TILT_STEER_UD
     // Home-screen app visibility bitmask (g_hidden_apps): bit N = launcher_app_t
     // N is HIDDEN. Lands in the 284-byte layout's TRAILING PADDING, so sizeof
     // doesn't move and no new tolerant-read tier is needed: existing files wrote
@@ -7013,7 +7014,8 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
                                 (g_startup_chime ? 0 : SETTINGS_CHIME_DISABLED) |
                                 (g_gen2_auto_clock ? 0 : SETTINGS_GEN2SYNC_DISABLED) |
                                 (g_cam_screenshot ? 0 : SETTINGS_CAMSS_DISABLED) |
-                                (g_resume_tilt ? SETTINGS_TILT_RESUME : 0)),
+                                (g_resume_tilt != TILT_OFF ? SETTINGS_TILT_RESUME : 0) |
+                                (g_resume_tilt == TILT_STEER_UD ? SETTINGS_TILT_RESUME_UD : 0)),
         // Settings can never be hidden (see g_hidden_apps) — mask its bit off on
         // the way out so a stale/garbage file can't persist an unreachable state.
         .hidden_apps    = (uint8_t)((g_hidden_apps & ~(1u << APP_SETTINGS)) & 0xFFu),
@@ -7156,7 +7158,8 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_startup_chime       = (s.idle_flags & SETTINGS_CHIME_DISABLED) == 0;
     g_gen2_auto_clock     = (s.idle_flags & SETTINGS_GEN2SYNC_DISABLED) == 0;
     g_cam_screenshot      = (s.idle_flags & SETTINGS_CAMSS_DISABLED) == 0;
-    g_resume_tilt         = (s.idle_flags & SETTINGS_TILT_RESUME) != 0;
+    g_resume_tilt         = !(s.idle_flags & SETTINGS_TILT_RESUME)   ? TILT_OFF
+                          : (s.idle_flags & SETTINGS_TILT_RESUME_UD) ? TILT_STEER_UD : TILT_STEER;
     // Clamp to real apps and force Settings visible: the launcher walks this mask
     // to build its carousel, so a bit for an app that no longer exists (or for
     // Settings itself) would hide a slot the user can't get back. Done on the
