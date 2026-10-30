@@ -72,10 +72,19 @@
 #define GPIO_DPI_R2          38
 #define GPIO_DPI_R3          39
 #define GPIO_DPI_R4          40
+// Order set by BOARD_DPI_ALT_SYNC_ORDER (board_rev.h), which also patches
+// pico-extras' timing PIO program to match.
+#if BOARD_DPI_ALT_SYNC_ORDER
+#define GPIO_DPI_VSYNC       41
+#define GPIO_DPI_HSYNC       42
+#define GPIO_DPI_PCLK        43
+#define GPIO_DPI_DEN         44
+#else
 #define GPIO_DPI_HSYNC       41
 #define GPIO_DPI_VSYNC       42
 #define GPIO_DPI_DEN         43
 #define GPIO_DPI_PCLK        44
+#endif
 
 // Additional Pins
 #define GPIO_PWR_LED         45
