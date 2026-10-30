@@ -33,6 +33,10 @@ set(SFE_PICO_ALLOC_WRAP 1)
 add_definitions(-DSFE_PICO_ALLOC_WRAP)
 
 
+# board_rev.h rides in pico/config.h so SDK/extras sources see the board too:
+# pico-extras' scanvideo.c takes PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER from it.
+list(APPEND PICO_CONFIG_HEADER_FILES ${CMAKE_CURRENT_LIST_DIR}/board_rev.h)
+
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
 # We also need PICO EXTRAS

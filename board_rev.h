@@ -38,9 +38,9 @@
  *     ESP, cart port and accessory port, but not every v6 rework.
  * 0 = the REAL v6 board, every rework fitted as designed.
  * This only picks the reworks marked "mockup:" below (PR1 inverter, OTG
- * boost, SD_nCS, RTC wake, GBA rail split), each mockup value written next to
- * its flag. A
- * one-off -DFLAG=x still beats it. Ignored when BOARD_REV_6 is 0.
+ * boost, SD_nCS, RTC wake, GBA rail split, DPI sync order), each mockup value
+ * written next to its flag. A one-off -DFLAG=x still beats it. Ignored when
+ * BOARD_REV_6 is 0.
  */
 #ifndef BOARD_V6_MOCKUP
 #define BOARD_V6_MOCKUP 0
@@ -166,6 +166,21 @@
 #endif
 #endif
 
+/* 1 = the DPI sync pins are routed in the order VSYNC, HSYNC, PCLK, DEN on
+ * GPIO41-44 instead of HSYNC, VSYNC, DEN, PCLK. Drives pico-extras'
+ * PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER (below) and the GPIO_DPI_* numbers in
+ * gpio.h. Getting this wrong puts VSYNC on HSYNC and the pixel clock on DEN:
+ * a blank or rolling panel, nothing worse.
+ * 1 = v6 as designed.
+ * mockup: 0 -- the bench board is a v5, routed in the old order. */
+#ifndef BOARD_DPI_ALT_SYNC_ORDER
+#if BOARD_V6_MOCKUP
+#define BOARD_DPI_ALT_SYNC_ORDER 0
+#else
+#define BOARD_DPI_ALT_SYNC_ORDER 1
+#endif
+#endif
+
 #endif /* BOARD_REV_6 */
 
 /* ---------------------------------------------------- defaults, every board
@@ -237,6 +252,19 @@
 #define BOARD_CART_RAIL_SPLIT 0
 #endif
 
+/* HSYNC, VSYNC, DEN, PCLK on GPIO41-44, as every board before v6. */
+#ifndef BOARD_DPI_ALT_SYNC_ORDER
+#define BOARD_DPI_ALT_SYNC_ORDER 0
+#endif
+
+/* pico-extras' scanvideo.c is its own translation unit and never includes this
+ * file directly; it sees this through pico/config.h, which CMakeLists.txt makes
+ * include board_rev.h (PICO_CONFIG_HEADER_FILES). That is what keeps the PIO
+ * program and gpio.h agreeing on the pin order. */
+#ifndef PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER
+#define PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER BOARD_DPI_ALT_SYNC_ORDER
+#endif
+
 /* ------------------------------------------------------------ sanity checks
  * Combinations that describe no board that exists. Caught here rather than as
  * a link error or, worse, a runtime failure on a pin that is not connected.
@@ -274,6 +302,12 @@
 #endif
 #if BOARD_CART_RAIL_SPLIT && !BOARD_CART_PR1_INVERTED
 #error "BOARD_CART_RAIL_SPLIT needs BOARD_CART_PR1_INVERTED: RAIL_SELECT drives PR1 through the inverter (docs/cart-dumping.md 7.6)"
+#endif
+
+/* A -DPICO_SCANVIDEO_ALT_SYNC_PIN_ORDER=x on its own would move the PIO
+ * program's pins without moving gpio.h's. */
+#if PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER != BOARD_DPI_ALT_SYNC_ORDER
+#error "PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER must match BOARD_DPI_ALT_SYNC_ORDER - set the BOARD_ flag instead"
 #endif
 
 #endif /* BOARD_REV_H */
