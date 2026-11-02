@@ -110,7 +110,7 @@ static inline UINT prof_fatfs_read(FIL *f, void *dst, UINT len);
 // list is in name order (mp3_view_is_alphabetical) -- elsewhere the hold just
 // keeps scrolling rows. NAV_LETTER_JUMP 0 compiles the stage out.
 #define NAV_LETTER_JUMP                1
-#define NAV_LETTER_HOLD_MS          2500
+#define NAV_LETTER_HOLD_MS          2000
 // Long enough to see the letter and let go before the next one lands: at 250
 // the reaction time alone overshot by a letter (J on screen -> release on K).
 #define NAV_LETTER_REPEAT_MS         500
