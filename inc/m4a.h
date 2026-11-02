@@ -52,12 +52,19 @@
 #ifndef M4A_STCO_CACHE
 #define M4A_STCO_CACHE   128         // sliding window of stco chunk offsets (×4B)
 #endif
+#ifndef M4A_READAHEAD_BYTES
+#define M4A_READAHEAD_BYTES  16384   // packet read-ahead window (AAC only, see m4a_fetch_packet)
+#endif
 #ifndef M4A_ANCHOR_STEP
 #define M4A_ANCHOR_STEP  512         // record a seek anchor every N packets
 #endif
 
 // Packet reads go through fatfs_read_retry() (sd.h, included before this
 // header in main.c) so a transient SPI error doesn't end the track early.
+// M4A_READ lets the includer wrap it (mp3.h's MP3_IO_PROFILE does).
+#ifndef M4A_READ
+#define M4A_READ(f, d, l) fatfs_read_retry((f), (d), (l))
+#endif
 
 typedef enum { M4A_CODEC_ALAC = 0, M4A_CODEC_AAC = 1 } m4a_codec_t;
 
@@ -121,6 +128,11 @@ typedef struct {
 
     uint8_t  *pkt_buf;               // max packet bytes
     uint32_t  pkt_cap;
+
+    // Packet read-ahead window (NULL = direct per-packet reads, e.g. ALAC).
+    uint8_t  *ra_buf;                // M4A_READAHEAD_BYTES
+    uint32_t  ra_off;                // file offset of ra_buf[0] (sector-aligned)
+    uint32_t  ra_len;                // valid bytes (0 = empty)
 
     // ---- native-format conversion params (derived from bit_depth) ----
     uint8_t   native_bytes;          // 2 (16b) / 3 (20/24b) / 4 (32b)
@@ -197,6 +209,7 @@ static void m4a_close(m4a_t *m) {
     free(m->anchors);
     free(m->scratch);
     free(m->pkt_buf);
+    free(m->ra_buf);
     memset(m, 0, sizeof(*m));
 }
 
@@ -414,7 +427,7 @@ static bool m4a_parse_geometry(m4a_t *m, uint64_t stbl_cs, uint64_t stbl_ce) {
 // One bulk f_read instead of n 4-byte ones: the entries are unpacked in place
 // (each is self-contained, so ascending order is safe). Returns entries filled.
 static uint32_t m4a_fill_be32(FIL *f, uint32_t *dst, uint32_t n) {
-    UINT br = fatfs_read_retry(f, dst, (UINT)n * 4);
+    UINT br = M4A_READ(f, dst, (UINT)n * 4);
     n = (uint32_t)(br / 4);
     const uint8_t *b = (const uint8_t *)dst;
     for (uint32_t i = 0; i < n; i++)
@@ -569,6 +582,26 @@ static void m4a_build_index(m4a_t *m) {
     m4a_cursor_set(m, 0);   // rewind for playback
 }
 
+// Load packet [off, off+sz) into m->pkt_buf. AAC packets are ~1 KB and a read
+// each cost ~2 ms of SD command overhead: 6 per audio buffer, ~15 ms of a ~25 ms
+// decode (MP3_IO_PROFILE, 2026-11-02). Packets within a chunk are contiguous,
+// so serve them from a sector-aligned window refilled with ONE f_read.
+static bool m4a_fetch_packet(m4a_t *m, uint32_t off, uint32_t sz) {
+    if (m->ra_buf && sz <= M4A_READAHEAD_BYTES / 2) {
+        if (off < m->ra_off || off + sz > m->ra_off + m->ra_len) {
+            m->ra_len = 0;
+            m->ra_off = off & ~511u;
+            if (f_lseek(m->file, (FSIZE_t)m->ra_off) != FR_OK) return false;
+            m->ra_len = M4A_READ(m->file, m->ra_buf, M4A_READAHEAD_BYTES);
+            if (off + sz > m->ra_off + m->ra_len) return false;   // short read / EOF
+        }
+        memcpy(m->pkt_buf, m->ra_buf + (off - m->ra_off), sz);
+        return true;
+    }
+    if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) return false;
+    return M4A_READ(m->file, m->pkt_buf, sz) >= sz;
+}
+
 // Decode one packet/access-unit (already in m->pkt_buf) into m->scratch.
 static uint32_t m4a_decode_one(m4a_t *m, const uint8_t *pkt, uint32_t sz) {
     if (m->codec == M4A_CODEC_AAC)
@@ -649,6 +682,13 @@ static bool m4a_open(m4a_t *m, FIL *file) {
     m->scratch = (uint8_t *)malloc((size_t)m->frames_per_packet * m->channels * 4);
     if (!m->pkt_buf || !m->scratch) { m4a_close(m); return false; }
 
+    // Read-ahead only when ANY packet fits half a window (so a refill always
+    // holds the whole packet); ALAC's ~12 KB packets skip it. A failed malloc
+    // just leaves the direct reads.
+    if (m->pkt_cap && m->pkt_cap <= M4A_READAHEAD_BYTES / 2)
+        m->ra_buf = (uint8_t *)malloc(M4A_READAHEAD_BYTES);
+    m->ra_len = 0;
+
     m->scratch_frames = 0;
     m->scratch_pos    = 0;
 
@@ -674,8 +714,7 @@ static uint64_t m4a_read_internal(m4a_t *m, uint32_t req, void *dst, bool out_s3
             uint32_t sz  = m4a_size_of(m, m->cur_sample);
             uint32_t off = m->cur_offset;
             if (sz == 0 || sz > m->pkt_cap) { m4a_cursor_advance(m, sz); continue; }
-            if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) break;
-            if (fatfs_read_retry(m->file, m->pkt_buf, sz) < sz) break;
+            if (!m4a_fetch_packet(m, off, sz)) break;
             uint32_t frames = m4a_decode_one(m, m->pkt_buf, sz);
             m4a_cursor_advance(m, sz);
             if (frames == 0) continue;
@@ -748,8 +787,7 @@ static bool m4a_seek_to_pcm_frame(m4a_t *m, uint64_t frame) {
     uint32_t sz  = m4a_size_of(m, pkt);
     uint32_t off = m->cur_offset;
     if (sz == 0 || sz > m->pkt_cap) return true;
-    if (f_lseek(m->file, (FSIZE_t)off) != FR_OK) return false;
-    if (fatfs_read_retry(m->file, m->pkt_buf, sz) < sz) return false;
+    if (!m4a_fetch_packet(m, off, sz)) return false;
     uint32_t frames = m4a_decode_one(m, m->pkt_buf, sz);
     m4a_cursor_advance(m, sz);
     m->scratch_frames = frames;
