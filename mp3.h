@@ -105,7 +105,7 @@
 // list is in name order (mp3_view_is_alphabetical) -- elsewhere the hold just
 // keeps scrolling rows. NAV_LETTER_JUMP 0 compiles the stage out.
 #define NAV_LETTER_JUMP                1
-#define NAV_LETTER_HOLD_MS          1500
+#define NAV_LETTER_HOLD_MS          2500
 // Long enough to see the letter and let go before the next one lands: at 250
 // the reaction time alone overshot by a letter (J on screen -> release on K).
 #define NAV_LETTER_REPEAT_MS         500
@@ -1980,6 +1980,25 @@ static inline drmp3_uint64 mp3_read_pcm_frames_s32(drmp3 *mp3, drmp3_uint64 fram
     uint32_t channels = mp3->channels ? mp3->channels : 2;
     const int16_t *src = (const int16_t *)out_s32;
     for (size_t i = (size_t)got * channels; i-- > 0; )
+        out_s32[i] = (int32_t)src[i] << 16;
+    return got;
+}
+
+// Same trick for 16-bit PCM WAV. dr_wav's own s32 path stages through its 4KB
+// g_drwav_conv_buf, i.e. SIX separate f_reads per 6144-frame buffer (~30 ms of
+// blocking SD I/O every 128 ms at 48 kHz, all of it taken out of the UI window).
+// Reading the raw little-endian samples in ONE f_read lets FatFs do a single
+// multi-sector transfer. Anything else (24/32-bit, float, big-endian, ADPCM)
+// keeps dr_wav's path.
+static inline drwav_uint64 wav_read_pcm_frames_s32(drwav *wav, drwav_uint64 frames_to_read, int32_t *out_s32) {
+    bool le_container = wav->container == drwav_container_riff ||
+                        wav->container == drwav_container_rf64 ||
+                        wav->container == drwav_container_w64;
+    if (wav->translatedFormatTag != DR_WAVE_FORMAT_PCM || wav->bitsPerSample != 16 || !le_container)
+        return drwav_read_pcm_frames_s32(wav, frames_to_read, (drwav_int32 *)out_s32);
+    drwav_uint64 got = drwav_read_pcm_frames_le(wav, frames_to_read, out_s32);
+    const int16_t *src = (const int16_t *)out_s32;
+    for (size_t i = (size_t)got * wav->channels; i-- > 0; )
         out_s32[i] = (int32_t)src[i] << 16;
     return got;
 }
@@ -5152,7 +5171,7 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
     // declared further down the file, inside mp3_play_single_track.
 #if USE_I2S_32BIT
 #define DECODE_FRAMES(dst) mp3_pcm_mono_to_stereo((dst), \
-    (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
+    (is_wav  ? (uint64_t)wav_read_pcm_frames_s32(wav,    PCM_FRAME_COUNT, (int32_t *)(dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
      : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s32(m4a,  PCM_FRAME_COUNT, (int32_t *)(dst)) \
                : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst))), \
@@ -6234,7 +6253,7 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
 #if USE_I2S_32BIT
 #define DECODE_FRAMES(dst) mp3_pcm_mono_to_stereo((dst), \
-    (is_wav  ? (uint64_t)drwav_read_pcm_frames_s32(wav,   PCM_FRAME_COUNT, (drwav_int32 *)(dst)) \
+    (is_wav  ? (uint64_t)wav_read_pcm_frames_s32(wav,    PCM_FRAME_COUNT, (int32_t *)(dst)) \
      : is_flac ? (uint64_t)drflac_read_pcm_frames_s32(flac, PCM_FRAME_COUNT, (drflac_int32 *)(dst)) \
      : is_m4a  ? (uint64_t)m4a_read_pcm_frames_s32(m4a,  PCM_FRAME_COUNT, (int32_t *)(dst)) \
                : (uint64_t)mp3_read_pcm_frames_s32(mp3,  PCM_FRAME_COUNT, (int32_t *)(dst))), \
