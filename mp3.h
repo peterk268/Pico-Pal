@@ -19,8 +19,13 @@
 #include "dr_mp3.h"
 #include "dr_wav.h"
 #include "dr_flac.h"
-#include "m4a.h"          // ALAC (.m4a) demuxer + decoder (see inc/m4a.h)
 #include "ff.h"
+#if MP3_IO_PROFILE
+// m4a.h is included before the profiler below; route its reads through it too.
+static inline UINT prof_fatfs_read(FIL *f, void *dst, UINT len);
+#define M4A_READ(f, d, l) prof_fatfs_read((f), (d), (l))
+#endif
+#include "m4a.h"          // ALAC (.m4a) demuxer + decoder (see inc/m4a.h)
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -1825,6 +1830,110 @@ static drflac_bool32 flac_fatfs_seek(void *pUserData, int offset, drflac_seek_or
 static drflac_bool32 flac_fatfs_tell(void *pUserData, drflac_int64 *pCursor) {
     FIL *f = (FIL *)pUserData;
     *pCursor = (drflac_int64)f_tell(f);
+    return DRFLAC_TRUE;
+}
+
+// ===================================================================
+// Music-only FLAC read-ahead (the alarm keeps flac_fatfs_* above).
+//
+// dr_flac refills its 4 KB cacheL2 with one onRead each, so a 16-bit track
+// does ~4.6 reads per audio buffer, each paying SD command overhead: 13 ms of
+// I/O for 18.7 KB vs ~9 ms at the card's rate (MP3_IO_PROFILE, 2026-11-02).
+// These callbacks batch the PHYSICAL reads into ~16 KB refills while dr_flac
+// sees exactly the same byte stream and positions as before: tell() returns
+// the logical cursor, so FLAC_READ_AHEAD_BYTES (dr_flac's own 4 KB), the seek
+// cache and the resume offset (flac_ra_tell) keep their meaning.
+//
+// Only straight-line playback uses the window. The first read after any seek,
+// and every read during a seek/resync (g_flac_seek_active), go direct, exactly
+// like flac_fatfs_read -- so seek I/O is unchanged. A refill only ever starts
+// where the previous read ended (physical cursor already there: no f_lseek, no
+// cluster-chain walk) and is sized to END on a sector boundary, so steady-state
+// refills are whole-sector multi-block reads.
+//
+// Single instance: attached before drflac_open, buffer allocated AFTER it
+// (above the persistent dr_flac state, so freeing it can't strand a hole
+// beneath it), detached at close.
+// ===================================================================
+#define FLAC_RA_BYTES  16384
+
+static FIL     *s_flac_ra_fil;        // file this state belongs to (NULL = none)
+static uint8_t *s_flac_ra_buf;        // NULL = direct reads only
+static FSIZE_t  s_flac_ra_off;        // file offset of s_flac_ra_buf[0]
+static uint32_t s_flac_ra_len;        // valid bytes in the window (0 = empty)
+static FSIZE_t  s_flac_pos;           // dr_flac's logical cursor (what f_tell used to be)
+static bool     s_flac_seq_ok;        // false right after a seek: next read goes direct
+
+static void flac_ra_attach(FIL *f) {
+    s_flac_ra_fil = f;
+    s_flac_ra_buf = NULL;
+    s_flac_ra_len = 0;
+    s_flac_pos    = f_tell(f);
+    s_flac_seq_ok = false;
+}
+
+static void flac_ra_detach(void) {
+    free(s_flac_ra_buf);
+    s_flac_ra_buf = NULL;
+    s_flac_ra_fil = NULL;
+    s_flac_ra_len = 0;
+}
+
+// Logical read position: the attached FLAC's cursor, else the plain f_tell.
+static FSIZE_t flac_ra_tell(FIL *f) {
+    return (f == s_flac_ra_fil) ? s_flac_pos : f_tell(f);
+}
+
+static size_t flac_ra_read(void *pUserData, void *pBufferOut, size_t bytesToRead) {
+    FIL *f = (FIL *)pUserData;
+    uint8_t *out = (uint8_t *)pBufferOut;
+    size_t done = 0;
+    if (g_flac_seek_active) watchdog_update();
+    while (done < bytesToRead) {
+        if (s_flac_ra_len && s_flac_pos >= s_flac_ra_off &&
+            s_flac_pos < s_flac_ra_off + s_flac_ra_len) {
+            size_t n = (size_t)(s_flac_ra_off + s_flac_ra_len - s_flac_pos);
+            if (n > bytesToRead - done) n = bytesToRead - done;
+            memcpy(out + done, s_flac_ra_buf + (s_flac_pos - s_flac_ra_off), n);
+            done += n;
+            s_flac_pos += n;
+            continue;
+        }
+        // Refill only where the physical cursor already is (also true mid-call,
+        // when the window ran out partway through this request).
+        s_flac_ra_len = 0;
+        if (s_flac_ra_buf && !g_flac_seek_active && s_flac_seq_ok &&
+            f_tell(f) == s_flac_pos) {
+            s_flac_ra_off = s_flac_pos;
+            s_flac_ra_len = PROF_READ(f, s_flac_ra_buf,
+                                      (UINT)(FLAC_RA_BYTES - (uint32_t)(s_flac_pos % 512u)));
+            if (s_flac_ra_len == 0) break;   // EOF / read error, same as a 0 read
+            continue;
+        }
+        // Direct: exactly what flac_fatfs_read does.
+        if (f_tell(f) != s_flac_pos && f_lseek(f, s_flac_pos) != FR_OK) break;
+        UINT br = PROF_READ(f, out + done, (UINT)(bytesToRead - done));
+        done += br;
+        s_flac_pos += br;
+        break;
+    }
+    s_flac_seq_ok = true;
+    return done;
+}
+
+static drflac_bool32 flac_ra_seek(void *pUserData, int offset, drflac_seek_origin origin) {
+    FIL *f = (FIL *)pUserData;
+    FSIZE_t new_pos = (origin == DRFLAC_SEEK_SET) ? (FSIZE_t)offset : s_flac_pos + (FSIZE_t)offset;
+    s_flac_ra_len = 0;
+    s_flac_seq_ok = false;
+    FRESULT fr = f_lseek(f, new_pos);
+    s_flac_pos = f_tell(f);          // FatFs clamps past-EOF seeks in read mode; mirror it
+    return (fr == FR_OK) ? DRFLAC_TRUE : DRFLAC_FALSE;
+}
+
+static drflac_bool32 flac_ra_tell_cb(void *pUserData, drflac_int64 *pCursor) {
+    (void)pUserData;
+    *pCursor = (drflac_int64)s_flac_pos;
     return DRFLAC_TRUE;
 }
 
@@ -4174,7 +4283,7 @@ static void mp3_select_letter(int dir, lv_obj_t *mp3_list_obj)
 // f_tell - mp3->dataSize. (mp3 is NULL for WAV/FLAC/M4A — they map the raw
 // f_tell to a frame by file-size ratio on resume, so return f_tell as-is.)
 static uint32_t mp3_get_resume_offset(const mp3_stream_t *s, const drmp3 *mp3) {
-    uint32_t tell = (uint32_t)f_tell((FIL *)&s->file);
+    uint32_t tell = (uint32_t)flac_ra_tell((FIL *)&s->file);   // FLAC: logical, not read-ahead
     if (mp3) {
         uint32_t buffered = (uint32_t)mp3->dataSize;
         return (tell >= buffered) ? (tell - buffered) : 0;
@@ -4241,8 +4350,17 @@ bool mp3_resume_open(mp3_stream_t *s, uint32_t byte_offset) {
 }
 
 void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_uint32 sampleRate, const mp3_stream_t *s, const drmp3 *mp3) {
-    uint32_t final_position_ms =
-    (played_frames * 1000ULL) / sampleRate;
+    // The DISPLAYED position (same formula as the Now Playing clock), not raw
+    // played_frames: a repeat restart keeps played_frames counting past the end
+    // (it rebases the display instead), and MP3 restarts it at 0 on resume. The
+    // WAV/FLAC/M4A resume seeks by this value.
+    int64_t pos_ms = (sampleRate > 0)
+        ? (int64_t)((played_frames - g_time_display_base_frames) * 1000ULL / sampleRate)
+          + g_time_display_offset_ms
+        : 0;
+    if (pos_ms < 0) pos_ms = 0;
+    if (g_total_duration_ms > 0 && pos_ms > (int64_t)g_total_duration_ms) pos_ms = g_total_duration_ms;
+    uint32_t final_position_ms = (uint32_t)pos_ms;
 
     // While dimmed (always-on idle) the live LEDs hold the faded-down values, so
     // save the pre-dim brightness instead — otherwise a power-off while dimmed
@@ -5424,10 +5542,12 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
                 uint64_t decode_start = time_us_64();
                 uint64_t frames = DECODE_FRAMES(buf_decoding);
                 uint64_t decode_us = time_us_64() - decode_start;
-                // Track max decode time per format for diagnostics
-                static uint64_t max_decode_us = 0;
-                if (decode_us > max_decode_us) {
-                    max_decode_us = decode_us;
+                // Track max decode time per format for diagnostics (one slot each,
+                // so an MP3's peak can't hide the next WAV's).
+                static uint64_t max_decode_us[4] = { 0 };
+                const int fmt_i = is_flac ? 0 : is_wav ? 1 : is_m4a ? 2 : 3;
+                if (decode_us > max_decode_us[fmt_i]) {
+                    max_decode_us[fmt_i] = decode_us;
                     const char *fmt = is_flac ? "FLAC" : is_wav ? "WAV" : is_m4a ? "M4A" : "MP3";
                     printf("  [%s max decode: %llu us (budget: 70ms)]\n", fmt, decode_us);
                 }
@@ -5487,7 +5607,7 @@ static mp3_pump_result_t mp3_audio_pump(mp3_audio_ctx_t *ctx) {
                         drflac_uint64 next_sp = flac_seekcache[flac_seekcache_count - 1].firstPCMFrame
                                                 + FLAC_SEEK_INTERVAL_FRAMES;
                         if (played_frames >= next_sp) {
-                            uint64_t fp = (uint64_t)f_tell(&stream->file);
+                            uint64_t fp = (uint64_t)flac_ra_tell(&stream->file);
                             drflac_uint64 off = (fp > flac->firstFLACFramePosInBytes + FLAC_READ_AHEAD_BYTES)
                                                 ? (drflac_uint64)(fp - flac->firstFLACFramePosInBytes - FLAC_READ_AHEAD_BYTES)
                                                 : 0;
@@ -5848,9 +5968,15 @@ static play_result_t mp3_play_single_track(const char *filepath,
 
         wav_estimate_track_duration(wav);
 
-        // Resume: seek to approximate byte offset if requested
+        // Resume: seek to the saved position_ms (exact; the byte ratio counts
+        // header chunks -- LIST/id3/JUNK -- as audio, like the FLAC/M4A overshoot).
+        // The ratio stays as the fallback for resume files without position_ms.
         if (g_byte_offset > 0 && track_sample_rate > 0 && g_total_duration_ms > 0) {
-            uint64_t target_frame = (uint64_t)wav->totalPCMFrameCount * g_byte_offset / file_size;
+            uint64_t target_frame = (resume_position_ms > 0)
+                ? ((uint64_t)resume_position_ms * track_sample_rate / 1000u)
+                : ((uint64_t)wav->totalPCMFrameCount * g_byte_offset / file_size);
+            if (target_frame >= wav->totalPCMFrameCount && wav->totalPCMFrameCount > 0)
+                target_frame = wav->totalPCMFrameCount - 1;
             if (drwav_seek_to_pcm_frame(wav, target_frame)) {
                 played_frames = target_frame;
                 g_time_display_base_frames = played_frames;
@@ -5866,7 +5992,8 @@ static play_result_t mp3_play_single_track(const char *filepath,
             memset(g_mp3_tags, 0, sizeof(*g_mp3_tags));
         }
 
-        flac = drflac_open_with_metadata(flac_fatfs_read, flac_fatfs_seek, flac_fatfs_tell,
+        flac_ra_attach(&stream->file);
+        flac = drflac_open_with_metadata(flac_ra_read, flac_ra_seek, flac_ra_tell_cb,
                                          flac_meta_callback, &stream->file,
 #if DRFLAC_PERSISTENT_SRAM
                                          &s_drflac_alloc
@@ -5876,9 +6003,13 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                          );
         if (!flac) {
             printf("E drflac_open failed for '%s'\n", filepath);
+            flac_ra_detach();
             result = PLAY_RESULT_NEXT;
             goto CLEANUP_FILE;
         }
+        // After open, so it sits above the persistent dr_flac state. NULL just
+        // leaves the direct reads.
+        s_flac_ra_buf = (uint8_t *)malloc(FLAC_RA_BYTES);
 
         track_sample_rate = flac->sampleRate;
         track_channels    = (uint8_t)flac->channels;
@@ -5929,6 +6060,21 @@ static play_result_t mp3_play_single_track(const char *filepath,
                                         flac->pSeekpoints != NULL &&
                                         flac->seekpointCount > 0);
             if (have_real_seektable) {
+                // Seek by the saved position_ms, not the byte ratio: same overshoot
+                // as M4A -- metadata (tags, cover art) counts as audio in
+                // byte/file_size, so the ratio lands (header/file_size) of the
+                // remaining track too far forward. played_frames is an absolute
+                // PCM counter, so position_ms is exact. The no-seektable path below
+                // resyncs at the real byte offset and reads the frame number from
+                // the frame header, so it has no ratio error.
+                if (resume_position_ms > 0) {
+                    target_frame = (uint64_t)resume_position_ms * track_sample_rate / 1000u;
+                    if (target_frame >= flac->totalPCMFrameCount)
+                        target_frame = flac->totalPCMFrameCount - 1;
+                }
+                printf("FLAC resume: seeking to frame %llu (%u ms) via seektable\n",
+                       (unsigned long long)target_frame,
+                       (unsigned)(target_frame * 1000 / track_sample_rate));
                 // Embedded seektable: dr_flac's own seek is bounded by the seekpoint
                 // interval -- but only once its byte offsets are right (see the ID3
                 // base fix in dr_flac.h), and a sparse table still means decoding a
@@ -6278,6 +6424,12 @@ static play_result_t mp3_play_single_track(const char *filepath,
     if (!is_wav && !is_flac && !is_m4a)
         printf("\tpData:%p pcmA:%p pcmB:%p (SRAM<0x20082000 PSRAM=0x11xxxxxx)\n",
                (void *)s_drmp3_pdata, (void *)s_pcmA, (void *)s_pcmB);
+#if MP3_IO_PROFILE
+    // With the decoder open: what's left for a bigger FLAC/M4A read buffer.
+    printf("[PROF MEM] decoder open: SRAM free %u KB, largest hole %u KB\n",
+           (unsigned)((sfe_mem_sram_size() - sfe_mem_sram_used()) / 1024),
+           (unsigned)(sfe_mem_sram_max_free_size() / 1024));
+#endif
 
     uint64_t frames_play = DECODE_FRAMES(buf_play);
     if (frames_play > 0) played_frames += frames_play;
@@ -7949,6 +8101,7 @@ CLEANUP_MP3:
         }
         drflac_close(flac);
         flac = NULL;
+        flac_ra_detach();
     }
     if (m4a) {
         m4a_close(m4a);   // frees ALAC/AAC decoder + sample tables + buffers (not the FIL)
