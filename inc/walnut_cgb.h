@@ -1116,6 +1116,17 @@ uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
         case 0xF:
             if (addr < 0xFEA0)
             {
+                if (addr < OAM_ADDR)
+                {
+                    /* 0xF000-0xFDFF echoes banked WRAM at 0xD000-0xDDFF, as
+                     * __gb_read() does. Indexing oam[] here went negative. */
+#if WALNUT_FULL_GBC_SUPPORT
+                    const uint8_t *echo_ptr = &gb->wram[(addr - 0x2000) - gb->cgb.wramBankOffset];
+#else
+                    const uint8_t *echo_ptr = &gb->wram[addr - ECHO_ADDR];
+#endif
+                    return (uint16_t)echo_ptr[0] | ((uint16_t)echo_ptr[1] << 8);
+                }
                 uint8_t *oam_ptr = &gb->oam[addr - OAM_ADDR];
                 if (((uintptr_t)oam_ptr & 1) == 0)
                     return *(uint16_t *)oam_ptr;
@@ -1234,7 +1245,19 @@ uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
         // --- OAM (0xFE00–0xFE9F)
         case 0xF:
             if (addr < 0xFEA0)
+            {
+                if (addr < OAM_ADDR)
+                {
+                    /* 0xF000-0xFDFF echoes banked WRAM at 0xD000-0xDDFF. */
+#if WALNUT_FULL_GBC_SUPPORT
+                    const uint8_t *echo_ptr = &gb->wram[(addr - 0x2000) - gb->cgb.wramBankOffset];
+#else
+                    const uint8_t *echo_ptr = &gb->wram[addr - ECHO_ADDR];
+#endif
+                    return (uint16_t)echo_ptr[0] | ((uint16_t)echo_ptr[1] << 8);
+                }
                 return *(uint16_t *)&gb->oam[addr - OAM_ADDR];
+            }
             // --- HRAM / IO (0xFF00–0xFFFF)
             else if (addr >= IO_ADDR)
             {
@@ -1420,6 +1443,21 @@ uint32_t __gb_read32(struct gb_s *gb, uint16_t addr)
         case 0xF:
             if (addr < 0xFEA0)
             {
+                if (addr < OAM_ADDR)
+                {
+                    /* 0xF000-0xFDFF echoes banked WRAM at 0xD000-0xDDFF, as
+                     * __gb_read() does. Indexing oam[] here went negative
+                     * (reachable: CGB OAM DMA source 0xF0). */
+#if WALNUT_FULL_GBC_SUPPORT
+                    const uint8_t *e = &gb->wram[(addr - 0x2000) - gb->cgb.wramBankOffset];
+#else
+                    const uint8_t *e = &gb->wram[addr - ECHO_ADDR];
+#endif
+                    return (uint32_t)e[0]
+                         | ((uint32_t)e[1] << 8)
+                         | ((uint32_t)e[2] << 16)
+                         | ((uint32_t)e[3] << 24);
+                }
                 uint8_t *p = &gb->oam[addr - OAM_ADDR];
                 if (((uintptr_t)p & 3) == 0)
                     return *(uint32_t *)p;
@@ -1554,7 +1592,22 @@ uint32_t __gb_read32(struct gb_s *gb, uint16_t addr)
         // --- OAM / HRAM / IO
         case 0xF:
             if (addr < 0xFEA0)
+            {
+                if (addr < OAM_ADDR)
+                {
+                    /* 0xF000-0xFDFF echoes banked WRAM at 0xD000-0xDDFF. */
+#if WALNUT_FULL_GBC_SUPPORT
+                    const uint8_t *e = &gb->wram[(addr - 0x2000) - gb->cgb.wramBankOffset];
+#else
+                    const uint8_t *e = &gb->wram[addr - ECHO_ADDR];
+#endif
+                    return (uint32_t)e[0]
+                         | ((uint32_t)e[1] << 8)
+                         | ((uint32_t)e[2] << 16)
+                         | ((uint32_t)e[3] << 24);
+                }
                 return *(uint32_t *)&gb->oam[addr - OAM_ADDR];
+            }
             else if (addr >= IO_ADDR)
             {
 #if ENABLE_SOUND
@@ -2675,8 +2728,11 @@ PGB_HOT void __gb_write32(struct gb_s *gb, uint16_t addr, uint32_t val) {
 #endif
             break;
 
-        case 0xC: // WRAM bank 0
-        case 0xD:
+        case 0xC: // WRAM bank 0 -- fixed, never goes through wramBankOffset
+            dst = &gb->wram[addr - WRAM_0_ADDR];
+            break;
+
+        case 0xD: // WRAM bank 1..7
 #if WALNUT_FULL_GBC_SUPPORT
             dst = &gb->wram[addr - gb->cgb.wramBankOffset];
 #else
@@ -2736,8 +2792,11 @@ PGB_HOT void __gb_write32(struct gb_s *gb, uint16_t addr, uint32_t val) {
 #endif
             return;
 
-        case 0xC: // WRAM bank 0
-        case 0xD:
+        case 0xC: // WRAM bank 0 -- fixed, never goes through wramBankOffset
+            *(uint32_t*)&gb->wram[addr - WRAM_0_ADDR] = val;
+            return;
+
+        case 0xD: // WRAM bank 1..7
 #if WALNUT_FULL_GBC_SUPPORT
             *(uint32_t*)&gb->wram[addr - gb->cgb.wramBankOffset] = val;
 #else
@@ -2805,12 +2864,14 @@ PGB_HOT void __gb_write16(struct gb_s *gb, uint_fast16_t addr, uint16_t val)
             }
             return;
 
-        case 0xC: // WRAM bank 0
+        case 0xC: // WRAM bank 0 -- fixed, never goes through wramBankOffset
+            *((uint16_t *)(gb->wram + (addr - WRAM_0_ADDR))) = val;
+            return;
+
+        case 0xD: // WRAM bank 1..7
 #if WALNUT_FULL_GBC_SUPPORT
-        case 0xD: // WRAM bank 1..N
             *((uint16_t *)(gb->wram + (addr - gb->cgb.wramBankOffset))) = val;
 #else
-        case 0xD:
             *((uint16_t *)(gb->wram + (addr - WRAM_1_ADDR + WRAM_BANK_SIZE))) = val;
 #endif
             return;
