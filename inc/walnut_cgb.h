@@ -69,7 +69,12 @@
 #define WALNUT_GB_16_BIT_OPS_DUALFETCH_DISABLED 0
 // WALNUT_GB_16_BIT_OPS when true enables 16-bit operation for opcodes with 16-bit reads(from stack, immedate 16-bit operands, etc) in the second half of the chained execution.
 // Like the above, this can break compatibility with some games and is disabled by default.
-#define WALNUT_GB_16_BIT_OPS 0
+// Pico Pal: ON. The known breakers are fixed -- __gb_write16 sent 0xC000-0xCFFF through the
+// switchable-bank offset (PUSH/CALL corrupted CGB games on WRAM bank 2-7), and 16-bit
+// accesses straddling a 4 KiB edge or hitting cart RAM now take the byte path.
+// NOT the same as the never-defined WALNUT_GB_16_BIT used by a few opcodes (0xD8-0xFA):
+// that copy is broken (JP C adds 2 after jumping; CALL C misses a ';') -- leave it undefined.
+#define WALNUT_GB_16_BIT_OPS 1
 // WALNUT_GB_16BIT_DMA uses 16-bit(and 32-bit) dma transfers rather than byte-by-byte, only one mode can be used at a time. The gb_read_32bit function is used for the 32-bit DMA, otherwise that function will not be called
 //  **Note:** The current implementation of 16-bit DMA is limited to systems that do not have aliasing or alignment restrictions when writing data (e.g., ESP32-S3). On some platforms, you may need to compile with `-fno-strict-aliasing` to avoid issues with pointer aliasing.
 #define WALNUT_GB_16BIT_DMA 0
@@ -1007,8 +1012,16 @@ void __gb_step_cpu_x(struct gb_s *gb);
 #define IO_STAT_MODE_VBLANK_OR_TRANSFER_MASK 0x1
 
 #if WALNUT_GB_16BIT_ALIGNED
-uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
+PGB_HOT uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
 {
+    /* A read straddling a 4 KiB region edge takes its second byte from a
+     * different bank: 0x3FFF/0x7FFF would read the flat ROM buffer instead of
+     * the selected bank / VRAM, 0xCFFF bank 1 instead of the selected WRAM
+     * bank, 0x9FFF dropped the high byte. Rare, so just take the byte path. */
+    if (__builtin_expect((addr & 0x0FFF) == 0x0FFF, 0))
+        return (uint16_t)__gb_read(gb, addr)
+             | ((uint16_t)__gb_read(gb, addr + 1) << 8);
+
     switch (WALNUT_GB_GET_MSN16(addr))
     {
         // --- Boot ROM / Fixed ROM 0
@@ -1060,29 +1073,12 @@ uint16_t __gb_read16(struct gb_s *gb, uint16_t addr)
         // --- External RAM / RTC (0xA000–0xBFFF)
         case 0xA:
         case 0xB:
-            if (gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
-            {
-                /* Every address in the window maps to the ONE selected
-                 * register, so a wide read sees that byte repeated. Walking
-                 * bytes[] instead read the neighbouring register (and past the
-                 * end of the 5-byte file for bank 0x0C). */
-                const uint8_t r = wgb_rtc_latched_reg(gb);
-                return (uint16_t)r | ((uint16_t)r << 8);
-            }
-            else if (gb->cart_ram && gb->enable_cart_ram)
-            {
-                uint16_t offset;
-                if (gb->mbc == 2)
-                    offset = addr & 0x1FF;
-                else if ((gb->cart_mode_select || gb->mbc != 1) && gb->cart_ram_bank < gb->num_ram_banks)
-                    offset = addr - CART_RAM_ADDR + (gb->cart_ram_bank * CRAM_BANK_SIZE);
-                else
-                    offset = addr - CART_RAM_ADDR;
-
-                return gb->gb_cart_ram_read(gb, offset)
-                     | ((uint16_t)gb->gb_cart_ram_read(gb, offset + 1) << 8);
-            }
-            return 0xFFFF;
+            /* Byte path: __gb_read is the one place that knows MBC7's
+             * registers, MBC2's 512-byte wrap and the MBC3 RTC window. With
+             * WALNUT_GB_16_BIT_OPS this is only reached by stack/operand reads
+             * from cart RAM, which are rare, so the extra call costs nothing. */
+            return (uint16_t)__gb_read(gb, addr)
+                 | ((uint16_t)__gb_read(gb, addr + 1) << 8);
 
         // --- Work RAM (0xC000–0xDFFF)
         case 0xC:
@@ -2838,6 +2834,16 @@ PGB_HOT void __gb_write32(struct gb_s *gb, uint16_t addr, uint32_t val) {
 // The 16-bit write function is mainly for DMA transfers so focuses on accesible memory regions and falls back to the 8-bit version for all other cases.
 PGB_HOT void __gb_write16(struct gb_s *gb, uint_fast16_t addr, uint16_t val)
 {
+    /* A write straddling a 4 KiB region edge crosses into a different bank
+     * (0xCFFF -> banked 0xD000) or off the end of an array (0x9FFF with VRAM
+     * bank 1, 0xDFFF with WRAM bank 7). Rare, so just take the byte path. */
+    if (__builtin_expect((addr & 0x0FFF) == 0x0FFF, 0))
+    {
+        __gb_write(gb, addr, val & 0xFF);
+        __gb_write(gb, addr + 1, val >> 8);
+        return;
+    }
+
     switch(WALNUT_GB_GET_MSN16(addr))
     {
         case 0x8: // VRAM
@@ -2849,20 +2855,9 @@ PGB_HOT void __gb_write16(struct gb_s *gb, uint_fast16_t addr, uint16_t val)
 #endif
             return;
 
-        case 0xA: // Cartridge RAM / RTC
-        case 0xB:
-            if(gb->mbc == 3 && gb->cart_ram_bank >= 0x08)
-            {
-                // RTC: must go through __gb_write for side effects
-                __gb_write(gb, addr, val & 0xFF);
-                __gb_write(gb, addr + 1, val >> 8);
-            }
-            else if(gb->cart_ram && gb->enable_cart_ram)
-            {
-                gb->gb_cart_ram_write(gb, addr - CART_RAM_ADDR + (gb->cart_ram_bank * CRAM_BANK_SIZE), val & 0xFF);
-                gb->gb_cart_ram_write(gb, addr - CART_RAM_ADDR + 1 + (gb->cart_ram_bank * CRAM_BANK_SIZE), val >> 8);
-            }
-            return;
+        /* Cartridge RAM / RTC (0xA/0xB) goes to the default byte path: the
+         * direct version here skipped MBC2's 512-byte wrap, MBC7's registers
+         * and MBC1's mode/bank bounds that __gb_write applies. */
 
         case 0xC: // WRAM bank 0 -- fixed, never goes through wramBankOffset
             *((uint16_t *)(gb->wram + (addr - WRAM_0_ADDR))) = val;
@@ -2889,15 +2884,14 @@ PGB_HOT void __gb_write16(struct gb_s *gb, uint_fast16_t addr, uint16_t val)
                 *((uint16_t *)(gb->wram + (addr - ECHO_ADDR))) = val;
 #endif
             }
-            else if(addr < UNUSED_ADDR || (addr >= HRAM_ADDR && addr < INTR_EN_ADDR))
+            else if(addr >= HRAM_ADDR && addr < INTR_EN_ADDR - 1)
             {
-                // Special regions must fall back
-                __gb_write(gb, addr, val & 0xFF);
-                __gb_write(gb, addr + 1, val >> 8);
+                // HRAM is plain memory and a common stack location: store directly
+                *((uint16_t *)(gb->hram_io + (addr - IO_ADDR))) = val;
             }
             else
             {
-                // Any other IO / DMA / palette / timer regions
+                // OAM (bounds), IO / DMA / palette / timer (side effects), IE
                 __gb_write(gb, addr, val & 0xFF);
                 __gb_write(gb, addr + 1, val >> 8);
             }
