@@ -331,10 +331,28 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     // dma_channel_configure() (which rewrites CTRL from rx_dma_cfg and would clear
     // SNIFF_EN) and BEFORE the start below. dma_sniffer_enable() pokes al1_ctrl, the
     // NON-triggering alias, so it cannot start the channel early.
-    const bool sniff = rx_is_real && (length >= 64);
+    //
+    // LOCAL CHANGE RP2350-GBC: and on the TX channel for block-sized WRITES (tx real,
+    // rx dummy), so sd_write_block() gets its outgoing CRC for free too. BYTE ORDER is
+    // the mirror image of RX: the sniffer sits after the channel byteswap, so on TX it
+    // sees the SWAPPED halfword heading for DR rather than memory order. Turning
+    // SNIFF_CTRL_BSWAP on under a BSWAPped (16-bit) channel cancels that -- the
+    // datasheet's "their effects cancel" -- so it checksums the same memory-order bytes
+    // the RX path does. A mistake here is loud: the card rejects the block's CRC.
+    const bool sniff_rx = rx_is_real && (length >= 64);
+    const bool sniff_tx = !sniff_rx && tx_is_real && (length >= 64);
+    const bool sniff = sniff_rx || sniff_tx;
+    if (length >= 64) {
+        // Any block-sized transfer retires the last published CRC, so a stale one can
+        // never be matched against a buffer this transfer did not checksum.
+        spi_sniff_dest = NULL;
+        spi_sniff_len  = 0;
+    }
     if (sniff) {
         dma_sniffer_set_data_accumulator(0);   // SD block CRC16 seed is 0x0000
-        dma_sniffer_enable(pSPI->rx_dma, DMA_SNIFF_CTRL_CALC_VALUE_CRC16, true);
+        dma_sniffer_set_byte_swap_enabled(sniff_tx && use16);
+        dma_sniffer_enable(sniff_rx ? pSPI->rx_dma : pSPI->tx_dma,
+                           DMA_SNIFF_CTRL_CALC_VALUE_CRC16, true);
     }
 
     // start them exactly simultaneously to avoid races (in extreme cases
@@ -382,13 +400,15 @@ bool spi_transfer(spi_t *pSPI, const uint8_t *tx, uint8_t *rx, size_t length) {
     if (sniff) {
         if (rc) {
             spi_sniff_crc  = (uint16_t)dma_sniffer_get_data_accumulator();
-            spi_sniff_dest = rx_dest ? (const void *)rx_dest : (const void *)rx;
+            spi_sniff_dest = sniff_tx ? (const void *)tx
+                           : rx_dest  ? (const void *)rx_dest : (const void *)rx;
             spi_sniff_len  = length;
         } else {
             spi_sniff_dest = NULL;
             spi_sniff_len  = 0;
         }
         dma_sniffer_disable();
+        dma_sniffer_set_byte_swap_enabled(false);   // the RX path relies on OFF
     }
 
     if (!rc) {

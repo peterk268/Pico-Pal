@@ -185,6 +185,27 @@ static volatile uint32_t g_msc_kib_read = 0, g_msc_kib_written = 0;
 static volatile uint32_t g_msc_last_io_ms = 0;  // when the host last moved data
 static volatile uint32_t g_msc_read_frac = 0, g_msc_write_frac = 0;  // sub-KiB carry
 
+// USB_MSC_STATS (default 0): where a transfer's time goes. The File Transfer
+// screen samples these once a second and shows rate / SD% / UI% / seeks, so a
+// slow copy can be pinned on the card, the screen, or USB itself (the rest).
+#ifndef USB_MSC_STATS
+#define USB_MSC_STATS 0
+#endif
+#if USB_MSC_STATS
+static uint32_t g_msc_sd_us   = 0;   // time inside the SD calls of read10/write10
+static uint32_t g_msc_seeks   = 0;   // callbacks that did NOT continue the last one
+static uint64_t g_msc_next_lba = 0;  // where the last callback ended
+#define USB_MSC_STAT_BEGIN(lba_) \
+    const uint32_t stat_t0_ = time_us_32(); \
+    if ((uint64_t)(lba_) != g_msc_next_lba) g_msc_seeks++;
+#define USB_MSC_STAT_END(lba_, n_) \
+    g_msc_sd_us += time_us_32() - stat_t0_; \
+    g_msc_next_lba = (uint64_t)(lba_) + (n_);
+#else
+#define USB_MSC_STAT_BEGIN(lba_)
+#define USB_MSC_STAT_END(lba_, n_)
+#endif
+
 // Whether the host is likely to still have the volume mounted, i.e. whether
 // ending the session right now risks a half-flushed write cache. Deliberately
 // conservative: a host that has read us and neither ejected nor released its
@@ -214,6 +235,35 @@ static inline bool usb_msc_had_io_error(void)   { return g_msc_io_error; }
 static inline uint32_t usb_msc_kib_read(void)   { return g_msc_kib_read; }
 static inline uint32_t usb_msc_kib_written(void){ return g_msc_kib_written; }
 
+// Finish any open SD stream (see sd_stream_write in sd_card.c). Returns false
+// if the card reported an error closing it -- i.e. the last write may not have
+// landed -- so the SCSI barrier that asked can fail instead of lying.
+static bool usb_msc_flush(void) {
+    if (!g_msc_sd || !sd_stream_is_open(g_msc_sd)) return true;
+    int rc = sd_stream_close(g_msc_sd);
+    if (rc != SD_BLOCK_DEVICE_ERROR_NONE) {
+        printf("[usb_msc] stream close -> %d\n", rc);
+        g_msc_io_error = true;
+        return false;
+    }
+    return true;
+}
+
+// Call from the session loop. A host that has stopped moving data gets its
+// stream closed after USB_MSC_STREAM_IDLE_MS, so the card's final commit never
+// waits on the next command or the end of the session. Short enough to be
+// well inside any "copy finished, now unplug" gap; long enough that the gaps
+// between consecutive USB commands of one copy (sub-millisecond) never hit it.
+#ifndef USB_MSC_STREAM_IDLE_MS
+#define USB_MSC_STREAM_IDLE_MS 20u
+#endif
+static inline void usb_msc_service(void) {
+    if (g_msc_sd && sd_stream_is_open(g_msc_sd) &&
+        usb_msc_ms_since_io() >= USB_MSC_STREAM_IDLE_MS) {
+        usb_msc_flush();
+    }
+}
+
 // Put a card in the reader. The caller MUST already have unmounted our own
 // FatFs -- from here until usb_msc_remove() the host owns the filesystem.
 static void usb_msc_insert(sd_card_t *pSD) {
@@ -234,6 +284,7 @@ static void usb_msc_insert(sd_card_t *pSD) {
 // that returns garbage.
 static void usb_msc_remove(void) {
     __atomic_store_n(&g_msc_present, false, __ATOMIC_RELEASE);
+    if (g_msc_sd) usb_msc_flush();
     g_msc_locked  = false;
     g_msc_touched = false;
     g_msc_sd      = NULL;
@@ -279,7 +330,10 @@ bool tud_msc_prevent_allow_medium_removal_cb(uint8_t lun, uint8_t prohibit_remov
                                              uint8_t control) {
     (void)lun; (void)control;
     g_msc_locked = (prohibit_removal != 0);
-    if (!prohibit_removal) g_msc_touched = false;
+    if (!prohibit_removal) {
+        g_msc_touched = false;
+        usb_msc_flush();
+    }
     return true;
 }
 
@@ -290,6 +344,7 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start,
                            bool load_eject) {
     (void)lun; (void)power_condition;
     if (load_eject && !start) {
+        usb_msc_flush();   // before the medium goes: the card is still ours to stop
         __atomic_store_n(&g_msc_present, false, __ATOMIC_RELEASE);
         g_msc_locked  = false;
         g_msc_touched = false;
@@ -317,7 +372,15 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buff
     const uint32_t count = bufsize / USB_MSC_BLOCK_SIZE;
     if (count == 0) return 0;
 
-    int rc = sd_read_blocks(g_msc_sd, (uint8_t *)buffer, lba, count);
+    // Streamed: the CMD18 stays open while the host keeps reading in order (a
+    // big file, or the FAT walk at mount). A stream error falls back to the
+    // proven sd_read_blocks(), which owns the retries and wedge recovery.
+    USB_MSC_STAT_BEGIN(lba)
+    int rc = sd_stream_read(g_msc_sd, (uint8_t *)buffer, lba, count);
+    if (rc != SD_BLOCK_DEVICE_ERROR_NONE) {
+        rc = sd_read_blocks(g_msc_sd, (uint8_t *)buffer, lba, count);
+    }
+    USB_MSC_STAT_END(lba, count)
     watchdog_update();
     if (rc != SD_BLOCK_DEVICE_ERROR_NONE) {
         printf("[usb_msc] read lba=%lu n=%lu -> %d\n",
@@ -350,7 +413,15 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,
     const uint32_t count = bufsize / USB_MSC_BLOCK_SIZE;
     if (count == 0) return 0;
 
-    int rc = sd_write_blocks(g_msc_sd, buffer, lba, count);
+    // Streamed: the CMD25 stays open while the host keeps writing in order, so
+    // a file copy is one long sequential write instead of a commit every 4 KB.
+    // A failed stream has already been stopped; retry once the proven way.
+    USB_MSC_STAT_BEGIN(lba)
+    int rc = sd_stream_write(g_msc_sd, buffer, lba, count);
+    if (rc != SD_BLOCK_DEVICE_ERROR_NONE) {
+        rc = sd_write_blocks(g_msc_sd, buffer, lba, count);
+    }
+    USB_MSC_STAT_END(lba, count)
     watchdog_update();
     if (rc != SD_BLOCK_DEVICE_ERROR_NONE) {
         printf("[usb_msc] write lba=%lu n=%lu -> %d\n",
@@ -377,9 +448,13 @@ int32_t tud_msc_scsi_cb(uint8_t lun, uint8_t const scsi_cmd[16], void *buffer,
     (void)buffer; (void)bufsize;
     switch (scsi_cmd[0]) {
         case 0x35:  // SYNCHRONIZE CACHE (10) -- no enum for it in this TinyUSB
-            // We write straight through to the card, so there is nothing of
-            // ours to flush -- but the host uses this as its "are you done?"
-            // barrier before it unmounts, so it has to succeed.
+            // No cache of ours, but a write STREAM may be open: the host uses
+            // this as its "are you done?" barrier before it unmounts, so the
+            // card's final commit happens here, and a failure is reported.
+            if (!usb_msc_flush()) {
+                tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x03, 0x00);
+                return -1;
+            }
             return 0;
         default:
             tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);

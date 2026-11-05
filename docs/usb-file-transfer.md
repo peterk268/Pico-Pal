@@ -106,6 +106,30 @@ boot has both back. It is deliberately one-way: unclaiming that IRQ twice panics
   full-speed bulk ceiling rather than paying SD command overhead every sector.
   It is a static 4 KB in `.bss` (`_mscd_epbuf`) — the one place USB support shows
   up in the memory budget.
+  It stays 4 KB on purpose: TinyUSB's buffer is static and present from boot, so
+  every KB of it is SRAM lost to every app. Streaming (next item) gets the
+  same benefit without it.
+- **SD transfers are STREAMED** (2026-11-05). `read10`/`write10` call
+  `sd_stream_read`/`sd_stream_write` (`sd_card.c`), which leave the CMD18/CMD25
+  open between 4 KB callbacks and continue it when the next call starts at the
+  LBA the last ended on. Before this, every 4 KB write was its own ACMD23 +
+  CMD25 + Stop Tran + CMD13, and the Stop Tran made the card commit an 8-sector
+  fragment — the slowest thing SD flash does. Anything else closes the stream:
+  a non-sequential LBA, the other direction, any ordinary `sd_*` call (via
+  `sd_acquire`), `sd_init`, SYNCHRONIZE CACHE (now a real barrier: fails with
+  WRITE FAULT if the close fails), ALLOW MEDIUM REMOVAL, eject, session end, and
+  `usb_msc_service()` after 20 ms of host silence. CS is released between calls
+  (SdFat does the same) because spi0 is shared with the LCD and ESP. A stream
+  error falls back to the proven `sd_read_blocks`/`sd_write_blocks` once.
+- **Write CRCs come from the DMA sniffer** too (`spi.c`), on the TX channel with
+  `SNIFF_CTRL_BSWAP` on under 16-bit frames to cancel the channel byteswap. This
+  is every SD write in the firmware, not just USB. Wrong = the card answers
+  CRC error and the write fails loudly; it cannot corrupt silently.
+- **macOS hint files** `/.metadata_never_index` and `/.fseventsd/no_log` are
+  created once (if missing) while we own the FS, so Spotlight and fseventsd do
+  not compete with the user's copies after mount. Spotlight's honouring of the
+  marker has varied across macOS releases; `sudo mdutil -i off` on the mounted
+  volume is the sure-fire version.
 - **The volume label is forced to `PICOPAL`** by an `f_setlabel()` while we still
   own the filesystem, and only when it differs — so it is a one-time write, not a
   write per session. A failure there is cosmetic.
@@ -173,7 +197,9 @@ one being handed over.
 
 ## 8. Known gaps
 
-- **No throughput number yet.** The 4 KB buffer is reasoned, not measured.
+- **No throughput number yet**, before or after streaming. Measure with `dd`
+  (64 MB of `/dev/zero` onto the volume with `bs=1m`, then eject/remount and
+  read it back to `/dev/null`).
 - **Nothing tells the host the card changed underneath it** if a Wi-Fi session
   writes files and the user switches back to USB. The re-enumeration on entry
   covers it in practice, since the host re-reads the FAT from scratch.

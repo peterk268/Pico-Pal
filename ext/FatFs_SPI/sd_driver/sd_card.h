@@ -93,6 +93,16 @@ int sd_write_blocks(sd_card_t *pSD, const uint8_t *buffer,
                     uint64_t ulSectorNumber, uint32_t blockCnt);
 int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
                    uint32_t ulSectorCount);
+// LOCAL CHANGE RP2350-GBC: open-ended multi-block transfers for USB MSC. The
+// CMD18/CMD25 stays open between calls and continues when the next call starts
+// at the LBA the last one ended on; anything else closes it first, and so does
+// every ordinary sd_* transaction. Close explicitly on host sync/eject/idle.
+// See sd_card.c.
+int sd_stream_read(sd_card_t *pSD, uint8_t *buffer, uint64_t lba, uint32_t count);
+int sd_stream_write(sd_card_t *pSD, const uint8_t *buffer, uint64_t lba,
+                    uint32_t count);
+int sd_stream_close(sd_card_t *pSD);
+bool sd_stream_is_open(sd_card_t *pSD);
 bool sd_card_detect(sd_card_t *pSD);
 uint64_t sd_sectors(sd_card_t *pSD);
 // Poll the card until it reports ready (done programming) or timeout_ms elapses.
