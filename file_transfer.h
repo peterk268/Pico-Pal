@@ -334,6 +334,7 @@ static void ft_usb_idle(uint32_t ms) {
     const absolute_time_t deadline = make_timeout_time_ms(ms);
     do {
         tud_task();
+        usb_msc_service();   // close an SD stream the host has gone quiet on
         watchdog_update();
     } while (!time_reached(deadline));
 }
@@ -380,6 +381,32 @@ static void ft_apply_volume_label(void) {
     }
 }
 
+// Tell macOS not to spend the session indexing and journalling the card. On
+// mount, Spotlight (mds) crawls every file on a new volume and fseventsd starts
+// writing a change log to it -- both compete with the user's own copies over a
+// ~1 MB/s full-speed link and stretch the time before the drive settles.
+//   /.metadata_never_index  -- Spotlight skips the volume (empty marker file)
+//   /.fseventsd/no_log      -- fseventsd keeps no on-disk log for the volume
+// Created once, while WE own the filesystem, and only if missing, so a normal
+// session writes nothing. Windows and Linux ignore both. Failures are cosmetic.
+static void ft_apply_mac_hints(void) {
+    static const char *const files[] = { "/.metadata_never_index",
+                                         "/.fseventsd/no_log" };
+    FILINFO fno;
+    if (f_stat("/.fseventsd", &fno) != FR_OK) f_mkdir("/.fseventsd");
+    for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        if (f_stat(files[i], &fno) == FR_OK) continue;
+        FIL f;
+        FRESULT fr = f_open(&f, files[i], FA_CREATE_NEW | FA_WRITE);
+        if (fr == FR_OK) {
+            f_close(&f);
+        } else {
+            printf("[file_transfer] create %s -> %s (%d)\n",
+                   files[i], FRESULT_str(fr), fr);
+        }
+    }
+}
+
 // tud_task() normally runs from the SDK's low-priority background IRQ, which is
 // the one place these SCSI callbacks must NOT run: they block on SPI and take
 // the SD driver's mutex. stdio_usb_deinit() takes that background task away (and
@@ -423,6 +450,65 @@ static void ft_usb_reenumerate(void) {
 #endif
 }
 
+#if USB_MSC_STATS
+// Session totals for the USB_MSC_STATS summary on the Ejected screen (USB
+// serial is gone for the whole session, so the panel is the only place to put
+// it). Time is sampled in windows of about a second and only windows that moved
+// data count, so time sitting idle on the desktop does not dilute the rate. Each
+// window goes to whichever direction moved more (see ft_stat_fold); the
+// mount-time FAT walk lands in the read line along with any card->Mac copy.
+typedef struct {
+    uint32_t kib, us, sd_us, ui_us, seeks;
+} ft_stat_dir_t;
+typedef struct {
+    uint32_t t0_us, ui_us, rd0, wr0;
+    ft_stat_dir_t w, r;
+} ft_stat_t;
+
+static void ft_stat_fold(ft_stat_t *st) {
+    const uint32_t now = time_us_32();
+    const uint32_t rd = usb_msc_kib_read(), wr = usb_msc_kib_written();
+    const uint32_t dr = rd - st->rd0, dw = wr - st->wr0;
+    if (dr || dw) {
+        // Majority wins, and the window's rate counts BOTH directions. Keying on
+        // "any write" filed a whole card->Mac copy under W: macOS writes a little
+        // back (FAT access dates) nearly every second while it reads.
+        ft_stat_dir_t *d = (dw >= dr) ? &st->w : &st->r;
+        d->kib   += dr + dw;
+        d->us    += now - st->t0_us;
+        d->sd_us += g_msc_sd_us;
+        d->ui_us += st->ui_us;
+        d->seeks += g_msc_seeks;
+    }
+    st->t0_us = now;
+    st->rd0 = rd;
+    st->wr0 = wr;
+    st->ui_us = 0;
+    g_msc_sd_us = 0;
+    g_msc_seeks = 0;
+}
+
+// "W 770K/s sd38% ui6% sk12" -- rate, % of the time inside SD calls, % inside
+// the screen repaint, and callbacks that did not continue the previous one.
+// Whatever SD and UI leave is USB itself.
+static void ft_stat_fmt(char *out, size_t n, char tag, const ft_stat_dir_t *d) {
+    if (!d->us) { snprintf(out, n, "%c -", tag); return; }
+    snprintf(out, n, "%c %luK/s sd%lu%% ui%lu%% sk%lu", tag,
+             (unsigned long)((uint64_t)d->kib * 1000000u / d->us),
+             (unsigned long)((uint64_t)d->sd_us * 100u / d->us),
+             (unsigned long)((uint64_t)d->ui_us * 100u / d->us),
+             (unsigned long)d->seeks);
+}
+
+static void ft_stat_show(ft_ui_t *ui, const ft_stat_t *st) {
+    char wl[48], rl[48];
+    ft_stat_fmt(wl, sizeof(wl), 'W', &st->w);
+    ft_stat_fmt(rl, sizeof(rl), 'R', &st->r);
+    lv_label_set_text(ui->stat,  wl);
+    lv_label_set_text(ui->count, rl);
+}
+#endif
+
 static ft_action_t ft_run_usb(ft_ui_t *ui, const char **fail_msg, bool esp_available) {
     sd_card_t *pSD = sd_get_by_num(0);
 
@@ -447,6 +533,7 @@ static ft_action_t ft_run_usb(ft_ui_t *ui, const char **fail_msg, bool esp_avail
     lv_label_set_text(ui->stat, "One moment...");
     ft_paint();
     ft_apply_volume_label();
+    ft_apply_mac_hints();
     f_unmount(pSD->pcName);
     ft_log("3 unmount ok sec=%lu", (unsigned long)sd_sectors(pSD));
 
@@ -474,6 +561,9 @@ static ft_action_t ft_run_usb(ft_ui_t *ui, const char **fail_msg, bool esp_avail
     uint32_t anim_ms = 0;
     int anim_dots = 0;
     bool settled = false;       // the host has gone quiet at least once
+#if USB_MSC_STATS
+    ft_stat_t stat = { .t0_us = time_us_32() };
+#endif
 #if FT_USB_DEBUG
     const uint64_t t0_us = time_us_64();
     uint32_t last_secs = 0xFFFFFFFFu;
@@ -543,6 +633,10 @@ static ft_action_t ft_run_usb(ft_ui_t *ui, const char **fail_msg, bool esp_avail
                 case FTU_EJECTED:
                     lv_label_set_text(ui->url,  "Ejected");
                     lv_label_set_text(ui->stat, "Safe to unplug");
+#if USB_MSC_STATS
+                    ft_stat_fold(&stat);        // the copy's last partial second
+                    ft_stat_show(ui, &stat);
+#endif
                     break;
                 case FTU_READY:
                     lv_label_set_text(ui->url,  FT_VOLUME_LABEL);
@@ -574,7 +668,7 @@ static ft_action_t ft_run_usb(ft_ui_t *ui, const char **fail_msg, bool esp_avail
 
         // --- byte counters ---
         const uint32_t kib = usb_msc_kib_read() + usb_msc_kib_written();
-        if (kib != last_kib && !io_err_shown) {
+        if (kib != last_kib && !io_err_shown && !USB_MSC_STATS) {
             last_kib = kib;
             if (kib == 0) {
                 ft_set_count(ui, "");
@@ -644,7 +738,14 @@ static ft_action_t ft_run_usb(ft_ui_t *ui, const char **fail_msg, bool esp_avail
             }
         }
 
+#if USB_MSC_STATS
+        const uint32_t pump_t0 = time_us_32();
+#endif
         ft_pump();
+#if USB_MSC_STATS
+        stat.ui_us += time_us_32() - pump_t0;
+        if (time_us_32() - stat.t0_us >= 1000000u) ft_stat_fold(&stat);
+#endif
         ft_usb_idle(FT_LOOP_MS);
     }
 

@@ -386,10 +386,24 @@ static void sd_unlock(sd_card_t *pSD) {
     mutex_exit(&pSD->mutex);
 }
 
+// LOCAL CHANGE RP2350-GBC: open-ended "stream" transfers (see sd_stream_read /
+// sd_stream_write below). A stream is a CMD18/CMD25 left OPEN between calls, so
+// state has to outlive one transaction. Only ever touched under the card mutex.
+typedef enum { SD_STREAM_NONE = 0, SD_STREAM_READ, SD_STREAM_WRITE } sd_stream_mode_t;
+static sd_card_t        *s_stream_sd   = NULL;
+static sd_stream_mode_t  s_stream_mode = SD_STREAM_NONE;
+static uint64_t          s_stream_next = 0;   // the LBA that would continue it
+static int sd_stream_close_locked(sd_card_t *pSD);
+
 // Locks the SD card and acquires its SPI
 static void sd_acquire(sd_card_t *pSD) {
     sd_lock(pSD);
     sd_spi_acquire(pSD);
+    // LOCAL CHANGE RP2350-GBC: every ordinary transaction starts by finishing an
+    // open stream. A command sent into the middle of a CMD25 is data to the card,
+    // so this is what makes a forgotten stream harmless instead of corrupting.
+    if (s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD)
+        sd_stream_close_locked(pSD);
 }
 static void sd_release(sd_card_t *pSD) {
     sd_unlock(pSD);
@@ -1040,8 +1054,17 @@ static uint8_t sd_write_block(sd_card_t *pSD, const uint8_t *buffer,
 
 #if SD_CRC_ENABLED
     if (crc_on) {
-        // Compute CRC
-        crc = crc16((void *)buffer, length);
+        // LOCAL CHANGE RP2350-GBC: take the CRC the DMA sniffer computed on the
+        // TX channel during the transfer above (spi.c), same as the read path --
+        // the software crc16 is 19.6us of table lookups per block. A wrong value
+        // cannot slip through: the card checks it and answers "CRC error" (0x0B)
+        // instead of SPI_DATA_ACCEPTED, so the write fails loudly.
+        uint16_t sniffed;
+        if (ret && spi_sniffed_crc16(buffer, length, &sniffed)) {
+            crc = sniffed;
+        } else {
+            crc = crc16((void *)buffer, length);
+        }
     }
 #endif
 
@@ -1148,6 +1171,173 @@ int sd_write_blocks(sd_card_t *pSD, const uint8_t *buffer,
     TRACE_PRINTF("sd_write_blocks(0x%p, 0x%llx, 0x%lx)\r\n", buffer,
                  ulSectorNumber, blockCnt);
     int status = in_sd_write_blocks(pSD, buffer, ulSectorNumber, blockCnt);
+    sd_release(pSD);
+    return status;
+}
+
+// ============================================================================
+// LOCAL CHANGE RP2350-GBC: STREAM TRANSFERS (USB mass storage).
+//
+// sd_read_blocks / sd_write_blocks open and close a multi-block command on every
+// call. USB MSC calls in 4 KB chunks, so a 1 MB file copy became 256 separate
+// CMD25 + Stop Tran + CMD13 transactions -- and each Stop Tran makes the card
+// commit an 8-sector fragment, which is the slowest thing SD flash does.
+//
+// A stream leaves the CMD18 / CMD25 OPEN between calls. The next call continues
+// it if it starts exactly where the last one ended; anything else (another LBA,
+// the other direction, ANY ordinary sd_* transaction via sd_acquire) closes it
+// first. The card therefore sees one long sequential write per file, which is
+// what it is built for.
+//
+// CS is released between calls (SdFat does the same with readData/writeData):
+// spi0 is shared with the LCD and ESP, and a card left SELECTED while they talk
+// would take their bytes as data. A deselected card simply waits -- nothing
+// moves without SCK.
+//
+// DURABILITY: every block's busy is waited out in sd_write_block(), so an open
+// write stream holds no un-acknowledged data. The caller still closes on host
+// sync / eject / idle so the card's final commit is not left to chance.
+// ============================================================================
+
+static int sd_stream_close_locked(sd_card_t *pSD) {
+    const sd_stream_mode_t mode = s_stream_mode;
+    s_stream_mode = SD_STREAM_NONE;
+    s_stream_sd   = NULL;
+    int status = SD_BLOCK_DEVICE_ERROR_NONE;
+    if (SD_STREAM_READ == mode) {
+        // R1b: sd_cmd waits out the busy.
+        status = sd_cmd(pSD, CMD12_STOP_TRANSMISSION, 0x0, false, 0);
+    } else if (SD_STREAM_WRITE == mode) {
+        // Exactly in_sd_write_blocks()'s tail: Stop Tran token, deselect pulse,
+        // then CMD13 -- whose sd_cmd() first waits out the commit busy.
+        sd_spi_write(pSD, SPI_STOP_TRAN);
+        uint32_t stat = 0;
+        sd_spi_deselect_pulse(pSD);
+        status = sd_cmd(pSD, CMD13_SEND_STATUS, 0, false, &stat);
+    }
+    return status;
+}
+
+static inline uint64_t sd_stream_addr(sd_card_t *pSD, uint64_t lba) {
+    // SDSC (CCS=0) is byte-addressed; SDHC/SDXC block-addressed.
+    return (SDCARD_V2HC == pSD->card_type) ? lba : lba * _block_size;
+}
+
+// Never let an open CMD18 run off the end of the card: the card reads ahead,
+// and the CMD12 that finally stops it would come back with OUT_OF_RANGE.
+static void sd_stream_close_at_end(sd_card_t *pSD) {
+    if (s_stream_mode != SD_STREAM_NONE && s_stream_next >= pSD->sectors)
+        sd_stream_close_locked(pSD);
+}
+
+int sd_stream_read(sd_card_t *pSD, uint8_t *buffer, uint64_t lba, uint32_t count) {
+    if (lba + count > pSD->sectors) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (pSD->m_Status & (STA_NOINIT | STA_NODISK)) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (0 == count) return SD_BLOCK_DEVICE_ERROR_NONE;
+
+    sd_lock(pSD);
+    sd_spi_acquire(pSD);   // NOT sd_acquire(): that would close the stream
+
+    int status = SD_BLOCK_DEVICE_ERROR_NONE;
+    const bool continues = (s_stream_sd == pSD && SD_STREAM_READ == s_stream_mode &&
+                            s_stream_next == lba);
+    if (!continues) {
+        if (s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD)
+            status = sd_stream_close_locked(pSD);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status)
+            status = sd_cmd(pSD, CMD18_READ_MULTIPLE_BLOCK, sd_stream_addr(pSD, lba),
+                            false, 0);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
+            s_stream_sd   = pSD;
+            s_stream_mode = SD_STREAM_READ;
+            s_stream_next = lba;
+        }
+    }
+    while (SD_BLOCK_DEVICE_ERROR_NONE == status && count) {
+        int rc = sd_read_block(pSD, buffer, _block_size);
+        if (rc) { status = rc; break; }
+        buffer += _block_size;
+        --count;
+        ++s_stream_next;
+    }
+    if (SD_BLOCK_DEVICE_ERROR_NONE != status) {
+        // Abandon the stream and resync the card the way sd_read_blocks' retry
+        // does; the caller falls back to sd_read_blocks for the real retries.
+        if (SD_STREAM_READ == s_stream_mode && s_stream_sd == pSD) {
+            s_stream_mode = SD_STREAM_NONE;
+            s_stream_sd   = NULL;
+            sd_cmd(pSD, CMD12_STOP_TRANSMISSION, 0x0, false, 0);
+        }
+        sd_spi_send_initializing_sequence(pSD);
+        sd_spi_deselect_pulse(pSD);
+    } else {
+        sd_stream_close_at_end(pSD);
+    }
+    sd_release(pSD);
+    return status;
+}
+
+int sd_stream_write(sd_card_t *pSD, const uint8_t *buffer, uint64_t lba,
+                    uint32_t count) {
+    if (lba + count > pSD->sectors) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (pSD->m_Status & (STA_NOINIT | STA_NODISK)) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (0 == count) return SD_BLOCK_DEVICE_ERROR_NONE;
+
+    sd_lock(pSD);
+    sd_spi_acquire(pSD);   // NOT sd_acquire(): that would close the stream
+
+    int status = SD_BLOCK_DEVICE_ERROR_NONE;
+    const bool continues = (s_stream_sd == pSD && SD_STREAM_WRITE == s_stream_mode &&
+                            s_stream_next == lba);
+    if (!continues) {
+        if (s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD)
+            status = sd_stream_close_locked(pSD);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
+            // No ACMD23 pre-erase: the length is unknown up front, and it is
+            // only a hint. Same deselect pulse in_sd_write_blocks() gives CMD25.
+            sd_spi_deselect_pulse(pSD);
+            status = sd_cmd(pSD, CMD25_WRITE_MULTIPLE_BLOCK, sd_stream_addr(pSD, lba),
+                            false, 0);
+        }
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
+            s_stream_sd   = pSD;
+            s_stream_mode = SD_STREAM_WRITE;
+            s_stream_next = lba;
+        }
+    }
+    while (SD_BLOCK_DEVICE_ERROR_NONE == status && count) {
+        uint8_t response = sd_write_block(pSD, buffer, SPI_START_BLK_MUL_WRITE, _block_size);
+        if (response != SPI_DATA_ACCEPTED || pSD->spi_bus_error) {
+            DBG_PRINTF("Stream Block Write failed: 0x%x\r\n", response);
+            status = SD_BLOCK_DEVICE_ERROR_WRITE;
+            break;
+        }
+        buffer += _block_size;
+        --count;
+        ++s_stream_next;
+    }
+    if (SD_BLOCK_DEVICE_ERROR_NONE != status) {
+        // Close what we opened (Stop Tran + CMD13) so the card is back in the
+        // command state for whatever the caller does about the error.
+        if (SD_STREAM_WRITE == s_stream_mode && s_stream_sd == pSD)
+            sd_stream_close_locked(pSD);
+    } else {
+        sd_stream_close_at_end(pSD);
+    }
+    sd_release(pSD);
+    return status;
+}
+
+bool sd_stream_is_open(sd_card_t *pSD) {
+    return s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD;
+}
+
+int sd_stream_close(sd_card_t *pSD) {
+    if (!sd_stream_is_open(pSD)) return SD_BLOCK_DEVICE_ERROR_NONE;
+    sd_lock(pSD);
+    sd_spi_acquire(pSD);
+    int status = sd_stream_is_open(pSD) ? sd_stream_close_locked(pSD)
+                                        : SD_BLOCK_DEVICE_ERROR_NONE;
     sd_release(pSD);
     return status;
 }
@@ -1284,6 +1474,12 @@ int sd_init(sd_card_t *pSD) {
     }
     // Initialize the member variables
     pSD->card_type = SDCARD_NONE;
+    // LOCAL CHANGE RP2350-GBC: a full bring-up resets the card, which ends any
+    // stream it had open -- forget ours rather than try to stop a dead one.
+    if (s_stream_sd == pSD) {
+        s_stream_mode = SD_STREAM_NONE;
+        s_stream_sd   = NULL;
+    }
 
     sd_spi_acquire(pSD);
 
