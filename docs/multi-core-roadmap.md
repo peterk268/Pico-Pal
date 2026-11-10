@@ -1,0 +1,421 @@
+# Multi-core emulation roadmap (Game Gear first)
+
+Status: PLAN, nothing built. Written 2026-11-10 from a read of the current tree
+(main.c games loop, gpu.h, in_game_menu.h, sd.h save/state/screenshot paths,
+global.h clocks, linker game-RAM region).
+
+Goal: add Sega Game Gear, and refactor the shared code so that each later core
+gets the full feature set (screenshots, save states, CRT modes, turbo, battery
+save, auto-resume, power-off save, BT audio, idle/pocket sleep, gestures)
+without porting each feature again.
+
+---
+
+## 0. Decisions (2026-11-10)
+
+- **Licence:** no preference beyond "open source". Use **GPL-2.0-or-later**: it is
+  the only GPL choice that can include a GPL-2.0-only core like SMS Plus. Write it
+  into NOTICE.md when the first core is vendored.
+- **Order:** Phase 0 → Game Gear → native 320×288 prototype → Master System.
+- **Launcher:** one Games icon. The ROM picker shows a GBC / GG system tab only
+  when a `GG/` folder exists.
+- **SD layout mirrors GBC exactly, with `GBC` → `GG`:**
+  `GG/<rom>.gg`, `GG/Saves/<game>/` holding the `.sav`, the states and
+  `screenshotN.png`, and `GG/last_exit.rgb565`. Anything that scans `GBC/Saves`
+  (Photos, the random-screenshot background) must also scan `GG/Saves`.
+- **Buttons:** GG 1 = B, GG 2 = A, Start = Start.
+- **First game / first benchmark:** Sonic the Hedgehog (GG). It's a good
+  benchmark anyway: fast scrolling, so it stresses both CPU and renderer.
+
+## 1. Verdict
+
+**Game Gear is very feasible. It is the best possible second core for this
+hardware.**
+
+- **Same screen.** The GG's visible area is **160×144**, which is exactly
+  `LCD_WIDTH × LCD_HEIGHT`. The whole video path works unchanged: triple-buffered
+  RGB565 `framebuffer_t`, core1 `render_loop`, 2× hardware/line-doubled scale,
+  top padding, and all CRT modes (scanlines need 2× vertical, which GG gets).
+  Every other candidate system needs new video work. GG needs none.
+- **Light CPU load.** Z80 @ 3.58 MHz plus an SN76489 PSG. GBC double-speed is an
+  8.4 MHz SM83 with a more complex PPU and APU. GBC already holds 60 fps at
+  340 MHz with ~94 fps turbo headroom (Shantae), and the emulator is proven
+  CPU-bound, not PSRAM-bound.
+- **Proven on this chip.** pico-smsplus (SMS Plus ported to RP2040/RP2350) reports
+  it "runs decently well, especially on the Pico 2/RP2350", and that is *while
+  also generating HDMI in software*, which we don't pay for.
+- **SMS and SG-1000 come almost free.** It's the same core. Only the video
+  (256×192) is different (§6).
+
+**The work is mostly refactoring, not emulation.** The GB core is used in only a
+few places:
+
+| File | refs to `gb` / `struct gb_s` |
+|---|---|
+| main.c (games loop) | 98 |
+| sd.h (save / state / sav) | 13 |
+| in_game_menu.h | 11 |
+| gen2_clock.h | 11 (GB-only feature, stays GB-only) |
+| gb.h | 9 |
+| gpu.h | 3 |
+| rtc.h / global.h / others | ≤3 each |
+
+Most of the 98 in main.c are `gb.direct.joypad_bits.*` (input, hotkeys, tilt
+overlay, idle detection), and that is the main thing to abstract.
+
+---
+
+## 2. The core interface (`emu_core.h`)
+
+One vtable per core. The front end (main loop, menu, sd.h, gpu.h) only ever talks
+to `g_core`.
+
+```c
+typedef enum { EMU_SYS_GB = 0, EMU_SYS_GG, EMU_SYS_SMS, /* ... */ } emu_sys_t;
+
+// Front-end button bitmask, ACTIVE-HIGH (1 = pressed) -- opposite of joypad_bits.
+enum { EMU_UP=1<<0, EMU_DOWN=1<<1, EMU_LEFT=1<<2, EMU_RIGHT=1<<3,
+       EMU_A=1<<4, EMU_B=1<<5, EMU_START=1<<6, EMU_SELECT=1<<7 };
+
+typedef struct emu_core {
+    emu_sys_t   sys;
+    const char *name;            // "Game Gear"
+    const char *dir;             // SD folder: "GBC", "GG", "SMS"
+    const char *const *exts;     // {".gg", NULL}
+    uint16_t    fb_w, fb_h;      // 160x144 for GB/GG
+    uint8_t     video_mode;      // which scanvideo mode it needs (§6); 0 = 160-wide
+
+    bool   (*load)(const uint8_t *rom, size_t size);  // rom = flat PSRAM image
+    void   (*reset)(void);                            // Restart Game
+    void   (*run_frame)(bool render);                 // render=false: turbo / power-save skip
+    void   (*set_input)(uint16_t emu_buttons);
+
+    // Audio: always AUDIO_SAMPLES stereo frames per call (see §4 pacing)
+    void   (*audio_render)(int16_t *stereo);
+    void   (*audio_drain)(void);        // power-save: apply reg writes, no synthesis
+    void   (*audio_extend_window)(void);// turbo: fold skipped frame into next buffer
+    void   (*audio_reset_window)(void);
+
+    // Battery save (.sav)
+    uint8_t *(*sram)(size_t *size);     // NULL/0 = cart has none
+    // Save states
+    uint32_t state_magic, state_version;
+    size_t   state_size;
+    bool   (*state_save)(void *dst);
+    bool   (*state_load)(const void *src, uint32_t version, size_t size); // MUST rebuild derived state
+
+    // Optional
+    int    (*menu_rows)(ig_menu_item_t *out, int max); // core-only rows (GB palette, ...)
+    void   (*wall_clock_tick)(void);                   // GB: gb_rtc_wall_apply + gen2_clock_poll
+    void   (*on_exit)(void);                           // free / flush core-private state
+} emu_core_t;
+
+extern const emu_core_t *g_core;
+```
+
+Video output stays a callback into the front end: the core writes one line of
+RGB565 into `emu_line_ptr(line)` and calls `emu_frame_done()` after the last
+line. That is `lcd_draw_line()` split in two: the palette loop stays in the GB
+adapter, and the "publish READY / rotate buffers" tail becomes `fb_publish_frame()`
+in gpu.h.
+
+**Lesson already learned, written into the contract:** `state_load` must
+re-derive everything that the core normally computes as a side effect of
+register writes (see project memory: DMG palette, CGB fixPalette, the APU). For
+GG that means the RGB565 palette cache built from CRAM, the VDP's decoded
+register state, and PSG channel state. The same applies to `audio_drain`:
+skipping audio must not freeze the sound chip state (the battery-save
+APU-freeze bug).
+
+---
+
+## 3. Feature carry-over
+
+Most features are already core-agnostic in what they do. They just reach through
+`gb.` to do it.
+
+| Feature | Where it lives | After refactor | GG | Notes |
+|---|---|---|---|---|
+| CRT scanlines / BFI / phosphor / both | gpu.h core1 | free | ✅ | guard `gb_active` → `emu_active` |
+| Wash-out / night warmth | palette caches | per-core palette build | ✅ | GG has 32 CRAM entries (12-bit), same pattern as CGB `refresh_cgb_palette_cache` |
+| Screenshots (indexed PNG) | sd.h, reads `front_fb` | free | ✅ | GG ≤ 32 colours on screen → indexed PNG is ideal. Folder per system |
+| Last-exit backdrop | sd.h | free | ✅ | key per system |
+| Save states (slots + auto state0) | sd.h | header gets core id | ✅ | `.sta` header: per-core magic + version; reject other cores' states |
+| Battery saves + SRAM autosave shadow | sd.h | generic over `(ptr,size)` | ✅ | GG Sega mapper: up to 32 KB |
+| Power-off save / battery-die resume | main.c | generic | ✅ | resume pointer must store **system + path** |
+| Auto Load State / Start = Resume | main.c / picker | generic | ✅ | |
+| Restart Game | main.c | `g_core->reset()` | ✅ | |
+| Turbo | frame skip + audio merge | `run_frame(false)` + `audio_extend_window` | ✅ | PSG merge is trivial (no event queue) |
+| Battery save | clock + skip + drain | **per-core power profile** (§5) | ✅ better than GB | GG may hold 60 fps **with audio** at the battery-save clock |
+| Hotkeys (SELECT/START combos) | main.c | read front-end buttons | ✅ | GG has no SELECT, so SELECT combos never collide with the game |
+| Idle check-in / pocket sleep / twist menu / camera gesture | main.c | read front-end buttons | ✅ | |
+| Tilt D-pad | main.c overlay | overlay the front-end mask | ✅ | |
+| Brightness / button LEDs / night profile | front end | free | ✅ | |
+| BT audio, volume, mono, EQ, DRC | audio.h | consumes PCM | ✅ | |
+| Archive / hide apps | sd.h | per-system folder | ✅ | |
+| DMG palettes | GB | GB `menu_rows` | n/a | |
+| MBC7 tilt, cart RTC, Gen 2 clock | GB | GB adapter | n/a | |
+| Play Cartridge / cart dumper | GB slot | GB only | ❌ | GG carts use a different connector |
+| Mystery Gift / Pokéwalker IR | GB | GB only | ❌ | |
+
+---
+
+## 4. Timing and audio pacing
+
+Core0 is paced by the **I2S drain**, and the panel is locked at 2× the GB rate
+(119.455 Hz, 20 MHz dotclk). The GG runs at 3579545 / (228×262) = **59.922 Hz**.
+
+- **Recommendation: emit the same `AUDIO_SAMPLES` (738) per GG frame.** The GG
+  then runs at 59.756 Hz, 0.28% slow (about 5 cents flat, inaudible), and stays
+  locked to the panel exactly as GB is today.
+- Emitting the "correct" 736 samples would run the GG at true speed, but the
+  panel would then drop a frame **every ~5 s**. That is much worse than GB's one
+  drop every ~35 s.
+- PAL SMS games (50 Hz) are out of scope. Run them at 60 like most handhelds do.
+
+---
+
+## 5. Battery-save tuning (per-core power profile)
+
+Today: `POWERSAVE_CLOCK_KHZ` 180 MHz + frame skip + audio off (+ IOX_AUDIO_EN cut
+in extreme mode). That is one fixed profile tuned for GBC. Make it per core:
+
+```c
+typedef struct { uint32_t clock_khz; bool frame_skip; bool audio; } emu_power_profile_t;
+```
+
+In battery save the panel already drops to a ~10 MHz dotclk (~60 Hz, the
+ILI9488's DOTCLK minimum), so the display side is settled. **The remaining
+question per core is purely CPU: what is the lowest clock that still holds
+60 fps, and with or without audio?**
+
+Constraints on any new battery-save clock (same rule as for 340 MHz: compute all
+of them before trying one):
+- DOTCLK must not fall below the panel's 10 MHz minimum. Scope it at any new clock.
+- PSRAM SCK = `sys / ceil(sys / 70 MHz)` must stay on a proven divider.
+- SD SPI = `clk_peri / (2 × postdiv)`. It only matters for in-game saves, but
+  slower saves stretch the power-off window.
+
+Because the emulator is proven CPU-bound, frame cost scales roughly linearly
+with the clock. **How to tune each core:**
+
+1. Add a `EMU_BENCH` flag. It prints the worst and p95 **core0 busy µs per frame**
+   (frame start → just before `i2s_dma_write` blocks) over 10 s, at 340 MHz.
+2. Required clock ≈ `340 × busy_p95 / (16 735 µs × 0.85)` (15% margin).
+3. If that is at or below the current 180 MHz battery-save clock, the profile is
+   **{180, no skip, audio ON}**: battery save with no visible or audible
+   compromise. If it's above, keep the GB-style **{180, skip, audio drain}**.
+   Going below 180 is only worth it if the bench leaves a big margin and the
+   constraints above check out.
+4. Validate on the heaviest titles, then check current draw against the
+   `project_sleep_current_budget` numbers.
+
+Expected outcome (to be measured, not promised): GG lands in the first case. GBC
+can't today, which is why its battery save skips frames and cuts audio.
+
+---
+
+## 6. Systems beyond Game Gear
+
+### Video is the gating constraint
+
+Today's mode is 160 wide with the PIO doubling each pixel (`xscale = 2`), so it
+can never show more than 160 source pixels across. scanvideo is single-shot per
+boot, so the mode can't change at runtime either.
+
+### Proposal: one native 320×288 output mode for everything
+
+Set the mode **once, at boot, for every app**: 320 wide, `xscale = 1`. Core1
+does all scaling per scanline in `render_scanline` / `render_loop`.
+
+- **GBC, GG and the whole UI look exactly as they do now.** Core1 pixel-doubles
+  the 160×144 frame (and `lvgl_fb`) to 320×288 in software. That is the same
+  output the PIO produces today. This is the key difference from the 2026-05
+  native-320 attempt, which was rejected because it replaced the
+  *launcher surface* (padding, oversized selector). Here the launcher and every
+  LVGL screen stay 160×144. Only the scaler moves from PIO to core1.
+- **No reboot between systems.** One mode fits every core, so the reboot +
+  launch-record scheme isn't needed.
+- **Framebuffers stay at the core's native resolution.** A 320×288 RGB565 buffer
+  is 184 KB, so one wouldn't even fit beside GBC, never mind three. Instead each
+  core keeps its native-size frame and core1 scales it on the fly into the
+  320-pixel line buffer. Only the scanvideo line buffers grow (640 B each).
+- **8-bit indexed frames for palette systems.** SMS/NES/PCE have ≤ 64 colours on
+  screen. Store 1 byte per pixel and have core1 expand through a 256-entry
+  RGB565 LUT while it scales. It already touches every pixel, so the lookup is
+  nearly free and the frame is half the size.
+
+**Scaling per system into the 320×320 panel (288 lines for GB, as today):**
+
+| System | Native | Scale | Output | Notes |
+|---|---|---|---|---|
+| GBC / GG / UI | 160×144 | 2× / 2× | 320×288 | identical to today; CRT scanlines OK |
+| NGPC | 160×152 | 2× / 2× | 320×304 | panel has 320 lines, fits; scanlines OK |
+| SMS / SG-1000 | 256×192 | 1.25× / 1.25× | 320×240 | square pixels, letterboxed |
+| NES | 256×240 | 1.25× / 1.2× | 320×288 | fills the GB area; close to NES 8:7 aspect |
+| PCE | 256×224–242 | 1.25× / ~1.2× | 320×~280 | |
+| Lynx | 160×102 | 2× / 2× | 320×204 | |
+| WonderSwan | 224×144 | 1× / 2× or 1.25×/1.25× | — | neither is great |
+
+Non-integer scales have slightly uneven pixels, so also offer "1× sharp,
+bordered". CRT scanlines need exactly 2× vertical, so 1.25× modes get only
+BFI/phosphor (backlight-based).
+
+**RAM and double buffering.** The budget is what GBC already spends on frames
+(3 × 45 KB ≈ 135 KB):
+
+| Frame | Size | ×3 (triple) | ×2 (double) |
+|---|---|---|---|
+| 160×144 RGB565 (GB/GG) | 45 KB | 135 KB ✅ (today) | 90 KB |
+| 256×192 8-bit (SMS) | 48 KB | 144 KB ⚠️ just over | 96 KB ✅ |
+| 256×240 8-bit (NES) | 60 KB | 180 KB ❌ | 120 KB ✅ |
+
+So SMS and NES need **double buffering**. Today's triple buffer lets core0 always
+have a free buffer. With two buffers, core0 has to wait for the swap at vsync if
+it finishes a frame early: at most one 120 Hz panel period (~8.4 ms). Core0 is
+paced by I2S anyway, so this should only add jitter, not lose frames. Measure it.
+
+**Risks to validate before committing (this phase is a prototype first):**
+- Core1 now writes 320 px per line instead of 160 for **every** app, and the
+  scanline DMA moves twice the bytes per line. The white-line glitches were a
+  DMA/IRQ-latency budget problem (`project_dma_priority_whitelines`,
+  `project_scanvideo_feed_irq_core1`), so test this against the worst cases:
+  GBC heavy scrolling, music decode, SD writes.
+- `render_scanline` must stay RAM-resident and memcpy-free (XIP thrash).
+- Settings → display offset (`g_top_padding`) has to keep working with the new
+  vertical sizes.
+
+### Candidates
+
+| System | Visible res | Fit on this panel | CPU | Core / licence | Verdict |
+|---|---|---|---|---|---|
+| **Game Gear** | 160×144 | **exact, zero video work** | Z80 3.58 MHz | SMS Plus (GPL family, see §8) | **Tier 1: do first** |
+| **Master System** | 256×192 | 5:4 → 320×240 exact | same core | same | **Tier 1b**: free emulation, needs §6 video |
+| SG-1000 | 256×192 | as SMS | same core | same | bonus with SMS |
+| **NES** | 256×224 | 5:4 → 320×280 | 6502 1.79 MHz + PPU | InfoNES (pico-infonesPlus runs on RP2040/RP2350; verify licence) | **Tier 2**: biggest library, reuses SMS video work; SRAM is the risk (60 KB/indexed buffer) |
+| Neo Geo Pocket Color | 160×152 | width exact, 8 more lines (304 ≤ 320) | TLCS-900H 6.1 MHz + Z80 | RACE (GPL-2) | Tier 2 experimental: fits the screen, CPU unknown on M33 |
+| PC Engine | 256×224–242 | 5:4 | HuC6280 7.16 MHz | pce-go/HuExpress (retro-go, runs on ESP32) | Tier 3 |
+| Atari Lynx | 160×102 | fits width | 65C02 + blitter | Handy (zlib) | Tier 3 niche |
+| Pokémon mini | 96×64 | 2×–3× | S1C88 | PokeMini (GPL-3) | Tier 3 fun: uses our **IMU (shake) and IR** |
+| WonderSwan | 224×144 | poor (1× is small, no clean scale) | V30MZ | Oswan/Mednafen | Tier 3 |
+| Mega Drive | 320×224 | fits 1× | 68000 + Z80 + YM2612 FM | Genesis Plus GX = **non-commercial licence** | **No**: licence blocks a sold product; FM synth also very heavy |
+| GBA | 240×160 | — | ARM7TDMI | — | **No**: M33 can't execute ARM-mode code (no fast path), and 384 KB of RAM > our SRAM |
+| SNES | 256×224 | — | 65816 + PPU + SPC700 | — | No |
+
+---
+
+## 7. Memory plan (the real engineering risk)
+
+GBC gameplay runs at **317/342 KB SRAM with a ~5 KB hole**. That is not
+emulator state bloat. **A large share of SRAM is code**: the ROM lives in PSRAM,
+and PSRAM shares the QMI bus and XIP cache with flash. Any emulator code left in
+flash would fight the ROM fetches for that bus and cache, and XIP misses would
+slow every instruction. So the hot path (CPU step, PPU, APU, `render_scanline`,
+the loader) was moved into SRAM on purpose.
+
+**Every new core needs the same treatment.** Its interpreter loop and renderer
+have to run from SRAM too, or it pays the same XIP penalty with its ROM also in
+PSRAM. That is why the overlay below matters: without it, each core's hot code
+would sit in SRAM *permanently* and squeeze GBC further.
+
+The saving grace is the **game-RAM region** (`.game_code` + `.game_bss`, ~105 KB,
+copied in by `load_game_ram()`, donated to the heap for non-game apps).
+
+- **Make it a linker `OVERLAY`:** `.game_code_gb` / `.game_code_gg` (and `_bss_`)
+  share one VMA with different LMAs. `load_game_ram(core)` copies only the running
+  core's hot code and zeroes its bss. The region is sized to the **largest** core,
+  not the sum, so GBC loses nothing.
+- **The GG core's fixed state is small:** 8 KB RAM + 16 KB VRAM + 64 B CRAM + Z80
+  and VDP registers. Cart RAM (≤ 32 KB) can go in PSRAM because the game touches
+  it rarely. That is the same reasoning as the 64/128 KB GB cart-RAM path.
+- **Watch the renderer tables.** SMS Plus, as written for PCs, uses large lookup
+  tables and a tile cache (on the order of 100+ KB). pico-smsplus must have
+  trimmed these to run on RP2040. **Read how it did that before vendoring**
+  rather than rediscovering it.
+- ROM goes in PSRAM like today (GG ≤ 1 MB). SMS Plus already maps ROM through a
+  page-pointer table, so it gets the equivalent of our `rom_base` fast path for
+  free.
+- Rules from `project_game_ram_donation` still apply: anything in the overlay is
+  reachable **only** from the games loop. Re-run the veneer/literal scan after
+  tagging.
+
+---
+
+## 8. Licensing (check before vendoring anything)
+
+The firmware is GPL ("your chosen GPL version") with an RPSL linking exception
+for Helix AAC (NOTICE.md).
+
+- **SMS Plus / SMS Plus GX:** GPL family; at least one packaging lists the
+  libretro fork as **GPL-2.0-only**. A GPL-2.0-only file can't be combined with
+  a GPL-3 project, so **pick GPLv2(-or-later) for the firmware** or choose a fork
+  with a compatible licence.
+- **Its Z80 core came from MAME.** MAME was relicensed (BSD-3 / GPL-2+) in 2016,
+  but older copies carry the old *non-commercial* MAME header. Check the
+  `z80.c` header in whatever fork is vendored. If it's the old one, swap in a
+  permissively licensed Z80 core.
+- **Genesis Plus GX and PicoDrive are non-commercial.** They are excluded for a
+  product being sold.
+- Add every new core to NOTICE.md's table on the day it's vendored.
+
+---
+
+## 9. Phases
+
+Every phase ends with a GBC regression pass: Shantae turbo ≈ 94 fps,
+save/load state, battery save write-on-power-off, battery-die resume, Play
+Cartridge, screenshot, CRT modes, BT audio.
+
+**Phase 0: groundwork, GBC only, zero behaviour change.** This is the
+"make the next core easy" phase.
+1. `emu_core.h` + GB adapter wrapping walnut (move `gb.h` behind it).
+2. Input: read buttons into one front-end `uint16_t` mask. Hotkeys, idle,
+   tilt overlay and gestures use the mask; `set_input()` feeds the core.
+3. Video: split `lcd_draw_line()` into GB palette conversion and
+   `fb_publish_frame()`; `gb_active` → `emu_active`; `LCD_WIDTH/HEIGHT` →
+   `EMU_FB_W/H` for front-end uses.
+4. Audio: route through `audio_render / drain / extend_window / reset_window`.
+5. Storage: per-system dirs (`GBC/`, `GG/`, `SMS/`), resume record =
+   `{system, path}`, `.sta` header with a per-core magic. **GBC paths and file
+   formats unchanged**, so existing saves keep loading.
+6. Linker overlay for the game-RAM region.
+7. Menu: shared rows plus `g_core->menu_rows()`; power profile per core.
+
+**Phase 1: Game Gear bring-up.**
+1. Licence audit (§8), then vendor the core under `ext/`.
+2. `EMU_BENCH` headless run: frame cost at 340 MHz on the heaviest GG titles.
+   Go/no-go point.
+3. Video + input + audio (PSG with GG stereo, 738 samples/frame), then `.sav`,
+   then states, then turbo, then the power profile (§5).
+4. Picker: `.gg` in `GG/`. Mapping: GG Start = START, GG 1 = B, GG 2 = A.
+5. Test order: Sonic the Hedgehog first (go/no-go bench + first playable). Then
+   the other Sonic titles (heavier scrolling), a battery-save game to test `.sav`
+   (one of the RPGs, e.g. a Shining Force GG title; confirm it actually has SRAM),
+   and a GG game that runs in SMS mode.
+
+**Phase 2: GG polish.** GG games that run in SMS-mode (VDP 256×192, which real GG
+hardware downscales), the GG battery-save profile (§5), launcher icon or a
+"Games" system switcher.
+
+**Phase 3a: native 320×288 output prototype (GBC only).** Switch the boot mode to
+320 wide / `xscale = 1` and move the 2× doubling to core1. Pass condition: GBC and
+every UI screen look identical, there are no white lines under the worst-case
+loads in §6, and frame rate is unchanged. If it fails, the fallback is the
+per-boot mode switch (reboot with a `__uninitialized_ram` launch record).
+
+**Phase 3b: SMS + SG-1000.** Indexed framebuffers, double buffering, 5:4 scaler.
+That infrastructure is what NES/PCE need too.
+
+**Phase 4: next core, decided by data.** NES (largest library, reuses Phase 3)
+or NGPC (fits the 160-wide pipeline, CPU unknown). Choose from Phase 1/3 bench
+numbers and SRAM headroom.
+
+---
+
+## 10. Open questions
+
+- Frame cost of SMS Plus on this board at 340 MHz (Phase 1 step 2).
+- Does SMS Plus's renderer fit the overlay as-is, or does it need pico-smsplus's
+  trimming?
+- Does core1 have the headroom to pixel-double every line in software (Phase 3a)?
+- Does double buffering add visible jitter for SMS/NES, or is the I2S pacing enough?
