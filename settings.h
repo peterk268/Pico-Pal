@@ -158,6 +158,13 @@
 #ifndef GG_BENCH
 #define GG_BENCH 0
 #endif
+// Battery-save exit audio diagnostic (audio.h audio_path_dump): one line per
+// snapshot of the whole output path when leaving Battery Saving (at once,
+// +0.3 s, +1.5 s). ON while chasing "audio didn't come back until toggled
+// again" -- back to 0 once it's found.
+#ifndef AUDIO_EXIT_DIAG
+#define AUDIO_EXIT_DIAG 0
+#endif
 /* Log LCD ON/OFF transitions and draw_line call counts to serial.
  * Useful for diagnosing black screen issues (e.g. with GB Studio games). */
 #define DEBUG_LCD_STATE 0

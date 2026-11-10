@@ -1829,9 +1829,10 @@ void wakeup_and_start_peripherals(bool force_audio_off) {
         detect_headphones();
         prev_headphones_present = !headphones_present;
 
-        // Set current volume level to 0 to start reading the pot again because
-        // read_volume checks for a change in pot value to set the volume.
-        current_volume_level = 0;
+        // The re-init wiped the DAC's volume: set volume + mute state from the
+        // knob once it has settled (the pot is on the rail we just raised --
+        // audio.h audio_volume_resync), then read_volume() settles routing.
+        audio_volume_resync();
         read_volume();
     }
 

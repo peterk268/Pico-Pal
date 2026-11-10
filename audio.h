@@ -639,6 +639,46 @@ static void hs_button_service(void) {
 }
 #endif  // ENABLE_HEADSET_BUTTONS
 
+// ---- Volume knob after the audio rail comes back ------------------------
+// The volume pot is powered from the audio LDO, which IOX_AUDIO_EN gates --
+// the same rail Battery Saving and sleep cut. Right after it comes back up the
+// wiper is still charging towards the knob's voltage, so an early read comes
+// back LOW. That used to lock audio off: the low read muted (level <=
+// MUTE_THRESH), and unmuting needs level >= UNMUTE_THRESH, so with the knob
+// anywhere below that the DAC stayed muted until something re-inited it
+// ("audio didn't come back until I toggled Battery Saving again").
+// Two guards: read_volume() makes no volume/mute decision for
+// POT_SETTLE_MIN_US after a rail rise (g_audio_en_rise_us, gpio.h), and the
+// rail-up re-sync sites call audio_volume_resync(), which waits for the knob
+// to read the same twice and takes volume AND mute state from that.
+#define POT_SETTLE_MIN_US    40000u
+#define POT_SETTLE_MAX_US   300000u
+#define POT_SETTLE_STEP_US    5000u
+#define POT_STABLE_COUNTS       24u
+
+static inline uint16_t pot_read_raw(void) {
+    adc_select_input(GPIO_AUD_POT_ADC - 40);
+    return read_adc();   // 0..4095
+}
+
+static inline bool pot_settling(uint64_t now) {
+    return (now - g_audio_en_rise_us) < POT_SETTLE_MIN_US;
+}
+
+// Clip the raw reading (in place: the BT gain uses the clipped value too) and
+// map it to a DAC volume -- the one mapping both read paths use.
+static uint8_t pot_adc_to_dac_vol(uint16_t *adc_val) {
+    if (*adc_val < ADC_MIN_CLIP) *adc_val = 0;
+    else if (*adc_val > ADC_MAX_CLIP) *adc_val = ADC_MAX_CLIP;
+#if USE_LINEAR_VOLUME_SCALING
+    return (uint8_t)((*adc_val * DAC_MAX_VOL) / ADC_MAX_CLIP);
+#else
+    uint8_t idx = (uint8_t)((*adc_val * (VOL_LUT_SIZE - 1)) / ADC_MAX_CLIP);
+    uint8_t *vol_lut = headphones_present ? vol_lut_hp : vol_lut_spk;
+    return vol_lut[idx];
+#endif
+}
+
 void read_volume() {
     static uint64_t next_vol_us = 0;
     static uint64_t next_hp_us  = 0;
@@ -655,16 +695,16 @@ void read_volume() {
     const bool bt_owns = false;
 #endif
 
+    // No knob-driven decision while the pot is still settling after a rail
+    // rise (see pot_settling): an early read is LOW and would mute.
+    const bool settling = pot_settling(now);
+
     // Volume reading every 100ms
-    if ((int64_t)(now - next_vol_us) >= 0) {
+    if (!settling && (int64_t)(now - next_vol_us) >= 0) {
         next_vol_us = now + VOL_POLL_US;
 
-        adc_select_input(GPIO_AUD_POT_ADC - 40); 
-        uint16_t adc_val = read_adc(); // 0–4095
-
-        // Clip edges
-        if (adc_val < ADC_MIN_CLIP) adc_val = 0;
-        else if (adc_val > ADC_MAX_CLIP) adc_val = ADC_MAX_CLIP;
+        uint16_t adc_val = pot_read_raw();
+        const uint8_t dac_vol = pot_adc_to_dac_vol(&adc_val);   // also clips adc_val
 
 #if ENABLE_ESP
         // Software volume for BT (the DAC that normally does volume is in reset
@@ -677,15 +717,6 @@ void read_volume() {
         g_bt_gain_q8 = (g > 256u) ? 256u : (uint16_t)g;
 #endif
 
-#if USE_LINEAR_VOLUME_SCALING
-        // Scale to 0–DAC_MAX_VOL
-        uint8_t dac_vol = (uint8_t)((adc_val * DAC_MAX_VOL) / ADC_MAX_CLIP);
-#else
-        // uint8_t idx = (uint8_t)(adc_val >> 4); // 12-bit -> 8-bit
-        uint8_t idx = (uint8_t)((adc_val * (VOL_LUT_SIZE - 1)) / ADC_MAX_CLIP);
-        uint8_t *vol_lut = headphones_present ? vol_lut_hp : vol_lut_spk;
-        uint8_t dac_vol = vol_lut[idx];
-#endif
 
         // dac_vol is pure arithmetic; only the write is gated.
         if (!bt_owns && abs((int)dac_vol - (int)current_volume_level) > 1) {
@@ -709,7 +740,10 @@ void read_volume() {
     // --- Mute logic with one-time calls and hysteresis ---
     // don't turn off the drivers when headphones in because pop is audible and class ab headphone amp
     // doesn't consume any idle power due to 100uF dc blocking caps in hp path..
-    if (current_volume_level <= MUTE_THRESH && !is_muted) {
+    // (Not while the pot settles: current_volume_level may be a re-sync's 0.)
+    if (settling) {
+        // nothing
+    } else if (current_volume_level <= MUTE_THRESH && !is_muted) {
         mute_dac();
         if (!headphones_present) power_off_drivers();
         is_muted = true;
@@ -745,6 +779,105 @@ void read_volume() {
     // Update the previous state for next check
     prev_headphones_present = headphones_present;
 }
+
+// Re-sync volume AND mute state with the knob after a DAC re-init on a rail
+// rise (Battery Saving exit, sleep wake, BT hand-back). The re-init wiped the
+// chip's volume, and the cached level/mute flags no longer describe it; this
+// sets both from a SETTLED knob reading (see pot_settling above) instead of
+// zeroing the cache and letting the first, possibly early, read decide.
+// Blocks at most POT_SETTLE_MAX_US from the rail rise -- usually ~45 ms.
+void audio_volume_resync(void) {
+    const uint64_t rise = g_audio_en_rise_us;
+    while (time_us_64() - rise < POT_SETTLE_MIN_US) sleep_us(1000);
+    const uint64_t t0 = time_us_64();
+    const uint16_t first = pot_read_raw();
+    uint16_t prev = first, cur = first;
+    while (time_us_64() - rise < POT_SETTLE_MAX_US) {
+        sleep_us(POT_SETTLE_STEP_US);
+        cur = pot_read_raw();
+        if (abs((int)cur - (int)prev) <= (int)POT_STABLE_COUNTS) break;
+        prev = cur;
+    }
+    uint16_t adc_val = cur;
+    const uint8_t v = pot_adc_to_dac_vol(&adc_val);
+
+    current_volume_level = v;
+    set_volume(v, v);
+    if (v <= MUTE_THRESH) {
+        // The knob really is at the bottom: same state read_volume()'s mute
+        // branch leaves (setup_dac() had unmuted everything).
+        mute_dac();
+        if (!headphones_present) power_off_drivers();
+        is_muted = true;
+    } else {
+        is_muted = false;   // setup_dac() left the DAC and drivers on
+    }
+#if AUDIO_EXIT_DIAG
+    printf("[AUDIO resync] pot first=%u settled=%u after %lu us (%lu us since rail rise) -> vol=%u muted=%d\n",
+           (unsigned)first, (unsigned)cur, (unsigned long)(time_us_64() - t0),
+           (unsigned long)(time_us_64() - rise), (unsigned)v, (int)is_muted);
+#else
+    (void)t0;
+#endif
+}
+
+#if AUDIO_EXIT_DIAG
+// Battery-save exit diagnostic (settings.h AUDIO_EXIT_DIAG). "Audio didn't
+// come back after Battery Saving, but did after toggling it again" -- the
+// second toggle re-inits the whole DAC, so this snapshots every layer of the
+// output path right after the exit and twice more, to show which one stuck:
+//   front end  BT owns audio? mute flag, volume level (and the raw pot ADC --
+//              the pot is powered by the same LDO battery save cuts), jack
+//   DAC        P0 R64 mute, R65/66 digital volume, R60 processing block,
+//              R63 datapath; P1 R31 HP power, R32 class-D, R35 routing,
+//              R36-39 analog volumes, R40-43 driver gains
+//   game       RMS of the last PCM buffer the core produced (is it silent?)
+// Nothing is printed unless the flag is on. One line per snapshot.
+static uint64_t g_audio_diag_due_us[2];
+
+static void audio_path_dump(const char *tag)
+{
+    adc_select_input(GPIO_AUD_POT_ADC - 40);
+    const uint16_t pot = read_adc();
+    uint64_t sq = 0;
+    const int16_t *pcm = (const int16_t *)stream;
+    for (uint32_t i = 0; i < AUDIO_SAMPLES * 2; i++) sq += (uint64_t)((int32_t)pcm[i] * pcm[i]);
+    unsigned rms = 0;
+    for (const uint64_t m = sq / (AUDIO_SAMPLES * 2); (uint64_t)rms * rms < m; rms++) { }
+#if ENABLE_ESP
+    const bool bt = g_bt_streaming;
+#else
+    const bool bt = false;
+#endif
+    uint8_t p0[5] = {0}, p1[13] = {0};
+    if (!bt) {   // the codec is held in soft reset while BT owns audio
+        dac_i2c_read(0, 0x40, &p0[0], 1);
+        dac_i2c_read(0, 0x41, &p0[1], 1);
+        dac_i2c_read(0, 0x42, &p0[2], 1);
+        dac_i2c_read(0, 0x3C, &p0[3], 1);
+        dac_i2c_read(0, 0x3F, &p0[4], 1);
+        for (int i = 0; i < 13; i++) dac_i2c_read(1, (uint8_t)(0x1F + i), &p1[i], 1);
+    }
+    printf("[AUDIO %s] bt=%d muted=%d vol=%u pot=%u hp=%d mode=%d | R64=%02X R65=%02X R66=%02X "
+           "R60=%02X R63=%02X | P1 R31=%02X R32=%02X R35=%02X R36-39=%02X %02X %02X %02X "
+           "R40-43=%02X %02X %02X %02X | pcm_rms=%u\n",
+           tag, (int)bt, (int)is_muted, (unsigned)current_volume_level, (unsigned)pot,
+           (int)headphones_present, (int)audio_mode, p0[0], p0[1], p0[2], p0[3], p0[4],
+           p1[0], p1[1], p1[4], p1[5], p1[6], p1[7], p1[8], p1[9], p1[10], p1[11], p1[12], rms);
+}
+
+// Called from the game loop every frame: the delayed snapshots.
+static inline void audio_path_dump_tick(void)
+{
+    static const char *const tags[2] = { "exit+0.3s", "exit+1.5s" };
+    for (int i = 0; i < 2; i++) {
+        if (g_audio_diag_due_us[i] && time_us_64() >= g_audio_diag_due_us[i]) {
+            g_audio_diag_due_us[i] = 0;
+            audio_path_dump(tags[i]);
+        }
+    }
+}
+#endif
 
 #if ENABLE_SOUND && ENABLE_STARTUP_SOUND
 /* Power-on chime. play_startup_chime() fires the WHOLE chime as one DMA
@@ -1383,9 +1516,10 @@ static inline void bt_stream_dropped(void)
     // the pot moves more than a step from current_volume_level, and the mute /
     // driver logic only acts on a transition. So the cached values silently agree
     // with a chip that no longer holds them, and there is NO AUDIO until the user
-    // happens to turn the wheel. Zeroing the cache forces the next read to write.
-    // (Exactly what extreme_powersave_exit() does after its own setup_dac().)
-    current_volume_level = 0;
+    // happens to turn the wheel. So set volume + mute state from the knob now
+    // (audio_volume_resync, as extreme_powersave_exit() does after its own
+    // setup_dac()), then let read_volume() settle the routing.
+    audio_volume_resync();
     read_volume();
     printf("[bt] disconnected -> DAC re-inited, audio to speaker\n");
 }
