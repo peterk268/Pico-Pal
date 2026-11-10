@@ -132,7 +132,24 @@ static int            g_photo_src_h = 0;
 #define PHOTO_ZOOM_SRC_W   480    // 3x panel: ~414KB, and for a big JPEG still
 #define PHOTO_ZOOM_SRC_H   432    // the cheap 1/8 TJpgDec descale
 #define PHOTO_ZOOM_MAX_LVL 3      // 1 = fill the screen, 2 = 2x that, 3 = 3x
-#define PHOTO_ZOOM_PAN_DIV 4      // one press pans a quarter of the viewport
+// Pan: a SMALL step per press, the same distance on screen at every level
+// (the old step, a fraction of the viewport, was ~26 screen pixels at 2x on a
+// screenshot), repeating while held so a long move is still quick.
+#define PHOTO_ZOOM_PAN_PX          4     // screen pixels per step (of 160)
+#define PHOTO_ZOOM_REPEAT_DELAY_MS 250   // hold this long before repeating
+#define PHOTO_ZOOM_REPEAT_MS       40    // then one step every this long
+
+typedef struct { uint32_t next_ms; } photo_pan_rep_t;
+
+// 1 when a pan step is due for this direction: on the press, then every
+// PHOTO_ZOOM_REPEAT_MS once it has been held PHOTO_ZOOM_REPEAT_DELAY_MS.
+// Buttons are active-low (pressed = false), as pressed_edge() assumes.
+static int photo_pan_tick(photo_pan_rep_t *r, bool prev, bool cur, uint32_t now) {
+    if (cur) return 0;                                    // not held
+    if (prev) { r->next_ms = now + PHOTO_ZOOM_REPEAT_DELAY_MS; return 1; }   // just pressed
+    if ((int32_t)(now - r->next_ms) >= 0) { r->next_ms = now + PHOTO_ZOOM_REPEAT_MS; return 1; }
+    return 0;
+}
 
 static uint16_t     *g_zoom_src = NULL;     // working copy (ordinary heap)
 static int           g_zoom_src_w = 0, g_zoom_src_h = 0;
@@ -175,10 +192,11 @@ static void photo_zoom_viewport(int *vw, int *vh) {
     *vh = fh / lvl; if (*vh < 1) *vh = 1;
 }
 
-// Point-sample the current window into the 160x144 display buffer. Column and
-// row source indices are worked out once each, not per pixel -- the inner loop
-// is then a straight gather, which keeps a pan responsive even though every
-// read comes from PSRAM.
+// Resample the current window into the 160x144 display buffer: area-averaged
+// where the window is bigger than the panel (level 1 on a screenshot, the
+// lower levels on a photo -- so it matches the fitted view and the wallpaper it
+// becomes), point-sampled where it is enlarged (columns and rows worked out
+// once each, a straight gather, keeping a pan responsive on PSRAM reads).
 static void photo_zoom_render(void) {
     if (!g_zoom_src || !g_zoom_pix) return;
     int vw, vh;
@@ -189,6 +207,13 @@ static void photo_zoom_render(void) {
     if (y0 < 0) y0 = 0;
     if (x0 > g_zoom_src_w - vw) x0 = g_zoom_src_w - vw;
     if (y0 > g_zoom_src_h - vh) y0 = g_zoom_src_h - vh;
+
+    if ((vw > DISP_HOR_RES || vh > DISP_VER_RES) &&
+        img_resample_rgb565(g_zoom_src, g_zoom_src_w, x0, y0, vw, vh,
+                            g_zoom_pix, DISP_HOR_RES, DISP_VER_RES)) {
+        if (g_zoom_dsc) lv_obj_invalidate(lv_scr_act());
+        return;
+    }
 
     static uint16_t colx[DISP_HOR_RES];
     for (int x = 0; x < DISP_HOR_RES; x++)
@@ -905,6 +930,7 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
 
     bool up=1, down=1, left=1, right=1, a=1, b=1, start=1;
     bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1, ps=1;
+    photo_pan_rep_t rep_l = {0}, rep_r = {0}, rep_u = {0}, rep_d = {0};
     read_io_expander_states(0);
     pu = gpio_read(IOX_B_UP);   pd = gpio_read(IOX_B_DOWN);
     pl = gpio_read(IOX_B_LEFT); pr = gpio_read(IOX_B_RIGHT);
@@ -925,14 +951,20 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
 
         int vw, vh;
         photo_zoom_viewport(&vw, &vh);
-        int stepx = vw / PHOTO_ZOOM_PAN_DIV, stepy = vh / PHOTO_ZOOM_PAN_DIV;
+        // PHOTO_ZOOM_PAN_PX screen pixels, in source pixels at this level.
+        int stepx = (vw * PHOTO_ZOOM_PAN_PX + DISP_HOR_RES / 2) / DISP_HOR_RES;
+        int stepy = (vh * PHOTO_ZOOM_PAN_PX + DISP_VER_RES / 2) / DISP_VER_RES;
         if (stepx < 1) stepx = 1;
         if (stepy < 1) stepy = 1;
 
-        if (pressed_edge(pl, left))  { g_zoom_cx -= stepx; redraw = true; }
-        if (pressed_edge(pr, right)) { g_zoom_cx += stepx; redraw = true; }
-        if (pressed_edge(pu, up))    { g_zoom_cy -= stepy; redraw = true; }
-        if (pressed_edge(pd, down))  { g_zoom_cy += stepy; redraw = true; }
+        const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+        const int dx = photo_pan_tick(&rep_r, pr, right, now_ms) - photo_pan_tick(&rep_l, pl, left, now_ms);
+        const int dy = photo_pan_tick(&rep_d, pd, down, now_ms)  - photo_pan_tick(&rep_u, pu, up, now_ms);
+        if (dx || dy) {
+            g_zoom_cx += dx * stepx;
+            g_zoom_cy += dy * stepy;
+            redraw = true;
+        }
         if (pressed_edge(pa, a)) {
             g_zoom_level = (g_zoom_level % PHOTO_ZOOM_MAX_LVL) + 1;
             redraw = true;

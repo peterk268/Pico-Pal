@@ -5811,6 +5811,65 @@ static bool png_load_rgb565_inflate_mem(const uint8_t *data, size_t len,
 // `max_w`/`max_h` is usually the panel, but the photo viewer's zoom builds a
 // larger working copy with it. Plain malloc throughout: SRAM-first, spilling
 // into the big PSRAM pool when the picture is too big for SRAM.
+// Resample the sw x sh window at (x0, y0) of an RGB565 image `stride` pixels
+// wide into a dw x dh image. Shrinking AREA-AVERAGES: each output pixel is the
+// mean of the source area it covers, with exact fractional coverage (integer
+// weights in units of 1/dw and 1/dh of a source pixel), so thin lines and small
+// text survive a non-integer shrink like 256 -> 160 instead of losing 3 of every
+// 8 columns to point sampling. Enlarging (the zoom levels past "fill") stays
+// nearest-neighbour so pixel art stays crisp. False only if the row
+// accumulators can't be allocated.
+static bool img_resample_rgb565(const uint16_t *src, int stride, int x0, int y0, int sw, int sh,
+                                uint16_t *dst, int dw, int dh) {
+    if (sw <= dw && sh <= dh) {
+        for (int y = 0; y < dh; y++) {
+            const uint16_t *srow = src + (size_t)(y0 + ((int64_t)y * sh) / dh) * stride + x0;
+            uint16_t *drow = dst + (size_t)y * dw;
+            for (int x = 0; x < dw; x++) drow[x] = srow[((int64_t)x * sw) / dw];
+            watchdog_update();
+        }
+        return true;
+    }
+    uint64_t *acc = (uint64_t *)malloc((size_t)dw * 3 * sizeof(uint64_t));
+    if (!acc) return false;
+    const uint64_t total = (uint64_t)sw * (uint64_t)sh;   // weight sum per output pixel
+    for (int y = 0; y < dh; y++) {
+        memset(acc, 0, (size_t)dw * 3 * sizeof(uint64_t));
+        // Output row y covers [y*sh, (y+1)*sh) in units where a source row is dh.
+        const int64_t ya = (int64_t)y * sh, yb = ya + sh;
+        for (int j = (int)(ya / dh); j < sh && (int64_t)j * dh < yb; j++) {
+            int64_t lo = (int64_t)j * dh, hi = lo + dh;
+            const uint32_t wy = (uint32_t)((hi < yb ? hi : yb) - (lo > ya ? lo : ya));
+            const uint16_t *srow = src + (size_t)(y0 + j) * stride + x0;
+            for (int x = 0; x < dw; x++) {
+                const int64_t xa = (int64_t)x * sw, xb = xa + sw;
+                uint32_t r = 0, g = 0, b = 0;
+                for (int i = (int)(xa / dw); i < sw && (int64_t)i * dw < xb; i++) {
+                    int64_t l = (int64_t)i * dw, h = l + dw;
+                    const uint32_t wx = (uint32_t)((h < xb ? h : xb) - (l > xa ? l : xa));
+                    const uint32_t p = srow[i];
+                    r += ((p >> 11) & 0x1Fu) * wx;
+                    g += ((p >> 5) & 0x3Fu) * wx;
+                    b += (p & 0x1Fu) * wx;
+                }
+                acc[3 * x + 0] += (uint64_t)r * wy;
+                acc[3 * x + 1] += (uint64_t)g * wy;
+                acc[3 * x + 2] += (uint64_t)b * wy;
+            }
+        }
+        uint16_t *drow = dst + (size_t)y * dw;
+        for (int x = 0; x < dw; x++) {
+            const uint32_t r = (uint32_t)((acc[3 * x + 0] + total / 2) / total);
+            const uint32_t g = (uint32_t)((acc[3 * x + 1] + total / 2) / total);
+            const uint32_t b = (uint32_t)((acc[3 * x + 2] + total / 2) / total);
+            drow[x] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+        watchdog_update();
+    }
+    free(acc);
+    return true;
+}
+
 static bool img_fit_to(uint16_t **pix, int *w, int *h, int max_w, int max_h) {
     if (!pix || !*pix || !w || !h) return false;
     int sw = *w, sh = *h;
@@ -5827,11 +5886,10 @@ static bool img_fit_to(uint16_t **pix, int *w, int *h, int max_w, int max_h) {
         printf("E img fit OOM: %dx%d -> %dx%d\n", sw, sh, ow, oh);
         return false;
     }
-    for (int y = 0; y < oh; y++) {
-        const uint16_t *srow = *pix + (size_t)(((int64_t)y * sh) / oh) * sw;
-        uint16_t       *drow = dst + (size_t)y * ow;
-        for (int x = 0; x < ow; x++) drow[x] = srow[((int64_t)x * sw) / ow];
-        watchdog_update();
+    if (!img_resample_rgb565(*pix, sw, 0, 0, sw, sh, dst, ow, oh)) {
+        printf("E img fit OOM (accumulators)\n");
+        free(dst);
+        return false;
     }
     free(*pix);
     *pix = dst; *w = ow; *h = oh;
