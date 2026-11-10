@@ -80,6 +80,13 @@ static inline void emu_btn_swallow(uint8_t b) { emu_btn &= (uint8_t)~b; emu_btn_
 // MARK: - Core vtable
 typedef struct emu_core {
 	const char *name;
+
+	// This core's slice of the game-only RAM region (linker_custom.ld): hot code
+	// copied in from flash, static state zeroed. Every core's slice is linked at
+	// the same addresses, so only the running core's can be resident.
+	char       *ram_code_start, *ram_code_end;
+	const char *ram_code_source;   // its load image in flash
+	char       *ram_bss_start, *ram_bss_end;
 	// Buttons the game sees for the next frame (active-high EMU_BTN_* mask).
 	void (*set_input)(uint8_t buttons);
 
