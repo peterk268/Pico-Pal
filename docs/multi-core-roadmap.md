@@ -450,8 +450,13 @@ background tiles), PSG DC offset, 227 -> 228 cycles per line.
 - Tile cache placed in the region's GB-sized gaps while GG runs (463 tiles,
   no heap); cart RAM is heap, where a GB session's cart RAM would be.
 - Picker: one list from root + GBC/ + GG/; backdrop follows the resume game.
-- Not yet: Archive for GG games; SMS-mode GG games (needs Phase 3 video);
-  per-core battery-save profile (GG could keep audio at 180 MHz).
+- Archive: GG games archive to GG/Archive, restore to GG/ (done 2026-11-10).
+- Not yet: SMS-mode GG games (needs Phase 3 video).
+- **Decided 2026-11-10: Battery Saving keeps the DAC OFF for every core**, even
+  one fast enough to keep sound -- cutting the audio rail is the point of the
+  mode (it saves a lot of power). No per-core audio-on battery-save profile.
+- **Decided 2026-11-10: staying with Game Gear for now.** Master System
+  (Phase 3a/3b) is on hold; the Sonic games are covered by the GG versions.
 1. Licence audit (§8), then vendor the core under `ext/`.
 2. `EMU_BENCH` headless run: frame cost at 340 MHz on the heaviest GG titles.
    Go/no-go point.
