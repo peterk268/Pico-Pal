@@ -487,7 +487,7 @@ static void extreme_powersave_enter(void) {
 static void extreme_powersave_exit(void) {
     gpio_write(IOX_AUDIO_EN, 1);
     sleep_ms(10); // let LDO stabilise before DAC init
-    setup_dac();
+    setup_dac_after_rail_up();
 
     // setup_dac() unconditionally powers the speaker amp back on. The auto
     // headphone routing (in read_volume) only switches the speaker off on the
