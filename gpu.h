@@ -1311,6 +1311,70 @@ static inline uint16_t cgb_wash_rgb565(uint16_t px) {
     return ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
 }
 
+#if NATIVE_320_OUTPUT
+// MARK: INDEXED LINES WITH PALETTE BANKS (any core on indexed frames)
+// A core that hands over lines of 32-colour palette indices (SMS, NES) keeps
+// one of these in its own state slice and calls fb_idx_put_line() per line.
+// The first line of a frame opens the frame (fb_idx_frame_begin) with the
+// palette in bank 0; a palette change later in the frame (a raster effect, or
+// wash-out / warmth changing) moves the following lines to the next bank, so
+// each line keeps its colours. After 8 changes the rest share the last bank.
+// The core's run_frame publishes (fb_idx_publish) if s->f was opened and then
+// sets s->f = NULL. always_inline: it lands in the CALLING core's RAM slice
+// (the slices may not call each other, NOCROSSREFS).
+typedef struct {
+    fb_idx_t *f;            // frame being drawn (NULL = none open)
+    uint32_t  pal_epoch;    // core palette epoch pal[] was built from
+    uint16_t  pal[32];      // the core's palette with wash-out / warmth applied
+    uint8_t   bank, wash, warm, valid;
+} fb_idx_lines_t;
+
+static inline __attribute__((always_inline))
+void fb_idx_put_line(fb_idx_lines_t *s, unsigned line, const uint8_t *idx, unsigned height,
+                     const uint16_t *raw_pal, uint32_t pal_epoch)
+{
+    const bool changed = !s->valid || pal_epoch != s->pal_epoch ||
+                         wash_out_level != s->wash || active_warmth != s->warm;
+    if (changed) {
+        for (int i = 0; i < 32; i++) s->pal[i] = cgb_wash_rgb565(raw_pal[i]);
+        s->pal_epoch = pal_epoch;
+        s->wash = wash_out_level;
+        s->warm = active_warmth;
+        s->valid = 1;
+    }
+    if (!s->f) {
+        s->f = fb_idx_frame_begin(height);
+        s->bank = 0;
+        memcpy(s->f->lut, s->pal, sizeof(s->pal));
+    } else if (changed) {
+        if (s->bank < 7) s->bank++;
+        memcpy(s->f->lut + s->bank * 32u, s->pal, sizeof(s->pal));
+    }
+    if (line >= s->f->src_h) return;
+
+    uint32_t *dst = (uint32_t *)fb_idx_row(s->f, line);
+    const uint32_t bank = (uint32_t)s->bank * 0x20202020u;   // bank << 5 in every byte
+    if (!idx) {
+        for (unsigned i = 0; i < FB_IDX_W / 4; i++) dst[i] = bank;
+        return;
+    }
+    const uint32_t *src = (const uint32_t *)idx;   // callers' line buffers are word-aligned
+    for (unsigned i = 0; i < FB_IDX_W / 4; i += 4) {
+        dst[i + 0] = (src[i + 0] & 0x1F1F1F1Fu) | bank;
+        dst[i + 1] = (src[i + 1] & 0x1F1F1F1Fu) | bank;
+        dst[i + 2] = (src[i + 2] & 0x1F1F1F1Fu) | bank;
+        dst[i + 3] = (src[i + 3] & 0x1F1F1F1Fu) | bank;
+    }
+}
+
+// End of a core's frame: hand a frame that was opened to core1.
+static inline __attribute__((always_inline)) void fb_idx_lines_end(fb_idx_lines_t *s)
+{
+    if (s->f) fb_idx_publish();
+    s->f = NULL;
+}
+#endif
+
 static inline void refresh_cgb_palette_cache(struct gb_s *gb) {
     if (!cgb_palette_cache_valid || cgb_palette_wash_cache != wash_out_level
                                  || cgb_palette_warmth_cache != active_warmth) {

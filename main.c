@@ -72,6 +72,7 @@
 #include "gen2_clock.h" /* Gen 2 in-game clock sync; needs gb_rtc_wall_now() from rtc.h */
 #include "gb_core.h"    /* GB core adapter (g_core); needs rtc.h + gen2_clock.h */
 #include "gg_core.h"    /* Game Gear core, front-end side (cores/gg) */
+#include "nes_core.h"   /* NES core, front-end side (cores/nes); after gg_core.h */
 #include "night_profile.h"
 #include "imu.h"
 #include "step_counter.h"
@@ -173,7 +174,8 @@ static void load_game_ram(void) {
 // NOCROSSREFS (linker_custom.ld) keeps either from calling into the other.
 static void emu_select_core(void) {
 	g_core = (g_emu_sys == EMU_SYS_GG)  ? &gg_core :
-	         (g_emu_sys == EMU_SYS_SMS) ? &sms_core : &gb_core;
+	         (g_emu_sys == EMU_SYS_SMS) ? &sms_core :
+	         (g_emu_sys == EMU_SYS_NES) ? &nes_core : &gb_core;
 	if (g_core_resident != g_core) {
 		printf("I core: %s slice resident\n", g_core->name);
 		load_core_slice(g_core);
@@ -971,7 +973,17 @@ restart_rom:
 	// the running one (and its RAM slice resident) before anything calls it.
 	emu_select_core();
 
-	if (g_emu_sys == EMU_SYS_GG || g_emu_sys == EMU_SYS_SMS) {
+	if (g_emu_sys == EMU_SYS_NES) {
+	// MARK: - Initialise NES context
+	// Fresh ROM: the core takes the iNES image in `rom`. Restart Game: a
+	// console reset that keeps the battery RAM (nes_core.h nes_session_start).
+	if (!nes_session_start(rom_restarting)) goto out;
+	emu_btn = 0;
+	emu_btn_prev = 0;
+	putstdio("NES ");
+	if (rom_restarting && run_mode != MODE_NORMAL)
+		g_core->set_frame_skip(true);
+	} else if (g_emu_sys == EMU_SYS_GG || g_emu_sys == EMU_SYS_SMS) {
 	// MARK: - Initialise GG / SMS context
 	// Fresh ROM: the core takes the image in `rom`. Restart Game: a console
 	// reset that keeps the cart RAM (gg_core.h gg_session_start). The Master

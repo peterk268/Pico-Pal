@@ -11,6 +11,7 @@
 //   GB games  live: "" + GBC/       archive: GBC/Archive     restore -> GBC/
 //   GG games  live: "" + GG/        archive: GG/Archive      restore -> GG/
 //   SMS games live: "" + SMS/       archive: SMS/Archive     restore -> SMS/
+//   NES games live: "" + NES/       archive: NES/Archive     restore -> NES/
 //   Music     live: music/ + ""     archive: music/Archive   restore -> music/
 // (Game Boy, Game Gear and Master System games are ONE list, as in the ROM picker; each goes
 // to its own system's folders, picked by its extension.)
@@ -48,12 +49,12 @@
 
 _Static_assert(ARC_MAX_FILES <= 65535, "the view is a uint16_t index array");
 
-#define ARC_MAX_DIRS      7
+#define ARC_MAX_DIRS      9
 
 typedef struct {
     const char *dirs[ARC_MAX_DIRS];           // every folder this kind lives in
     uint8_t     ndirs;
-    uint8_t     archive_mask;                 // bit d: dirs[d] is an archive folder
+    uint16_t    archive_mask;                 // bit d: dirs[d] is an archive folder
     bool      (*is_file)(const char *name);
     // dirs[] slot a file of this NAME is archived to / restored to.
     uint8_t   (*archive_dir)(const char *name);
@@ -62,13 +63,16 @@ typedef struct {
     const char *empty;                        // the only row when there are no files
 } arc_kind_t;
 
-// Games: GB, Game Gear and Master System, each to its own system's folders.
-static bool    arc_game_is_file(const char *n)     { return has_gb_extension(n) || has_gg_extension(n) || has_sms_extension(n); }
-static uint8_t arc_game_archive_dir(const char *n) { return has_sms_extension(n) ? 6 : has_gg_extension(n) ? 4 : 2; }
-static uint8_t arc_game_home_dir(const char *n)    { return has_sms_extension(n) ? 5 : has_gg_extension(n) ? 3 : 1; }
+// Games: GB, Game Gear, Master System and NES, each to its own system's folders.
+static bool    arc_game_is_file(const char *n)     { return has_gb_extension(n) || has_gg_extension(n) ||
+                                                            has_sms_extension(n) || has_nes_extension(n); }
+static uint8_t arc_game_archive_dir(const char *n) { return has_nes_extension(n) ? 8 : has_sms_extension(n) ? 6 :
+                                                            has_gg_extension(n) ? 4 : 2; }
+static uint8_t arc_game_home_dir(const char *n)    { return has_nes_extension(n) ? 7 : has_sms_extension(n) ? 5 :
+                                                            has_gg_extension(n) ? 3 : 1; }
 static const arc_kind_t arc_games = {
-    { "", "GBC", "GBC/Archive", "GG", "GG/Archive", "SMS", "SMS/Archive" }, 7,
-    (1u << 2) | (1u << 4) | (1u << 6),
+    { "", "GBC", "GBC/Archive", "GG", "GG/Archive", "SMS", "SMS/Archive", "NES", "NES/Archive" }, 9,
+    (1u << 2) | (1u << 4) | (1u << 6) | (1u << 8),
     arc_game_is_file, arc_game_archive_dir, arc_game_home_dir, IG_MENU_ACCENT, "No games"
 };
 

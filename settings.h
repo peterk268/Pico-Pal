@@ -181,6 +181,12 @@
 #ifndef GG_BENCH
 #define GG_BENCH 0
 #endif
+// NES frame timing (nes_core.h): 1 prints the emulated-frame time, avg and max
+// in us out of the 16 735 us a frame has, every 300 frames while a NES game
+// runs. Debug only; 0 in normal builds.
+#ifndef NES_TIMING
+#define NES_TIMING 0
+#endif
 // Battery-save exit audio diagnostic (audio.h audio_path_dump): one line per
 // snapshot of the whole output path when leaving Battery Saving (at once,
 // +0.3 s, +1.5 s). ON while chasing "audio didn't come back until toggled

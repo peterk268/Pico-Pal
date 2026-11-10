@@ -235,8 +235,17 @@ SECTIONS
     __game_core_gg_end__    = ADDR(.game_core_gg) + SIZEOF(.game_core_gg);
     __game_core_gg_source__ = LOADADDR(.game_core_gg);
 
+    /* NES core (cores/nes, derived from agnes): same address again. */
+    .game_core_nes __game_core_start__ : {
+        *(.game_core_nes*)
+        . = ALIGN(4);
+    } > RAM AT> FLASH
+    __game_core_nes_start__  = ADDR(.game_core_nes);
+    __game_core_nes_end__    = ADDR(.game_core_nes) + SIZEOF(.game_core_nes);
+    __game_core_nes_source__ = LOADADDR(.game_core_nes);
+
     __game_core_end__ = __game_core_start__ +
-                        MAX(SIZEOF(.game_core_gb), SIZEOF(.game_core_gg));
+                        MAX(MAX(SIZEOF(.game_core_gb), SIZEOF(.game_core_gg)), SIZEOF(.game_core_nes));
     . = __game_core_end__;
 
     __game_bss_start__ = ALIGN(8);
@@ -254,8 +263,15 @@ SECTIONS
     __game_bss_gg_start__ = ADDR(.game_bss_gg);
     __game_bss_gg_end__   = ADDR(.game_bss_gg) + SIZEOF(.game_bss_gg);
 
+    .game_bss_nes __game_bss_start__ (NOLOAD) : {
+        *(.game_bss_nes*)
+        . = ALIGN(8);
+    } > RAM
+    __game_bss_nes_start__ = ADDR(.game_bss_nes);
+    __game_bss_nes_end__   = ADDR(.game_bss_nes) + SIZEOF(.game_bss_nes);
+
     __game_bss_end__ = __game_bss_start__ +
-                       MAX(SIZEOF(.game_bss_gb), SIZEOF(.game_bss_gg));
+                       MAX(MAX(SIZEOF(.game_bss_gb), SIZEOF(.game_bss_gg)), SIZEOF(.game_bss_nes));
     . = __game_bss_end__;
     __game_ram_end__ = .;
 
@@ -355,4 +371,4 @@ SECTIONS
 /* Game-only RAM region: only one core's slice is ever resident, so neither may
  * call into the other's code -- such a reference would link, then jump into
  * whatever the OTHER core's bytes are at that address. */
-NOCROSSREFS(.game_core_gb .game_core_gg)
+NOCROSSREFS(.game_core_gb .game_core_gg .game_core_nes)

@@ -6,6 +6,11 @@ __pycache__
 
 # Game ROMs: never commit (copyrighted; the repo is public)
 *.gg
+*.nes
 *.sms
 *.gb
 *.gbc
+
+# Host harness binaries
+/tools/gg_host/gg_host
+/tools/nes_host/nes_host
