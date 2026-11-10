@@ -53,7 +53,7 @@
 #include "dr_flac.h"
 
 /* Main Modularization */
-#include "emu_core.h" /* emulator-core interface; gb.h implements it for GB */
+#include "emu_core.h" /* emulator-core interface; gb_core.h implements it for GB */
 #include "prototypes.h"
 #include "global.h"
 // Reusable stack high-water probe (no-op unless built with STACK_PROBE_DEBUG=1).
@@ -70,6 +70,7 @@
 #include "audio.h"
 #include "rtc.h"
 #include "gen2_clock.h" /* Gen 2 in-game clock sync; needs gb_rtc_wall_now() from rtc.h */
+#include "gb_core.h"    /* GB core adapter (g_core); needs rtc.h + gen2_clock.h */
 #include "night_profile.h"
 #include "imu.h"
 #include "step_counter.h"
@@ -1019,7 +1020,7 @@ restart_rom:
 	// is on would leave run_mode saying "skipping" and the emulator not doing
 	// it, so re-assert it here (a fresh ROM load always starts in MODE_NORMAL).
 	if (rom_restarting && run_mode != MODE_NORMAL)
-		gb.direct.frame_skip = true;
+		g_core->set_frame_skip(true);
 #endif
 
     // MARK: - Audio Init
@@ -1249,30 +1250,16 @@ restart_rom:
 
 		int input;
 
-        // Stepping cpu instructions for frame
-		// Dual-fetch loop: reads opcode+operand as one 16-bit fetch, halving the
-		// memory-dispatch overhead per instruction. Faster on the RP2350 (M33
-		// does unaligned 16/32-bit loads natively). Keep WALNUT_GB_16_BIT_OPS*
-		// off in walnut_cgb.h — those break some games. Use gb_run_frame() to
-		// fall back to the original byte-by-byte path. Just be sure to re-add
-		// PGB-HOT to the functions as we removed them to save SRAM since unused.
-		// Cart clock tracks real time, not emulated cycles, so it has to be
-		// refreshed outside the CPU loop. No I2C here -- it interpolates off
-		// the monotonic timer between the 20 s hardware reads (rtc.h).
-		gb_rtc_wall_apply(&gb);
-
-		// Gen 2 only, and self-rate-limiting: recomputes what the game is
-		// DISPLAYING (its offsets + our registers) and repairs the offset if it
-		// has drifted off the system clock. Silent unless a save's offset is
-		// actually wrong. No-op on every other cart.
-		gen2_clock_poll(&gb);
+        // Stepping cpu instructions for frame (see gb_core.h for the GB core's
+		// frame_begin / run_frame).
+		g_core->frame_begin();
 
 		// What the game sees this frame: the real buttons as of the end of last
 		// iteration (after any menu/gesture swallow) plus last iteration's Tilt
 		// D-Pad presses.
 		g_core->set_input(emu_btn | tilt_btn);
 
-		gb_run_frame_dualfetch(&gb);
+		g_core->run_frame();
 
 #if ENABLE_ESP
 		// Event-driven (ESP doorbell): on a BT streaming edge, flip the DAC power
@@ -1304,7 +1291,9 @@ restart_rom:
 #endif
 		{
 			// if its not frame skip and not skipping audio frame and not enabling skipping then play audio
-			if (!should_skip_audio_frame || !gb.direct.frame_skip || !SKIP_AUDIO_FRAMES_IN_FRAME_SKIP) {
+			// (Frame skip is on exactly when run_mode != MODE_NORMAL: the mode
+			// setters in in_game_menu.h are the only writers of either.)
+			if (!should_skip_audio_frame || run_mode == MODE_NORMAL || !SKIP_AUDIO_FRAMES_IN_FRAME_SKIP) {
 				read_volume(&i2s_config);
 				g_core->audio_render((int16_t *)stream);
 #if ENABLE_ESP

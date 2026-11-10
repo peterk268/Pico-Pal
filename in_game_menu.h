@@ -542,7 +542,7 @@ static void ig_set_mode_normal(void) {
 #endif
     }
     run_mode = MODE_NORMAL;
-    gb.direct.frame_skip = false;
+    g_core->set_frame_skip(false);
 #if ENABLE_SOUND
     g_core->audio_reset_window(); // drop any half-built turbo merge window
 #endif
@@ -560,7 +560,7 @@ static void ig_set_mode_turbo(void) {
 #endif
     }
     run_mode = MODE_TURBO;
-    gb.direct.frame_skip = true;
+    g_core->set_frame_skip(true);
     underclock_cpu(false);
 }
 
@@ -581,7 +581,7 @@ static void ig_set_mode_powersave(void) {
 #if ENABLE_EXTREME_BATTERY_SAVE
     extreme_powersave_enter();
 #endif
-    gb.direct.frame_skip = true;
+    g_core->set_frame_skip(true);
 #if ENABLE_SOUND
     g_core->audio_reset_window(); // drop any half-built turbo merge window
 #endif
