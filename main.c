@@ -126,22 +126,33 @@
 #include "pokewalker.h"
 #endif
 
-// The game-only RAM block (linker_custom.ld): the emulator's SRAM code
-// (PGB_HOT / GAME_RAM_FUNC) followed by its static state (gb, the APU write
-// queue). crt0 neither copies nor zeroes it, so its contents are undefined until
-// one of the two functions below claims it -- exactly one runs per boot.
+// The game-only RAM block (linker_custom.ld): shared games-path code
+// (GAME_RAM_FUNC: the ROM loader), then the running core's hot code (GB:
+// PGB_HOT) and its static state (gb, the APU write queue) -- the core parts
+// overlaid with every other core's. crt0 neither copies nor zeroes it, so its
+// contents are undefined until one of the two functions below claims it --
+// exactly one runs per boot.
 extern char __game_ram_start__[], __game_ram_end__[];
 extern char __game_code_start__[], __game_code_end__[], __game_code_source__[];
+extern char __game_core_start__[], __game_core_end__[];
 extern char __game_bss_start__[], __game_bss_end__[];
 
-// Games path: copy the emulator code in from flash and zero its state, as crt0
-// would have. Must run before the first emulator call, and is the reason the
-// code and state stay at fixed SRAM addresses -- nothing here is malloc'd, so no
-// heap state can ever push them into PSRAM.
+// Games path: copy the code in from flash and zero the state, as crt0 would
+// have. Must run before the first emulator call, and is the reason the code and
+// state stay at fixed SRAM addresses -- nothing here is malloc'd, so no heap
+// state can ever push them into PSRAM.
+//
+// GB is the only core, so its slice is loaded here, once, before the ROM picker.
+// With a second core the slice load moves to after the ROM is chosen (and
+// repeats when the system changes); the shared part must stay here, because the
+// picker itself runs the ROM loader from it. (Roadmap Phase 1.)
 static void load_game_ram(void) {
 	memcpy(__game_code_start__, __game_code_source__,
 	       (size_t)(__game_code_end__ - __game_code_start__));
-	memset(__game_bss_start__, 0, (size_t)(__game_bss_end__ - __game_bss_start__));
+	memcpy(g_core->ram_code_start, g_core->ram_code_source,
+	       (size_t)(g_core->ram_code_end - g_core->ram_code_start));
+	memset(g_core->ram_bss_start, 0,
+	       (size_t)(g_core->ram_bss_end - g_core->ram_bss_start));
 	__dsb();
 	__isb();   // the copied code is executed next; don't run ahead of the writes
 }
@@ -155,9 +166,10 @@ static void load_game_ram(void) {
 static void donate_game_ram_to_heap(void) {
 	size_t len = (size_t)(__game_ram_end__ - __game_ram_start__);
 	bool ok = sfe_mem_sram_add_region(__game_ram_start__, len);
-	printf("[MEM] game-only RAM -> heap: %u B (code %u + state %u) %s\n",
+	printf("[MEM] game-only RAM -> heap: %u B (shared code %u + core code %u + core state %u) %s\n",
 	       (unsigned)len,
 	       (unsigned)(__game_code_end__ - __game_code_start__),
+	       (unsigned)(__game_core_end__ - __game_core_start__),
 	       (unsigned)(__game_bss_end__ - __game_bss_start__),
 	       ok ? "ok" : "FAILED");
 }

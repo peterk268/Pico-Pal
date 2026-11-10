@@ -108,11 +108,15 @@
 #define WALNUT_GB_HIGH_LCD_ACCURACY 0
 #define WALNUT_FULL_GBC_SUPPORT 1
 // Place hot emulation functions in SRAM to avoid XIP flash cache misses.
-// They go in the game-only RAM region (.game_code, linker_custom.ld), NOT the
-// always-copied .time_critical: crt0 leaves it alone, the games path copies it in
+// They go in the game-only RAM region (linker_custom.ld), NOT the always-copied
+// .time_critical: crt0 leaves it alone, the games path copies it in
 // (load_game_ram in main.c) and every other app gets the RAM as heap instead.
 // Anything tagged this way must be reachable ONLY from the games loop.
-#define PGB_HOT __attribute__((hot, section(".game_code.walnut_cgb")))
+//   PGB_HOT            the GB core's own slice (.game_core_gb), overlaid with
+//                      every other core's -- only the running core's is loaded.
+//   GAME_RAM_FUNC(fn)  SHARED games-path code (.game_code), e.g. the ROM loader,
+//                      which every core uses and which runs before the core is known.
+#define PGB_HOT __attribute__((hot, section(".game_core_gb.walnut_cgb")))
 #define GAME_RAM_FUNC(name) __attribute__((section(".game_code." #name))) name
 /* Use DMA for all drawing to LCD. Benefits aren't fully realised at the moment
  * due to busy loops waiting for DMA completion. */

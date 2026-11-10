@@ -114,8 +114,9 @@ static uint8_t  master_l, master_r;		/* NR50 volumes 0..7 */
 
 /* timed register-write queue */
 struct apu_event { uint32_t cycle; uint16_t addr; uint8_t val; };
-/* Game-only RAM (.game_bss): zeroed by load_game_ram() in main.c, not crt0. */
-static struct apu_event evq[APU_MAX_EVENTS] __attribute__((section(".game_bss.evq")));
+/* Game-only RAM, the GB core's state slice (.game_bss_gb): zeroed by
+ * load_game_ram() in main.c, not crt0. */
+static struct apu_event evq[APU_MAX_EVENTS] __attribute__((section(".game_bss_gb.evq")));
 static uint16_t evq_count;
 static uint32_t last_write_cycle;
 /* Cycle offset for the current output buffer. Normal mode keeps this 0 (one GB

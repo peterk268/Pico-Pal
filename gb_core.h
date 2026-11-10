@@ -129,8 +129,17 @@ static void gb_core_set_frame_skip(bool on)
 	gb.direct.frame_skip = on;
 }
 
+// The GB core's slice of the game-only RAM region (linker_custom.ld).
+extern char __game_core_gb_start__[], __game_core_gb_end__[], __game_core_gb_source__[];
+extern char __game_bss_gb_start__[], __game_bss_gb_end__[];
+
 static const emu_core_t gb_core = {
 	.name      = "Game Boy",
+	.ram_code_start  = __game_core_gb_start__,
+	.ram_code_end    = __game_core_gb_end__,
+	.ram_code_source = __game_core_gb_source__,
+	.ram_bss_start   = __game_bss_gb_start__,
+	.ram_bss_end     = __game_bss_gb_end__,
 	.set_input = gb_core_set_input,
 	.frame_begin    = gb_core_frame_begin,
 	.run_frame      = gb_core_run_frame,

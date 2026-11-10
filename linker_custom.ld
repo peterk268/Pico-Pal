@@ -187,13 +187,27 @@ SECTIONS
 
     __etext = LOADADDR(.data);
 
-    /* Game-only RAM: one contiguous block holding the emulator's SRAM code
-     * (.game_code -- PGB_HOT / GAME_RAM_FUNC in settings.h) followed by its
-     * static state (.game_bss -- gb, the APU write queue). It sits OUTSIDE
-     * __data_start__..__data_end__ and __bss_start__..__bss_end__, so crt0
-     * neither copies nor zeroes it. The games path does both (load_game_ram in
-     * main.c) before the first emulator call; every other app hands the whole
-     * block to the SRAM heap instead (donate_game_ram_to_heap). */
+    /* Game-only RAM: one contiguous block, __game_ram_start__..__game_ram_end__.
+     * It sits OUTSIDE __data_start__..__data_end__ and __bss_start__..__bss_end__,
+     * so crt0 neither copies nor zeroes it. The games path fills it
+     * (load_game_ram in main.c) before the first emulator call; every other app
+     * hands the whole block to the SRAM heap instead (donate_game_ram_to_heap).
+     *
+     * Three parts, in this order (docs/multi-core-roadmap.md §7):
+     *   .game_code      SHARED games-path code (GAME_RAM_FUNC, settings.h): the
+     *                   ROM loader. Every system's games go through it, and it
+     *                   runs in the ROM picker, before the system is known.
+     *   .game_core_<c>  one core's hot code (GB: PGB_HOT). Every core's slice is
+     *                   linked at the SAME address, __game_core_start__, and only
+     *                   the running core's is copied in -- so the region costs
+     *                   the LARGEST core, not the sum.
+     *   .game_bss_<c>   that core's static state (GB: gb, the APU write queue),
+     *                   overlaid the same way.
+     * Adding a core: give it .game_core_<c> / .game_bss_<c> sections at
+     * __game_core_start__ / __game_bss_start__ like GB's below, take the MAX of
+     * the sizes for __game_core_end__ / __game_bss_end__, and add
+     * NOCROSSREFS(.game_core_gb .game_core_<c>) so neither core can call into
+     * the other's (absent) code. */
     .game_code : {
         . = ALIGN(8);
         __game_ram_start__ = .;
@@ -204,14 +218,27 @@ SECTIONS
     } > RAM AT> FLASH
     __game_code_source__ = LOADADDR(.game_code);
 
-    .game_bss (NOLOAD) : {
+    __game_core_start__ = .;
+    .game_core_gb __game_core_start__ : {
+        *(.game_core_gb*)
+        . = ALIGN(4);
+    } > RAM AT> FLASH
+    __game_core_gb_start__  = ADDR(.game_core_gb);
+    __game_core_gb_end__    = ADDR(.game_core_gb) + SIZEOF(.game_core_gb);
+    __game_core_gb_source__ = LOADADDR(.game_core_gb);
+    __game_core_end__ = __game_core_start__ + SIZEOF(.game_core_gb);
+    . = __game_core_end__;
+
+    __game_bss_start__ = ALIGN(8);
+    .game_bss_gb __game_bss_start__ (NOLOAD) : {
+        *(.game_bss_gb*)
         . = ALIGN(8);
-        __game_bss_start__ = .;
-        *(.game_bss*)
-        . = ALIGN(8);
-        __game_bss_end__ = .;
-        __game_ram_end__ = .;
     } > RAM
+    __game_bss_gb_start__ = ADDR(.game_bss_gb);
+    __game_bss_gb_end__   = ADDR(.game_bss_gb) + SIZEOF(.game_bss_gb);
+    __game_bss_end__ = __game_bss_start__ + SIZEOF(.game_bss_gb);
+    . = __game_bss_end__;
+    __game_ram_end__ = .;
 
     .tbss (NOLOAD) : {
         . = ALIGN(4);
