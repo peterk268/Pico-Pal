@@ -159,6 +159,19 @@
 #ifndef NATIVE_320_OUTPUT
 #define NATIVE_320_OUTPUT 1
 #endif
+// CRT scanlines for indexed frames (Master System, scaled 1.25x down the panel).
+// GB-style scanlines (black every other line) need exact 2x vertical: at 1.25x
+// a game line is only 1.25 panel lines tall, too fine to carry a lit + dark
+// line, and blacking lines would delete game lines. So indexed frames get a
+// fixed MASK at the panel's own line pitch (the same pitch as the GB scanlines):
+// every other panel line is drawn DIMMED to this percentage instead of black.
+// Flat areas get even lines and nothing is lost; thin horizontal detail can
+// pulse slightly while scrolling. 0 = SMS ignores Scanlines (Both = BFI only).
+// (Tried and rejected 2026-11-10: black lines alternating parity every refresh
+// -- the panel's ~30 ms LC response blurred them into a flat, dimmer picture.)
+#ifndef SMS_SCANLINE_DIM_PCT
+#define SMS_SCANLINE_DIM_PCT 50
+#endif
 #define USE_IPS_LCD 1
 #define ENABLE_FRAME_DEBUGGING 0
 #define ENABLE_FPS_MONITORING 1
