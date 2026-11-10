@@ -112,4 +112,9 @@ typedef struct emu_core {
 	// pitched-up fast-forward audio); reset drops that window when turbo ends.
 	void (*audio_extend_window)(void);
 	void (*audio_reset_window)(void);
+
+	// True if the GAME reads the accelerometer itself (GB: MBC7 carts such as
+	// Kirby Tilt 'n' Tumble). The front end then keeps its own motion features
+	// out of the way: no Tilt D-Pad, and the camera gesture stays armed.
+	bool (*uses_motion)(void);
 } emu_core_t;
