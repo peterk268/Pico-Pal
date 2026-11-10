@@ -17,6 +17,11 @@
 #define GG_SCREEN_W 160
 #define GG_SCREEN_H 144
 
+/* Master System picture: 256 wide, 192 lines (224 in the extended mode a few
+ * games use; the height can change between frames). */
+#define SMS_SCREEN_W     256
+#define SMS_SCREEN_MAX_H 224
+
 /* Largest audio frame gg_load() accepts (samples per channel per frame). */
 #define GG_MAX_AUDIO_SAMPLES 800
 
@@ -93,5 +98,10 @@ uint32_t gg_palette_epoch(void);
  * (0..31, GG_SCREEN_W of them), line 0..GG_SCREEN_H-1. `idx` NULL = a blank
  * line (draw black). Called during gg_run_frame(render=true). */
 void gg_line_out(unsigned line, const uint8_t *idx);
+
+/* Implemented by the FRONT END: the Master System's gg_line_out -- one line of
+ * SMS_SCREEN_W palette indices (mask with 0x1F; NULL = blank), line
+ * 0..height-1, where `height` (192 or 224) is fixed for the frame. */
+void sms_line_out(unsigned line, const uint8_t *idx, unsigned height);
 
 #endif /* GG_API_H */

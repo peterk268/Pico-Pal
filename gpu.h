@@ -40,9 +40,11 @@ extern const struct scanvideo_pio_program video_24mhz_composable;
 const scanvideo_mode_t tft_mode_320x320_60 = {
     .default_timing     = &tft_timing_320x320_60,
     .pio_program        = &video_24mhz_composable, 
-    .width              = ENABLE_V_SCANLINES ? 320 : 160,
+    // NATIVE_320_OUTPUT (settings.h): 320 wide at xscale 1, core1 doubles the
+    // 160-wide surfaces itself (render_scanline).
+    .width              = (ENABLE_V_SCANLINES || NATIVE_320_OUTPUT) ? 320 : 160,
     .height             = ENABLE_SCANLINES ? 320 : 160,
-    .xscale             = ENABLE_V_SCANLINES ? 1 : DISPLAY_SCALE,
+    .xscale             = (ENABLE_V_SCANLINES || NATIVE_320_OUTPUT) ? 1 : DISPLAY_SCALE,
     .yscale             = ENABLE_SCANLINES ? 1 : DISPLAY_SCALE,
     .yscale_denominator = 1
 };
@@ -53,6 +55,9 @@ const scanvideo_mode_t tft_mode_320x320_60 = {
 static void frame_update_logic();
 static void scanline_update_logic();
 static void render_scanline(struct scanvideo_scanline_buffer *dest, const uint16_t *fb);
+#if NATIVE_320_OUTPUT
+static void render_scanline_idx(struct scanvideo_scanline_buffer *dest, const uint8_t *row, const uint16_t *lut);
+#endif
 uint16_t shift_components(uint16_t pixel);
 #if WALNUT_FULL_GBC_SUPPORT
 static inline void refresh_cgb_palette_cache(struct gb_s *gb);
@@ -88,9 +93,12 @@ extern bool emu_active;         // defined in global.h
 // 4 bright phases per 60Hz cycle at 240Hz BFI: 100%→70%→35%→10%.
 static const uint8_t phosphor_levels[4] = {100, 85, 65, 45};
 
-static inline uint16_t crt_compensated_brightness(uint16_t base) {
+// scanlines_drawn: false for frames the scanline pattern can't apply to
+// (indexed frames scaled 1.25x, e.g. Master System) -- no black lines, so no
+// compensation for them.
+static inline uint16_t crt_compensated_brightness(uint16_t base, bool scanlines_drawn) {
     float comp = (float)base;
-    if (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) comp *= 1.25f;
+    if ((crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) && scanlines_drawn) comp *= 1.25f;
     // BFI and Phosphor both use 2× to compensate for 50% dark duty cycle.
     if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH || crt_mode == CRT_PHOSPHOR) comp *= 2.0f;
     return (uint16_t)(comp > (float)MAX_BRIGHTNESS ? (float)MAX_BRIGHTNESS : comp);
@@ -147,6 +155,61 @@ static framebuffer_t *free_fb  = NULL;
 static framebuffer_t *ready_fb = NULL;  // atomic pointer
 
 static framebuffer_t *freed_fb = NULL; // core1->core0 mailbox
+
+// MARK: - INDEXED FRAMES (roadmap Phase 3b: Master System, later NES)
+// Systems wider than 160 hand over 8-bit frames, FB_IDX_W (256) bytes a row,
+// that core1 expands through a 256-entry RGB565 LUT and scales 5:4 to 320 wide
+// (render_scanline_idx) and by the same ratio down the panel, centred in the
+// 288-line game window (SMS 192 -> 240 lines, 224 -> 280; NES 240 -> 288).
+//
+// Byte = (palette bank << 5) | colour (0..31). Each frame carries 8 banks of 32
+// colours in its LUT: the core starts every frame in bank 0 and moves to the
+// next bank when the game changes its palette mid-frame (raster effects such as
+// water lines), so each line keeps the colours it was drawn with.
+//
+// Memory: NO extra RAM. An indexed session is double-buffered over the three GB
+// framebuffers, which are idle while it runs: buffer k = the LUT and rows
+// 0..177 in fb<k>, rows 178.. in half k of fb2 (268 rows each). The RGB buffers
+// keep their addresses -- apps alias them as LVGL buffers and Photos / Music
+// free the spare -- and are cleared when the session ends (fb_idx_end).
+#if NATIVE_320_OUTPUT
+#define FB_IDX_W      256
+#define FB_IDX_MAX_H  240
+#define FB_IDX_LUT_N  256
+#define FB_WIN_H      (2 * EMU_FB_H)   // the game window on the panel: 288 lines
+
+typedef struct {
+    uint16_t *lut;              // FB_IDX_LUT_N RGB565 entries
+    uint8_t  *rows_a;           // rows [0, split)
+    uint8_t  *rows_b;           // rows [split, ...)
+    uint16_t  split;
+    uint16_t  src_h;            // rows in this frame; 0 = nothing yet (black)
+    uint32_t  state;            // fb_state_t
+} fb_idx_t;
+
+#define FB_IDX_A_BYTES (sizeof(((framebuffer_t *)0)->data))
+#define FB_IDX_A_ROWS  ((FB_IDX_A_BYTES - FB_IDX_LUT_N * sizeof(uint16_t)) / FB_IDX_W)
+#define FB_IDX_B_ROWS  ((FB_IDX_A_BYTES / 2) / FB_IDX_W)
+_Static_assert(FB_IDX_A_ROWS + FB_IDX_B_ROWS >= FB_IDX_MAX_H,
+               "two indexed frames must fit in the three GB framebuffers");
+_Static_assert((FB_IDX_A_BYTES / 2) % 4 == 0, "fb2 halves stay word aligned");
+
+static fb_idx_t  fb_idx[2];
+static fb_idx_t *idx_front = NULL;    // core1 scans this one
+static fb_idx_t *idx_write = NULL;    // core0 draws into this one (core0 only)
+static fb_idx_t *idx_ready = NULL;    // core0 -> core1 mailbox (atomic)
+// true while an indexed session runs: core1 scans idx_front instead of front_fb.
+static bool fb_indexed = false;
+// core1's copy of fb_indexed, taken at its last vsync (core0 waits on it).
+static bool fb_mode_seen = false;
+// core0 -> core1: draw black from the next line on, whatever the mode (switches).
+static bool fb_blank = false;
+
+static inline uint8_t *fb_idx_row(const fb_idx_t *f, unsigned r) {
+    return r < f->split ? f->rows_a + r * FB_IDX_W
+                        : f->rows_b + (r - f->split) * FB_IDX_W;
+}
+#endif
 
 // Alias with 2D array syntax
 static uint16_t (*lvgl_fb)[DISP_HOR_RES];
@@ -228,6 +291,19 @@ void __no_inline_not_in_flash_func(render_loop)() {
     // disp_frame_count resets step every 2 display frames (= 1 game frame @ 60Hz).
     static uint32_t disp_frame_count = 0;
     static uint8_t  phosphor_step    = 0;
+#if NATIVE_320_OUTPUT
+    // Indexed frames (fb_indexed): mode, buffer and geometry fixed at each vsync.
+    static bool      idx_mode  = false;
+    static fb_idx_t *idx_cur   = NULL;
+    static uint32_t  idx_h     = 0;     // source rows
+    static uint32_t  idx_out_h = 0;     // panel lines they fill (5:4, capped at FB_WIN_H)
+    static uint32_t  idx_voff  = 0;     // first of them within the game window
+    static uint32_t  win_line  = 0;     // game-window lines scanned so far this frame
+#endif
+    // CRT scanlines need the exact 2x vertical of the 160x144 frames; set per
+    // frame (false while indexed frames are scanned). Drives the brightness
+    // compensation so it only makes up for black lines actually drawn.
+    static bool scanlines_drawable = true;
 
     while (true) {
         if (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE) ||
@@ -291,6 +367,31 @@ void __no_inline_not_in_flash_func(render_loop)() {
             fps_skip_counter++;
             if (fps_skip_counter == fps_divider) {
 #endif
+#if NATIVE_320_OUTPUT
+                // Indexed session: double-buffered hand-off of fb_idx_t frames.
+                idx_mode = __atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&fb_mode_seen, idx_mode, __ATOMIC_RELEASE);
+                if (idx_mode) {
+                    fb_idx_t *inext = __atomic_exchange_n(&idx_ready, NULL, __ATOMIC_ACQUIRE);
+                    if (inext) {
+                        fb_idx_t *iold = __atomic_load_n(&idx_front, __ATOMIC_RELAXED);
+                        __atomic_store_n(&idx_front, inext, __ATOMIC_RELEASE);
+                        __atomic_store_n(&inext->state, FB_DISPLAYED, __ATOMIC_RELEASE);
+                        // core0 may have drawn into the displayed buffer after a
+                        // bounded wait (fb_idx_frame_begin) -- then old == next.
+                        if (iold && iold != inext)
+                            __atomic_store_n(&iold->state, FB_FREE, __ATOMIC_RELEASE);
+                        __sev();
+                    }
+                    idx_cur   = __atomic_load_n(&idx_front, __ATOMIC_ACQUIRE);
+                    idx_h     = idx_cur ? idx_cur->src_h : 0;
+                    idx_out_h = (idx_h * 5u) / 4u;
+                    if (idx_out_h > FB_WIN_H) idx_out_h = FB_WIN_H;
+                    idx_voff  = (FB_WIN_H - idx_out_h) / 2u;
+                }
+                win_line = 0;
+                scanlines_drawable = !idx_mode;
+#endif
                 // Grab newest ready buffer (and clear mailbox)
                 framebuffer_t *next = __atomic_exchange_n(&ready_fb, NULL, __ATOMIC_ACQUIRE);
 
@@ -341,7 +442,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
                               || crt_mode == CRT_PHOSPHOR) && crt_guard;
                 if (!strobing) {
                     bool sl = (crt_mode == CRT_SCANLINES) && crt_guard;
-                    lcd_set_pwm_direct(sl ? crt_compensated_brightness(lcd_led_duty_cycle)
+                    lcd_set_pwm_direct(sl ? crt_compensated_brightness(lcd_led_duty_cycle, scanlines_drawable)
                                          : lcd_led_duty_cycle);
                 }
                 // Phosphor: reset decay step every 2 display frames (60Hz cycle).
@@ -362,7 +463,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
         // BFI/Phosphor: fire at every toggle boundary (every BFI_SCANLINES_PER_TOGGLE scanlines).
         if ((scanline_count % BFI_SCANLINES_PER_TOGGLE == 0) && crt_active) {
             bool bright = ((scanline_count / BFI_SCANLINES_PER_TOGGLE) % 2 == 0);
-            uint16_t comp = crt_compensated_brightness(lcd_led_duty_cycle);
+            uint16_t comp = crt_compensated_brightness(lcd_led_duty_cycle, scanlines_drawable);
 
             if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH) {
                 // Hard BFI: full bright or full dark (CRT_STROBE_PCT = 0).
@@ -382,22 +483,46 @@ void __no_inline_not_in_flash_func(render_loop)() {
         // Even scanlines = content, odd = black. Y advances on content lines.
         // Without scanlines: both scanlines show content (software line doubling),
         // y advances on odd scanlines (after second copy of each row).
+        bool gui_now = __atomic_load_n(&show_gui, __ATOMIC_ACQUIRE);
+        bool in_window = (!ADD_TOP_PADDING || (top_padding_counter > g_top_padding));
+#if NATIVE_320_OUTPUT
+        // Indexed frames are scaled 5:4 down the panel, so the 2x-only CRT
+        // scanline pattern does not apply to them (BFI / phosphor still do).
+        bool idx_now = idx_mode && !gui_now;
+        bool blank_now = __atomic_load_n(&fb_blank, __ATOMIC_ACQUIRE);
+#else
+        const bool idx_now = false, blank_now = false;
+#endif
         bool scanlines_active = (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH)
-                             && crt_active;
+                             && crt_active && !idx_now;
         bool is_even_scanline = (scanline_count % 2 == 0);
         bool is_content_scanline = scanlines_active ? is_even_scanline : true;
         bool advance_y = scanlines_active ? is_even_scanline : !is_even_scanline;
 
+#if NATIVE_320_OUTPUT
+        if (idx_now) {
+            uint32_t oy = win_line - idx_voff;   // wraps above the picture: fails < idx_out_h
+            if (in_window && !blank_now && oy < idx_out_h) {
+                uint32_t r = (oy * idx_h) / idx_out_h;
+                render_scanline_idx(scanline_buffer, fb_idx_row(idx_cur, r), idx_cur->lut);
+            } else {
+                render_scanline(scanline_buffer, black_fb);
+            }
+        } else
+#endif
         render_scanline(scanline_buffer, (y < EMU_FB_H)
         && is_content_scanline
-        && (!ADD_TOP_PADDING || (top_padding_counter > g_top_padding))
-        ? (__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE) ? lvgl_fb[y] : fb->data[y]) : black_fb);
+        && in_window && !blank_now
+        ? (gui_now ? lvgl_fb[y] : fb->data[y]) : black_fb);
 
         scanvideo_end_scanline_generation(scanline_buffer);
 
-        if (advance_y && (!ADD_TOP_PADDING || (top_padding_counter > g_top_padding))) {
+        if (advance_y && in_window) {
             y++;
         }
+#if NATIVE_320_OUTPUT
+        if (in_window) win_line++;
+#endif
 #if ADD_TOP_PADDING
         top_padding_counter++;
 #endif
@@ -717,6 +842,19 @@ void __no_inline_not_in_flash_func(render_scanline)(struct scanvideo_scanline_bu
         colour_buf[x * 2]     = fb[x];     // original pixel
         colour_buf[x * 2 + 1] = 0x0000;    // black pixel
     }
+#elif NATIVE_320_OUTPUT
+    // Every 160-wide surface (game frame, UI, black) doubled to 320: the same
+    // picture the PIO's xscale 2 produced. One word in (two pixels), two words
+    // out. Inline loop for the same reason as the copy below (no memcpy/flash).
+    const uint32_t *s32 = (const uint32_t *)fb;
+    uint32_t       *d32 = (uint32_t *)colour_buf;
+    for (unsigned i = 0; i < EMU_FB_W / 2; i += 2) {
+        const uint32_t p0 = s32[i], p1 = s32[i + 1];
+        d32[2 * i + 0] = (p0 & 0xFFFFu) * 0x10001u;
+        d32[2 * i + 1] = (p0 >> 16)     * 0x10001u;
+        d32[2 * i + 2] = (p1 & 0xFFFFu) * 0x10001u;
+        d32[2 * i + 3] = (p1 >> 16)     * 0x10001u;
+    }
 #else
     // Inline word copy instead of memcpy(): keeps the whole hot path inside this
     // RAM-resident function. A memcpy() call lands in flash, which would still
@@ -731,6 +869,35 @@ void __no_inline_not_in_flash_func(render_scanline)(struct scanvideo_scanline_bu
 
     raw_scanline_finish(dest);
 }
+
+#if NATIVE_320_OUTPUT
+// One row of an indexed frame (FB_IDX_W = 256 palette bytes) through its LUT,
+// scaled 5:4 to 320: every 4 source pixels become 5, the 4th drawn twice
+// (a b c d -> a b c d d). Nearest neighbour: sharp, slightly uneven columns.
+// ~1k cycles a line against ~8.1k between lines at 340 MHz (~4.3k at the
+// 180 MHz battery-save clock). RAM-resident like render_scanline.
+void __no_inline_not_in_flash_func(render_scanline_idx)(struct scanvideo_scanline_buffer *dest,
+                                                       const uint8_t *row, const uint16_t *lut) {
+    uint16_t *colour_buf = raw_scanline_prepare(dest, VGA_MODE.width);
+    const uint32_t *s32 = (const uint32_t *)row;
+    uint32_t       *d32 = (uint32_t *)colour_buf;
+    // 8 source pixels (two words) -> 10 output pixels (five words) per pass.
+    for (unsigned i = 0; i < FB_IDX_W / 4; i += 2) {
+        const uint32_t w0 = s32[i], w1 = s32[i + 1];
+        const uint32_t a = lut[w0 & 0xFF], b = lut[(w0 >> 8) & 0xFF];
+        const uint32_t c = lut[(w0 >> 16) & 0xFF], d = lut[w0 >> 24];
+        const uint32_t e = lut[w1 & 0xFF], f = lut[(w1 >> 8) & 0xFF];
+        const uint32_t g = lut[(w1 >> 16) & 0xFF], h = lut[w1 >> 24];
+        d32[0] = a | (b << 16);
+        d32[1] = c | (d << 16);
+        d32[2] = d | (e << 16);
+        d32[3] = f | (g << 16);
+        d32[4] = h | (h << 16);
+        d32 += 5;
+    }
+    raw_scanline_finish(dest);
+}
+#endif
 
 // NOTE: the old manual scanvideo_display_enable() that bit-banged the DE GPIO was
 // removed. DE is now owned by the scanvideo timing PIO; freeze/unfreeze the display
@@ -792,6 +959,127 @@ static inline void fb_publish_frame(void) {
     //     printf("FB ptrs: front=%p write=%p free=%p\n", front_fb_local, write_fb_local, freed_fb_local);
     //     printf("E: framebuffer alias detected!\n");
     // }
+}
+
+#if NATIVE_320_OUTPUT
+// MARK: CORE0 INDEXED FRAMES (see INDEXED FRAMES above)
+static void fb_wait_mode_seen(bool want) {
+    // Bounded: a parked core1 (SD work) takes the new mode at its next vsync anyway.
+    uint32_t t0 = time_us_32();
+    while (__atomic_load_n(&fb_mode_seen, __ATOMIC_ACQUIRE) != want &&
+           (time_us_32() - t0) < 50000u)
+        tight_loop_contents();
+}
+
+// Back to 160x144 RGB565 frames: blank the panel, clear the GB framebuffers the
+// indexed frames were laid over and reset their hand-off to its fb_init() state.
+// No-op outside an indexed session.
+void fb_idx_end(void) {
+    if (!__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&fb_blank, true, __ATOMIC_RELEASE);
+    busy_wait_us_32(60);   // let core1 finish the line it may be reading
+    memset(fb0->data, 0, sizeof(fb0->data));
+    memset(fb1->data, 0, sizeof(fb1->data));
+    memset(fb2->data, 0, sizeof(fb2->data));
+    fb0->state = FB_DISPLAYED;
+    fb1->state = FB_FREE;
+    fb2->state = FB_FREE;
+    front_fb = fb0;
+    write_fb = fb1;
+    free_fb  = fb2;
+    __atomic_store_n(&ready_fb, (framebuffer_t *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&freed_fb, (framebuffer_t *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&idx_ready, (fb_idx_t *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&fb_indexed, false, __ATOMIC_RELEASE);
+    fb_wait_mode_seen(false);
+    __atomic_store_n(&fb_blank, false, __ATOMIC_RELEASE);
+}
+
+// Start an indexed session (SMS / NES): core1 scans fb_idx_t frames from its
+// next vsync, black until the first one is published. False if the three GB
+// framebuffers are not there to lay them over (an app freed the spare).
+bool fb_idx_begin(void) {
+    if (!fb0 || !fb1 || !fb2) return false;
+    fb_idx_end();   // a Restart Game re-enters with the session still indexed
+    framebuffer_t *own[2] = { fb0, fb1 };
+    for (int k = 0; k < 2; k++) {
+        fb_idx[k].lut    = (uint16_t *)own[k]->data;
+        fb_idx[k].rows_a = (uint8_t *)own[k]->data + FB_IDX_LUT_N * sizeof(uint16_t);
+        fb_idx[k].rows_b = (uint8_t *)fb2->data + (size_t)k * (FB_IDX_A_BYTES / 2);
+        fb_idx[k].split  = (uint16_t)FB_IDX_A_ROWS;
+        fb_idx[k].src_h  = 0;
+        fb_idx[k].state  = FB_FREE;
+    }
+    fb_idx[0].state = FB_DISPLAYED;   // shown first: src_h 0 = black
+    idx_front = &fb_idx[0];
+    idx_write = &fb_idx[1];
+    __atomic_store_n(&idx_ready, (fb_idx_t *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&fb_indexed, true, __ATOMIC_RELEASE);
+    // core0 draws into fb1/fb2 from its first frame on: core1 must have stopped
+    // scanning them as RGB first.
+    fb_wait_mode_seen(true);
+    return true;
+}
+
+// The buffer for the next frame, `h` rows (<= FB_IDX_MAX_H). With two buffers
+// the other one is on screen until core1's next vsync (<= 8.4 ms): wait for it
+// to be let go. Bounded, so a parked core1 can't hang the emulator -- core1
+// copes with being handed the buffer it shows.
+static inline fb_idx_t *fb_idx_frame_begin(unsigned h) {
+    fb_idx_t *f = idx_write;
+    uint32_t t0 = time_us_32();
+    while (__atomic_load_n(&f->state, __ATOMIC_ACQUIRE) != FB_FREE &&
+           (time_us_32() - t0) < 25000u)
+        tight_loop_contents();
+    f->src_h = (uint16_t)(h > FB_IDX_MAX_H ? FB_IDX_MAX_H : h);
+    return f;
+}
+
+// End of an indexed frame: hand it to core1 and move to the other buffer.
+static inline void fb_idx_publish(void) {
+    fb_idx_t *f = idx_write;
+    __atomic_store_n(&f->state, FB_READY, __ATOMIC_RELEASE);
+    fb_idx_t *prev = __atomic_exchange_n(&idx_ready, f, __ATOMIC_ACQ_REL);
+    if (prev && prev != f) __atomic_store_n(&prev->state, FB_FREE, __ATOMIC_RELEASE);
+    __sev();
+    idx_write = (f == &fb_idx[0]) ? &fb_idx[1] : &fb_idx[0];
+}
+#endif
+
+// Blank the game picture (Restart Game, back to the picker) so the old game's
+// last frame doesn't flash. Ends an indexed session.
+static inline void fb_clear_front(void) {
+#if NATIVE_320_OUTPUT
+    if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) { fb_idx_end(); return; }
+#endif
+    memset(front_fb->data, 0, sizeof(front_fb->data));
+}
+
+// MARK: FRAME VIEW
+// The game frame on screen, as RGB565 rows: what screenshots and the picker
+// backdrop are made from, whatever the frame format.
+static inline int fb_view_w(void) {
+#if NATIVE_320_OUTPUT
+    if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) return FB_IDX_W;
+#endif
+    return EMU_FB_W;
+}
+static inline int fb_view_h(void) {
+#if NATIVE_320_OUTPUT
+    if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) return idx_front ? idx_front->src_h : 0;
+#endif
+    return EMU_FB_H;
+}
+// Row y (< fb_view_h()) of fb_view_w() pixels into out.
+static inline void fb_view_row(int y, uint16_t *out) {
+#if NATIVE_320_OUTPUT
+    if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) {
+        const uint8_t *r = fb_idx_row(idx_front, (unsigned)y);
+        for (int x = 0; x < FB_IDX_W; x++) out[x] = idx_front->lut[r[x]];
+        return;
+    }
+#endif
+    memcpy(out, front_fb->data[y], EMU_FB_W * sizeof(uint16_t));
 }
 #endif
 

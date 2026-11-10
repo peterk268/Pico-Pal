@@ -95,7 +95,7 @@ void in_game_save_auto_state(bool hold_sd_busy) {
     // Also dump the last game frame as the rom-selector backdrop so the
     // launcher shows the scene the Start = resume button will jump back to.
     // Single fixed file (overwritten each time), raw RGB565 for speed.
-    write_last_exit_screen_rgb565(front_fb, hold_sd_busy);
+    write_last_exit_screen_rgb565(hold_sd_busy);
 }
 void in_game_load_auto_state() {
     g_core->load_state(0, false);
@@ -106,7 +106,7 @@ void in_game_load_auto_state() {
 
 
 void in_game_screenshot() {
-    write_screenshot_png_from_fb(front_fb, -1, false);
+    write_screenshot_png_from_fb(-1, false);
     if (g_in_game_menu) {
         g_request_exit_menu = true;
     }

@@ -330,6 +330,11 @@ extern void sms_render_line(int line, const uint8_t *buffer);
    the DVI driver takes one line per call. */
 static int frame_vstart, frame_vend, frame_shift;
 
+/* Lines in the current frame's picture (Master System: 192 or 224), fixed at
+   its first line like the viewport: sms_render_line() line numbers run
+   0..render_frame_h-1. RP2350-GBC addition (cores/gg/gg_system.c reads it). */
+int render_frame_h = 192;
+
 /* Draw a line of the display */
 void in_ram(render_line)(int line)
 {
@@ -337,11 +342,12 @@ void in_ram(render_line)(int line)
     {
         if (IS_224_MODE)
         {
-            /* main.cpp shows 212 lines, so a 224-line Master System picture
-               loses 6 at the top and 6 at the bottom. The Game Gear screen shows
-               the same window of the TV picture as in the 192-line mode, which
-               starts at active line 40 instead of 24. */
-            frame_shift = IS_GG ? 16 : 6;
+            /* RP2350-GBC: the whole 224-line Master System picture is shown
+               (scaled to 280 of the 288 panel lines); pico-smsplus showed 212
+               and shifted by 6. The Game Gear screen shows the same window of
+               the TV picture as in the 192-line mode, which starts at active
+               line 40 instead of 24. */
+            frame_shift = IS_GG ? 16 : 0;
             frame_vstart = IS_GG ? vp_vstart + 16 : 0;
             frame_vend = IS_GG ? vp_vend + 16 : 224;
         }
@@ -351,6 +357,7 @@ void in_ram(render_line)(int line)
             frame_vstart = vp_vstart;
             frame_vend = vp_vend;
         }
+        render_frame_h = frame_vend - frame_vstart;
     }
 
     /* Ensure we're within the viewport range */

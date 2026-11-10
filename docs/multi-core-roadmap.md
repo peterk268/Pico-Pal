@@ -4,7 +4,8 @@
 > step-by-step playbook distilled from the Game Gear work, with its checks,
 > tools and every gotcha hit.
 
-Status: PLAN, nothing built. Written 2026-11-10 from a read of the current tree
+Status: Phase 0, Game Gear and Phases 3a/3b (native 320 output + Master
+System) built; see §9. Originally a plan, Written 2026-11-10 from a read of the current tree
 (main.c games loop, gpu.h, in_game_menu.h, sd.h save/state/screenshot paths,
 global.h clocks, linker game-RAM region).
 
@@ -459,8 +460,8 @@ background tiles), PSG DC offset, 227 -> 228 cycles per line.
 - **Decided 2026-11-10: Battery Saving keeps the DAC OFF for every core**, even
   one fast enough to keep sound -- cutting the audio rail is the point of the
   mode (it saves a lot of power). No per-core audio-on battery-save profile.
-- **Decided 2026-11-10: staying with Game Gear for now.** Master System
-  (Phase 3a/3b) is on hold; the Sonic games are covered by the GG versions.
+- ~~Decided 2026-11-10: staying with Game Gear for now.~~ Reversed the same
+  day: Master System built on the native 320 mode (Phase 3a/3b below).
 1. Licence audit (§8), then vendor the core under `ext/`.
 2. `EMU_BENCH` headless run: frame cost at 340 MHz on the heaviest GG titles.
    Go/no-go point.
@@ -479,6 +480,40 @@ background tiles), PSG DC offset, 227 -> 228 cycles per line.
 **Phase 2: GG polish.** GG games that run in SMS-mode (VDP 256×192, which real GG
 hardware downscales), the GG battery-save profile (§5), launcher icon or a
 "Games" system switcher.
+
+**Phases 3a + 3b DONE 2026-11-10: HW-validated** (GBC + every UI unchanged on the
+320 mode, Sonic SMS plays at 60 fps, Exit & Save / Resume on GG + SMS after the
+`save_battery` LCD fix).
+User un-held the Master System (and wants NES next), choosing the native
+320-wide mode over downscaling SMS to 160×144.
+- 3a: `NATIVE_320_OUTPUT` (settings.h, default 1; 0 = the old 160-wide mode,
+  where SMS refuses to start). Mode 320 wide, xscale 1 for every app; core1's
+  `render_scanline` doubles every 160-wide surface (game, UI, black) in an
+  inline word loop. The PIO divider depends only on `clock_freq`, so pixel
+  timing is unchanged; scanline buffers need 162 of their 180 words.
+- 3b: **indexed frames** in gpu.h (`fb_idx_*`): 256-byte rows, byte =
+  palette bank << 5 | colour, a 256-entry RGB565 LUT per frame (8 banks of
+  32, the core moves to the next bank on a mid-frame palette change). Core1
+  scales 5:4 across (`render_scanline_idx`, a b c d → a b c d d) and by the
+  same ratio down, centred in the 288-line window (SMS 192 → 240, 224 → 280,
+  NES 240 → 288); CRT scanlines are off for them, BFI/phosphor stay.
+  **Zero extra RAM:** two buffers laid over the three idle GB framebuffers
+  (buffer k = LUT + 178 rows in fb<k>, 90 more in half k of fb2), so the RGB
+  buffers keep their addresses for the apps that alias/free them.
+  `fb_idx_begin/end` switch modes with core1's acknowledgement (`fb_mode_seen`)
+  and a black-out flag (`fb_blank`); `fb_idx_frame_begin` waits (bounded) for
+  core1 to release the other buffer.
+- SMS: `EMU_SYS_SMS`, folder `SMS/`, `.sms`; `sms_core` in gg_core.h shares the
+  GG code slice and everything but input (PAUSE = START), the frame hand-off
+  (`sms_line_out` → indexed frames) and session start (`gg_load(…, false)` +
+  `fb_idx_begin`). The 224-line mode shows all 224 lines (render.c no longer
+  crops to 212). Screenshots save the native 256×192/224 picture; the picker
+  backdrop is scaled to 160 wide at its aspect and letterboxed. Picker scan,
+  Archive and Photos know `.sms`.
+- Host: tools/gg_host runs `.sms` (or `GG_HOST_FORCE_SMS=1`), writing the
+  native frame and a `panelNNNNN.ppm` model of core1's 320×288 output. GG and
+  forced-SMS state tests are bit-identical; Sonic the Hedgehog (SMS) checked on
+  the host (picture, audio, states) and the device.
 
 **Phase 3a: native 320×288 output prototype (GBC only).** Switch the boot mode to
 320 wide / `xscale = 1` and move the 2× doubling to core1. Pass condition: GBC and

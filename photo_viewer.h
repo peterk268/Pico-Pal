@@ -365,7 +365,8 @@ static bool photo_scan_dir(const char *dir) {
             memcpy(e->path, child, (size_t)n + 1);
             e->crt = ((uint32_t)fno->fcrdate << 16) | fno->fcrtime;
         } else if (g_roms && g_pv_rom_count < PHOTO_ROM_MAX &&
-                   (has_gb_extension(name) || has_gg_extension(name))) {
+                   (has_gb_extension(name) || has_gg_extension(name) ||
+                    has_sms_extension(name))) {
             // Real ROM: stash its basename (extension stripped) for name recovery.
             char *slot = g_roms[g_pv_rom_count];
             strncpy(slot, name, PHOTO_ROM_NAME_MAX - 1);

@@ -172,7 +172,8 @@ static void load_game_ram(void) {
 // of a core outlives its game (its state is zeroed and re-initialised), and
 // NOCROSSREFS (linker_custom.ld) keeps either from calling into the other.
 static void emu_select_core(void) {
-	g_core = (g_emu_sys == EMU_SYS_GG) ? &gg_core : &gb_core;
+	g_core = (g_emu_sys == EMU_SYS_GG)  ? &gg_core :
+	         (g_emu_sys == EMU_SYS_SMS) ? &sms_core : &gb_core;
 	if (g_core_resident != g_core) {
 		printf("I core: %s slice resident\n", g_core->name);
 		load_core_slice(g_core);
@@ -970,14 +971,15 @@ restart_rom:
 	// the running one (and its RAM slice resident) before anything calls it.
 	emu_select_core();
 
-	if (g_emu_sys == EMU_SYS_GG) {
-	// MARK: - Initialise GG context
+	if (g_emu_sys == EMU_SYS_GG || g_emu_sys == EMU_SYS_SMS) {
+	// MARK: - Initialise GG / SMS context
 	// Fresh ROM: the core takes the image in `rom`. Restart Game: a console
-	// reset that keeps the cart RAM (gg_core.h gg_session_start).
-	if (!gg_session_start(rom_restarting)) goto out;
+	// reset that keeps the cart RAM (gg_core.h gg_session_start). The Master
+	// System also switches core1 to indexed frames.
+	if (!gg_session_start(rom_restarting, g_emu_sys == EMU_SYS_GG)) goto out;
 	emu_btn = 0;
 	emu_btn_prev = 0;
-	putstdio("GG ");
+	putstdio(g_emu_sys == EMU_SYS_GG ? "GG " : "SMS ");
 	// As on the GB path: a restart while Turbo / Battery Saving is on must
 	// keep skipping frames (a fresh load always starts in MODE_NORMAL).
 	if (rom_restarting && run_mode != MODE_NORMAL)
@@ -1541,7 +1543,7 @@ restart_rom:
 							rom_restarting = true;
 							// Blank the frame so the old game's last frame
 							// doesn't flash before the boot ROM draws.
-							memset(front_fb->data, 0, sizeof(front_fb->data));
+							fb_clear_front();
 							goto restart_rom;
 						}
 					}
@@ -1612,7 +1614,7 @@ restart_rom:
 				if (g_request_restart_rom) {
 					g_request_restart_rom = false;
 					rom_restarting = true;
-					memset(front_fb->data, 0, sizeof(front_fb->data));
+					fb_clear_front();
 					goto restart_rom;
 				}
 			}
@@ -1839,7 +1841,7 @@ restart_rom:
 		if (run_mode == MODE_TURBO) ig_toggle_fast_forward();
 		
 		// To prevent the flicker of a game frame when exiting to rom selector
-		memset(front_fb->data, 0, sizeof(front_fb->data));
+		fb_clear_front();
 
 		// Clean up for the ROM selector
 		if (rom) {
