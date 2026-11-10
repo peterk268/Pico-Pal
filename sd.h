@@ -254,6 +254,31 @@ static void sd_pretty_name(const char *in, char *out, size_t out_size) {
  * to the session that set it. */
 static char g_save_dir_override[256] = "";
 
+/* ---- Sleep backup ---------------------------------------------------------
+ *
+ * Sleep is a pause, not a save. It still has to put the game on the card --
+ * the device can crash, be reset, or lose its battery while asleep, and cart
+ * RAM does not survive any of those -- but writing it over save.sav/state0.sta
+ * made "Exit Game w/o Save" after a nap a lie: the nap had already saved.
+ *
+ * So sleep writes BESIDE the real files, while g_save_to_sleep_backup steers
+ * build_save_path():
+ *   save.sav    -> sleep.sav
+ *   state0.sta  -> sleep.sta
+ * Then, in RAM, g_sleep_backup_sav / _sta say "this session has one".
+ *   - Any real save (Save Game, Select+B, Exit & Save, Restart, switch-off,
+ *     low battery) writes the real file, then deletes the backup.
+ *   - Exit Game w/o Save deletes the backup, so the card is as it was before.
+ *   - The session never comes back (crash, reset, dead battery): the backup is
+ *     still on the card, and the next load of that game promotes it over the
+ *     real file before anything reads a save (sleep_backup_promote, from
+ *     load_cart_rom_file). That is the "set in stone".
+ * Play Cartridge sessions keep the old commit-on-sleep (in_game_menu.h): their
+ * save also lives on the cartridge, which is written from the real .sav. */
+static bool g_save_to_sleep_backup = false;
+static bool g_sleep_backup_sav = false;
+static bool g_sleep_backup_sta = false;
+
 int build_save_path(const char *rom_filename, save_type_t type, int slot, char *out_path, size_t out_path_size) {
     static char folder[256];
     static char folder_name[256];
@@ -300,13 +325,18 @@ int build_save_path(const char *rom_filename, save_type_t type, int slot, char *
     // Build file path based on type
     switch(type) {
         case SAVE_BATTERY:
-            if(slot <= 0)
+            if (g_save_to_sleep_backup)
+                snprintf(out_path, out_path_size, "%s/sleep.sav", folder);
+            else if(slot <= 0)
                 snprintf(out_path, out_path_size, "%s/save.sav", folder);
             else
                 snprintf(out_path, out_path_size, "%s/save%d.sav", folder, slot);
             break;
         case SAVE_STATE:
-            snprintf(out_path, out_path_size, "%s/state%d.sta", folder, slot);
+            if (g_save_to_sleep_backup && slot == 0)
+                snprintf(out_path, out_path_size, "%s/sleep.sta", folder);
+            else
+                snprintf(out_path, out_path_size, "%s/state%d.sta", folder, slot);
             break;
         case SAVE_SCREENSHOT:
             snprintf(out_path, out_path_size, "%s/screenshot%d.png", folder, slot);
@@ -911,6 +941,72 @@ static bool cart_rename_to_canonical(uint32_t crc, const char *cur_name,
     return true;
 }
 #endif /* ENABLE_CART_PORT */
+
+/* Delete this session's sleep backup (see g_save_to_sleep_backup): the real
+ * file was just written, or Exit w/o Save is throwing the nap away. Only what
+ * the session actually has is touched, so this costs nothing when there was no
+ * sleep. LCD contract as the save functions: hold_sd_busy leaves it down. */
+static void sleep_backup_discard(bool sav, bool sta, bool hold_sd_busy) {
+    sav = sav && g_sleep_backup_sav;
+    sta = sta && g_sleep_backup_sta;
+    if (!sav && !sta) return;
+
+    shutdown_lcd(false, false);
+    sd_card_t *pSD = sd_get_by_num(0);
+    char *path = (char *)malloc(PATH_MAX_LEN);
+    if (path && f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+        g_save_to_sleep_backup = true;
+        if (sav && build_save_path_from_flash(SAVE_BATTERY, path, PATH_MAX_LEN, -1) == 0)
+            printf("I sleep backup %s: %s\n", path, f_unlink(path) == FR_OK ? "deleted" : "not there");
+        if (sta && build_save_path_from_flash(SAVE_STATE, path, PATH_MAX_LEN, 0) == 0)
+            printf("I sleep backup %s: %s\n", path, f_unlink(path) == FR_OK ? "deleted" : "not there");
+        g_save_to_sleep_backup = false;
+        f_unmount(pSD->pcName);
+    }
+    free(path);
+    if (sav) g_sleep_backup_sav = false;
+    if (sta) g_sleep_backup_sta = false;
+    if (!hold_sd_busy) start_lcd(false, false);
+}
+
+/* A sleep backup still on the card means the session that wrote it never came
+ * back to save or discard it: it becomes the real save. Called by
+ * load_cart_rom_file() with the card mounted, BEFORE anything reads a save --
+ * the games loop's state0/.sav load and Play Cartridge's card-vs-cartridge
+ * compare both see the promoted file.
+ *
+ * A zero-length backup is a write the power cut short (FatFs only records the
+ * size on close), so it is dropped rather than promoted over a good save. */
+static void sleep_backup_promote(const char *rom_filename) {
+    g_sleep_backup_sav = false;   // a new session owns no backup yet
+    g_sleep_backup_sta = false;
+
+    static FILINFO fno;
+    char *from = (char *)malloc(2 * PATH_MAX_LEN);
+    if (!from) return;
+    char *to = from + PATH_MAX_LEN;
+
+    for (int i = 0; i < 2; i++) {
+        const save_type_t t = i ? SAVE_STATE : SAVE_BATTERY;
+        g_save_to_sleep_backup = true;
+        const int r1 = build_save_path(rom_filename, t, 0, from, PATH_MAX_LEN);
+        g_save_to_sleep_backup = false;
+        const int r2 = build_save_path(rom_filename, t, 0, to, PATH_MAX_LEN);
+        if (r1 != 0 || r2 != 0) continue;
+        if (f_stat(from, &fno) != FR_OK) continue;   // the normal case: none
+
+        if (fno.fsize == 0) {
+            f_unlink(from);
+            printf("W sleep backup %s was empty (cut short) -- dropped\n", from);
+            continue;
+        }
+        f_unlink(to);
+        const FRESULT fr = f_rename(from, to);
+        printf("%s sleep backup promoted: %s -> %s (%s)\n",
+               fr == FR_OK ? "I" : "E", from, to, FRESULT_str(fr));
+    }
+    free(from);
+}
 
 void read_cart_ram_file(struct gb_s *gb, bool hold_sd_busy) {
 
@@ -3474,6 +3570,12 @@ verify_done:
 #endif
 
     f_close(&fil);
+    // A sleep backup a previous session never came back for becomes the real
+    // save now, while the card is still mounted and before anything reads one
+    // (sleep_backup_promote). Save paths need the ROM's system folder, so the
+    // system is set here (and again, unchanged, below).
+    g_emu_sys = emu_sys_from_path(filename);
+    sleep_backup_promote(filename);
     f_unmount(pSD->pcName);
 
 #if ENABLE_PSRAM && !ROM_FLASH && REPRO_DEPATCH_BATTERYLESS
