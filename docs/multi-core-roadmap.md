@@ -1,5 +1,9 @@
 # Multi-core emulation roadmap (Game Gear first)
 
+> **Adding the next system?** Follow [adding-a-core.md](adding-a-core.md): the
+> step-by-step playbook distilled from the Game Gear work, with its checks,
+> tools and every gotcha hit.
+
 Status: PLAN, nothing built. Written 2026-11-10 from a read of the current tree
 (main.c games loop, gpu.h, in_game_menu.h, sd.h save/state/screenshot paths,
 global.h clocks, linker game-RAM region).
