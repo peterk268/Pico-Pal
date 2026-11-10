@@ -36,7 +36,7 @@ void in_game_cycle_color_palette() {
 
     if (manual_palette_selected != -1) {
     	if (palette) manual_assign_palette(*palette, manual_palette_selected);
-    } else if (gb_active && palette) {
+    } else if (emu_active && palette) {
         // Auto needs the running cart (hash + title). When no game is loaded
         // (e.g. editing this from the Settings app) just keep the -1 selection;
         // it persists and resolves to Auto the next time a ROM is launched.
@@ -453,7 +453,7 @@ static void in_game_prev_color_palette(void) {
 
     if (manual_palette_selected != -1) {
         if (palette) manual_assign_palette(*palette, manual_palette_selected);
-    } else if (gb_active && palette) {
+    } else if (emu_active && palette) {
         char rom_title[16];
         auto_assign_palette(*palette, gb_colour_hash(&gb),gb_get_rom_name(&gb,rom_title));
     }

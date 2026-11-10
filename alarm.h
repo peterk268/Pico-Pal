@@ -495,8 +495,8 @@ static void alarm_fill_screen_rgb(uint8_t r, uint8_t g, uint8_t b) {
     uint16_t c = (uint16_t)(((uint16_t)(r >> 3) << 11) |
                              ((uint16_t)(g >> 2) << 5)  |
                               (uint16_t)(b >> 3));
-    for (int y = 0; y < LCD_HEIGHT; y++) {
-        for (int x = 0; x < LCD_WIDTH; x++) {
+    for (int y = 0; y < DISP_VER_RES; y++) {
+        for (int x = 0; x < DISP_HOR_RES; x++) {
             lvgl_fb[y][x] = c;
         }
     }
@@ -2351,7 +2351,7 @@ static void alarm_show_help_overlay(void) {
     lv_obj_t *lbl = lv_label_create(scr);
     lv_label_set_recolor(lbl, true);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(lbl, LCD_WIDTH - 8);
+    lv_obj_set_width(lbl, DISP_HOR_RES - 8);
     lv_label_set_text_fmt(lbl,
         "#FFB020 SOUND FILES#\n"
         "Put audio in /alarm\n"

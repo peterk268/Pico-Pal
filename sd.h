@@ -2081,8 +2081,8 @@ static int screenshot_build_palette(const framebuffer_t *fb, uint16_t *pal565) {
     if (!seen) return -1;
 
     int n = 0;
-    for (int y = 0; y < LCD_HEIGHT; y++) {
-        for (int x = 0; x < LCD_WIDTH; x++) {
+    for (int y = 0; y < EMU_FB_H; y++) {
+        for (int x = 0; x < EMU_FB_W; x++) {
             uint16_t v = unwarm_rgb565(fb->data[y][x]);
             uint32_t word = (uint32_t)v >> 5, bit = 1u << (v & 31);
             if (seen[word] & bit) continue;
@@ -2145,7 +2145,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
 
     char    *path  = (char *)malloc(PATH_MAX_LEN);
     uint8_t *ihdr  = (uint8_t *)malloc(13);
-    const uint32_t row_bytes = indexed ? (1 + LCD_WIDTH) : (1 + (3 * LCD_WIDTH));
+    const uint32_t row_bytes = indexed ? (1 + EMU_FB_W) : (1 + (3 * EMU_FB_W));
     uint8_t *rowbuf = (uint8_t *)malloc(row_bytes);
 
     // Staging buffer for the sector-aligned sink. Bigger = fewer, longer CMD25
@@ -2199,8 +2199,8 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // IHDR chunk (13 bytes)
     // ----------------------------
     // width, height
-    be32(&ihdr[0],  LCD_WIDTH);
-    be32(&ihdr[4],  LCD_HEIGHT);
+    be32(&ihdr[0],  EMU_FB_W);
+    be32(&ihdr[4],  EMU_FB_H);
     ihdr[8]  = 8;  // bit depth
     ihdr[9]  = indexed ? 3 : 2;  // color type: palette, or truecolor RGB
     ihdr[10] = 0;  // compression
@@ -2237,7 +2237,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // ----------------------------
     // IDAT chunk: zlib stream w/ stored blocks
     // ----------------------------
-    const uint32_t raw_bytes = row_bytes * LCD_HEIGHT;
+    const uint32_t raw_bytes = row_bytes * EMU_FB_H;
     const uint32_t max_block = 65535u;
 
     // number of stored blocks needed
@@ -2302,12 +2302,12 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
                 // unwarm: strip the night blue-light shift so the saved PNG
                 // is the game's real colors, not the panel's night look.
                 if (indexed) {
-                    for (uint32_t x = 0; x < LCD_WIDTH; x++) {
+                    for (uint32_t x = 0; x < EMU_FB_W; x++) {
                         rowbuf[1 + x] = screenshot_pal_index(
                             pal565, pal_n, unwarm_rgb565(front_fb->data[row_index][x]));
                     }
                 } else {
-                    for (uint32_t x = 0; x < LCD_WIDTH; x++) {
+                    for (uint32_t x = 0; x < EMU_FB_W; x++) {
                         uint8_t r, g, b;
                         rgb565_to_rgb888(unwarm_rgb565(front_fb->data[row_index][x]), &r, &g, &b);
                         rowbuf[1 + 3*x + 0] = r;
@@ -2378,7 +2378,7 @@ cleanup:
 
     if (ok) {
         printf("I screenshot saved: %s (%dx%d, %s)\n", path ? path : "(null)",
-               LCD_WIDTH, LCD_HEIGHT,
+               EMU_FB_W, EMU_FB_H,
                indexed ? "indexed" : "truecolor");
     }
 
@@ -2428,7 +2428,7 @@ bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
     FIL fil;
     fr = f_open(&fil, path, FA_CREATE_ALWAYS | FA_WRITE);
     if (fr == FR_OK) {
-        const size_t total = (size_t)LCD_WIDTH * (size_t)LCD_HEIGHT * sizeof(uint16_t);
+        const size_t total = (size_t)EMU_FB_W * (size_t)EMU_FB_H * sizeof(uint16_t);
         size_t written = 0;
         const uint8_t *src = (const uint8_t *)fb->data;
         while (written < total) {
@@ -6100,7 +6100,7 @@ bool lvgl_set_random_gbc_screenshot_background_from_sd(lv_obj_t *parent,
         return false;
 }
 
-// Load the auto-saved last-exit frame (raw RGB565, LCD_WIDTH x LCD_HEIGHT)
+// Load the auto-saved last-exit frame (raw RGB565, EMU_FB_W x EMU_FB_H)
 // from SD and apply it as the rom-selector background. The file is the same
 // pixel format as lvgl_fb / front_fb->data so no decode/conversion is needed.
 // Returns true on success; on failure the caller should fall back to the
@@ -6128,7 +6128,7 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
     FIL fil;
     fr = f_open(&fil, path, FA_READ);
     if (fr == FR_OK) {
-        const size_t total = (size_t)LCD_WIDTH * (size_t)LCD_HEIGHT * sizeof(uint16_t);
+        const size_t total = (size_t)EMU_FB_W * (size_t)EMU_FB_H * sizeof(uint16_t);
         if ((size_t)f_size(&fil) == total) {
             uint16_t *pix = (uint16_t *)malloc(total);
             if (pix) {
@@ -6159,8 +6159,8 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
                     if (dsc) {
                         memset(dsc, 0, sizeof(*dsc));
                         dsc->header.cf = LV_IMG_CF_TRUE_COLOR;
-                        dsc->header.w  = LCD_WIDTH;
-                        dsc->header.h  = LCD_HEIGHT;
+                        dsc->header.w  = EMU_FB_W;
+                        dsc->header.h  = EMU_FB_H;
                         dsc->data_size = (uint32_t)total;
                         dsc->data      = (const uint8_t *)pix;
                         g_bg_dsc = dsc;
