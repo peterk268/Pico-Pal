@@ -286,6 +286,8 @@ session** (the slice swap).
 | Possible hang after reset / state load | `render_reset()` cleared the tile index but not the "slot used" flags | Clear the used flags too (vendored fix) |
 | Restart Game would wipe the battery save | `sms_reset()` cleared cart RAM | Clear only on ROM load |
 | PSG clicks | DC offset from parked channels | DC blocker |
+| Archive lost a folder | `archive_mask` was 8 bits; NES/Archive is bit 8 | Widen the mask with the folder list |
+| Harness build blocked by a privacy hook | parent-directory include path inside an inline heredoc | Write files with the editor; pass `-I` for the core dir |
 | Exit & Save hung in the picker (watchdog, `HANG stage=DISPATCH`); plain Exit fine | `save_battery` returned early with no cart RAM, so it never restarted the LCD the held auto-state + backdrop had shut down | Every save call with `hold_sd_busy` false leaves the LCD **running**, even when it writes nothing |
 | Lag counter said 100 % | Game polls instead of HALTing | PC-at-frame-interrupt method |
 | "Slowdown" in Sonic | The game's own lag frames (reference core agrees) | Measure before "fixing" |
@@ -325,10 +327,15 @@ audio-rail rise; and Battery Saving keeps the DAC **off** for every core
 - PAUSE is an NMI (`gg_set_input(..., pause)`); map it to START. Two buttons.
 - Optional FM (YM2413, Japanese consoles): emu2413 is MIT if ever wanted.
 
-**NES:**
-- Video is ready: indexed frames (above). 256×240 → 320×288 (1.25 × 1.2).
-  NES palette RAM is 32 entries (5 bits) — the same bank scheme fits; put the
-  emphasis bits into the bank snapshot too.
+**NES** (DONE 2026-11-10, HW-validated): `cores/nes/` + `nes_core.h`,
+reference `ext/agnes/` (MIT), harness `tools/nes_host/`.
+- The reference-core check paid off: run the pristine upstream core and ours
+  with the same scripted input and diff the pictures frame by frame
+  (ext/agnes/README.md). Differences left are explainable, not bugs.
+- A per-dot reference core is ~8x too slow here: draw whole lines and stop the
+  CPU only at the dots it can observe (sprite-0 hit, MMC3 clock, vblank).
+- Check the slice for flash calls after building: a 64-bit division in
+  `emit_sample` (44 100 calls/s) pulled `__aeabi_ldivmod` from flash.
 - Core: audit before choosing. pico-infonesPlus (InfoNES) runs on RP2040/RP2350
   — check every file's licence, and expect to write the APU ourselves as with
   the PSG.

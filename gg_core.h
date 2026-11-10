@@ -63,59 +63,14 @@ gg_line_out(unsigned line, const uint8_t *idx)
 
 #if NATIVE_320_OUTPUT
 // Master System: each line goes into the indexed frame being drawn, with its
-// palette bank (gpu.h INDEXED FRAMES). The frame is opened by its first line
-// and published by sms_core_run_frame().
-static fb_idx_t *sms_fb        GG_FB_BSS(sms_fb);         // frame being drawn (NULL = none open)
-static uint8_t   sms_bank      GG_FB_BSS(sms_bank);       // palette bank lines go to now
-static uint32_t  sms_bank_epoch GG_FB_BSS(sms_bank_epoch); // gg_palette_epoch() the bank holds
-
-// gg_fb_pal from the core's palette (shared with the GG path's cache keys).
-static void __attribute__((noinline, section(".game_core_gg.sms_pal_refresh")))
-sms_pal_refresh(uint32_t epoch)
-{
-	const uint16_t *raw = gg_palette();
-	for (int i = 0; i < 32; i++) gg_fb_pal[i] = cgb_wash_rgb565(raw[i]);
-	gg_fb_pal_epoch = epoch;
-	gg_fb_pal_wash  = wash_out_level;
-	gg_fb_pal_warm  = active_warmth;
-}
+// palette bank (gpu.h fb_idx_put_line, shared with the NES). The frame is
+// opened by its first line and published by sms_core_run_frame().
+static fb_idx_lines_t sms_lines GG_FB_BSS(sms_lines);
 
 void __attribute__((section(".game_core_gg.sms_line_out")))
 sms_line_out(unsigned line, const uint8_t *idx, unsigned height)
 {
-	const uint32_t epoch = gg_palette_epoch();
-	const bool pal_changed = epoch != gg_fb_pal_epoch || wash_out_level != gg_fb_pal_wash ||
-	                         active_warmth != gg_fb_pal_warm;
-	if (!sms_fb) {
-		// First line of a frame: bank 0 holds the palette it starts with.
-		sms_fb = fb_idx_frame_begin(height);
-		if (pal_changed) sms_pal_refresh(epoch);
-		sms_bank = 0;
-		memcpy(sms_fb->lut, gg_fb_pal, sizeof(gg_fb_pal));
-		sms_bank_epoch = epoch;
-	} else if (pal_changed || epoch != sms_bank_epoch) {
-		// Palette changed mid-frame (raster effect): the lines from here on
-		// get the next bank. Past the 8th change they share the last one.
-		if (pal_changed) sms_pal_refresh(epoch);
-		if (sms_bank < 7) sms_bank++;
-		memcpy(sms_fb->lut + sms_bank * 32u, gg_fb_pal, sizeof(gg_fb_pal));
-		sms_bank_epoch = epoch;
-	}
-	if (line >= sms_fb->src_h) return;
-
-	uint32_t *dst = (uint32_t *)fb_idx_row(sms_fb, line);
-	const uint32_t bank = (uint32_t)sms_bank * 0x20202020u;   // bank << 5 in every byte
-	if (!idx) {
-		for (unsigned i = 0; i < SMS_SCREEN_W / 4; i++) dst[i] = bank;
-		return;
-	}
-	const uint32_t *src = (const uint32_t *)idx;   // smsBufferLine is word-aligned
-	for (unsigned i = 0; i < SMS_SCREEN_W / 4; i += 4) {
-		dst[i + 0] = (src[i + 0] & 0x1F1F1F1Fu) | bank;
-		dst[i + 1] = (src[i + 1] & 0x1F1F1F1Fu) | bank;
-		dst[i + 2] = (src[i + 2] & 0x1F1F1F1Fu) | bank;
-		dst[i + 3] = (src[i + 3] & 0x1F1F1F1Fu) | bank;
-	}
+	fb_idx_put_line(&sms_lines, line, idx, height, gg_palette(), gg_palette_epoch());
 }
 _Static_assert(SMS_SCREEN_MAX_H <= FB_IDX_MAX_H && SMS_SCREEN_W == FB_IDX_W,
                "the Master System picture fits an indexed frame");
@@ -180,9 +135,9 @@ static void sms_core_run_frame(void)
 		render = gg_fphase;
 	}
 #if ENABLE_LCD && NATIVE_320_OUTPUT
-	sms_fb = NULL;
+	sms_lines.f = NULL;
 	gg_run_frame(render);
-	if (render && sms_fb) fb_idx_publish();
+	fb_idx_lines_end(&sms_lines);
 #else
 	gg_run_frame(render);
 #endif
@@ -373,7 +328,8 @@ static bool gg_session_start(bool restarting, bool game_gear)
 	gg_fphase = false;
 	if (!game_gear) {
 #if ENABLE_LCD && NATIVE_320_OUTPUT
-		sms_fb = NULL;
+		sms_lines.f = NULL;
+		sms_lines.valid = 0;
 		if (!fb_idx_begin()) {
 			printf("E SMS: no indexed framebuffers\n");
 			return false;

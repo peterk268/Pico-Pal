@@ -518,6 +518,21 @@ User un-held the Master System (and wants NES next), choosing the native
   forced-SMS state tests are bit-identical; Sonic the Hedgehog (SMS) checked on
   the host (picture, audio, states) and the device.
 
+**NES DONE 2026-11-10: HW-validated** (user: "its perfect"; all five test games).
+- Licence audit: InfoNES / pico-infonesPlus (GPLv2 in forks, "or later"
+  unconfirmed) and nofrendo (GPLv2 / LGPL claims conflict) rejected; **agnes
+  (MIT)** chosen and kept pristine in ext/agnes as the reference.
+- cores/nes: 6502 + mappers (NROM, MMC1, UxROM, CNROM, MMC3) derived from
+  agnes; scanline PPU, 2A03 APU (5 channels, box-filtered, catch-up on writes)
+  and glue ours. ~8x faster than agnes on the host (~110 us/frame vs ~900;
+  GG ratio suggests ~7 ms on the device -- to be measured, NES_TIMING).
+- Picture: 256x224 (8 overscan lines cropped top/bottom) as indexed frames,
+  5:4 -> 320x280; palette banks via the shared fb_idx_put_line (SMS uses it too).
+- Host: 5 games correct; SMB3 matches agnes frame for frame over 2400 frames
+  except 2 pixels at a mid-line MMC3 split and the left-8 backdrop (ours is the
+  hardware behaviour); states bit-identical; audio clean; turbo seams clean.
+- Memory: code slice 34 KB (GB 44.8), state 27.7 KB (GB 58.2) -- no growth.
+
 **Phase 3a: native 320×288 output prototype (GBC only).** Switch the boot mode to
 320 wide / `xscale = 1` and move the 2× doubling to core1. Pass condition: GBC and
 every UI screen look identical, there are no white lines under the worst-case

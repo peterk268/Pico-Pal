@@ -105,6 +105,14 @@ set(RP2350_GBC_APP_SOURCES
     ext/z80/z80.c
     cores/gg/gg_psg.c
     cores/gg/gg_system.c
+    # NES core (docs/multi-core-roadmap.md): CPU semantics + mappers derived
+    # from agnes (MIT, ext/agnes); scanline PPU, APU and glue ours. Hot code and
+    # state go in the NES slice of the game-only RAM region.
+    cores/nes/nes_cpu.c
+    cores/nes/nes_ppu.c
+    cores/nes/nes_mapper.c
+    cores/nes/nes_apu.c
+    cores/nes/nes_system.c
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})

@@ -3496,7 +3496,7 @@ verify_done:
     g_rom_size = rom_size;
     // The ROM's system decides its core and where every save path built from
     // here on goes (emu_dir()): Game Gear for .gg, Master System for .sms,
-    // GB otherwise.
+    // NES for .nes, GB otherwise.
     g_emu_sys = emu_sys_from_path(filename);
 	save_rom_settings(filename, 0, 1);
     // Record the loaded ROM as the active one, but do NOT advance the resume
@@ -3572,6 +3572,15 @@ static bool has_sms_extension(const char *name) {
            tolower((unsigned char)e[2]) == 'm' && tolower((unsigned char)e[3]) == 's';
 }
 
+// True only for ".nes" (case-insensitive): NES ROMs (iNES).
+static bool has_nes_extension(const char *name) {
+    size_t len = strlen(name);
+    if (len < 4) return false;
+    const char *e = name + len - 4;
+    return e[0] == '.' && tolower((unsigned char)e[1]) == 'n' &&
+           tolower((unsigned char)e[2]) == 'e' && tolower((unsigned char)e[3]) == 's';
+}
+
 #define ROM_PF_MAX_FILES  4096                 // cap (deliberately NOT MP3_MAX_TRACKS)
 #define ROM_PF_PATH_LEN   256                  // "GBC/<name>" relative path
 
@@ -3585,6 +3594,7 @@ typedef enum {
     ROM_PF_SCAN_GBC,    // reading .gb* entries from the GBC/ folder
     ROM_PF_SCAN_GG,     // reading .gg entries from the GG/ folder (Game Gear)
     ROM_PF_SCAN_SMS,    // reading .sms entries from the SMS/ folder (Master System)
+    ROM_PF_SCAN_NES,    // reading .nes entries from the NES/ folder
     ROM_PF_SORT,        // alphabetical sort (single step)
     ROM_PF_DONE,        // ready; g_rom_list_prefetched set if any ROMs found
     ROM_PF_FAILED,      // mount/alloc/opendir failed — fall back to live scan
@@ -3632,7 +3642,7 @@ static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno)
     // GB, Game Gear and Master System ROMs share ONE alphabetical list: the
     // extension shows which is which, and load_cart_rom_file picks the core.
     if (!has_gb_extension(fno->fname) && !has_gg_extension(fno->fname) &&
-        !has_sms_extension(fno->fname)) return;
+        !has_sms_extension(fno->fname) && !has_nes_extension(fno->fname)) return;
     if (g_rom_count >= ROM_PF_MAX_FILES) return;
     snprintf(g_rom_list[g_rom_count], ROM_PF_PATH_LEN, "%s%s", prefix, fno->fname);
     g_rom_count++;
@@ -3674,6 +3684,8 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GG;
         } else if (f_opendir(&g_rpf_dir, "SMS") == FR_OK) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
+        } else if (f_opendir(&g_rpf_dir, "NES") == FR_OK) {
+            g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_NES;
         } else {
             g_rpf_phase = ROM_PF_SORT;   // no readable dirs -> sort 0 entries
         }
@@ -3683,17 +3695,19 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
     case ROM_PF_SCAN_ROOT:
     case ROM_PF_SCAN_GBC:
     case ROM_PF_SCAN_GG:
-    case ROM_PF_SCAN_SMS: {
+    case ROM_PF_SCAN_SMS:
+    case ROM_PF_SCAN_NES: {
         const char *prefix = (g_rpf_phase == ROM_PF_SCAN_ROOT) ? "" :
                              (g_rpf_phase == ROM_PF_SCAN_GBC)  ? "GBC/" :
-                             (g_rpf_phase == ROM_PF_SCAN_GG)   ? "GG/" : "SMS/";
+                             (g_rpf_phase == ROM_PF_SCAN_GG)   ? "GG/" :
+                             (g_rpf_phase == ROM_PF_SCAN_SMS)  ? "SMS/" : "NES/";
         FILINFO fno;
         for (int i = 0; i < budget; i++) {
             // End of this directory (read error or empty name) or list full.
             if (f_readdir(&g_rpf_dir, &fno) != FR_OK || fno.fname[0] == '\0' ||
                 g_rom_count >= ROM_PF_MAX_FILES) {
                 f_closedir(&g_rpf_dir); g_rpf_dir_open = false;
-                // Next folder: root -> GBC/ -> GG/ -> SMS/ (a missing one is skipped).
+                // Next folder: root -> GBC/ -> GG/ -> SMS/ -> NES/ (a missing one is skipped).
                 const rom_prefetch_phase_t done = g_rpf_phase;
                 g_rpf_phase = ROM_PF_SORT;
                 if (g_rom_count < ROM_PF_MAX_FILES) {
@@ -3703,6 +3717,8 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GG;
                     } else if (done < ROM_PF_SCAN_SMS && f_opendir(&g_rpf_dir, "SMS") == FR_OK) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
+                    } else if (done < ROM_PF_SCAN_NES && f_opendir(&g_rpf_dir, "NES") == FR_OK) {
+                        g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_NES;
                     }
                 }
                 return;

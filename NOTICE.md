@@ -41,6 +41,7 @@ libraries in this tree that would block it (see inventory below).
 | minigb_apu | `ext/minigb_apu/` | MIT |
 | SMS Plus (Charles MacDonald), via pico-smsplus (Frank Hoedemakers) | `ext/smsplus/` | GPL-2.0-or-later (SMS Plus) + GPLv3 (pico-smsplus changes) |
 | superzazu/z80 (Nicolas Allemand), modified | `ext/z80/` | MIT |
+| agnes (Krzysztof Gabis) — NES CPU semantics, mappers, master palette | `ext/agnes/` (pristine), derived code in `cores/nes/` | MIT |
 | LVGL | `ext/lvgl/` | MIT |
 | FatFs / FatFs_SPI | `ext/FatFs_SPI/` | BSD-style (ChaN) / Apache-2.0 |
 | TJpgDec (baseline JPEG decoder) | `ext/tjpgd/` | free/permissive (ChaN) |
@@ -54,6 +55,12 @@ provenance and our changes. pico-smsplus's Z80 core (old MAME licence:
 "freeware for non-commercial purposes") and SN76496 sound core (MAME-derived)
 were deliberately NOT taken: the CPU is `ext/z80/` and the PSG is our own,
 `cores/gg/gg_psg.c`.)
+
+(`ext/agnes/` is agnes 0.2.0, https://github.com/kgabis/agnes, commit 0e4220b,
+kept unmodified as the reference the NES core is tested against. `cores/nes/`
+derives its 6502 instruction semantics, its NROM / MMC1 / UxROM / MMC3 mapper
+behaviour and its master palette from it (MIT notice kept in each file); the
+scanline PPU renderer, the APU and the glue are our own. See its README.md.)
 
 (`ext/tjpgd/` is TJpgDec R0.03 by ChaN, vendored from LVGL's bundled copy with
 its `LV_USE_SJPG` gate removed and a local `tjpgdcnf.h`; its licence allows use,
