@@ -50,7 +50,14 @@ void in_game_cycle_color_palette() {
 // exit): the running core does the actual file work (emu_core.h).
 void in_game_save_game(bool hold_sd_busy) {
 #if ENABLE_SDCARD
-    g_core->save_battery(hold_sd_busy);
+    if (g_sleep_backup_sav) {
+        // The real .sav first, then the sleep backup it supersedes (sd.h
+        // g_save_to_sleep_backup). One LCD cycle: the discard restores it.
+        g_core->save_battery(true);
+        sleep_backup_discard(true, false, hold_sd_busy);
+    } else {
+        g_core->save_battery(hold_sd_busy);
+    }
 #endif
 }
 static inline void in_game_save_game_no_hold() {
@@ -83,7 +90,9 @@ void in_game_save_auto_state(bool hold_sd_busy) {
     // out (write_cart_ram_file), and with it the write-back to the cartridge.
     if (cart_play_one_off()) return;
 #endif
+    const bool sta_backup = g_sleep_backup_sta;
     g_core->save_state(0, true);
+    if (sta_backup) sleep_backup_discard(false, true, true);   // superseded (sd.h)
     // Advance the resume pointer to the ROM we just wrote an auto-state for.
     // This is the only place last_filename_raw moves, so "Start = Resume"
     // always lands on a game that actually has a state0.sta to resume.
@@ -98,7 +107,15 @@ void in_game_save_auto_state(bool hold_sd_busy) {
     write_last_exit_screen_rgb565(hold_sd_busy);
 }
 void in_game_load_auto_state() {
-    g_core->load_state(0, false);
+    // After a nap the newest auto point is the sleep backup, not state0.sta --
+    // the same spot this loaded before sleep stopped overwriting state0.
+    bool loaded = false;
+    if (g_sleep_backup_sta) {
+        g_save_to_sleep_backup = true;
+        loaded = g_core->load_state(0, false);
+        g_save_to_sleep_backup = false;
+    }
+    if (!loaded) g_core->load_state(0, false);
     if (g_in_game_menu) {
         g_request_exit_menu = true;
     }
@@ -1184,6 +1201,11 @@ void in_game_menu() {
         in_game_save_game(false);
         g_request_exit_to_rom_selector = true;
     } else if (requested_action == IG_ACT_EXIT_NOSAVE) {
+#if ENABLE_SDCARD
+        // A nap this session only wrote a backup (sd.h g_save_to_sleep_backup);
+        // dropping it leaves the card exactly as the last real save left it.
+        sleep_backup_discard(true, true, false);
+#endif
         g_request_exit_to_rom_selector = true;
     } else if (requested_action == IG_ACT_RESTART) {
         // Power-cycle the cart: main.c re-runs gb_init/gb_reset on the ROM
@@ -1206,6 +1228,28 @@ void in_game_menu() {
     g_request_exit_menu = false;
     g_in_game_menu = false;
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+}
+
+// Sleep's save: a crash backup, not a commit (sd.h g_save_to_sleep_backup).
+// The auto-state and the .sav go to sleep.sta / sleep.sav beside the real
+// files; the resume pointer and the picker backdrop stay where the last REAL
+// save put them, so Exit w/o Save after a nap leaves nothing behind.
+static void ig_save_sleep_backup(void) {
+#if ENABLE_CART_PORT
+    // Play Cartridge: the save also lives on the cartridge, written back from
+    // the real .sav (write_cart_ram_file). Keep the old commit-on-sleep there.
+    if (cart_play_session_active()) {
+        in_game_save_auto_state(true);
+        in_game_save_game(true);
+        return;
+    }
+#endif
+    g_save_to_sleep_backup = true;
+    g_core->save_state(0, true);
+    g_core->save_battery(true);
+    g_save_to_sleep_backup = false;
+    g_sleep_backup_sta = true;
+    g_sleep_backup_sav = true;
 }
 
 // Prototype is declared above (near in_game_menu) for ig_idle_checkin's use.
@@ -1246,8 +1290,7 @@ static void ig_enter_sleep_impl(bool pocket) {
 #endif
 
 #if ENABLE_SDCARD
-        in_game_save_auto_state(true);
-        in_game_save_game(true);
+        ig_save_sleep_backup();
 #endif
 
 #if LED_PHASE_OUT_PWR_DOWN
