@@ -9,6 +9,9 @@
  *
  *   tools/gg_host/build.sh
  *   gg_host <rom.gg> <frames> <out_dir> [shot_frame ...]
+ *   gg_host <rom.gg> --state-test <out_dir>
+ *       save a state at frame 1500, play 300 frames, load it, replay the same
+ *       300 frames with the same input: picture and audio must match exactly.
  *
  * Button script: START tapped for 6 frames every 60 frames from frame 150 to
  * 1000 (gets through logos, title and menus before the attract demo starts);
@@ -47,6 +50,88 @@ static void write_ppm(const char *path)
 	fclose(f);
 }
 
+static void script_input(int f)
+{
+	uint8_t pad = 0;
+	bool start = (f >= 150 && f < 1000 && (f % 60) < 6);
+	if (f >= 1000) {
+		pad |= GG_PAD_RIGHT;
+		if ((f % 90) < 12) pad |= GG_PAD_2;
+	}
+	gg_set_input(pad, start, false);
+}
+
+typedef struct { uint8_t *buf; size_t len, cap; } membuf_t;
+static bool mem_write(void *ctx, const void *b, size_t n)
+{
+	membuf_t *m = ctx;
+	if (m->len + n > m->cap) return false;
+	memcpy(m->buf + m->len, b, n);
+	m->len += n;
+	return true;
+}
+
+static uint64_t fnv(const void *p, size_t n, uint64_t h)
+{
+	const uint8_t *b = p;
+	for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+	return h;
+}
+
+/* Run frames [from, to) with the script; hash every frame's picture + audio. */
+static uint64_t run_hashed(int from, int to, int16_t *audio, unsigned spf)
+{
+	uint64_t h = 1469598103934665603ull;
+	for (int f = from; f < to; f++) {
+		script_input(f);
+		gg_run_frame(true);
+		gg_audio_frame(audio);
+		h = fnv(fb, sizeof(fb), h);
+		h = fnv(audio, spf * 4, h);
+	}
+	return h;
+}
+
+static int state_test(const char *out)
+{
+	const unsigned spf = 738;
+	int16_t *audio = malloc(spf * 4);
+	run_hashed(0, 1500, audio, spf);
+	membuf_t m = { malloc(gg_state_size()), 0, gg_state_size() };
+	if (!gg_state_save(mem_write, &m) || m.len != gg_state_size()) { printf("state save FAILED\n"); return 1; }
+	const uint64_t a = run_hashed(1500, 1800, audio, spf);
+	char path[1024];
+	snprintf(path, sizeof(path), "%s/state_a.ppm", out); write_ppm(path);
+	if (!gg_state_load(m.buf, m.len)) { printf("state load FAILED\n"); return 1; }
+	const uint64_t b = run_hashed(1500, 1800, audio, spf);
+	snprintf(path, sizeof(path), "%s/state_b.ppm", out); write_ppm(path);
+	printf("state %u bytes; 300 frames after save: %016llx, after load: %016llx -> %s\n",
+	       (unsigned)m.len, (unsigned long long)a, (unsigned long long)b, a == b ? "IDENTICAL" : "DIFFERENT");
+	return a == b ? 0 : 2;
+}
+
+/* Turbo: frames 1000..3000 with turbo audio, the buffer taken every OTHER
+ * frame (as the device's turbo does) and written to turbo.wav. */
+static int turbo_test(const char *out)
+{
+	const unsigned spf = 738;
+	int16_t *audio = malloc(spf * 4);
+	run_hashed(0, 1000, audio, spf);
+	gg_set_audio_turbo(true);
+	char path[1024];
+	snprintf(path, sizeof(path), "%s/turbo.raw", out);
+	FILE *w = fopen(path, "wb");
+	for (int f = 1000; f < 3000; f++) {
+		script_input(f);
+		gg_run_frame((f & 1) != 0);   /* frame skip: draw every other frame */
+		if (f & 1) { gg_audio_frame(audio); fwrite(audio, 4, spf, w); }
+	}
+	fclose(w);
+	gg_set_audio_turbo(false);
+	printf("turbo audio written: %s (1000 buffers)\n", path);
+	return 0;
+}
+
 static void put32(FILE *f, uint32_t v) { fputc(v, f); fputc(v >> 8, f); fputc(v >> 16, f); fputc(v >> 24, f); }
 static void put16(FILE *f, uint16_t v) { fputc(v, f); fputc(v >> 8, f); }
 
@@ -71,6 +156,8 @@ int main(int argc, char **argv)
 
 	const unsigned spf = 738;   /* the device's audio frame (AUDIO_SAMPLES) */
 	if (!gg_load(rom, (size_t)size, true, spf)) { fprintf(stderr, "gg_load failed\n"); return 1; }
+	if (strcmp(argv[2], "--state-test") == 0) return state_test(out);
+	if (strcmp(argv[2], "--turbo-test") == 0) return turbo_test(out);
 
 	char path[1024];
 	snprintf(path, sizeof(path), "%s/audio.wav", out);
@@ -85,15 +172,7 @@ int main(int argc, char **argv)
 	snprintf(path, sizeof(path), "%s/vint_pc.txt", out);
 	FILE *pcs = fopen(path, "w");   /* one line per frame: the PC at the frame interrupt */
 	for (int f = 0; f < frames; f++) {
-		uint8_t pad = 0;
-		bool start = false;
-		if (f >= 150 && f < 1000 && (f % 60) < 6)
-			start = true;
-		if (f >= 1000) {
-			pad |= GG_PAD_RIGHT;
-			if ((f % 90) < 12) pad |= GG_PAD_2;
-		}
-		gg_set_input(pad, start, false);
+		script_input(f);
 
 		const clock_t c0 = clock();
 		gg_run_frame(true);

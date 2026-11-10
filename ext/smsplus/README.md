@@ -39,3 +39,14 @@ in flash), `loadrom.c/h`, `types.h`, `system.h`.
   `read_port_dc`, `sms_mapper_w`, `render_bg_gg`.
 - `vdp` (16.5 KB, VRAM) moved to the GG state slice (`.game_bss_gg`).
 - `z80_ICount` (read by `vdp_hcounter_r`) is computed from our CPU on demand.
+- `shared.h`: `LSB_FIRST` defined (upstream passed it on the command line;
+  without it every background name-table entry is byte-swapped).
+- `vdp.h` / `sms.c`: 228 CPU cycles per line (`CYCLES_PER_LINE`), the hardware
+  figure; upstream used 227, 262 cycles a frame short.
+- `shared.h`: `CACHEDTILES` is a variable (`gg_cache_tiles`): the glue sizes
+  the tile cache to the free space it finds (cores/gg/gg_system.c).
+- `render.c` `render_reset()`: also frees every cache slot. Upstream cleared
+  the index first, so the used flags of a previous run stayed set, and after a
+  reset or state load `getCache()`'s overflow path could spin forever.
+- `sms.c` `sms_reset()`: no longer clears cart RAM (the console's reset doesn't;
+  Restart Game must keep the battery save). The glue clears it on ROM load.

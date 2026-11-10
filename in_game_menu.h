@@ -36,7 +36,7 @@ void in_game_cycle_color_palette() {
 
     if (manual_palette_selected != -1) {
     	if (palette) manual_assign_palette(*palette, manual_palette_selected);
-    } else if (emu_active && palette) {
+    } else if (emu_active && palette && g_emu_sys == EMU_SYS_GB) {   // gb is GG state while GG runs
         // Auto needs the running cart (hash + title). When no game is loaded
         // (e.g. editing this from the Settings app) just keep the -1 selection;
         // it persists and resolves to Auto the next time a ROM is launched.
@@ -46,10 +46,12 @@ void in_game_cycle_color_palette() {
 }
 
 
+// The save helpers every path goes through (menu rows, hotkeys, power-off,
+// exit): the running core does the actual file work (emu_core.h).
 void in_game_save_game(bool hold_sd_busy) {
-#if ENABLE_SDCARD				
-    write_cart_ram_file(&gb, hold_sd_busy);
-#endif				
+#if ENABLE_SDCARD
+    g_core->save_battery(hold_sd_busy);
+#endif
 }
 static inline void in_game_save_game_no_hold() {
     in_game_save_game(false);
@@ -62,10 +64,10 @@ void in_game_decrease_washout() {
 }
 
 void in_game_save_state() {
-    write_cart_save_state(&gb, false, -1);
+    g_core->save_state(-1, false);
 }
 void in_game_load_state() {
-    read_cart_save_state(&gb, -1, false);
+    g_core->load_state(-1, false);
     if (g_in_game_menu) {
         g_request_exit_menu = true;
     }
@@ -81,7 +83,7 @@ void in_game_save_auto_state(bool hold_sd_busy) {
     // out (write_cart_ram_file), and with it the write-back to the cartridge.
     if (cart_play_one_off()) return;
 #endif
-    write_cart_save_state(&gb, true, 0);
+    g_core->save_state(0, true);
     // Advance the resume pointer to the ROM we just wrote an auto-state for.
     // This is the only place last_filename_raw moves, so "Start = Resume"
     // always lands on a game that actually has a state0.sta to resume.
@@ -96,7 +98,7 @@ void in_game_save_auto_state(bool hold_sd_busy) {
     write_last_exit_screen_rgb565(front_fb, hold_sd_busy);
 }
 void in_game_load_auto_state() {
-    read_cart_save_state(&gb, 0, false);
+    g_core->load_state(0, false);
     if (g_in_game_menu) {
         g_request_exit_menu = true;
     }
@@ -453,7 +455,7 @@ static void in_game_prev_color_palette(void) {
 
     if (manual_palette_selected != -1) {
         if (palette) manual_assign_palette(*palette, manual_palette_selected);
-    } else if (emu_active && palette) {
+    } else if (emu_active && palette && g_emu_sys == EMU_SYS_GB) {   // gb is GG state while GG runs
         char rom_title[16];
         auto_assign_palette(*palette, gb_colour_hash(&gb),gb_get_rom_name(&gb,rom_title));
     }

@@ -3110,6 +3110,12 @@ static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
 // Only the first means the resume pointer is dead -- see rom_resume_forget().
 static bool g_rom_load_missing = false;
 
+// Size of the ROM image in `rom` (load_cart_rom_file). The buffer itself is
+// ROM_TAIL_PAD bytes longer, filled with 0xFF: the Game Gear core maps a
+// partial last 16 KB bank whole, so it may read that far past the end.
+static uint32_t g_rom_size = 0;
+#define ROM_TAIL_PAD 0x4000u
+
 bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
     g_rom_load_missing = false;
@@ -3172,7 +3178,7 @@ bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) 
     uint32_t ints;
 
 #if ENABLE_PSRAM && !ROM_FLASH
-    rom = (uint8_t*) malloc(rom_size);
+    rom = (uint8_t*) malloc(rom_size + ROM_TAIL_PAD);
     if (!rom) {
         printf("Big block built in allocation failed\n");
         f_close(&fil);
@@ -3453,6 +3459,13 @@ verify_done:
     // instant-cut Vcc mid-write (the only real corruption window in this path);
     // the gameplay loop catches the switch-off next and powers off cleanly with
     // a settle. Power is intentionally LEFT latched here -> handed to gameplay.
+#if ENABLE_PSRAM && !ROM_FLASH
+    memset(rom + rom_size, 0xFF, ROM_TAIL_PAD);
+#endif
+    g_rom_size = rom_size;
+    // The ROM's system decides its core and where every save path built from
+    // here on goes (emu_dir()): Game Gear for .gg, GB otherwise.
+    g_emu_sys = emu_sys_from_path(filename);
 	save_rom_settings(filename, 0, 1);
     // Record the loaded ROM as the active one, but do NOT advance the resume
     // pointer (last_filename_raw) here -- that only moves when a resumable
@@ -3509,6 +3522,15 @@ static bool has_gb_extension(const char *name) {
 // rom_prefetch_discard() (any other app / shutdown). The 1 MB is also freed at
 // the top of load_cart_rom_file() so the big ROM malloc has the PSRAM back.
 // ===================================================================
+// True only for ".gg" (case-insensitive): Game Gear ROMs.
+static bool has_gg_extension(const char *name) {
+    size_t len = strlen(name);
+    if (len < 3) return false;
+    const char *e = name + len - 3;
+    return e[0] == '.' && tolower((unsigned char)e[1]) == 'g' &&
+           tolower((unsigned char)e[2]) == 'g';
+}
+
 #define ROM_PF_MAX_FILES  4096                 // cap (deliberately NOT MP3_MAX_TRACKS)
 #define ROM_PF_PATH_LEN   256                  // "GBC/<name>" relative path
 
@@ -3520,6 +3542,7 @@ typedef enum {
     ROM_PF_IDLE = 0,    // nothing started / nothing allocated
     ROM_PF_SCAN_ROOT,   // reading .gb* entries from the card root
     ROM_PF_SCAN_GBC,    // reading .gb* entries from the GBC/ folder
+    ROM_PF_SCAN_GG,     // reading .gg entries from the GG/ folder (Game Gear)
     ROM_PF_SORT,        // alphabetical sort (single step)
     ROM_PF_DONE,        // ready; g_rom_list_prefetched set if any ROMs found
     ROM_PF_FAILED,      // mount/alloc/opendir failed — fall back to live scan
@@ -3564,7 +3587,9 @@ static void rom_prefetch_release_sd(void) {
 static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno) {
     if (fno->fattrib & AM_DIR)        return;   // skip directories
     if (fno->fname[0] == '.')         return;   // skip hidden / ._ metadata
-    if (!has_gb_extension(fno->fname)) return;  // rejects .gba and non-ROMs
+    // GB and Game Gear ROMs share ONE alphabetical list: the extension shows
+    // which is which, and load_cart_rom_file picks the core from it.
+    if (!has_gb_extension(fno->fname) && !has_gg_extension(fno->fname)) return;
     if (g_rom_count >= ROM_PF_MAX_FILES) return;
     snprintf(g_rom_list[g_rom_count], ROM_PF_PATH_LEN, "%s%s", prefix, fno->fname);
     g_rom_count++;
@@ -3602,6 +3627,8 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_ROOT;
         } else if (f_opendir(&g_rpf_dir, "GBC") == FR_OK) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
+        } else if (f_opendir(&g_rpf_dir, "GG") == FR_OK) {
+            g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GG;
         } else {
             g_rpf_phase = ROM_PF_SORT;   // no readable dirs -> sort 0 entries
         }
@@ -3609,20 +3636,25 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
     }
 
     case ROM_PF_SCAN_ROOT:
-    case ROM_PF_SCAN_GBC: {
-        const char *prefix = (g_rpf_phase == ROM_PF_SCAN_ROOT) ? "" : "GBC/";
+    case ROM_PF_SCAN_GBC:
+    case ROM_PF_SCAN_GG: {
+        const char *prefix = (g_rpf_phase == ROM_PF_SCAN_ROOT) ? "" :
+                             (g_rpf_phase == ROM_PF_SCAN_GBC)  ? "GBC/" : "GG/";
         FILINFO fno;
         for (int i = 0; i < budget; i++) {
             // End of this directory (read error or empty name) or list full.
             if (f_readdir(&g_rpf_dir, &fno) != FR_OK || fno.fname[0] == '\0' ||
                 g_rom_count >= ROM_PF_MAX_FILES) {
                 f_closedir(&g_rpf_dir); g_rpf_dir_open = false;
-                if (g_rpf_phase == ROM_PF_SCAN_ROOT &&
-                    g_rom_count < ROM_PF_MAX_FILES &&
-                    f_opendir(&g_rpf_dir, "GBC") == FR_OK) {
-                    g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
-                } else {
-                    g_rpf_phase = ROM_PF_SORT;
+                // Next folder: root -> GBC/ -> GG/ (a missing one is skipped).
+                const rom_prefetch_phase_t done = g_rpf_phase;
+                g_rpf_phase = ROM_PF_SORT;
+                if (g_rom_count < ROM_PF_MAX_FILES) {
+                    if (done == ROM_PF_SCAN_ROOT && f_opendir(&g_rpf_dir, "GBC") == FR_OK) {
+                        g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
+                    } else if (done != ROM_PF_SCAN_GG && f_opendir(&g_rpf_dir, "GG") == FR_OK) {
+                        g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GG;
+                    }
                 }
                 return;
             }
@@ -6352,6 +6384,9 @@ void rom_file_selector() {
     // If it loads, drop the container's white fill so the image shows through;
     // create_top_bar / create_bottom_bar / draw_rom_list pick up the runtime
     // flag and switch their styling to translucent.
+    // The backdrop is the frame the START = Resume game was left on, which
+    // lives in that game's system folder (<dir>/last_exit.rgb565).
+    if (last_filename_raw[0]) g_emu_sys = emu_sys_from_path(last_filename_raw);
     g_rom_selector_has_bg = lvgl_set_last_exit_bg_from_sd(cont);
     if (g_rom_selector_has_bg) {
         lv_obj_set_style_bg_opa(cont, LV_OPA_TRANSP, 0);

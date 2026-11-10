@@ -32,6 +32,7 @@ static uint16_t pal565[PALETTE_SIZE] GG_BSS(pal565);
 static uint32_t pal_epoch GG_BSS(pal_epoch);
 static int    (*irq_ack)(int) GG_BSS(irq_ack);
 static uint32_t vint_pc GG_BSS(vint_pc);   /* gg_debug_vint_pc() */
+static void free_buffers(void);
 
 /* ---- CPU: MAME-style interface (smsplus_port.h) ------------------------- */
 void z80_reset(void *param)
@@ -136,58 +137,157 @@ void in_ram(sms_render_line)(int line, const uint8_t *buffer)
 const uint16_t *in_ram(gg_palette)(void)    { return pal565; }
 uint32_t        in_ram(gg_palette_epoch)(void) { return pal_epoch; }
 
-/* ---- System ------------------------------------------------------------- */
-void system_reset(void)
+/* ---- Memory ------------------------------------------------------------- */
+/* The Mode 4 tile cache: an index (512 tiles x 4 flips, int16 = 4 KB), a used
+ * flag per slot, and the store (64 B per cached tile, up to 512 = 32 KB).
+ *
+ * On the device it lives in the parts of the game-only RAM region that GB's
+ * bigger slices own and GG's leave empty while GG runs: after GG's code, and
+ * after GG's state (linker_custom.ld). So it costs no heap, and the region
+ * does not grow for everyone. Whatever does not fit comes from the heap. The
+ * cart RAM (32 KB) is heap -- a GB session's cart RAM takes the same place. */
+int gg_cache_tiles GG_BSS(gg_cache_tiles);   /* CACHEDTILES (shared.h) */
+static uint8_t heap_bufs GG_BSS(heap_bufs);  /* which buffers came from malloc */
+#define HEAP_INDEX 1u
+#define HEAP_USED  2u
+#define HEAP_STORE 4u
+#define CACHE_INDEX_BYTES (512 * 4 * sizeof(int16))
+#define CACHE_MIN_TILES   256
+
+#ifndef GG_HOST
+extern char __game_core_gg_end__[], __game_core_end__[];
+extern char __game_bss_gg_end__[], __game_bss_end__[];
+#endif
+
+static void *arena_take(uintptr_t *cur, uintptr_t end, size_t n)
 {
-	cpu_reset();
-	vdp_reset();
-	sms_reset();
-	render_reset();
-	gg_psg_reset(44100);
+	const uintptr_t p = (*cur + 7u) & ~(uintptr_t)7u;
+	if (p + n > end) return NULL;
+	*cur = p + n;
+	return (void *)p;
 }
 
 static void free_buffers(void)
 {
-	free(cachePtr);       cachePtr = NULL;
-	free(cacheStore);     cacheStore = NULL;
-	free(cacheStoreUsed); cacheStoreUsed = NULL;
-	free(sms.sram);       sms.sram = NULL;
+	if (heap_bufs & HEAP_INDEX) free(cachePtr);
+	if (heap_bufs & HEAP_USED)  free(cacheStoreUsed);
+	if (heap_bufs & HEAP_STORE) free(cacheStore);
+	cachePtr = NULL;
+	cacheStoreUsed = NULL;
+	cacheStore = NULL;
+	heap_bufs = 0;
+	free(sms.sram);
+	sms.sram = NULL;
+}
+
+static bool alloc_buffers(void)
+{
+	uintptr_t a1 = 0, e1 = 0, a2 = 0, e2 = 0;   /* code gap, state gap */
+#ifndef GG_HOST
+	a1 = (uintptr_t)__game_core_gg_end__; e1 = (uintptr_t)__game_core_end__;
+	a2 = (uintptr_t)__game_bss_gg_end__;  e2 = (uintptr_t)__game_bss_end__;
+#endif
+	heap_bufs = 0;
+
+	/* Index and used flags: the smaller gap first. */
+	cachePtr = arena_take(&a1, e1, CACHE_INDEX_BYTES);
+	if (!cachePtr) cachePtr = arena_take(&a2, e2, CACHE_INDEX_BYTES);
+	if (!cachePtr) { cachePtr = malloc(CACHE_INDEX_BYTES); heap_bufs |= HEAP_INDEX; }
+	cacheStoreUsed = arena_take(&a1, e1, 512);
+	if (!cacheStoreUsed) cacheStoreUsed = arena_take(&a2, e2, 512);
+	if (!cacheStoreUsed) { cacheStoreUsed = malloc(512); heap_bufs |= HEAP_USED; }
+
+	/* Store: as many tiles as the state gap holds, up to 512. */
+	size_t room = (e2 > ((a2 + 7u) & ~(uintptr_t)7u)) ? (size_t)(e2 - ((a2 + 7u) & ~(uintptr_t)7u)) : 0;
+	int tiles = (int)(room / 64u);
+	if (tiles > 512) tiles = 512;
+	if (tiles >= CACHE_MIN_TILES) {
+		cacheStore = arena_take(&a2, e2, (size_t)tiles * 64u);
+	} else {
+		tiles = 512;
+		cacheStore = malloc((size_t)tiles * 64u);
+		heap_bufs |= HEAP_STORE;
+	}
+	gg_cache_tiles = tiles;
+
+	sms.sram = (uint8 *)malloc(SRAMSIZE);
+	if (!cachePtr || !cacheStoreUsed || !cacheStore || !sms.sram) {
+		free_buffers();
+		return false;
+	}
+	memset(cachePtr, 0, CACHE_INDEX_BYTES);
+	memset(cacheStoreUsed, 0, 512);
+	memset(cacheStore, 0, (size_t)tiles * 64u);
+	memset(sms.sram, 0, SRAMSIZE);
+	return true;
+}
+
+/* ---- Audio modes -------------------------------------------------------- */
+/* Normal: each frame renders samples_per_frame samples. Turbo: each frame
+ * renders HALF that, at twice the chip time per sample, into alternate halves
+ * of the buffer -- so the buffer the front end plays (every other frame in
+ * turbo) holds two frames back to back: continuous, pitched-up fast-forward
+ * audio, as the GB core's merged window gives. */
+static uint16_t spf GG_BSS(spf);               /* samples per frame */
+static uint8_t  audio_half GG_BSS(audio_half);
+static uint8_t  audio_slot GG_BSS(audio_slot); /* half the next frame writes */
+static uint8_t  audio_last GG_BSS(audio_last); /* half the last frame wrote */
+
+void gg_set_audio_turbo(bool on)
+{
+	if ((uint8_t)on == audio_half) return;
+	audio_half = on;
+	audio_slot = audio_last = 0;
+	snd.bufsize = on ? spf / 2 : spf;
+	snd.buffer[0] = snd_l;
+	snd.buffer[1] = snd_r;
+	gg_psg_set_rate(on ? 22050 : 44100);
+	memset(snd_l, 0, sizeof(snd_l));
+	memset(snd_r, 0, sizeof(snd_r));
+}
+
+void gg_set_audio_synth(bool on)
+{
+	gg_psg_set_synth(on);
+}
+
+/* ---- System ------------------------------------------------------------- */
+static uint8_t sram_used GG_BSS(sram_used);   /* the game has used its cart RAM */
+
+void system_reset(void)
+{
+	cpu_reset();
+	vdp_reset();
+	sms_reset();      /* keeps cart RAM, as the console's reset does (sms.c) */
+	render_reset();
+	gg_psg_reset(audio_half ? 22050 : 44100);
 }
 
 bool gg_load(const uint8_t *rom, size_t size, bool game_gear, unsigned samples_per_frame)
 {
-	if (samples_per_frame == 0 || samples_per_frame > GG_MAX_AUDIO_SAMPLES) return false;
+	if (samples_per_frame == 0 || samples_per_frame > GG_MAX_AUDIO_SAMPLES ||
+	    (samples_per_frame & 1)) return false;
 	free_buffers();
 
 	load_rom((uintptr_t)rom, (int)size, game_gear ? TYPE_GG : TYPE_SMS);
-
-	/* Mode 4 tile cache (512 tiles x 64 B + its index) and 32 KB cart RAM: heap,
-	 * not the GG state slice, so that slice stays smaller than GB's and the
-	 * shared game-only RAM region does not grow for everyone. */
-	cachePtr       = (int16 *)malloc(512 * 4 * sizeof(int16));
-	cacheStore     = (uint8 *)malloc(CACHEDTILES * 64);
-	cacheStoreUsed = (uint8 *)malloc(CACHEDTILES);
-	sms.sram       = (uint8 *)malloc(SRAMSIZE);
-	if (!cachePtr || !cacheStore || !cacheStoreUsed || !sms.sram) {
-		free_buffers();
-		return false;
-	}
-	memset(cachePtr, 0, 512 * 4 * sizeof(int16));
-	memset(cacheStore, 0, CACHEDTILES * 64);
-	memset(cacheStoreUsed, 0, CACHEDTILES);
+	if (!alloc_buffers()) return false;
 	sms.ram = work_ram;
+	sram_used = 0;
 
 	memset(&snd, 0, sizeof(snd));
 	snd.enabled   = 1;
+	spf           = (uint16_t)samples_per_frame;
 	snd.bufsize   = (int)samples_per_frame;
 	snd.buffer[0] = snd_l;
 	snd.buffer[1] = snd_r;
+	audio_half = audio_slot = audio_last = 0;
 	memset(&input, 0, sizeof(input));
 
 	vdp_init();
 	sms_init();      /* cpu_reset() + sms_reset(): memory map from the mapper */
 	render_init();   /* palette + tile cache invalidation, viewport */
 	gg_psg_reset(44100);
+	gg_psg_set_synth(true);
 	return true;
 }
 
@@ -196,10 +296,24 @@ void gg_unload(void)
 	free_buffers();
 }
 
+void gg_reset(void)
+{
+	system_reset();
+}
+
 void in_ram(gg_run_frame)(bool render)
 {
 	vint_pc = 0xFFFFFFFFu;
+	if (audio_half) {
+		snd.buffer[0] = snd_l + audio_slot * (spf / 2);
+		snd.buffer[1] = snd_r + audio_slot * (spf / 2);
+	}
 	sms_frame(render ? 0 : 1);
+	if (audio_half) {
+		audio_last = audio_slot;
+		audio_slot ^= 1;
+	}
+	if (sms.save) sram_used = 1;
 }
 
 uint32_t gg_debug_vint_pc(void) { return vint_pc; }
@@ -212,8 +326,125 @@ void gg_set_input(uint8_t pad, bool start, bool pause)
 
 void in_ram(gg_audio_frame)(int16_t *stereo)
 {
-	for (int i = 0; i < snd.bufsize; i++) {
-		stereo[2 * i + 0] = snd_l[i];
-		stereo[2 * i + 1] = snd_r[i];
+	if (!audio_half) {
+		for (int i = 0; i < spf; i++) {
+			stereo[2 * i + 0] = snd_l[i];
+			stereo[2 * i + 1] = snd_r[i];
+		}
+		return;
 	}
+	/* Turbo: the older half first, then the frame just run. */
+	const int half = spf / 2;
+	const int16_t *l0 = snd_l + (audio_last ^ 1) * half, *r0 = snd_r + (audio_last ^ 1) * half;
+	const int16_t *l1 = snd_l + audio_last * half,       *r1 = snd_r + audio_last * half;
+	for (int i = 0; i < half; i++) {
+		stereo[2 * i + 0] = l0[i];
+		stereo[2 * i + 1] = r0[i];
+		stereo[2 * (half + i) + 0] = l1[i];
+		stereo[2 * (half + i) + 1] = r1[i];
+	}
+}
+
+/* ---- Cart RAM (battery save) -------------------------------------------- */
+uint8_t *gg_sram(size_t *size)
+{
+	if (size) *size = SRAMSIZE;
+	return sms.sram;
+}
+
+bool gg_sram_in_use(void)
+{
+	return sram_used || sms.save;
+}
+
+void gg_sram_loaded(void)
+{
+	sram_used = 1;
+}
+
+/* ---- Save states -------------------------------------------------------- */
+/* Payload v1, in order: the size of each block (so a build whose structs
+ * changed refuses the file instead of misreading it), the CPU, the VDP, the
+ * PSG, the console's registers, work RAM, cart RAM. Pointers are never
+ * written. Everything DERIVED from those bytes is rebuilt on load: the memory
+ * map from the mapper registers, the tile cache and palette from VRAM/CRAM. */
+typedef struct {
+	uint16_t z80, vdp, psg, regs;
+	uint32_t ram, sram;
+} gg_state_sizes_t;
+
+typedef struct {
+	uint8_t fcr[4];
+	uint8_t paused, save, country, port_3F, port_F2, use_fm, irq, psg_mask;
+} gg_state_regs_t;
+
+static gg_state_sizes_t state_sizes(void)
+{
+	size_t psg_size = 0;
+	gg_psg_state(&psg_size);
+	const gg_state_sizes_t z = {
+		(uint16_t)sizeof(z80), (uint16_t)sizeof(t_vdp), (uint16_t)psg_size,
+		(uint16_t)sizeof(gg_state_regs_t), RAMSIZE, SRAMSIZE };
+	return z;
+}
+
+uint32_t gg_state_size(void)
+{
+	const gg_state_sizes_t z = state_sizes();
+	return (uint32_t)sizeof(z) + z.z80 + z.vdp + z.psg + z.regs + z.ram + z.sram;
+}
+
+bool gg_state_save(gg_io_fn write, void *ctx)
+{
+	const gg_state_sizes_t z = state_sizes();
+	gg_state_regs_t r;
+	memcpy(r.fcr, sms.fcr, 4);
+	r.paused = sms.paused; r.save = sms.save; r.country = sms.country;
+	r.port_3F = sms.port_3F; r.port_F2 = sms.port_F2; r.use_fm = sms.use_fm;
+	r.irq = sms.irq; r.psg_mask = sms.psg_mask;
+	size_t psg_size = 0;
+	void *psg = gg_psg_state(&psg_size);
+	return write(ctx, &z, sizeof(z)) &&
+	       write(ctx, &cpu, sizeof(cpu)) &&
+	       write(ctx, &vdp, sizeof(vdp)) &&
+	       write(ctx, psg, psg_size) &&
+	       write(ctx, &r, sizeof(r)) &&
+	       write(ctx, work_ram, RAMSIZE) &&
+	       write(ctx, sms.sram, SRAMSIZE);
+}
+
+bool gg_state_load(const void *payload, size_t len)
+{
+	const gg_state_sizes_t want = state_sizes();
+	gg_state_sizes_t z;
+	if (len != gg_state_size()) return false;
+	const uint8_t *p = (const uint8_t *)payload;
+	memcpy(&z, p, sizeof(z));
+	if (memcmp(&z, &want, sizeof(z)) != 0) return false;
+	p += sizeof(z);
+
+	memcpy(&cpu, p, sizeof(cpu)); p += sizeof(cpu);
+	memcpy(&vdp, p, sizeof(vdp)); p += sizeof(vdp);
+	size_t psg_size = 0;
+	void *psg = gg_psg_state(&psg_size);
+	memcpy(psg, p, psg_size); p += psg_size;
+	gg_state_regs_t r;
+	memcpy(&r, p, sizeof(r)); p += sizeof(r);
+	memcpy(work_ram, p, RAMSIZE); p += RAMSIZE;
+	memcpy(sms.sram, p, SRAMSIZE);
+
+	memcpy(sms.fcr, r.fcr, 4);
+	sms.paused = r.paused; sms.save = r.save; sms.country = r.country;
+	sms.port_3F = r.port_3F; sms.port_F2 = r.port_F2; sms.use_fm = r.use_fm;
+	sms.irq = r.irq; sms.psg_mask = r.psg_mask;
+
+	/* Derived state. */
+	sms_memory_map();                       /* cpu_readmap/writemap from fcr */
+	render_reset();                         /* tile cache + palette from VRAM/CRAM */
+	/* cpu.run_end comes from the file with the rest of the CPU: it carries the
+	   cycles the last instruction ran past its slice, so resetting it here
+	   would shift every later frame by a few cycles. */
+	gg_psg_set_rate(audio_half ? 22050 : 44100);   /* the rate is ours, not the file's */
+	if (sms.save) sram_used = 1;
+	return true;
 }

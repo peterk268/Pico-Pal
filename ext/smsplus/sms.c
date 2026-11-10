@@ -85,7 +85,9 @@ void sms_init(void) {
 void sms_reset(void) {
     /* Clear SMS context */
 
-    __builtin_memset(sms.sram, 0, SRAM_BYTES);
+    /* RP2350-GBC: cart RAM is NOT cleared here -- the console's reset doesn't
+       touch the cartridge, and Restart Game must keep the battery save. It is
+       cleared when a ROM is loaded (cores/gg/gg_system.c). */
     __builtin_memset(sms.ram, 0, RAMSIZEBYTES);
 
     sms.paused = sms.save = sms.port_3F = sms.port_F2 = sms.irq = 0x00;

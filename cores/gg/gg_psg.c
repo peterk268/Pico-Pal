@@ -39,6 +39,7 @@ typedef struct {
 } gg_psg_t;
 
 static gg_psg_t psg GG_BSS(psg);
+static bool psg_mute GG_BSS(psg_mute);   /* synthesis off (gg_psg_set_synth) */
 
 /* Per-channel peak level for attenuation 0..15 (2 dB steps). Four channels at
  * full volume sum to 4 * 7800 = 31200, inside int16 with headroom. */
@@ -63,6 +64,29 @@ static inline __attribute__((always_inline)) int16_t psg_dc_block(int ch, int32_
 
 /* Reciprocals for the box filter (1..7 ticks per sample), 16.16. */
 static const int32_t psg_recip[8] = { 0, 65536, 32768, 21845, 16384, 13107, 10923, 9362 };
+
+/* Change the output rate without disturbing the chip (turbo renders each
+ * frame at half the samples, so twice the chip time per sample). */
+void gg_psg_set_rate(unsigned sample_rate)
+{
+	psg.ticks_fp = (uint32_t)(PSG_CLOCK_DIV16_FP / sample_rate);
+}
+
+/* Battery save: register writes still land (SN76496Write), only the per-sample
+ * synthesis stops and the output is silence -- skipping the writes as well
+ * would leave the chip in a stale state when audio comes back. */
+void gg_psg_set_synth(bool on)
+{
+	psg_mute = !on;
+}
+
+/* The whole chip state, for save states. Rate fields are restored by the
+ * caller (gg_psg_set_rate) since they belong to the output, not the game. */
+void *gg_psg_state(size_t *size)
+{
+	*size = sizeof(psg);
+	return &psg;
+}
 
 void gg_psg_reset(unsigned sample_rate)
 {
@@ -143,6 +167,11 @@ void in_ram(SN76496Update)(int chip, int16_t *buffer[2], int length, unsigned ch
 {
 	(void)chip;
 	int16_t *left = buffer[0], *right = buffer[1];
+	if (psg_mute) {
+		memset(left, 0, (size_t)length * sizeof(int16_t));
+		memset(right, 0, (size_t)length * sizeof(int16_t));
+		return;
+	}
 
 	for (int s = 0; s < length; s++) {
 		psg.frac += psg.ticks_fp;

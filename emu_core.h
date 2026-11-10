@@ -19,9 +19,12 @@
 //   <dir>/Saves/<game>/stateN.sta     save states
 //   <dir>/Saves/<game>/screenshotN.png
 //   <dir>/last_exit.rgb565            ROM-picker backdrop
+// The ROM picker lists every system's ROMs in ONE alphabetical list (the
+// extension shows which is which); the system of a ROM is its extension.
 // (docs/multi-core-roadmap.md §0.)
 typedef enum {
 	EMU_SYS_GB = 0,
+	EMU_SYS_GG,
 	EMU_SYS_COUNT
 } emu_sys_t;
 
@@ -31,13 +34,26 @@ typedef struct {
 
 static const emu_sys_info_t emu_sys_info[EMU_SYS_COUNT] = {
 	[EMU_SYS_GB] = { .dir = "GBC" },
+	[EMU_SYS_GG] = { .dir = "GG" },
 };
 
-// The system of the game being played (or about to be). Only GB exists so far;
-// launching a ROM will set this once a second system does (roadmap Phase 1).
+// The system of the game being played (or about to be): set from the ROM's
+// file name by load_cart_rom_file(), so every save path built after that
+// (build_save_path) lands in the right folder.
 static emu_sys_t g_emu_sys = EMU_SYS_GB;
 
 static inline const char *emu_dir(void) { return emu_sys_info[g_emu_sys].dir; }
+
+// ".gg" (any case) -> Game Gear; everything else the picker lists is GB.
+static inline emu_sys_t emu_sys_from_path(const char *path)
+{
+	size_t n = 0;
+	while (path && path[n]) n++;
+	if (n >= 3 && path[n - 3] == '.' &&
+	    (path[n - 2] | 0x20) == 'g' && (path[n - 1] | 0x20) == 'g')
+		return EMU_SYS_GG;
+	return EMU_SYS_GB;
+}
 
 // MARK: - Frame size
 // The game frame every core hands to the front end, and the size of the
@@ -117,4 +133,18 @@ typedef struct emu_core {
 	// Kirby Tilt 'n' Tumble). The front end then keeps its own motion features
 	// out of the way: no Tilt D-Pad, and the camera gesture stays armed.
 	bool (*uses_motion)(void);
+
+	// Saves. Every file goes under emu_dir()/Saves/<game>/ (build_save_path).
+	// hold_sd_busy: leave the LCD shut down afterwards (power-off / exit paths
+	// that do more SD work next), as the GB save functions always have.
+	void (*load_battery)(bool hold_sd_busy);          // .sav into cart RAM, if there is one
+	void (*save_battery)(bool hold_sd_busy);          // cart RAM to .sav (no-op without one)
+	void (*save_state)(int slot, bool hold_sd_busy);  // slot -1 = the current slot, 0 = auto
+	bool (*load_state)(int slot, bool hold_sd_busy);  // false = no usable state (nothing changed)
+
+	// Optional (NULL = none): re-read the real-time clock into the game, on the
+	// front end's 20 s RTC tick (GB: MBC3 / Gen 2 cart clocks).
+	void (*clock_sync)(void);
+	// Leaving the game for the picker: free what the session allocated.
+	void (*session_end)(void);
 } emu_core_t;
