@@ -1815,8 +1815,8 @@ void wakeup_and_start_peripherals(bool force_audio_off) {
 #endif
 
     if (!keep_audio_off) {
-        // Audio again
-        setup_dac();
+        // Audio again (the rail came back up at the top of the wake)
+        setup_dac_after_rail_up();
 
         // setup_dac() unconditionally powers the speaker amp back on. The auto
         // headphone routing (in read_volume) only switches the speaker off on the

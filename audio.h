@@ -909,14 +909,23 @@ bool volume_lut_init(void) {
 }
 
 
+// The DAC has no page 0xFF: "don't know which page the chip is on", so the next
+// access always writes the select.
+#define DAC_PAGE_UNKNOWN 0xFF
 uint8_t current_page = 0;
 void dac_i2c_page_select(uint8_t page) {
     if (current_page == page) return;
 
     uint8_t page_buffer[2] = {0x00, page};
-    i2c_write_blocking(DAC_I2C_PORT, DAC_I2C_ADDR, page_buffer, 2, false);
+    const int r = i2c_write_blocking(DAC_I2C_PORT, DAC_I2C_ADDR, page_buffer, 2, false);
     sleep_us(50);
-    current_page = page;
+    // Only cache a select the chip actually took. I2C is bounded (gpio.h), so a
+    // glitched transfer now RETURNS an error instead of hanging -- and caching
+    // the page anyway desynced us from the chip: every following write for that
+    // page skipped the select and landed on the OTHER page's registers (page-1
+    // driver power, class-D, pop reduction and gains written into page 0), which
+    // is silence until the next full setup_dac(). Unknown forces a re-select.
+    current_page = (r == 2) ? page : DAC_PAGE_UNKNOWN;
 }
 
 void dac_i2c_write(uint8_t page, uint8_t reg, uint8_t data) {
@@ -1076,6 +1085,9 @@ void setup_dac() {
     const int64_t wait_us = (int64_t)(g_audio_en_rise_us + DAC_POWERUP_MS * 1000ull - time_us_64());
     if (wait_us > 0) sleep_us((uint64_t)wait_us);
 
+    // The chip has just come out of a power cycle (or a reset we don't track),
+    // so whatever page the cache remembers says nothing about it. Select explicitly.
+    current_page = DAC_PAGE_UNKNOWN;
     dac_i2c_write(0, 0x01, 0x01); // Soft-reset the DAC
     sleep_ms(20); // Wait for reset to complete
 
@@ -1202,6 +1214,43 @@ void setup_dac() {
     unmute_dac(); // Unmute DAC
 }
 
+
+// Did the last setup_dac() actually land? Reads back one register from each
+// stretch of it: R27 (early, page 0), P1 R33 (middle, page 1 -- catches page-1
+// writes that went to page 0) and R64 (the final unmute). Each of these has
+// exactly one writer in setup_dac(), so the expected values are exact.
+// Only valid straight after setup_dac(), before anything mutes again.
+static bool dac_config_ok(void) {
+    current_page = DAC_PAGE_UNKNOWN;   // read back through an explicit page select
+    uint8_t iface = 0xFF, hp_pop = 0xFF, dac_mute = 0xFF;
+    dac_i2c_read(0, 0x1B, &iface, 1);
+    dac_i2c_read(1, 0x21, &hp_pop, 1);
+    dac_i2c_read(0, 0x40, &dac_mute, 1);
+#if USE_I2S_32BIT
+    const uint8_t want_iface = 0b00110000;
+#else
+    const uint8_t want_iface = 0b00000000;
+#endif
+    const bool ok = iface == want_iface && hp_pop == 0x4E && dac_mute == 0x00;
+    if (!ok)
+        printf("W DAC read-back: R27=0x%02X (want 0x%02X) P1R33=0x%02X (want 0x4E) "
+               "R64=0x%02X (want 0x00)\n", iface, want_iface, hp_pop, dac_mute);
+    return ok;
+}
+
+// setup_dac() for the moment right after IOX_AUDIO_EN comes back up -- the one
+// time the shared I2C bus is known to glitch (the rail's inrush; see the
+// 2026-10-27 boot hang in gpio.h). A write lost there used to leave the DAC
+// half-configured and silent until the next sleep/wake. Verify, and redo the
+// whole init (it starts with a soft reset) if it didn't take.
+#define DAC_RAIL_UP_RETRIES 2
+void setup_dac_after_rail_up(void) {
+    setup_dac();
+    for (int i = 0; i < DAC_RAIL_UP_RETRIES && !dac_config_ok(); i++) {
+        printf("W DAC init didn't take after rail-up -- retry %d\n", i + 1);
+        setup_dac();
+    }
+}
 
 void check_dac() {
     uint8_t data;
