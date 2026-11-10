@@ -280,14 +280,16 @@ int build_save_path(const char *rom_filename, save_type_t type, int slot, char *
 	} else {
 		sd_sanitise_name(folder_name, safe_name, sizeof(safe_name));
 	}
-	printf("Creating folder: GBC/Saves/%s\n", safe_name);
+	printf("Creating folder: %s/Saves/%s\n", emu_dir(), safe_name);
 
 
-    // Build folder path
-    snprintf(folder, sizeof(folder), "GBC/Saves/%s", safe_name);
+    // Build folder path: <system dir>/Saves/<game> (emu_core.h)
+    snprintf(folder, sizeof(folder), "%s/Saves/%s", emu_dir(), safe_name);
 
-	f_mkdir("GBC");
-	f_mkdir("GBC/Saves");
+	char saves_dir[24];
+	snprintf(saves_dir, sizeof(saves_dir), "%s/Saves", emu_dir());
+	f_mkdir(emu_dir());
+	f_mkdir(saves_dir);
     // Make sure folder exists
     FRESULT fr = f_mkdir(folder);
     if(fr != FR_OK && fr != FR_EXIST) {
@@ -2398,9 +2400,8 @@ cleanup:
 // always shows the most recent paused frame (matches the
 // Start = resume behavior).
 // ------------------------------------------------------------
-#ifndef ROM_SELECTOR_BG_PATH
-#define ROM_SELECTOR_BG_PATH "GBC/last_exit.rgb565"
-#endif
+// Lives in the system's own folder: <dir>/last_exit.rgb565 (emu_core.h).
+#define ROM_SELECTOR_BG_NAME "last_exit.rgb565"
 
 bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
     if (!fb) return false;
@@ -2422,7 +2423,7 @@ bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
         if (!hold_sd_busy) start_lcd(false, false);
         return false;
     }
-    snprintf(path, PATH_MAX_LEN, "%s/%s", pSD->pcName, ROM_SELECTOR_BG_PATH);
+    snprintf(path, PATH_MAX_LEN, "%s/%s/%s", pSD->pcName, emu_dir(), ROM_SELECTOR_BG_NAME);
 
     bool ok = false;
     FIL fil;
@@ -6122,7 +6123,7 @@ static bool lvgl_set_last_exit_bg_from_sd(lv_obj_t *parent) {
         start_lcd(false, false);
         return false;
     }
-    snprintf(path, PATH_MAX_LEN, "%s/%s", pSD->pcName, ROM_SELECTOR_BG_PATH);
+    snprintf(path, PATH_MAX_LEN, "%s/%s/%s", pSD->pcName, emu_dir(), ROM_SELECTOR_BG_NAME);
 
     bool ok = false;
     FIL fil;
