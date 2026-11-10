@@ -1416,6 +1416,10 @@ restart_rom:
 		}
 #endif
 
+#if AUDIO_EXIT_DIAG
+		audio_path_dump_tick();   // delayed snapshots after leaving Battery Saving
+#endif
+
 #if ENABLE_SRAM_AUTOSAVE && ENABLE_SDCARD
 		// MARK: - Battery-save auto-flush
 		// Placed immediately after i2s_dma_write handed the DAC this frame's

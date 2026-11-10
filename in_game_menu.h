@@ -512,7 +512,10 @@ static void extreme_powersave_exit(void) {
     // left to turn it back on until the volume wheel moves.
     is_muted = false;
 
-    current_volume_level = 0;
+    // Volume + mute state from the knob once it has settled: the pot is on the
+    // rail we just raised, and an early read used to mute for good (audio.h
+    // audio_volume_resync).
+    audio_volume_resync();
     read_volume();
     button_led_duty_cycle = powersave_saved_button_brightness;
     pwm_set_chan_level(pwm_gpio_to_slice_num(GPIO_BUTTON_LED),
@@ -524,6 +527,11 @@ static void extreme_powersave_exit(void) {
     // for the ESP's ~500ms boot, so the game plays through the DAC re-inited just
     // above and swaps over to BT when the sink accepts.
     bt_link_resume();
+#endif
+#if AUDIO_EXIT_DIAG
+    audio_path_dump("exit+0");
+    g_audio_diag_due_us[0] = time_us_64() + 300000u;
+    g_audio_diag_due_us[1] = time_us_64() + 1500000u;
 #endif
 }
 #endif
