@@ -71,6 +71,7 @@
 #include "rtc.h"
 #include "gen2_clock.h" /* Gen 2 in-game clock sync; needs gb_rtc_wall_now() from rtc.h */
 #include "gb_core.h"    /* GB core adapter (g_core); needs rtc.h + gen2_clock.h */
+#include "gg_core.h"    /* Game Gear core, front-end side (cores/gg) */
 #include "night_profile.h"
 #include "imu.h"
 #include "step_counter.h"
@@ -78,6 +79,7 @@
 #include "mp3.h"
 #include "imu_dash.h"
 #include "in_game_menu.h"
+#include "gg_bench.h"   /* GG_BENCH: hold SELECT at power-on (settings.h) */
 // After in_game_menu.h (shared menu model + draw_options_list), sd.h (settings
 // dir + bars) and audio.h (the BT connect engine): the Bluetooth device screen.
 #include "bluetooth.h"
@@ -787,6 +789,20 @@ int main(void)
 	// Back here = a normal boot: a wake it discarded with the switch ON (the
 	// switch-off case powers down inside). Don't take the dog into the launcher.
 	watchdog_disable();
+#endif
+
+#if GG_BENCH
+	// Game Gear benchmark (gg_bench.h): RIGHT held at power-on. Never returns.
+	// (Not SELECT: holding it at power-on enters the bootloader.)
+	if (!gpio_read(IOX_B_RIGHT)) {
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+		startup_chime_finish();   // no chime on a bypass; reclaim the chime-sized dma_buf
+#endif
+#if ENABLE_ESP
+		bt_app_release_esp();
+#endif
+		gg_bench_run();
+	}
 #endif
 
 	// Held-button fast-boot shortcuts BYPASS the home screen entirely:

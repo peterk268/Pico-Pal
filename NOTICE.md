@@ -1,8 +1,10 @@
 # Third-party licenses & notices
 
 This firmware is the author's own work, distributed under the **GNU General
-Public License** (your chosen GPL version). It bundles several third-party
-components under their own licenses, listed below.
+Public License, version 3** (or, at your option, any later version). GPLv3 is
+required, not just chosen: the Apache-2.0 components below are compatible with
+GPLv3 but not with GPLv2. It bundles several third-party components under their
+own licenses, listed below.
 
 > This file is informational. It is **not legal advice** — get a lawyer's review
 > before commercial distribution, especially regarding the AAC patent note.
@@ -37,12 +39,21 @@ libraries in this tree that would block it (see inventory below).
 | dr_libs (dr_mp3/dr_wav/dr_flac) | `inc/dr_*.h` | public domain / MIT-0 |
 | Peanut-GB / walnut CGB core | `inc/walnut_cgb.h`, `gb.h` | MIT |
 | minigb_apu | `ext/minigb_apu/` | MIT |
+| SMS Plus (Charles MacDonald), via pico-smsplus (Frank Hoedemakers) | `ext/smsplus/` | GPL-2.0-or-later (SMS Plus) + GPLv3 (pico-smsplus changes) |
+| superzazu/z80 (Nicolas Allemand), modified | `ext/z80/` | MIT |
 | LVGL | `ext/lvgl/` | MIT |
 | FatFs / FatFs_SPI | `ext/FatFs_SPI/` | BSD-style (ChaN) / Apache-2.0 |
 | TJpgDec (baseline JPEG decoder) | `ext/tjpgd/` | free/permissive (ChaN) |
 | esp-serial-flasher | `ext/esp-serial-flasher/` | Apache-2.0 |
 | pico_hdmi | `ext/pico_hdmi/` | public domain (Unlicense) |
 | Raspberry Pi Pico SDK | (external) | BSD-3-Clause |
+
+(`ext/smsplus/` is the Master System / Game Gear video and system hardware from
+SMS Plus as modified in pico-smsplus, commit 5697fe6; see its README.md for the
+provenance and our changes. pico-smsplus's Z80 core (old MAME licence:
+"freeware for non-commercial purposes") and SN76496 sound core (MAME-derived)
+were deliberately NOT taken: the CPU is `ext/z80/` and the PSG is our own,
+`cores/gg/gg_psg.c`.)
 
 (`ext/tjpgd/` is TJpgDec R0.03 by ChaN, vendored from LVGL's bundled copy with
 its `LV_USE_SJPG` gate removed and a local `tjpgdcnf.h`; its licence allows use,

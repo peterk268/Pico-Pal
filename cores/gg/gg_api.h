@@ -1,0 +1,72 @@
+/*
+ * gg_api.h -- the Game Gear / Master System core as the front end sees it.
+ * RP2350-GBC, GPLv3. Implemented in gg_system.c over the vendored SMS Plus
+ * hardware code (ext/smsplus) and our Z80 (ext/z80) and PSG (gg_psg.c).
+ *
+ * Deliberately free of SMS Plus types, so main.c can include it without
+ * pulling in that code's generic header names (types.h, system.h, ...).
+ */
+#ifndef GG_API_H
+#define GG_API_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Visible Game Gear screen. */
+#define GG_SCREEN_W 160
+#define GG_SCREEN_H 144
+
+/* Largest audio frame gg_load() accepts (samples per channel per frame). */
+#define GG_MAX_AUDIO_SAMPLES 800
+
+/* Pad bits for gg_set_input(): active-high. */
+enum {
+	GG_PAD_UP    = 0x01,
+	GG_PAD_DOWN  = 0x02,
+	GG_PAD_LEFT  = 0x04,
+	GG_PAD_RIGHT = 0x08,
+	GG_PAD_2     = 0x10,   /* right button */
+	GG_PAD_1     = 0x20,   /* left button */
+};
+
+/* Start a ROM already in memory. `rom` must stay valid until gg_unload() and
+ * be readable up to 16 KB past `size` (a partial last bank is mapped whole).
+ * `game_gear` false = Master System. `samples_per_frame` is how many stereo
+ * samples gg_audio_frame() produces per frame (the front end's audio frame).
+ * Allocates the tile cache (~36 KB) and cart RAM (32 KB) from the heap.
+ * Returns false if either allocation fails or the frame size is too big. */
+bool gg_load(const uint8_t *rom, size_t size, bool game_gear, unsigned samples_per_frame);
+void gg_unload(void);
+
+/* Emulate one frame. With render false the VDP still runs (interrupts,
+ * collision) but no lines are drawn: turbo / battery-save frame skip. */
+void gg_run_frame(bool render);
+
+/* Debug: the CPU's PC when the frame interrupt fired in the frame just run
+ * (0xFFFFFFFF if it did not fire). A game that finished its frame is sitting
+ * in its wait loop then -- the PC it usually is at -- so a frame that lands
+ * anywhere else is one where the GAME ran out of time (slowdown a real Game
+ * Gear has too). Used by gg_bench.h and tools/gg_host to count lag frames. */
+uint32_t gg_debug_vint_pc(void);
+
+/* Buttons for the next frame. `start` is the Game Gear START button (port
+ * $00); `pause` is the Master System PAUSE button (an NMI). */
+void gg_set_input(uint8_t pad, bool start, bool pause);
+
+/* Interleaved stereo int16 for the frame just run: samples_per_frame pairs. */
+void gg_audio_frame(int16_t *stereo);
+
+/* The 32-entry palette as RGB565 (red in the top bits, as the framebuffer
+ * expects), at full precision -- 12-bit on the Game Gear. Raw: the front end
+ * applies its own wash-out / night warmth on top. gg_palette_epoch() changes
+ * whenever any entry does. */
+const uint16_t *gg_palette(void);
+uint32_t gg_palette_epoch(void);
+
+/* Implemented by the FRONT END: one visible line of palette indices
+ * (0..31, GG_SCREEN_W of them), line 0..GG_SCREEN_H-1. `idx` NULL = a blank
+ * line (draw black). Called during gg_run_frame(render=true). */
+void gg_line_out(unsigned line, const uint8_t *idx);
+
+#endif /* GG_API_H */

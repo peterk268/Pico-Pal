@@ -204,10 +204,8 @@ SECTIONS
      *   .game_bss_<c>   that core's static state (GB: gb, the APU write queue),
      *                   overlaid the same way.
      * Adding a core: give it .game_core_<c> / .game_bss_<c> sections at
-     * __game_core_start__ / __game_bss_start__ like GB's below, take the MAX of
-     * the sizes for __game_core_end__ / __game_bss_end__, and add
-     * NOCROSSREFS(.game_core_gb .game_core_<c>) so neither core can call into
-     * the other's (absent) code. */
+     * __game_core_start__ / __game_bss_start__ like GB's and GG's below, add
+     * its sizes to the MAX()es and its section to NOCROSSREFS. */
     .game_code : {
         . = ALIGN(8);
         __game_ram_start__ = .;
@@ -226,7 +224,19 @@ SECTIONS
     __game_core_gb_start__  = ADDR(.game_core_gb);
     __game_core_gb_end__    = ADDR(.game_core_gb) + SIZEOF(.game_core_gb);
     __game_core_gb_source__ = LOADADDR(.game_core_gb);
-    __game_core_end__ = __game_core_start__ + SIZEOF(.game_core_gb);
+
+    /* Game Gear / Master System core (ext/smsplus, ext/z80, cores/gg):
+     * same address as GB's slice, next in flash. */
+    .game_core_gg __game_core_start__ : {
+        *(.game_core_gg*)
+        . = ALIGN(4);
+    } > RAM AT> FLASH
+    __game_core_gg_start__  = ADDR(.game_core_gg);
+    __game_core_gg_end__    = ADDR(.game_core_gg) + SIZEOF(.game_core_gg);
+    __game_core_gg_source__ = LOADADDR(.game_core_gg);
+
+    __game_core_end__ = __game_core_start__ +
+                        MAX(SIZEOF(.game_core_gb), SIZEOF(.game_core_gg));
     . = __game_core_end__;
 
     __game_bss_start__ = ALIGN(8);
@@ -236,11 +246,26 @@ SECTIONS
     } > RAM
     __game_bss_gb_start__ = ADDR(.game_bss_gb);
     __game_bss_gb_end__   = ADDR(.game_bss_gb) + SIZEOF(.game_bss_gb);
-    __game_bss_end__ = __game_bss_start__ + SIZEOF(.game_bss_gb);
+
+    .game_bss_gg __game_bss_start__ (NOLOAD) : {
+        *(.game_bss_gg*)
+        . = ALIGN(8);
+    } > RAM
+    __game_bss_gg_start__ = ADDR(.game_bss_gg);
+    __game_bss_gg_end__   = ADDR(.game_bss_gg) + SIZEOF(.game_bss_gg);
+
+    __game_bss_end__ = __game_bss_start__ +
+                       MAX(SIZEOF(.game_bss_gb), SIZEOF(.game_bss_gg));
     . = __game_bss_end__;
     __game_ram_end__ = .;
 
-    .tbss (NOLOAD) : {
+    /* NOCROSSREFS for the core slices is at the end of this file (it is a
+     * top-level command, not allowed inside SECTIONS). */
+
+    /* Explicit address: the RAM region's own cursor continues from the LAST
+     * section placed in it -- the last core's state slice -- which is not the
+     * largest one, so without this .bss would start inside the region. */
+    .tbss __game_ram_end__ (NOLOAD) : {
         . = ALIGN(4);
         __bss_start__ = .;
         __tls_base = .;
@@ -249,7 +274,9 @@ SECTIONS
         __tls_end = .;
     } > RAM
 
-    .bss (NOLOAD) : {
+    /* Explicit too: .tbss is normally empty, and an empty section does not
+     * move the RAM region's cursor (see the note on .tbss). */
+    .bss ALIGN(ADDR(.tbss) + SIZEOF(.tbss), 4) (NOLOAD) : {
         . = ALIGN(4);
         __tbss_end = .;
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.bss*)))
@@ -324,3 +351,8 @@ SECTIONS
     ASSERT( __binary_info_header_end - __logical_binary_start <= 1024, "Binary info must be in first 1024 bytes of the binary")
     ASSERT( __embedded_block_end - __logical_binary_start <= 4096, "Embedded block must be in first 4096 bytes of the binary")
 }
+
+/* Game-only RAM region: only one core's slice is ever resident, so neither may
+ * call into the other's code -- such a reference would link, then jump into
+ * whatever the OTHER core's bytes are at that address. */
+NOCROSSREFS(.game_core_gb .game_core_gg)
