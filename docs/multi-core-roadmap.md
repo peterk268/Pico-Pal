@@ -367,26 +367,43 @@ save/load state, battery save write-on-power-off, battery-die resume, Play
 Cartridge, screenshot, CRT modes, BT audio.
 
 **Phase 0: groundwork, GBC only, zero behaviour change.** This is the
-"make the next core easy" phase.
-1. `emu_core.h` + GB adapter wrapping walnut (move `gb.h` behind it).
-2. Input: read buttons into one front-end `uint16_t` mask. Hotkeys, idle,
-   tilt overlay and gestures use the mask; `set_input()` feeds the core.
-3. Video: split `lcd_draw_line()` into GB palette conversion and
-   `fb_publish_frame()`; `gb_active` → `emu_active`; `LCD_WIDTH/HEIGHT` →
+"make the next core easy" phase. **DONE 2026-11-10** except saves (5b/5c),
+moved to Phase 1. Each step was checked against the previous build: same
+instructions function by function apart from inlining choices, and SRAM
+unchanged except where noted.
+1. ✅ `emu_core.h` (interface + front-end state) and `gb_core.h` (GB adapter).
+   `gb.h` is back to walnut's own callbacks.
+2. ✅ Input: one active-high `emu_btn` mask (`uint8_t`, `JOYPAD_*` bit order).
+   Hotkeys, idle, tilt overlay and gestures use it; `set_input()` feeds the core.
+3. ✅ Video: `emu_fb_line()` + `fb_publish_frame()` in gpu.h; GB palette
+   conversion (`lcd_draw_line`) in gb_core.h; `gb_active` → `emu_active`;
    `EMU_FB_W/H` for front-end uses.
-4. Audio: route through `audio_render / drain / extend_window / reset_window`.
-5. Storage: per-system dirs (`GBC/`, `GG/`, `SMS/`), resume record =
-   `{system, path}`, `.sta` header with a per-core magic. **GBC paths and file
-   formats unchanged**, so existing saves keep loading.
-6. Linker overlay for the game-RAM region.
-7. Menu: shared rows plus `g_core->menu_rows()`; power profile per core.
+4. ✅ Audio: `audio_init / render / drain / extend_window / reset_window`.
+   Frame: `frame_begin / run_frame / set_frame_skip`.
+5. ✅ Paths (5a): system table in emu_core.h; `build_save_path()` and the
+   last-exit backdrop use `emu_dir()`. No resume-record change needed: a ROM
+   path's extension already says which system it is.
+   ➡️ `.sav` + save states (5b/5c) **moved to Phase 1**: GB's format has
+   GB-only parts (MBC3 clock tail, clock-only carts, Play Cartridge's folder
+   override, `save_state_matches_sav`), so design the interface once SMS Plus
+   gives a second real layout. GB saves stay on their proven path until then.
+6. ✅ Linker overlay: `.game_code` (shared: ROM loader) + `.game_core_gb` +
+   `.game_bss_gb`; core slices linked at a common address; `load_game_ram()`
+   copies `g_core`'s slice. +24 B SRAM (veneer groups). HW-validated.
+7. ✅ Menu: Color Palette gated on `g_emu_sys == EMU_SYS_GB`; Tilt D-Pad and
+   the tilt overlay use `g_core->uses_motion()` (GB: MBC7). Per-core power
+   profile moves to Phase 1 with the GG bench (§5).
 
 **Phase 1: Game Gear bring-up.**
 1. Licence audit (§8), then vendor the core under `ext/`.
 2. `EMU_BENCH` headless run: frame cost at 340 MHz on the heaviest GG titles.
    Go/no-go point.
 3. Video + input + audio (PSG with GG stereo, 738 samples/frame), then `.sav`,
-   then states, then turbo, then the power profile (§5).
+   then states (designing the save interface against GB + GG, Phase 0 5b/5c),
+   then turbo, then the power profile (§5).
+3a. Move the core slice load (`load_game_ram`) to after the ROM is chosen,
+   reloading when the system changes; set `g_emu_sys` from the ROM's
+   extension; add `.game_core_gg` / `.game_bss_gg` + NOCROSSREFS.
 4. Picker: `.gg` in `GG/`. Mapping: GG Start = START, GG 1 = B, GG 2 = A.
 5. Test order: Sonic the Hedgehog first (go/no-go bench + first playable). Then
    the other Sonic titles (heavier scrolling), a battery-save game to test `.sav`

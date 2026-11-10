@@ -1409,7 +1409,7 @@ restart_rom:
 #endif
 		}
 
-		const bool tilt_active = g_tilt_dpad != TILT_OFF && gb.mbc != 7;
+		const bool tilt_active = g_tilt_dpad != TILT_OFF && !g_core->uses_motion();
 
 		// MARK: - Idle check-in ("Still playing?")
 		// After GAME_CHECKIN_TIMEOUT_US with no button input, prompt the user;

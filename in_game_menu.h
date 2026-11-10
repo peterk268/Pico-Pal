@@ -718,9 +718,10 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
-    // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not on MBC7 carts,
-    // which already read the accelerometer as their own tilt sensor.
-    if (full && gb.mbc != 7) IG_PUT(((ig_menu_item_t){
+    // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not when the game reads
+    // the accelerometer itself (GB: MBC7 carts). Live menu only, so the Settings
+    // app -- where no core is loaded -- never asks.
+    if (full && !g_core->uses_motion()) IG_PUT(((ig_menu_item_t){
         "Tilt D-Pad          ", IG_ITEM_VALUE, ig_get_tilt_dpad_text,
         ig_tilt_dpad_next, ig_tilt_dpad_prev, ig_tilt_dpad_next, IG_ACT_NONE }));
 
@@ -749,7 +750,9 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     IG_PUT(((ig_menu_item_t){
         "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
-    IG_PUT(((ig_menu_item_t){
+    // GB only: the DMG colourisation palettes. Every other system draws its own
+    // colours. (IG_MENU_MAX is GB's count, the largest.)
+    if (g_emu_sys == EMU_SYS_GB) IG_PUT(((ig_menu_item_t){
         "Color Palette     ", IG_ITEM_VALUE, ig_get_palette_text,
         in_game_next_color_palette, in_game_prev_color_palette,
         in_game_next_color_palette, IG_ACT_NONE }));

@@ -133,6 +133,12 @@ static void gb_core_set_frame_skip(bool on)
 extern char __game_core_gb_start__[], __game_core_gb_end__[], __game_core_gb_source__[];
 extern char __game_bss_gb_start__[], __game_bss_gb_end__[];
 
+// MBC7 carts own the accelerometer (gb.h mbc7_get_accel).
+static bool gb_core_uses_motion(void)
+{
+	return gb.mbc == 7;
+}
+
 static const emu_core_t gb_core = {
 	.name      = "Game Boy",
 	.ram_code_start  = __game_core_gb_start__,
@@ -151,6 +157,7 @@ static const emu_core_t gb_core = {
 	.audio_extend_window = audio_extend_window,
 	.audio_reset_window  = audio_reset_window,
 #endif
+	.uses_motion = gb_core_uses_motion,
 };
 
 static const emu_core_t *const g_core = &gb_core;
