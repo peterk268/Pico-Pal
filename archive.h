@@ -1,18 +1,21 @@
 // archive.h — Settings > Archive: move games / songs out of sight and back.
 //
 // Archiving is a plain f_rename into an Archive sub-folder. Neither scanner
-// recurses (the ROM prefetch reads "" + "GBC", the music scan "music" + ""), so
-// a file in GBC/Archive or music/Archive simply drops out of both lists with no
-// filter anywhere. A same-volume rename only rewrites the directory entry, so it
+// recurses (the ROM prefetch reads "" + "GBC" + "GG", the music scan "music" +
+// ""), so a file in GBC/Archive, GG/Archive or music/Archive simply drops out
+// of both lists with no filter anywhere. A same-volume rename only rewrites the directory entry, so it
 // is instant for any file size, and FatFs carries the entry's timestamps across
 // -- a restored song keeps its "date added" for the Newest sort.
 //
-//   Games   live: "" + GBC/         archive: GBC/Archive     restore -> GBC/
-//   Music   live: music/ + ""       archive: music/Archive   restore -> music/
+//   GB games  live: "" + GBC/       archive: GBC/Archive     restore -> GBC/
+//   GG games  live: "" + GG/        archive: GG/Archive      restore -> GG/
+//   Music     live: music/ + ""     archive: music/Archive   restore -> music/
+// (Game Boy and Game Gear games are ONE list, as in the ROM picker; each goes
+// to its own system's folders, picked by its extension.)
 //
 // Restores never go back to the card root; that is deliberate tidying. Saves are
-// left where they are: build_save_path() keys GBC/Saves by the ROM's BASENAME,
-// so a restored game finds its save again. Music resume/queue survive through
+// left where they are: build_save_path() keys <system>/Saves by the ROM's
+// BASENAME, so a restored game finds its save again. Music resume/queue survive through
 // the v5 name hashes in mp3_resume_t.
 //
 // UI: one list per kind on the ROM picker's model -- 9-row pages, page dots in
@@ -43,21 +46,34 @@
 
 _Static_assert(ARC_MAX_FILES <= 65535, "the view is a uint16_t index array");
 
-#define ARC_DIR_ARCHIVE   2                   // dirs[] slot of the archive folder
+#define ARC_MAX_DIRS      5
 
 typedef struct {
-    const char *dirs[3];                      // [0], [1] scanned by the app; [2] archive
-    uint8_t     home;                         // dirs[] slot a restored file goes to
+    const char *dirs[ARC_MAX_DIRS];           // every folder this kind lives in
+    uint8_t     ndirs;
+    uint8_t     archive_mask;                 // bit d: dirs[d] is an archive folder
     bool      (*is_file)(const char *name);
+    // dirs[] slot a file of this NAME is archived to / restored to.
+    uint8_t   (*archive_dir)(const char *name);
+    uint8_t   (*home_dir)(const char *name);
     uint32_t    accent;
     const char *empty;                        // the only row when there are no files
 } arc_kind_t;
 
+// Games: GB and Game Gear, each to its own system's folders.
+static bool    arc_game_is_file(const char *n)     { return has_gb_extension(n) || has_gg_extension(n); }
+static uint8_t arc_game_archive_dir(const char *n) { return has_gg_extension(n) ? 4 : 2; }
+static uint8_t arc_game_home_dir(const char *n)    { return has_gg_extension(n) ? 3 : 1; }
 static const arc_kind_t arc_games = {
-    { "", "GBC", "GBC/Archive" }, 1, has_gb_extension, IG_MENU_ACCENT, "No games"
+    { "", "GBC", "GBC/Archive", "GG", "GG/Archive" }, 5, (1u << 2) | (1u << 4),
+    arc_game_is_file, arc_game_archive_dir, arc_game_home_dir, IG_MENU_ACCENT, "No games"
 };
+
+static uint8_t arc_music_archive_dir(const char *n) { (void)n; return 2; }
+static uint8_t arc_music_home_dir(const char *n)    { (void)n; return 0; }
 static const arc_kind_t arc_music = {
-    { MUSIC_DIR, "", MUSIC_DIR "/Archive" }, 0, has_audio_extension, MP3_MENU_ACCENT, "No music"
+    { MUSIC_DIR, "", MUSIC_DIR "/Archive" }, 3, (1u << 2),
+    has_audio_extension, arc_music_archive_dir, arc_music_home_dir, MP3_MENU_ACCENT, "No music"
 };
 
 typedef struct {
@@ -142,8 +158,9 @@ static bool arc_scan(const arc_kind_t *k) {
     if (ok) {
         static DIR     dir;
         static FILINFO fno;
-        for (uint8_t d = 0; d < 3 && s_arc_n < ARC_MAX_FILES; d++) {
-            // A missing folder (no Archive yet, no GBC/) is just empty.
+        for (uint8_t d = 0; d < k->ndirs && s_arc_n < ARC_MAX_FILES; d++) {
+            // A missing folder (no Archive yet, no GBC/ or GG/) is just empty.
+            const uint8_t arch = (uint8_t)((k->archive_mask >> d) & 1u);
             if (f_opendir(&dir, k->dirs[d]) != FR_OK) continue;
             while (s_arc_n < ARC_MAX_FILES &&
                    f_readdir(&dir, &fno) == FR_OK && fno.fname[0]) {
@@ -153,8 +170,7 @@ static bool arc_scan(const arc_kind_t *k) {
                 if (!k->is_file(fno.fname)) continue;
                 uint32_t off = arc_pool_add(fno.fname);
                 if (off == UINT32_MAX) break;
-                s_arc_ent[s_arc_n++] = (arc_entry_t){
-                    off, d, (uint8_t)(d == ARC_DIR_ARCHIVE), (uint8_t)(d == ARC_DIR_ARCHIVE), 0 };
+                s_arc_ent[s_arc_n++] = (arc_entry_t){ off, d, arch, arch, 0 };
             }
             f_closedir(&dir);
         }
@@ -307,8 +323,6 @@ static int arc_apply(lv_obj_t *hint_left) {
     if (!sd_mount_retry("archive")) {
         failed = todo;
     } else {
-        f_mkdir(k->dirs[ARC_DIR_ARCHIVE]);    // FR_EXIST is fine
-        f_mkdir(k->dirs[k->home]);
         static char src[2 * (FF_MAX_LFN + 1)], dst[2 * (FF_MAX_LFN + 1)];
         for (int i = 0; i < s_arc_n; i++) {
             arc_entry_t *e = &s_arc_ent[i];
@@ -318,7 +332,12 @@ static int arc_apply(lv_obj_t *hint_left) {
             lv_label_set_text_fmt(hint_left, "Moving %d/%d", done + failed + 1, todo);
             lv_refr_now(NULL);
 
-            const uint8_t to = e->want ? ARC_DIR_ARCHIVE : k->home;
+            const uint8_t to = e->want ? k->archive_dir(arc_name(e)) : k->home_dir(arc_name(e));
+            // Only the folders actually used get made (FR_EXIST is fine); a card
+            // with no Game Gear games never grows an empty GG/Archive. A system
+            // folder before its Archive, which lives inside it.
+            if (e->want) f_mkdir(k->dirs[k->home_dir(arc_name(e))]);
+            if (k->dirs[to][0]) f_mkdir(k->dirs[to]);
             arc_join(src, sizeof(src), k->dirs[e->dir], arc_name(e));
             FRESULT fr = arc_free_dest(dst, sizeof(dst), k->dirs[to], arc_name(e))
                          ? f_rename(src, dst) : FR_EXIST;

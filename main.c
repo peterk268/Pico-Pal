@@ -144,19 +144,39 @@ extern char __game_bss_start__[], __game_bss_end__[];
 // state stay at fixed SRAM addresses -- nothing here is malloc'd, so no heap
 // state can ever push them into PSRAM.
 //
-// GB is the only core, so its slice is loaded here, once, before the ROM picker.
-// With a second core the slice load moves to after the ROM is chosen (and
-// repeats when the system changes); the shared part must stay here, because the
-// picker itself runs the ROM loader from it. (Roadmap Phase 1.)
+// The shared part is loaded here, once, before the ROM picker -- the picker
+// runs the ROM loader from it. A core's slice is made resident when a ROM of
+// its system is about to start (emu_select_core); GB's is loaded up front too,
+// as before.
+static const emu_core_t *g_core_resident = NULL;   // whose slice is in SRAM now
+
+static void load_core_slice(const emu_core_t *core) {
+	memcpy(core->ram_code_start, core->ram_code_source,
+	       (size_t)(core->ram_code_end - core->ram_code_start));
+	memset(core->ram_bss_start, 0,
+	       (size_t)(core->ram_bss_end - core->ram_bss_start));
+	__dsb();
+	__isb();   // the copied code is executed next; don't run ahead of the writes
+	g_core_resident = core;
+}
+
 static void load_game_ram(void) {
 	memcpy(__game_code_start__, __game_code_source__,
 	       (size_t)(__game_code_end__ - __game_code_start__));
-	memcpy(g_core->ram_code_start, g_core->ram_code_source,
-	       (size_t)(g_core->ram_code_end - g_core->ram_code_start));
-	memset(g_core->ram_bss_start, 0,
-	       (size_t)(g_core->ram_bss_end - g_core->ram_bss_start));
-	__dsb();
-	__isb();   // the copied code is executed next; don't run ahead of the writes
+	load_core_slice(&gb_core);
+}
+
+// Point g_core at the core for the ROM just loaded (load_cart_rom_file set
+// g_emu_sys from its name) and make that core's slice the resident one. A
+// switch overwrites the other core's code and state, which is fine: nothing
+// of a core outlives its game (its state is zeroed and re-initialised), and
+// NOCROSSREFS (linker_custom.ld) keeps either from calling into the other.
+static void emu_select_core(void) {
+	g_core = (g_emu_sys == EMU_SYS_GG) ? &gg_core : &gb_core;
+	if (g_core_resident != g_core) {
+		printf("I core: %s slice resident\n", g_core->name);
+		load_core_slice(g_core);
+	}
 }
 
 // Every other app: hand the whole block to the SRAM heap as one contiguous run.
@@ -945,7 +965,26 @@ restart_rom:
     __atomic_store_n(&emu_active, true, __ATOMIC_RELEASE);
 
 
+	// MARK: - Core for this ROM
+	// load_cart_rom_file() set g_emu_sys from the ROM's name; make that core
+	// the running one (and its RAM slice resident) before anything calls it.
+	emu_select_core();
+
+	if (g_emu_sys == EMU_SYS_GG) {
+	// MARK: - Initialise GG context
+	// Fresh ROM: the core takes the image in `rom`. Restart Game: a console
+	// reset that keeps the cart RAM (gg_core.h gg_session_start).
+	if (!gg_session_start(rom_restarting)) goto out;
+	emu_btn = 0;
+	emu_btn_prev = 0;
+	putstdio("GG ");
+	// As on the GB path: a restart while Turbo / Battery Saving is on must
+	// keep skipping frames (a fresh load always starts in MODE_NORMAL).
+	if (rom_restarting && run_mode != MODE_NORMAL)
+		g_core->set_frame_skip(true);
+	} else {
 	// MARK: - Initialise GB context
+	// (Unchanged GB setup; kept unindented inside the else.)
 	// On a restart the existing cart-RAM block is kept: it holds the live
 	// battery save (a power cycle doesn't clear cart RAM on real hardware).
 	// Sized from the header -- 32KB SRAM normally, 64/128KB in PSRAM for the
@@ -1050,6 +1089,7 @@ restart_rom:
 	if (rom_restarting && run_mode != MODE_NORMAL)
 		g_core->set_frame_skip(true);
 #endif
+	} // GB context
 
     // MARK: - Audio Init
 #if ENABLE_SOUND
@@ -1091,7 +1131,7 @@ restart_rom:
 		if (auto_load_state || force_auto_load) {
 			bool load_success = false;
 			if (!cart_session || save_state_matches_sav(&gb, 0))
-				load_success = read_cart_save_state(&gb, 0, false);
+				load_success = g_core->load_state(0, false);
 
 			if (load_success && g_resume_tilt != TILT_OFF && active_rom_filename &&
 			    strncmp(active_rom_filename, last_filename_raw, FILENAME_MAX_LEN) == 0)
@@ -1100,12 +1140,12 @@ restart_rom:
 			// If auto-load fails, fall back to battery save
 			if (!load_success) {
 				printf("Auto load state failed.\n");
-				read_cart_ram_file(&gb, false);
+				g_core->load_battery(false);
 			}
 		} else {
 			// MARK: - Load Save File
 			// Auto-load disabled -> battery save only
-			read_cart_ram_file(&gb, false);
+			g_core->load_battery(false);
 		}
 #if ENABLE_CART_PORT
 		// Clock carts: whichever of the two just loaded, its clock registers
@@ -1148,7 +1188,7 @@ restart_rom:
 #if ENABLE_AUTO_SAVE
 	uint8_t save_wait_counter = 0;
 #endif
-	sync_gb_rtc(&gb);
+	if (g_core->clock_sync) g_core->clock_sync();   // GB: cart RTC / Gen 2 clock
 	// Tilt D-Pad presses for the game's NEXT frame (EMU_BTN_* mask). Never stored
 	// in emu_btn, so nothing but the core ever sees them; cleared every frame.
 	uint8_t tilt_btn = 0;
@@ -1184,7 +1224,7 @@ restart_rom:
 
 #if ENABLE_SDCARD
 			// save to sd card
-			write_cart_ram_file(&gb, true);
+			in_game_save_game(true);        // the core's battery save (.sav)
 			in_game_save_auto_state(true);
 #endif			
 #if LED_PHASE_OUT_PWR_DOWN
@@ -1224,14 +1264,14 @@ restart_rom:
 			// so we alternate between rtc and battery checks (each every 20s when both enabled)
 #if ENABLE_BAT_MONITORING
 			if (do_rtc_update) {
-				sync_gb_rtc(&gb);
+				if (g_core->clock_sync) g_core->clock_sync();
 				night_profile_tick(true); // auto day/night brightness (shares RTC tick)
 			} else {
 				process_bat_percent();
 			}
 			do_rtc_update = !do_rtc_update; // toggle for next round
 #else
-			sync_gb_rtc(&gb);
+			if (g_core->clock_sync) g_core->clock_sync();
 			night_profile_tick(true); // auto day/night brightness (shares RTC tick)
 #endif
         }
@@ -1249,7 +1289,7 @@ restart_rom:
 			decrease_button_brightness(MAX_BRIGHTNESS);
 			// sd busy handles lcd led turn off
 #if ENABLE_SDCARD
-			write_cart_ram_file(&gb, true);
+			in_game_save_game(true);        // the core's battery save (.sav)
 			in_game_save_auto_state(true);
 			// Mark that we died mid-game so next boot auto-resumes the previous ROM + state.
 			battery_resume_pending = true;
@@ -1385,7 +1425,7 @@ restart_rom:
 		// i2s_dma_write's drain-wait. Cheap no-op on frames with nothing dirty.
 		// Skipped while the in-game menu is up so we can't collide with the
 		// menu's own SD operations.
-		sram_autosave_tick(&gb, !g_in_game_menu);
+		if (g_emu_sys == EMU_SYS_GB) sram_autosave_tick(&gb, !g_in_game_menu);   // GB's .sav shadow
 #endif
 
 		// MARK: - Update buttons state
@@ -1680,7 +1720,7 @@ restart_rom:
 					ram_changed = false;
 					// save to sd card
 #if ENABLE_SDCARD				
-					write_cart_ram_file(&gb, false);
+					in_game_save_game(false);
 					in_game_save_auto_state(false);
 #endif
 				}
@@ -1802,7 +1842,7 @@ restart_rom:
 			free(rom);
 			rom = NULL;
 		}
-		gb_free_ram();   // SRAM or PSRAM block, whichever this game got
+		g_core->session_end();   // GB: cart RAM block; GG: core buffers
 		if (filename) {
 			free(filename);
 			filename = NULL;

@@ -291,6 +291,13 @@ void in_ram(render_reset)(void)
     {
         for (i = 0; i < 512 * 4; i++)
             cachePtr[i] = -1;
+        /* RP2350-GBC: free every slot too. With the index cleared first,
+           vramMarkTileDirty() below finds nothing to free, so the used flags
+           of a previous run stayed set; once all were set, getCache()'s
+           overflow path could never free one and spun forever. Only reachable
+           after a reset or state load, never at power-on. */
+        memset(cacheStoreUsed, 0, CACHEDTILES);
+        freePtr = 0;
         for (i = 0; i < 512; i++)
             vramMarkTileDirty(i);
     }

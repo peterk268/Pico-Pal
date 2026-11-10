@@ -139,6 +139,14 @@ static bool gb_core_uses_motion(void)
 	return gb.mbc == 7;
 }
 
+// Saves: the existing GB save code (sd.h), unchanged.
+static void gb_core_load_battery(bool hold)          { read_cart_ram_file(&gb, hold); }
+static void gb_core_save_battery(bool hold)          { write_cart_ram_file(&gb, hold); }
+static void gb_core_save_state(int slot, bool hold)  { write_cart_save_state(&gb, hold, slot); }
+static bool gb_core_load_state(int slot, bool hold)  { return read_cart_save_state(&gb, slot, hold); }
+// MBC3 cart clock / Gen 2 games: re-read the RTC (rtc.h).
+static void gb_core_clock_sync(void)                 { sync_gb_rtc(&gb); }
+
 static const emu_core_t gb_core = {
 	.name      = "Game Boy",
 	.ram_code_start  = __game_core_gb_start__,
@@ -158,6 +166,14 @@ static const emu_core_t gb_core = {
 	.audio_reset_window  = audio_reset_window,
 #endif
 	.uses_motion = gb_core_uses_motion,
+	.load_battery = gb_core_load_battery,
+	.save_battery = gb_core_save_battery,
+	.save_state   = gb_core_save_state,
+	.load_state   = gb_core_load_state,
+	.clock_sync   = gb_core_clock_sync,
+	.session_end  = gb_free_ram,   // cart RAM: SRAM or PSRAM block (global.h)
 };
 
-static const emu_core_t *const g_core = &gb_core;
+// The running core. Chosen per ROM by emu_select_core() (main.c), from the
+// system load_cart_rom_file() read off the ROM's name; GB until then.
+static const emu_core_t *g_core = &gb_core;

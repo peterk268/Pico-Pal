@@ -20,8 +20,9 @@ without porting each feature again.
   "GPL v2 or later" and fits under it. Write it into NOTICE.md when the first
   core is vendored.
 - **Order:** Phase 0 → Game Gear → native 320×288 prototype → Master System.
-- **Launcher:** one Games icon. The ROM picker shows a GBC / GG system tab only
-  when a `GG/` folder exists.
+- **Launcher:** one Games icon, and **one combined, alphabetical ROM list**
+  (changed 2026-11-10: no per-system tabs -- like music, all games in one
+  place; revisit if many more cores arrive). The extension shows the system.
 - **SD layout mirrors GBC exactly, with `GBC` → `GG`:**
   `GG/<rom>.gg`, `GG/Saves/<game>/` holding the `.sav`, the states and
   `screenshotN.png`, and `GG/last_exit.rgb565`. Anything that scans `GBC/Saves`
@@ -428,9 +429,29 @@ the game's own slowdown, confirmed by running MAME's Z80 on the same input
 (17.4%, same wait loop and stretches). Battery save: 5.3 ms x 340/180 =
 ~10 ms per frame at 180 MHz, so GG can keep audio and every frame there.
 Built: ext/smsplus (vendored), ext/z80 (ours, from superzazu), cores/gg (PSG,
-glue), gg_core.h (video hand-off), gg_bench.h, tools/gg_host (headless PC
-build: screenshots + WAV). Fixed on the way: LSB_FIRST (byte-swapped
+glue), gg_bench.h, tools/gg_host (headless PC build: screenshots + WAV,
+`--state-test`, `--turbo-test`). Fixed on the way: LSB_FIRST (byte-swapped
 background tiles), PSG DC offset, 227 -> 228 cycles per line.
+
+**Integrated 2026-11-10 (built, host-tested, NOT yet device-tested):**
+- `g_core` is chosen per ROM (`emu_select_core`, main.c) from `g_emu_sys`,
+  which `load_cart_rom_file()` sets from the extension; a core's RAM slice is
+  copied in only when the core changes.
+- `emu_core_t` gained `load_battery / save_battery / save_state / load_state`,
+  `clock_sync` (GB RTC tick; NULL for GG) and `session_end`. GB's are the old
+  sd.h functions; the in-game menu helpers, power-off, low battery and exit
+  all go through them. The GB setup block in main.c is unchanged (in an else).
+- gg_core.h: full adapter. Audio: turbo renders half-frames at double chip
+  time so the buffer played every other frame holds both (continuous
+  fast-forward); battery save stops PSG synthesis but keeps register writes.
+  Saves: GG/Saves/<game>/save.sav (32 KB, only if the game used its cart RAM)
+  and stateN.sta ('GGS1' header + a payload that refuses a mismatched build;
+  derived state rebuilt on load). Host round-trip: bit-identical 300 frames.
+- Tile cache placed in the region's GB-sized gaps while GG runs (463 tiles,
+  no heap); cart RAM is heap, where a GB session's cart RAM would be.
+- Picker: one list from root + GBC/ + GG/; backdrop follows the resume game.
+- Not yet: Archive for GG games; SMS-mode GG games (needs Phase 3 video);
+  per-core battery-save profile (GG could keep audio at 180 MHz).
 1. Licence audit (§8), then vendor the core under `ext/`.
 2. `EMU_BENCH` headless run: frame cost at 340 MHz on the heaviest GG titles.
    Go/no-go point.

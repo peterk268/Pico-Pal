@@ -35,7 +35,10 @@ extern "C" {
 typedef int16_t INT16;
 
 // Each tile takes up 8*8=64 bytes. We have 512 tiles * 4 attribs, so 2K tiles max.
-#define CACHEDTILES 512
+// How many the cache holds is decided at load time (cores/gg/gg_system.c puts
+// it in free space of the game-only RAM region): up to 512.
+extern int gg_cache_tiles;
+#define CACHEDTILES gg_cache_tiles
 
 extern int16 *cachePtr;                  /// [512 * 4];            // 512 * 4 *2    (tile+attr<<9) -> cache tile store index (i<<6); -1 if not cached
 extern uint8 *cacheStore;                // [CACHEDTILES * 64]; // Tile store

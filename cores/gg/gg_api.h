@@ -39,6 +39,9 @@ enum {
 bool gg_load(const uint8_t *rom, size_t size, bool game_gear, unsigned samples_per_frame);
 void gg_unload(void);
 
+/* Console reset (Restart Game): cart RAM is kept, as on the hardware. */
+void gg_reset(void);
+
 /* Emulate one frame. With render false the VDP still runs (interrupts,
  * collision) but no lines are drawn: turbo / battery-save frame skip. */
 void gg_run_frame(bool render);
@@ -54,8 +57,30 @@ uint32_t gg_debug_vint_pc(void);
  * $00); `pause` is the Master System PAUSE button (an NMI). */
 void gg_set_input(uint8_t pad, bool start, bool pause);
 
-/* Interleaved stereo int16 for the frame just run: samples_per_frame pairs. */
+/* Interleaved stereo int16 for the frame just run: samples_per_frame pairs.
+ * In turbo mode (gg_set_audio_turbo) each frame renders half as many samples
+ * at twice the chip time each, and this returns the LAST TWO frames back to
+ * back: call it every other frame for continuous, pitched-up fast-forward. */
 void gg_audio_frame(int16_t *stereo);
+void gg_set_audio_turbo(bool on);
+/* Battery save: false = keep applying sound-register writes but render
+ * silence (no synthesis). */
+void gg_set_audio_synth(bool on);
+
+/* Cart RAM (the battery save). gg_sram_in_use(): the game has switched its
+ * cart RAM on this session (or a .sav was loaded) -- only then is there a
+ * battery save to write. Call gg_sram_loaded() after filling it from a .sav. */
+uint8_t *gg_sram(size_t *size);
+bool gg_sram_in_use(void);
+void gg_sram_loaded(void);
+
+/* Save states. gg_state_save() streams the payload through `write` (false =
+ * abort); gg_state_load() takes the whole payload, checks it matches this
+ * build's layout, applies it and rebuilds everything derived from it. */
+typedef bool (*gg_io_fn)(void *ctx, const void *buf, size_t len);
+uint32_t gg_state_size(void);
+bool gg_state_save(gg_io_fn write, void *ctx);
+bool gg_state_load(const void *payload, size_t len);
 
 /* The 32-entry palette as RGB565 (red in the top bits, as the framebuffer
  * expects), at full precision -- 12-bit on the Game Gear. Raw: the front end
