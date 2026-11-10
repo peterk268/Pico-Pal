@@ -60,6 +60,7 @@
 #include "stack_probe.h"
 #include "leds.h"
 #include "gpu.h"
+#include "emu_core.h" /* emulator-core interface; gb.h implements it for GB */
 #include "gb.h"
 #if ENABLE_PSRAM
 #include "psram.h"
@@ -932,6 +933,11 @@ restart_rom:
 	}
 	ret = gb_init(&gb, &gb_rom_read, &gb_rom_read16, &gb_rom_read32,
 		      &gb_cart_ram_read, &gb_cart_ram_write, &gb_error, NULL);
+	// gb_init() released every button inside the core (joypad = 0xFF); start the
+	// front-end button state the same way. Buttons still held come back on the
+	// next IOX nINT read, exactly as they did when the core's byte was the state.
+	emu_btn = 0;
+	emu_btn_prev = 0;
 
 	// Enable the opcode-fetch fast path (WGB_ROM_FETCH_FAST in __gb_step_cpu). Valid
 	// only because `rom` is ONE flat malloc'd image, so gb_rom_read(gb, addr) is exactly
@@ -1114,10 +1120,9 @@ restart_rom:
 	uint8_t save_wait_counter = 0;
 #endif
 	sync_gb_rtc(&gb);
-	// Tilt D-Pad overlay state: the real D-pad bits it covered this frame.
-	bool tilt_overlaid = false;
-	bool tilt_real_left = true, tilt_real_right = true;
-	bool tilt_real_up = true, tilt_real_down = true;
+	// Tilt D-Pad presses for the game's NEXT frame (EMU_BTN_* mask). Never stored
+	// in emu_btn, so nothing but the core ever sees them; cleared every frame.
+	uint8_t tilt_btn = 0;
 	imu_tilt_t tilt = { 0 };
 	float tilt_pwm_acc = 1.0f;
 	bool tilt_recenter = false;
@@ -1262,6 +1267,11 @@ restart_rom:
 		// actually wrong. No-op on every other cart.
 		gen2_clock_poll(&gb);
 
+		// What the game sees this frame: the real buttons as of the end of last
+		// iteration (after any menu/gesture swallow) plus last iteration's Tilt
+		// D-Pad presses.
+		g_core->set_input(emu_btn | tilt_btn);
+
 		gb_run_frame_dualfetch(&gb);
 
 #if ENABLE_ESP
@@ -1361,41 +1371,33 @@ restart_rom:
 #endif
 
 		// MARK: - Update buttons state
-		// Take back last frame's Tilt D-Pad press first, so the edges and
-		// hotkeys below only ever see the real D-pad. (The D-pad is only
-		// re-read when the IOX raises nINT, so the overlay must not stick.)
-		if (tilt_overlaid) {
-			gb.direct.joypad_bits.left  = tilt_real_left;
-			gb.direct.joypad_bits.right = tilt_real_right;
-			gb.direct.joypad_bits.up    = tilt_real_up;
-			gb.direct.joypad_bits.down  = tilt_real_down;
-			tilt_overlaid = false;
-		}
-		// Store previous joypad states
-		prev_joypad_bits.up      = gb.direct.joypad_bits.up;
-		prev_joypad_bits.down    = gb.direct.joypad_bits.down;
-		prev_joypad_bits.left    = gb.direct.joypad_bits.left;
-		prev_joypad_bits.right   = gb.direct.joypad_bits.right;
-		prev_joypad_bits.a       = gb.direct.joypad_bits.a;
-		prev_joypad_bits.b       = gb.direct.joypad_bits.b;
-		prev_joypad_bits.start   = gb.direct.joypad_bits.start;
-		prev_joypad_bits.select  = gb.direct.joypad_bits.select;
-		// Read current joypad states
-		gb.direct.joypad_bits.select  = gpio_read(GPIO_B_SELECT);
+		// Last frame's Tilt D-Pad presses are spent (they were handed to the core
+		// above and never touched emu_btn), so the edges and hotkeys below only
+		// ever see the real buttons.
+		tilt_btn = 0;
+		emu_btn_prev = emu_btn;
+
+		// SELECT is a direct GPIO (active-low), read every frame.
+		if (!gpio_read(GPIO_B_SELECT)) emu_btn |=  EMU_BTN_SELECT;
+		else                           emu_btn &= (uint8_t)~EMU_BTN_SELECT;
 
 		bool iox_nint = gpio_read(GPIO_IOX_nINT);
 		if (!iox_nint) {
 			// Read IOX port 0
 			read_io_expander_states(0);
 
-			// Update joypad states with values from IOX
-			gb.direct.joypad_bits.up      = gpio_read(IOX_B_UP);
-			gb.direct.joypad_bits.down    = gpio_read(IOX_B_DOWN);
-			gb.direct.joypad_bits.left    = gpio_read(IOX_B_LEFT);
-			gb.direct.joypad_bits.right   = gpio_read(IOX_B_RIGHT);
-			gb.direct.joypad_bits.a       = gpio_read(IOX_B_A);
-			gb.direct.joypad_bits.b       = gpio_read(IOX_B_B);
-			gb.direct.joypad_bits.start   = gpio_read(IOX_B_START);
+			// The rest live on the IOX and are only re-read when it raises nINT;
+			// between interrupts they keep their last state. (IOX lines are
+			// active-low too.)
+			uint8_t b = emu_btn & EMU_BTN_SELECT;
+			if (!gpio_read(IOX_B_UP))    b |= EMU_BTN_UP;
+			if (!gpio_read(IOX_B_DOWN))  b |= EMU_BTN_DOWN;
+			if (!gpio_read(IOX_B_LEFT))  b |= EMU_BTN_LEFT;
+			if (!gpio_read(IOX_B_RIGHT)) b |= EMU_BTN_RIGHT;
+			if (!gpio_read(IOX_B_A))     b |= EMU_BTN_A;
+			if (!gpio_read(IOX_B_B))     b |= EMU_BTN_B;
+			if (!gpio_read(IOX_B_START)) b |= EMU_BTN_START;
+			emu_btn = b;
 
 #if ENABLE_ESP
 			// nINT is shared across both IOX ports: a Port1-sourced ESP event
@@ -1409,16 +1411,13 @@ restart_rom:
 
 		// MARK: - Idle check-in ("Still playing?")
 		// After GAME_CHECKIN_TIMEOUT_US with no button input, prompt the user;
-		// any button resumes, otherwise the device auto-sleeps. (joypad_bits are
-		// active-low, so a 0 on any line means that button is currently held.)
+		// any button resumes, otherwise the device auto-sleeps. (Real buttons
+		// only -- a Tilt D-Pad press is not the player touching the device.)
 		{
 			static uint64_t last_input_us = 0;
 			uint64_t ig_now = time_us_64();
 			if (last_input_us == 0) last_input_us = ig_now;
-			bool any_btn = !(gb.direct.joypad_bits.up && gb.direct.joypad_bits.down &&
-			                 gb.direct.joypad_bits.left && gb.direct.joypad_bits.right &&
-			                 gb.direct.joypad_bits.a && gb.direct.joypad_bits.b &&
-			                 gb.direct.joypad_bits.start && gb.direct.joypad_bits.select);
+			bool any_btn = emu_btn != 0;
 			if (any_btn) {
 				last_input_us = ig_now;
 			} else if (g_idle_checkin &&
@@ -1468,14 +1467,8 @@ restart_rom:
 						in_game_menu();
 						// Invalidate button edges like the SELECT+START path so
 						// stale combos don't fire on return from the menu.
-						gb.direct.joypad_bits.start  = true;
-						gb.direct.joypad_bits.select = true;
-						prev_joypad_bits.start       = true;
-						prev_joypad_bits.select      = true;
-						gb.direct.joypad_bits.b      = true;
-						prev_joypad_bits.b           = true;
-						gb.direct.joypad_bits.a      = true;
-						prev_joypad_bits.a           = true;
+						emu_btn_swallow(EMU_BTN_START | EMU_BTN_SELECT |
+						                EMU_BTN_B | EMU_BTN_A);
 						last_input_us = time_us_64();  // menu counts as activity
 						if (g_request_exit_to_rom_selector) {
 							g_request_exit_to_rom_selector = false;
@@ -1505,13 +1498,12 @@ restart_rom:
 					last_cam_poll_us = ig_now;
 					if (imu_cam_ensure_ready()) imu_cam_poll();
 				}
-				if (!gb.direct.joypad_bits.a && prev_joypad_bits.a &&
-				    gb.direct.joypad_bits.select && gb.direct.joypad_bits.start &&
+				if (emu_pressed(EMU_BTN_A) &&
+				    !emu_held(EMU_BTN_SELECT | EMU_BTN_START) &&
 				    imu_cam_shutter_open()) {
 					imu_cam_shutter_used();
 					in_game_screenshot();
-					gb.direct.joypad_bits.a = true;
-					prev_joypad_bits.a      = true;
+					emu_btn_swallow(EMU_BTN_A);
 					last_input_us = time_us_64();
 				}
 			}
@@ -1520,41 +1512,34 @@ restart_rom:
 
 		// MARK: - Hotkeys
 		// (select + * combo)
-		if(!gb.direct.joypad_bits.select) {
+		if (emu_held(EMU_BTN_SELECT)) {
 #if ENABLE_SOUND
-			if(!gb.direct.joypad_bits.up && prev_joypad_bits.up) {
+			if(emu_pressed(EMU_BTN_UP)) {
 				/* select + up: increase sound volume */
 				// i2s_increase_volume(&i2s_config);
 				in_game_increase_lcd_brightness();
 			}
-			if(!gb.direct.joypad_bits.down && prev_joypad_bits.down) {
+			if(emu_pressed(EMU_BTN_DOWN)) {
 				/* select + down: decrease sound volume */
 				// i2s_decrease_volume(&i2s_config);
 				in_game_decrease_lcd_brightness();
 			}
 #endif
-			if(!gb.direct.joypad_bits.right && prev_joypad_bits.right) {
+			if(emu_pressed(EMU_BTN_RIGHT)) {
 				/* select + right: increase button led brightness */
 				in_game_increase_button_brightness();
 			}
-			if(!gb.direct.joypad_bits.left && prev_joypad_bits.left) {
+			if(emu_pressed(EMU_BTN_LEFT)) {
 				/* select + left: decrease button led brightness */
 				in_game_decrease_button_brightness();
 			}
 
 			// in game menu
-			if(!gb.direct.joypad_bits.start && prev_joypad_bits.start) {
+			if(emu_pressed(EMU_BTN_START)) {
 				in_game_menu();
 				// we need to invalidate the previous button press of start + select and now b and now a with load state
-				gb.direct.joypad_bits.start = true;
-				gb.direct.joypad_bits.select = true;
-				prev_joypad_bits.start = true;
-				prev_joypad_bits.select = true;
-
-				gb.direct.joypad_bits.b = true;
-				prev_joypad_bits.b = true;
-				gb.direct.joypad_bits.a = true;
-				prev_joypad_bits.a = true;
+				emu_btn_swallow(EMU_BTN_START | EMU_BTN_SELECT |
+				                EMU_BTN_B | EMU_BTN_A);
 
 				// Check if we need to exit to ROM selector
 				if (g_request_exit_to_rom_selector) {
@@ -1570,43 +1555,43 @@ restart_rom:
 				}
 			}
 
-			if(!gb.direct.joypad_bits.a && prev_joypad_bits.a) {
+			if(emu_pressed(EMU_BTN_A)) {
 				/* select + A: enable/disable frame-skip => fast-forward */
 				ig_toggle_fast_forward();
 			}
-			if (!gb.direct.joypad_bits.b && prev_joypad_bits.b) {
+			if (emu_pressed(EMU_BTN_B)) {
 				/* select + B: Save game ram*/
 				in_game_save_game(false);
 			}
 		}
 		// Start + combo
-		if(!gb.direct.joypad_bits.start) {
+		if (emu_held(EMU_BTN_START)) {
 			// Step up wash out
-			if (!gb.direct.joypad_bits.up && prev_joypad_bits.up) {
+			if (emu_pressed(EMU_BTN_UP)) {
 				in_game_increase_washout();
 			}
 			// Step down wash out 
-			if (!gb.direct.joypad_bits.down && prev_joypad_bits.down) {
+			if (emu_pressed(EMU_BTN_DOWN)) {
 				in_game_decrease_washout();
 			}
 			
 			// Save State
-			if (!gb.direct.joypad_bits.left && prev_joypad_bits.left) {
+			if (emu_pressed(EMU_BTN_LEFT)) {
 				in_game_save_state();
 			}
 			// Load State 
-			if (!gb.direct.joypad_bits.right && prev_joypad_bits.right) {
+			if (emu_pressed(EMU_BTN_RIGHT)) {
 				in_game_load_state();
 			}
 
 			// But currently getting like 125mW down from 195mW so it's a good start.
-			if (!gb.direct.joypad_bits.a && prev_joypad_bits.a) {
+			if (emu_pressed(EMU_BTN_A)) {
 				/* start + A: Battery Saving Mode*/
 				ig_toggle_battery_save();
 			}
 
 			// Screenshot
-			if (!gb.direct.joypad_bits.b && prev_joypad_bits.b) {
+			if (emu_pressed(EMU_BTN_B)) {
 				in_game_screenshot();
 			}
 		}
@@ -1614,13 +1599,12 @@ restart_rom:
 		// MARK: - Tilt D-Pad
 		// Rolling the device steers LEFT/RIGHT for the game (and tipping it
 		// presses UP/DOWN in L/R+U/D). Applied after the hotkeys so no SELECT/START
-		// combo sees a tilt, and taken back at the top of the next button read.
+		// combo sees a tilt; tilt_btn goes to the core with the next frame only.
 		// A real D-pad press on the same axis wins outright.
 		if (tilt_active) {
 			// A real UP/DOWN press re-centres tilt UP/DOWN on the current grip.
 			// Latched: the press may land between two IMU polls.
-			if ((!gb.direct.joypad_bits.up   && prev_joypad_bits.up) ||
-			    (!gb.direct.joypad_bits.down && prev_joypad_bits.down))
+			if (emu_pressed(EMU_BTN_UP) || emu_pressed(EMU_BTN_DOWN))
 				tilt_recenter = true;
 			uint64_t tilt_now = time_us_64();
 			if (tilt_now - last_tilt_poll_us >= IMU_TILT_POLL_US) {
@@ -1644,23 +1628,12 @@ restart_rom:
 			} else {
 				tilt_pwm_acc = 1.0f;
 			}
-			bool real_lr = !gb.direct.joypad_bits.left || !gb.direct.joypad_bits.right;
-			bool real_ud = !gb.direct.joypad_bits.up   || !gb.direct.joypad_bits.down;
-			if ((steer_press && !real_lr) || (tilt.pitch && !real_ud)) {
-				tilt_real_left  = gb.direct.joypad_bits.left;
-				tilt_real_right = gb.direct.joypad_bits.right;
-				tilt_real_up    = gb.direct.joypad_bits.up;
-				tilt_real_down  = gb.direct.joypad_bits.down;
-				tilt_overlaid   = true;
-				if (steer_press && !real_lr) {
-					if (tilt.steer < 0) gb.direct.joypad_bits.left  = false;
-					else                gb.direct.joypad_bits.right = false;
-				}
-				if (tilt.pitch && !real_ud) {
-					if (tilt.pitch > 0) gb.direct.joypad_bits.up   = false;
-					else                gb.direct.joypad_bits.down = false;
-				}
-			}
+			bool real_lr = emu_held(EMU_BTN_LEFT | EMU_BTN_RIGHT);
+			bool real_ud = emu_held(EMU_BTN_UP   | EMU_BTN_DOWN);
+			if (steer_press && !real_lr)
+				tilt_btn |= (tilt.steer < 0) ? EMU_BTN_LEFT : EMU_BTN_RIGHT;
+			if (tilt.pitch && !real_ud)
+				tilt_btn |= (tilt.pitch > 0) ? EMU_BTN_UP : EMU_BTN_DOWN;
 		}
 
 #if ENABLE_FRAME_DEBUGGING

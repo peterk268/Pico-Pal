@@ -1,0 +1,48 @@
+#pragma once
+// ================================================================
+// Emulator-core interface (docs/multi-core-roadmap.md §2)
+//
+// The front end (games loop, in-game menu, saves, video) talks to the running
+// core only through g_core. Phase 0 grows this one piece at a time with GB as
+// the only core; each piece must leave GBC behaviour byte-for-byte unchanged.
+// ================================================================
+
+#include <stdint.h>
+#include <stdbool.h>
+
+// MARK: - Front-end buttons
+// ACTIVE-HIGH (1 = held) -- the opposite of the GB core's joypad byte. The bit
+// positions match walnut's JOYPAD_* so the GB adapter is one inverted store;
+// every other core maps from these.
+enum {
+	EMU_BTN_A      = 0x01,
+	EMU_BTN_B      = 0x02,
+	EMU_BTN_SELECT = 0x04,
+	EMU_BTN_START  = 0x08,
+	EMU_BTN_RIGHT  = 0x10,
+	EMU_BTN_LEFT   = 0x20,
+	EMU_BTN_UP     = 0x40,
+	EMU_BTN_DOWN   = 0x80,
+};
+
+// The REAL buttons only. Synthetic presses (the Tilt D-Pad) are ORed in on the
+// way into the core and never stored here, so hotkeys, edge detection, idle
+// detection and gestures always see what the player is actually holding.
+static uint8_t emu_btn;       // this frame
+static uint8_t emu_btn_prev;  // last frame
+
+// True if ANY button in `b` is held.
+static inline bool emu_held(uint8_t b)    { return (emu_btn & b) != 0; }
+// Rising edge (pressed this frame, not last frame). Use with ONE button.
+static inline bool emu_pressed(uint8_t b) { return (emu_btn & b) && !(emu_btn_prev & b); }
+// Swallow buttons: treat them as released this frame AND last frame, so no edge
+// fires from them and the core doesn't see them -- used after a menu or gesture
+// consumed the press. They come back on the next real read (IOX nINT).
+static inline void emu_btn_swallow(uint8_t b) { emu_btn &= (uint8_t)~b; emu_btn_prev &= (uint8_t)~b; }
+
+// MARK: - Core vtable
+typedef struct emu_core {
+	const char *name;
+	// Buttons the game sees for the next frame (active-high EMU_BTN_* mask).
+	void (*set_input)(uint8_t buttons);
+} emu_core_t;
