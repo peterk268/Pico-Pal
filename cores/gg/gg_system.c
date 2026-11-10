@@ -19,7 +19,8 @@ t_bitmap bitmap GG_BSS(bitmap);
 t_snd    snd GG_BSS(snd);
 t_cart   cart GG_BSS(cart);
 t_input  input GG_BSS(input);
-uint8_t  smsBufferLine[SMS_WIDTH] GG_BSS(smsBufferLine);
+/* Word-aligned: the front end copies lines out a word at a time. */
+uint8_t  smsBufferLine[SMS_WIDTH] __attribute__((aligned(4))) GG_BSS(smsBufferLine);
 uint8_t *cpu_readmap[8] GG_BSS(cpu_readmap);
 uint8_t *cpu_writemap[8] GG_BSS(cpu_writemap);
 
@@ -125,9 +126,17 @@ void sms_palette_syncSG(int index)
 }
 
 /* ---- Video -------------------------------------------------------------- */
+extern int render_frame_h;   /* render.c */
+
 void in_ram(sms_render_line)(int line, const uint8_t *buffer)
 {
-	if (!IS_GG) return;   /* Master System output needs the 320-wide mode (roadmap Phase 3) */
+	if (!IS_GG) {
+		/* Master System: the full 256-pixel line, lines 0..render_frame_h-1
+		   (the front end scales it, gpu.h INDEXED FRAMES). */
+		if (line >= 0 && line < render_frame_h)
+			sms_line_out((unsigned)line, buffer, (unsigned)render_frame_h);
+		return;
+	}
 	line -= 24;           /* the GG window is active lines 24..167 */
 	if (line < 0 || line >= GG_SCREEN_H) return;
 	gg_line_out((unsigned)line, buffer ? buffer + 48 : NULL);   /* ...and columns 48..207 */

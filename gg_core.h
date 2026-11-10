@@ -1,9 +1,13 @@
 // ================================================================
-// Game Gear core adapter: implements emu_core.h for cores/gg (gg_api.h).
+// Game Gear + Master System core adapter: implements emu_core.h for cores/gg
+// (gg_api.h), which runs both systems.
 //
 // The GG twin of gb_core.h: video hand-off, input, frame skip, audio (incl.
 // turbo and battery save), battery saves, save states and the session start.
-// docs/multi-core-roadmap.md Phase 1.
+// docs/multi-core-roadmap.md Phase 1. The Master System (Phase 3b) shares all
+// of it except the picture -- 256 wide, handed over as indexed frames that
+// core1 scales (gpu.h INDEXED FRAMES) -- the input (PAUSE) and the session
+// start: two emu_core_t instances, gg_core and sms_core, over one code slice.
 // ================================================================
 #include "cores/gg/gg_api.h"
 
@@ -56,6 +60,71 @@ gg_line_out(unsigned line, const uint8_t *idx)
 		dst[x + 7] = gg_fb_pal[idx[x + 7] & 0x1F];
 	}
 }
+
+#if NATIVE_320_OUTPUT
+// Master System: each line goes into the indexed frame being drawn, with its
+// palette bank (gpu.h INDEXED FRAMES). The frame is opened by its first line
+// and published by sms_core_run_frame().
+static fb_idx_t *sms_fb        GG_FB_BSS(sms_fb);         // frame being drawn (NULL = none open)
+static uint8_t   sms_bank      GG_FB_BSS(sms_bank);       // palette bank lines go to now
+static uint32_t  sms_bank_epoch GG_FB_BSS(sms_bank_epoch); // gg_palette_epoch() the bank holds
+
+// gg_fb_pal from the core's palette (shared with the GG path's cache keys).
+static void __attribute__((noinline, section(".game_core_gg.sms_pal_refresh")))
+sms_pal_refresh(uint32_t epoch)
+{
+	const uint16_t *raw = gg_palette();
+	for (int i = 0; i < 32; i++) gg_fb_pal[i] = cgb_wash_rgb565(raw[i]);
+	gg_fb_pal_epoch = epoch;
+	gg_fb_pal_wash  = wash_out_level;
+	gg_fb_pal_warm  = active_warmth;
+}
+
+void __attribute__((section(".game_core_gg.sms_line_out")))
+sms_line_out(unsigned line, const uint8_t *idx, unsigned height)
+{
+	const uint32_t epoch = gg_palette_epoch();
+	const bool pal_changed = epoch != gg_fb_pal_epoch || wash_out_level != gg_fb_pal_wash ||
+	                         active_warmth != gg_fb_pal_warm;
+	if (!sms_fb) {
+		// First line of a frame: bank 0 holds the palette it starts with.
+		sms_fb = fb_idx_frame_begin(height);
+		if (pal_changed) sms_pal_refresh(epoch);
+		sms_bank = 0;
+		memcpy(sms_fb->lut, gg_fb_pal, sizeof(gg_fb_pal));
+		sms_bank_epoch = epoch;
+	} else if (pal_changed || epoch != sms_bank_epoch) {
+		// Palette changed mid-frame (raster effect): the lines from here on
+		// get the next bank. Past the 8th change they share the last one.
+		if (pal_changed) sms_pal_refresh(epoch);
+		if (sms_bank < 7) sms_bank++;
+		memcpy(sms_fb->lut + sms_bank * 32u, gg_fb_pal, sizeof(gg_fb_pal));
+		sms_bank_epoch = epoch;
+	}
+	if (line >= sms_fb->src_h) return;
+
+	uint32_t *dst = (uint32_t *)fb_idx_row(sms_fb, line);
+	const uint32_t bank = (uint32_t)sms_bank * 0x20202020u;   // bank << 5 in every byte
+	if (!idx) {
+		for (unsigned i = 0; i < SMS_SCREEN_W / 4; i++) dst[i] = bank;
+		return;
+	}
+	const uint32_t *src = (const uint32_t *)idx;   // smsBufferLine is word-aligned
+	for (unsigned i = 0; i < SMS_SCREEN_W / 4; i += 4) {
+		dst[i + 0] = (src[i + 0] & 0x1F1F1F1Fu) | bank;
+		dst[i + 1] = (src[i + 1] & 0x1F1F1F1Fu) | bank;
+		dst[i + 2] = (src[i + 2] & 0x1F1F1F1Fu) | bank;
+		dst[i + 3] = (src[i + 3] & 0x1F1F1F1Fu) | bank;
+	}
+}
+_Static_assert(SMS_SCREEN_MAX_H <= FB_IDX_MAX_H && SMS_SCREEN_W == FB_IDX_W,
+               "the Master System picture fits an indexed frame");
+#else
+void sms_line_out(unsigned line, const uint8_t *idx, unsigned height)
+{
+	(void)line; (void)idx; (void)height;   // no SMS picture without NATIVE_320_OUTPUT
+}
+#endif
 #endif
 
 // ---- Input / frame / audio ---------------------------------------------
@@ -75,6 +144,19 @@ static void gg_core_set_input(uint8_t b)
 	gg_set_input(pad, (b & EMU_BTN_START) != 0, false);
 }
 
+// Master System: same pad; the console's PAUSE button (an NMI) is START.
+static void sms_core_set_input(uint8_t b)
+{
+	uint8_t pad = 0;
+	if (b & EMU_BTN_UP)    pad |= GG_PAD_UP;
+	if (b & EMU_BTN_DOWN)  pad |= GG_PAD_DOWN;
+	if (b & EMU_BTN_LEFT)  pad |= GG_PAD_LEFT;
+	if (b & EMU_BTN_RIGHT) pad |= GG_PAD_RIGHT;
+	if (b & EMU_BTN_B)     pad |= GG_PAD_1;
+	if (b & EMU_BTN_A)     pad |= GG_PAD_2;
+	gg_set_input(pad, false, (b & EMU_BTN_START) != 0);
+}
+
 static void gg_core_frame_begin(void) { }   // no wall-clock hardware on the GG
 
 static void gg_core_run_frame(void)
@@ -87,6 +169,22 @@ static void gg_core_run_frame(void)
 	gg_run_frame(render);
 #if ENABLE_LCD
 	if (render) fb_publish_frame();
+#endif
+}
+
+static void sms_core_run_frame(void)
+{
+	bool render = true;
+	if (gg_fskip) {
+		gg_fphase = !gg_fphase;
+		render = gg_fphase;
+	}
+#if ENABLE_LCD && NATIVE_320_OUTPUT
+	sms_fb = NULL;
+	gg_run_frame(render);
+	if (render && sms_fb) fb_idx_publish();
+#else
+	gg_run_frame(render);
 #endif
 }
 
@@ -198,7 +296,19 @@ static void gg_core_save_battery(bool hold_sd_busy)
 {
 	// Only a game that switched its cart RAM on has a battery save; most GG
 	// games have none, and writing 32 KB of zeroes for them would be noise.
-	if (!gg_sram_in_use()) return;
+	// The LCD contract still holds with nothing to write: hold_sd_busy false
+	// means the LCD is RUNNING when this returns, as after every GB save. Exit
+	// & Save relies on it -- the auto-state and backdrop before it leave the
+	// LCD shut down (hold_sd_busy true) for this call to bring back; returning
+	// early left core1 parked into the picker, which hung (watchdog, BOOTLOG
+	// "HANG stage=DISPATCH"). shutdown_lcd() is a no-op on a panel already off.
+	if (!gg_sram_in_use()) {
+		if (!hold_sd_busy) {
+			shutdown_lcd(false, false);
+			start_lcd(false, false);
+		}
+		return;
+	}
 	gg_sd_job_t j;
 	if (gg_sd_open(&j, SAVE_BATTERY, -1, FA_CREATE_ALWAYS | FA_WRITE)) {
 		size_t size = 0;
@@ -255,19 +365,43 @@ static bool gg_core_load_state(int slot, bool hold_sd_busy)
 
 // Fresh ROM: hand the image to the core. Restart Game: a console reset that
 // keeps the cart RAM (the battery save), as the GB path keeps its cart RAM.
-static bool gg_session_start(bool restarting)
+// The Master System also switches the scan-out to indexed frames (Restart Game
+// left it there: fb_clear_front() ended it to blank the picture).
+static bool gg_session_start(bool restarting, bool game_gear)
 {
 	gg_fskip = false;
 	gg_fphase = false;
+	if (!game_gear) {
+#if ENABLE_LCD && NATIVE_320_OUTPUT
+		sms_fb = NULL;
+		if (!fb_idx_begin()) {
+			printf("E SMS: no indexed framebuffers\n");
+			return false;
+		}
+#else
+		printf("E SMS needs NATIVE_320_OUTPUT (settings.h)\n");
+		return false;
+#endif
+	}
 	if (restarting) {
 		gg_reset();
 		return true;
 	}
-	if (!gg_load(rom, g_rom_size, true, AUDIO_SAMPLES)) {
+	if (!gg_load(rom, g_rom_size, game_gear, AUDIO_SAMPLES)) {
 		printf("E gg_load failed (%lu-byte ROM)\n", (unsigned long)g_rom_size);
 		return false;
 	}
 	return true;
+}
+
+// Leaving the game: free the core's buffers; the Master System also hands the
+// scan-out back to the 160x144 RGB frames.
+static void sms_core_session_end(void)
+{
+#if ENABLE_LCD && NATIVE_320_OUTPUT
+	fb_idx_end();
+#endif
+	gg_unload();
 }
 
 // The GG core's slice of the game-only RAM region (linker_custom.ld).
@@ -297,4 +431,30 @@ static const emu_core_t gg_core = {
 	.load_state   = gg_core_load_state,
 	.clock_sync   = NULL,
 	.session_end  = gg_unload,
+};
+
+// Master System: the same core and code slice; picture, PAUSE and session differ.
+static const emu_core_t sms_core = {
+	.name = "Master System",
+	.ram_code_start  = __game_core_gg_start__,
+	.ram_code_end    = __game_core_gg_end__,
+	.ram_code_source = __game_core_gg_source__,
+	.ram_bss_start   = __game_bss_gg_start__,
+	.ram_bss_end     = __game_bss_gg_end__,
+	.set_input      = sms_core_set_input,
+	.frame_begin    = gg_core_frame_begin,
+	.run_frame      = sms_core_run_frame,
+	.set_frame_skip = gg_core_set_frame_skip,
+	.audio_init          = gg_core_audio_init,
+	.audio_render        = gg_core_audio_render,
+	.audio_drain         = gg_core_audio_drain,
+	.audio_extend_window = gg_core_audio_extend_window,
+	.audio_reset_window  = gg_core_audio_reset_window,
+	.uses_motion  = gg_core_uses_motion,
+	.load_battery = gg_core_load_battery,
+	.save_battery = gg_core_save_battery,
+	.save_state   = gg_core_save_state,
+	.load_state   = gg_core_load_state,
+	.clock_sync   = NULL,
+	.session_end  = sms_core_session_end,
 };

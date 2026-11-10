@@ -25,6 +25,7 @@
 typedef enum {
 	EMU_SYS_GB = 0,
 	EMU_SYS_GG,
+	EMU_SYS_SMS,
 	EMU_SYS_COUNT
 } emu_sys_t;
 
@@ -35,6 +36,7 @@ typedef struct {
 static const emu_sys_info_t emu_sys_info[EMU_SYS_COUNT] = {
 	[EMU_SYS_GB] = { .dir = "GBC" },
 	[EMU_SYS_GG] = { .dir = "GG" },
+	[EMU_SYS_SMS] = { .dir = "SMS" },
 };
 
 // The system of the game being played (or about to be): set from the ROM's
@@ -44,7 +46,8 @@ static emu_sys_t g_emu_sys = EMU_SYS_GB;
 
 static inline const char *emu_dir(void) { return emu_sys_info[g_emu_sys].dir; }
 
-// ".gg" (any case) -> Game Gear; everything else the picker lists is GB.
+// ".gg" -> Game Gear, ".sms" -> Master System (any case); everything else the
+// picker lists is GB.
 static inline emu_sys_t emu_sys_from_path(const char *path)
 {
 	size_t n = 0;
@@ -52,14 +55,18 @@ static inline emu_sys_t emu_sys_from_path(const char *path)
 	if (n >= 3 && path[n - 3] == '.' &&
 	    (path[n - 2] | 0x20) == 'g' && (path[n - 1] | 0x20) == 'g')
 		return EMU_SYS_GG;
+	if (n >= 4 && path[n - 4] == '.' && (path[n - 3] | 0x20) == 's' &&
+	    (path[n - 2] | 0x20) == 'm' && (path[n - 1] | 0x20) == 's')
+		return EMU_SYS_SMS;
 	return EMU_SYS_GB;
 }
 
 // MARK: - Frame size
-// The game frame every core hands to the front end, and the size of the
-// triple-buffered framebuffer_t that core1 scans out (gpu.h). Every system
-// renders into 160x144 until the native 320x288 output mode (roadmap Phase 3a);
-// the UI surface (lvgl_fb, DISP_HOR_RES x DISP_VER_RES) is the same size today.
+// The RGB565 game frame (GB, GG) and the size of the triple-buffered
+// framebuffer_t that core1 scans out doubled to 320x288 (gpu.h); the UI surface
+// (lvgl_fb, DISP_HOR_RES x DISP_VER_RES) is the same size. Wider systems (SMS,
+// later NES) hand over 8-bit indexed frames instead (gpu.h INDEXED FRAMES,
+// NATIVE_320_OUTPUT).
 #define EMU_FB_W 160
 #define EMU_FB_H 144
 

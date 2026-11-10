@@ -149,6 +149,16 @@
 #define SCANVIDEO_FEED_IRQ_ON_CORE1 1
 
 #define DISPLAY_SCALE 2
+// Native 320-wide output (roadmap Phase 3a). 1: the DPI mode is 320 pixels wide
+// with xscale 1 for EVERY app, and core1 doubles the 160-wide game frame / UI
+// surface itself (render_scanline) -- the same picture the PIO's xscale 2 gives,
+// but the scan-out can now also show frames wider than 160 (Master System, NES:
+// 8-bit indexed frames scaled 5:4 by core1, gpu.h "INDEXED FRAMES"). Costs core1
+// ~1k cycles per line and doubles the scanline DMA (320 -> 640 B per line).
+// 0: the old 160-wide mode (no SMS / NES picture: their sessions refuse to start).
+#ifndef NATIVE_320_OUTPUT
+#define NATIVE_320_OUTPUT 1
+#endif
 #define USE_IPS_LCD 1
 #define ENABLE_FRAME_DEBUGGING 0
 #define ENABLE_FPS_MONITORING 1

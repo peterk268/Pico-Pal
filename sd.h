@@ -2076,16 +2076,19 @@ cleanup:
 // Collect the distinct RGB565 values in the frame, ascending. Returns the entry
 // count, or -1 if the image needs more than 256 colors / the scratch bitmap
 // wouldn't allocate -- either way the caller falls back to truecolor.
-static int screenshot_build_palette(const framebuffer_t *fb, uint16_t *pal565) {
+// Reads the frame on screen through gpu.h's frame view (fb_view_*), so it works
+// for the 160x144 RGB frames and the Master System's indexed ones alike.
+static int screenshot_build_palette(int w, int h, uint16_t *rowpix, uint16_t *pal565) {
     // 64Ki 1-bit flags = 8KB, so "have I seen this color" is O(1) instead of a
     // linear rescan of the palette for all 23040 pixels.
     uint32_t *seen = (uint32_t *)calloc(65536u / 32u, sizeof(uint32_t));
     if (!seen) return -1;
 
     int n = 0;
-    for (int y = 0; y < EMU_FB_H; y++) {
-        for (int x = 0; x < EMU_FB_W; x++) {
-            uint16_t v = unwarm_rgb565(fb->data[y][x]);
+    for (int y = 0; y < h; y++) {
+        fb_view_row(y, rowpix);
+        for (int x = 0; x < w; x++) {
+            uint16_t v = unwarm_rgb565(rowpix[x]);
             uint32_t word = (uint32_t)v >> 5, bit = 1u << (v & 31);
             if (seen[word] & bit) continue;
             seen[word] |= bit;
@@ -2114,13 +2117,14 @@ static inline uint8_t screenshot_pal_index(const uint16_t *pal, int n, uint16_t 
 }
 
 // ------------------------------------------------------------
-// Main: Write screenshot PNG from framebuffer (RGB565)
+// Main: Write screenshot PNG of the game frame on screen, at the system's own
+// resolution (160x144; Master System 256x192 / 256x224).
 // ------------------------------------------------------------
-bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
-                                  int screenshot_num,
+bool write_screenshot_png_from_fb(int screenshot_num,
                                   bool hold_sd_busy)
 {
-    if (!front_fb) return false;
+    const int img_w = fb_view_w(), img_h = fb_view_h();
+    if (img_w <= 0 || img_h <= 0) return false;
 
     shutdown_lcd(false, false);
 
@@ -2141,13 +2145,14 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // ----------------------------
     // Palette first: its 8KB of scratch is freed before we take the staging
     // buffer below, so the two don't stack up in the heap at the same time.
+    uint16_t *rowpix = (uint16_t *)malloc((size_t)img_w * sizeof(uint16_t));
     uint16_t *pal565 = (uint16_t *)malloc(SCREENSHOT_MAX_PAL * sizeof(uint16_t));
-    int  pal_n   = pal565 ? screenshot_build_palette(front_fb, pal565) : -1;
+    int  pal_n   = (pal565 && rowpix) ? screenshot_build_palette(img_w, img_h, rowpix, pal565) : -1;
     bool indexed = (pal_n > 0);
 
     char    *path  = (char *)malloc(PATH_MAX_LEN);
     uint8_t *ihdr  = (uint8_t *)malloc(13);
-    const uint32_t row_bytes = indexed ? (1 + EMU_FB_W) : (1 + (3 * EMU_FB_W));
+    const uint32_t row_bytes = indexed ? (1 + (uint32_t)img_w) : (1 + (3 * (uint32_t)img_w));
     uint8_t *rowbuf = (uint8_t *)malloc(row_bytes);
 
     // Staging buffer for the sector-aligned sink. Bigger = fewer, longer CMD25
@@ -2161,8 +2166,8 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     }
     if (!sink.buf) printf("W screenshot sink unbuffered (low heap)\n");
 
-    if (!path || !ihdr || !rowbuf) {
-        printf("E malloc failed (path=%p ihdr=%p rowbuf=%p)\n", path, ihdr, rowbuf);
+    if (!path || !ihdr || !rowbuf || !rowpix) {
+        printf("E malloc failed (path=%p ihdr=%p rowbuf=%p rowpix=%p)\n", path, ihdr, rowbuf, rowpix);
         goto cleanup;
     }
 
@@ -2201,8 +2206,8 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // IHDR chunk (13 bytes)
     // ----------------------------
     // width, height
-    be32(&ihdr[0],  EMU_FB_W);
-    be32(&ihdr[4],  EMU_FB_H);
+    be32(&ihdr[0],  (uint32_t)img_w);
+    be32(&ihdr[4],  (uint32_t)img_h);
     ihdr[8]  = 8;  // bit depth
     ihdr[9]  = indexed ? 3 : 2;  // color type: palette, or truecolor RGB
     ihdr[10] = 0;  // compression
@@ -2239,7 +2244,7 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
     // ----------------------------
     // IDAT chunk: zlib stream w/ stored blocks
     // ----------------------------
-    const uint32_t raw_bytes = row_bytes * EMU_FB_H;
+    const uint32_t raw_bytes = row_bytes * (uint32_t)img_h;
     const uint32_t max_block = 65535u;
 
     // number of stored blocks needed
@@ -2303,15 +2308,16 @@ bool write_screenshot_png_from_fb(const framebuffer_t *front_fb,
                 rowbuf[0] = 0; // filter type 0
                 // unwarm: strip the night blue-light shift so the saved PNG
                 // is the game's real colors, not the panel's night look.
+                fb_view_row((int)row_index, rowpix);
                 if (indexed) {
-                    for (uint32_t x = 0; x < EMU_FB_W; x++) {
+                    for (uint32_t x = 0; x < (uint32_t)img_w; x++) {
                         rowbuf[1 + x] = screenshot_pal_index(
-                            pal565, pal_n, unwarm_rgb565(front_fb->data[row_index][x]));
+                            pal565, pal_n, unwarm_rgb565(rowpix[x]));
                     }
                 } else {
-                    for (uint32_t x = 0; x < EMU_FB_W; x++) {
+                    for (uint32_t x = 0; x < (uint32_t)img_w; x++) {
                         uint8_t r, g, b;
-                        rgb565_to_rgb888(unwarm_rgb565(front_fb->data[row_index][x]), &r, &g, &b);
+                        rgb565_to_rgb888(unwarm_rgb565(rowpix[x]), &r, &g, &b);
                         rowbuf[1 + 3*x + 0] = r;
                         rowbuf[1 + 3*x + 1] = g;
                         rowbuf[1 + 3*x + 2] = b;
@@ -2380,10 +2386,11 @@ cleanup:
 
     if (ok) {
         printf("I screenshot saved: %s (%dx%d, %s)\n", path ? path : "(null)",
-               EMU_FB_W, EMU_FB_H,
+               img_w, img_h,
                indexed ? "indexed" : "truecolor");
     }
 
+    free(rowpix);
     free(pal565);
     free(sink.buf);
     free(rowbuf);
@@ -2403,8 +2410,11 @@ cleanup:
 // Lives in the system's own folder: <dir>/last_exit.rgb565 (emu_core.h).
 #define ROM_SELECTOR_BG_NAME "last_exit.rgb565"
 
-bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
-    if (!fb) return false;
+// The backdrop is always 160x144. A wider frame (Master System) is scaled down
+// to the full width at its own aspect (256x192 -> 160x120) and letterboxed.
+bool write_last_exit_screen_rgb565(bool hold_sd_busy) {
+    const int src_w = fb_view_w(), src_h = fb_view_h();
+    if (src_w <= 0 || src_h <= 0) return false;
 
     shutdown_lcd(false, false);
 
@@ -2425,17 +2435,36 @@ bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
     }
     snprintf(path, PATH_MAX_LEN, "%s/%s/%s", pSD->pcName, emu_dir(), ROM_SELECTOR_BG_NAME);
 
+    // Output geometry: full width, height at the source's aspect, centred.
+    int out_h = (src_h * EMU_FB_W) / src_w;
+    if (out_h > EMU_FB_H) out_h = EMU_FB_H;
+    const int voff = (EMU_FB_H - out_h) / 2;
+    // 12 output rows per f_write (3840 B), built from the frame view.
+    enum { LE_ROWS = 12 };
+    uint16_t *rowpix = (uint16_t *)malloc((size_t)src_w * sizeof(uint16_t));
+    uint16_t *chunkbuf = (uint16_t *)malloc((size_t)LE_ROWS * EMU_FB_W * sizeof(uint16_t));
+
     bool ok = false;
     FIL fil;
-    fr = f_open(&fil, path, FA_CREATE_ALWAYS | FA_WRITE);
+    fr = (rowpix && chunkbuf) ? f_open(&fil, path, FA_CREATE_ALWAYS | FA_WRITE) : FR_NOT_ENOUGH_CORE;
     if (fr == FR_OK) {
         const size_t total = (size_t)EMU_FB_W * (size_t)EMU_FB_H * sizeof(uint16_t);
         size_t written = 0;
-        const uint8_t *src = (const uint8_t *)fb->data;
-        while (written < total) {
-            UINT chunk = (UINT)((total - written) > 4096 ? 4096 : (total - written));
+        for (int y0 = 0; y0 < EMU_FB_H && fr == FR_OK; y0 += LE_ROWS) {
+            const int rows = (EMU_FB_H - y0) < LE_ROWS ? (EMU_FB_H - y0) : LE_ROWS;
+            for (int r = 0; r < rows; r++) {
+                uint16_t *dst = chunkbuf + (size_t)r * EMU_FB_W;
+                const int oy = y0 + r - voff;
+                if (oy < 0 || oy >= out_h) {
+                    memset(dst, 0, EMU_FB_W * sizeof(uint16_t));
+                    continue;
+                }
+                fb_view_row((oy * src_h) / out_h, rowpix);
+                for (int x = 0; x < EMU_FB_W; x++) dst[x] = rowpix[(x * src_w) / EMU_FB_W];
+            }
+            const UINT chunk = (UINT)((size_t)rows * EMU_FB_W * sizeof(uint16_t));
             UINT bw = 0;
-            fr = f_write(&fil, src + written, chunk, &bw);
+            fr = f_write(&fil, chunkbuf, chunk, &bw);
             if (fr != FR_OK || bw != chunk) break;
             written += bw;
             watchdog_update();
@@ -2449,6 +2478,8 @@ bool write_last_exit_screen_rgb565(const framebuffer_t *fb, bool hold_sd_busy) {
         printf("E last_exit f_open(%s): %s (%d)\n", path, FRESULT_str(fr), fr);
     }
 
+    free(rowpix);
+    free(chunkbuf);
     free(path);
     f_unmount(pSD->pcName);
     if (!hold_sd_busy) start_lcd(false, false);
@@ -3464,7 +3495,8 @@ verify_done:
 #endif
     g_rom_size = rom_size;
     // The ROM's system decides its core and where every save path built from
-    // here on goes (emu_dir()): Game Gear for .gg, GB otherwise.
+    // here on goes (emu_dir()): Game Gear for .gg, Master System for .sms,
+    // GB otherwise.
     g_emu_sys = emu_sys_from_path(filename);
 	save_rom_settings(filename, 0, 1);
     // Record the loaded ROM as the active one, but do NOT advance the resume
@@ -3531,6 +3563,15 @@ static bool has_gg_extension(const char *name) {
            tolower((unsigned char)e[2]) == 'g';
 }
 
+// True only for ".sms" (case-insensitive): Master System ROMs.
+static bool has_sms_extension(const char *name) {
+    size_t len = strlen(name);
+    if (len < 4) return false;
+    const char *e = name + len - 4;
+    return e[0] == '.' && tolower((unsigned char)e[1]) == 's' &&
+           tolower((unsigned char)e[2]) == 'm' && tolower((unsigned char)e[3]) == 's';
+}
+
 #define ROM_PF_MAX_FILES  4096                 // cap (deliberately NOT MP3_MAX_TRACKS)
 #define ROM_PF_PATH_LEN   256                  // "GBC/<name>" relative path
 
@@ -3543,6 +3584,7 @@ typedef enum {
     ROM_PF_SCAN_ROOT,   // reading .gb* entries from the card root
     ROM_PF_SCAN_GBC,    // reading .gb* entries from the GBC/ folder
     ROM_PF_SCAN_GG,     // reading .gg entries from the GG/ folder (Game Gear)
+    ROM_PF_SCAN_SMS,    // reading .sms entries from the SMS/ folder (Master System)
     ROM_PF_SORT,        // alphabetical sort (single step)
     ROM_PF_DONE,        // ready; g_rom_list_prefetched set if any ROMs found
     ROM_PF_FAILED,      // mount/alloc/opendir failed — fall back to live scan
@@ -3587,9 +3629,10 @@ static void rom_prefetch_release_sd(void) {
 static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno) {
     if (fno->fattrib & AM_DIR)        return;   // skip directories
     if (fno->fname[0] == '.')         return;   // skip hidden / ._ metadata
-    // GB and Game Gear ROMs share ONE alphabetical list: the extension shows
-    // which is which, and load_cart_rom_file picks the core from it.
-    if (!has_gb_extension(fno->fname) && !has_gg_extension(fno->fname)) return;
+    // GB, Game Gear and Master System ROMs share ONE alphabetical list: the
+    // extension shows which is which, and load_cart_rom_file picks the core.
+    if (!has_gb_extension(fno->fname) && !has_gg_extension(fno->fname) &&
+        !has_sms_extension(fno->fname)) return;
     if (g_rom_count >= ROM_PF_MAX_FILES) return;
     snprintf(g_rom_list[g_rom_count], ROM_PF_PATH_LEN, "%s%s", prefix, fno->fname);
     g_rom_count++;
@@ -3629,6 +3672,8 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
         } else if (f_opendir(&g_rpf_dir, "GG") == FR_OK) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GG;
+        } else if (f_opendir(&g_rpf_dir, "SMS") == FR_OK) {
+            g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
         } else {
             g_rpf_phase = ROM_PF_SORT;   // no readable dirs -> sort 0 entries
         }
@@ -3637,23 +3682,27 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
 
     case ROM_PF_SCAN_ROOT:
     case ROM_PF_SCAN_GBC:
-    case ROM_PF_SCAN_GG: {
+    case ROM_PF_SCAN_GG:
+    case ROM_PF_SCAN_SMS: {
         const char *prefix = (g_rpf_phase == ROM_PF_SCAN_ROOT) ? "" :
-                             (g_rpf_phase == ROM_PF_SCAN_GBC)  ? "GBC/" : "GG/";
+                             (g_rpf_phase == ROM_PF_SCAN_GBC)  ? "GBC/" :
+                             (g_rpf_phase == ROM_PF_SCAN_GG)   ? "GG/" : "SMS/";
         FILINFO fno;
         for (int i = 0; i < budget; i++) {
             // End of this directory (read error or empty name) or list full.
             if (f_readdir(&g_rpf_dir, &fno) != FR_OK || fno.fname[0] == '\0' ||
                 g_rom_count >= ROM_PF_MAX_FILES) {
                 f_closedir(&g_rpf_dir); g_rpf_dir_open = false;
-                // Next folder: root -> GBC/ -> GG/ (a missing one is skipped).
+                // Next folder: root -> GBC/ -> GG/ -> SMS/ (a missing one is skipped).
                 const rom_prefetch_phase_t done = g_rpf_phase;
                 g_rpf_phase = ROM_PF_SORT;
                 if (g_rom_count < ROM_PF_MAX_FILES) {
                     if (done == ROM_PF_SCAN_ROOT && f_opendir(&g_rpf_dir, "GBC") == FR_OK) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBC;
-                    } else if (done != ROM_PF_SCAN_GG && f_opendir(&g_rpf_dir, "GG") == FR_OK) {
+                    } else if (done < ROM_PF_SCAN_GG && f_opendir(&g_rpf_dir, "GG") == FR_OK) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GG;
+                    } else if (done < ROM_PF_SCAN_SMS && f_opendir(&g_rpf_dir, "SMS") == FR_OK) {
+                        g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
                     }
                 }
                 return;

@@ -1,16 +1,18 @@
 // archive.h — Settings > Archive: move games / songs out of sight and back.
 //
 // Archiving is a plain f_rename into an Archive sub-folder. Neither scanner
-// recurses (the ROM prefetch reads "" + "GBC" + "GG", the music scan "music" +
-// ""), so a file in GBC/Archive, GG/Archive or music/Archive simply drops out
+// recurses (the ROM prefetch reads "" + "GBC" + "GG" + "SMS", the music scan
+// "music" + ""), so a file in GBC/Archive, GG/Archive, SMS/Archive or
+// music/Archive simply drops out
 // of both lists with no filter anywhere. A same-volume rename only rewrites the directory entry, so it
 // is instant for any file size, and FatFs carries the entry's timestamps across
 // -- a restored song keeps its "date added" for the Newest sort.
 //
 //   GB games  live: "" + GBC/       archive: GBC/Archive     restore -> GBC/
 //   GG games  live: "" + GG/        archive: GG/Archive      restore -> GG/
+//   SMS games live: "" + SMS/       archive: SMS/Archive     restore -> SMS/
 //   Music     live: music/ + ""     archive: music/Archive   restore -> music/
-// (Game Boy and Game Gear games are ONE list, as in the ROM picker; each goes
+// (Game Boy, Game Gear and Master System games are ONE list, as in the ROM picker; each goes
 // to its own system's folders, picked by its extension.)
 //
 // Restores never go back to the card root; that is deliberate tidying. Saves are
@@ -46,7 +48,7 @@
 
 _Static_assert(ARC_MAX_FILES <= 65535, "the view is a uint16_t index array");
 
-#define ARC_MAX_DIRS      5
+#define ARC_MAX_DIRS      7
 
 typedef struct {
     const char *dirs[ARC_MAX_DIRS];           // every folder this kind lives in
@@ -60,12 +62,13 @@ typedef struct {
     const char *empty;                        // the only row when there are no files
 } arc_kind_t;
 
-// Games: GB and Game Gear, each to its own system's folders.
-static bool    arc_game_is_file(const char *n)     { return has_gb_extension(n) || has_gg_extension(n); }
-static uint8_t arc_game_archive_dir(const char *n) { return has_gg_extension(n) ? 4 : 2; }
-static uint8_t arc_game_home_dir(const char *n)    { return has_gg_extension(n) ? 3 : 1; }
+// Games: GB, Game Gear and Master System, each to its own system's folders.
+static bool    arc_game_is_file(const char *n)     { return has_gb_extension(n) || has_gg_extension(n) || has_sms_extension(n); }
+static uint8_t arc_game_archive_dir(const char *n) { return has_sms_extension(n) ? 6 : has_gg_extension(n) ? 4 : 2; }
+static uint8_t arc_game_home_dir(const char *n)    { return has_sms_extension(n) ? 5 : has_gg_extension(n) ? 3 : 1; }
 static const arc_kind_t arc_games = {
-    { "", "GBC", "GBC/Archive", "GG", "GG/Archive" }, 5, (1u << 2) | (1u << 4),
+    { "", "GBC", "GBC/Archive", "GG", "GG/Archive", "SMS", "SMS/Archive" }, 7,
+    (1u << 2) | (1u << 4) | (1u << 6),
     arc_game_is_file, arc_game_archive_dir, arc_game_home_dir, IG_MENU_ACCENT, "No games"
 };
 

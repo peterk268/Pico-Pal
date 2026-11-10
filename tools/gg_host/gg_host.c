@@ -8,7 +8,11 @@
  * device's -- use gg_bench.h on the device for that.
  *
  *   tools/gg_host/build.sh
- *   gg_host <rom.gg> <frames> <out_dir> [shot_frame ...]
+ *   gg_host <rom.gg|rom.sms> <frames> <out_dir> [shot_frame ...]
+ *       A .sms ROM runs as a Master System: screenshots are the native
+ *       256x192/224 picture (frameNNNNN.ppm) plus the 320x288 game window as
+ *       core1 scans it out (panelNNNNN.ppm: 5:4 nearest, centred).
+ *       GG_HOST_FORCE_SMS=1 runs a .gg ROM in Master System mode.
  *   gg_host <rom.gg> --state-test <out_dir>
  *       save a state at frame 1500, play 300 frames, load it, replay the same
  *       300 frames with the same input: picture and audio must match exactly.
@@ -21,10 +25,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include "../../cores/gg/gg_api.h"
 
 static uint16_t fb[GG_SCREEN_H][GG_SCREEN_W];
+static uint16_t sfb[SMS_SCREEN_MAX_H][SMS_SCREEN_W];   /* Master System picture */
+static unsigned sfb_h;                                 /* its height this frame */
+static int sms_mode;
 
 void gg_line_out(unsigned line, const uint8_t *idx)
 {
@@ -33,14 +41,24 @@ void gg_line_out(unsigned line, const uint8_t *idx)
 		fb[line][x] = idx ? pal[idx[x] & 0x1F] : 0;
 }
 
-static void write_ppm(const char *path)
+/* The palette as it is at this line: the device keeps the same per-line colours
+   with its palette banks (gg_core.h sms_line_out). */
+void sms_line_out(unsigned line, const uint8_t *idx, unsigned height)
+{
+	const uint16_t *pal = gg_palette();
+	sfb_h = height;
+	for (unsigned x = 0; x < SMS_SCREEN_W; x++)
+		sfb[line][x] = idx ? pal[idx[x] & 0x1F] : pal[0];
+}
+
+static void write_ppm_buf(const char *path, const uint16_t *px, int w, int h)
 {
 	FILE *f = fopen(path, "wb");
 	if (!f) return;
-	fprintf(f, "P6\n%d %d\n255\n", GG_SCREEN_W, GG_SCREEN_H);
-	for (int y = 0; y < GG_SCREEN_H; y++)
-		for (int x = 0; x < GG_SCREEN_W; x++) {
-			const uint16_t p = fb[y][x];
+	fprintf(f, "P6\n%d %d\n255\n", w, h);
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			const uint16_t p = px[y * w + x];
 			unsigned char rgb[3] = {
 				(unsigned char)(((p >> 11) & 0x1F) * 255 / 31),
 				(unsigned char)(((p >> 5) & 0x3F) * 255 / 63),
@@ -48,6 +66,34 @@ static void write_ppm(const char *path)
 			fwrite(rgb, 1, 3, f);
 		}
 	fclose(f);
+}
+
+static void write_ppm(const char *path)
+{
+	if (sms_mode) write_ppm_buf(path, &sfb[0][0], SMS_SCREEN_W, (int)sfb_h);
+	else          write_ppm_buf(path, &fb[0][0], GG_SCREEN_W, GG_SCREEN_H);
+}
+
+/* The 320x288 game window as core1 draws an indexed frame (gpu.h render_loop +
+   render_scanline_idx): 5:4 across (a b c d -> a b c d d), the same ratio down
+   (capped at 288), centred; black around it. */
+static void write_panel_ppm(const char *path)
+{
+	static uint16_t win[288][320];
+	memset(win, 0, sizeof(win));
+	const unsigned h = sfb_h, out_h = (h * 5u / 4u) > 288u ? 288u : h * 5u / 4u;
+	const unsigned voff = (288u - out_h) / 2u;
+	for (unsigned oy = 0; oy < out_h; oy++) {
+		const unsigned r = oy * h / out_h;
+		for (unsigned x = 0, o = 0; x < SMS_SCREEN_W; x += 4) {
+			win[voff + oy][o++] = sfb[r][x + 0];
+			win[voff + oy][o++] = sfb[r][x + 1];
+			win[voff + oy][o++] = sfb[r][x + 2];
+			win[voff + oy][o++] = sfb[r][x + 3];
+			win[voff + oy][o++] = sfb[r][x + 3];
+		}
+	}
+	write_ppm_buf(path, &win[0][0], 320, 288);
 }
 
 static void script_input(int f)
@@ -58,6 +104,9 @@ static void script_input(int f)
 		pad |= GG_PAD_RIGHT;
 		if ((f % 90) < 12) pad |= GG_PAD_2;
 	}
+	/* The Master System has no START (its PAUSE is an NMI): its title screens
+	   wait for button 1, so tap that instead. */
+	if (sms_mode && start) { pad |= GG_PAD_1; start = false; }
 	gg_set_input(pad, start, false);
 }
 
@@ -87,6 +136,7 @@ static uint64_t run_hashed(int from, int to, int16_t *audio, unsigned spf)
 		gg_run_frame(true);
 		gg_audio_frame(audio);
 		h = fnv(fb, sizeof(fb), h);
+		h = fnv(sfb, sizeof(sfb), h);
 		h = fnv(audio, spf * 4, h);
 	}
 	return h;
@@ -155,7 +205,10 @@ int main(int argc, char **argv)
 	memset(rom + size, 0xFF, 0x4000);
 
 	const unsigned spf = 738;   /* the device's audio frame (AUDIO_SAMPLES) */
-	if (!gg_load(rom, (size_t)size, true, spf)) { fprintf(stderr, "gg_load failed\n"); return 1; }
+	const size_t nlen = strlen(argv[1]);
+	sms_mode = (nlen >= 4 && strcasecmp(argv[1] + nlen - 4, ".sms") == 0) ||
+	           (getenv("GG_HOST_FORCE_SMS") && atoi(getenv("GG_HOST_FORCE_SMS")));
+	if (!gg_load(rom, (size_t)size, !sms_mode, spf)) { fprintf(stderr, "gg_load failed\n"); return 1; }
 	if (strcmp(argv[2], "--state-test") == 0) return state_test(out);
 	if (strcmp(argv[2], "--turbo-test") == 0) return turbo_test(out);
 
@@ -186,6 +239,10 @@ int main(int argc, char **argv)
 			if (atoi(argv[a]) == f) {
 				snprintf(path, sizeof(path), "%s/frame%05d.ppm", out, f);
 				write_ppm(path);
+				if (sms_mode) {
+					snprintf(path, sizeof(path), "%s/panel%05d.ppm", out, f);
+					write_panel_ppm(path);
+				}
 			}
 	}
 	fclose(wav);

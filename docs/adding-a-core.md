@@ -286,6 +286,7 @@ session** (the slice swap).
 | Possible hang after reset / state load | `render_reset()` cleared the tile index but not the "slot used" flags | Clear the used flags too (vendored fix) |
 | Restart Game would wipe the battery save | `sms_reset()` cleared cart RAM | Clear only on ROM load |
 | PSG clicks | DC offset from parked channels | DC blocker |
+| Exit & Save hung in the picker (watchdog, `HANG stage=DISPATCH`); plain Exit fine | `save_battery` returned early with no cart RAM, so it never restarted the LCD the held auto-state + backdrop had shut down | Every save call with `hold_sd_busy` false leaves the LCD **running**, even when it writes nothing |
 | Lag counter said 100 % | Game polls instead of HALTing | PC-at-frame-interrupt method |
 | "Slowdown" in Sonic | The game's own lag frames (reference core agrees) | Measure before "fixing" |
 | CPU 0.4 % short per frame | 227 vs the hardware's 228 cycles/line | Use hardware figures |
@@ -304,21 +305,30 @@ audio-rail rise; and Battery Saving keeps the DAC **off** for every core
 
 ## Next systems — starting notes
 
-**Master System** (on hold; same core as Game Gear):
-- Emulation is already in ext/smsplus + cores/gg (`gg_load(..., game_gear=false)`,
-  `.sms` → a new `EMU_SYS_SMS` sharing the GG core slice).
-- **Blocked on video:** 256×192 doesn't fit the 160-wide pipeline;
-  `sms_render_line()` returns for non-GG today. Needs roadmap Phase 3a (the
-  native 320-wide output mode, core1 scaling, 8-bit indexed frames, double
-  buffering). The same work also enables SMS-mode Game Gear games.
+**Master System** (DONE 2026-11-10, HW-validated; roadmap §9 Phase 3a/3b):
+- `sms_core` in gg_core.h = the GG core with `game_gear=false`, sharing its code
+  slice. Only the picture (`sms_line_out` → indexed frames), PAUSE (= START)
+  and the session start differ.
+- **Any system wider than 160 uses the indexed-frame API in gpu.h** — this is
+  what NES plugs into:
+  `fb_idx_begin()` at session start (false = can't), per drawn frame
+  `fb_idx_frame_begin(h)` on the first line → write `fb_idx_row(f, y)` bytes
+  (`bank << 5 | colour`) and fill `f->lut[bank*32 ..]` → `fb_idx_publish()`
+  after the frame; `fb_idx_end()` in `session_end`. 256 wide, ≤ 240 rows,
+  ≤ 32 colours per bank, 8 banks per frame. Screenshots/backdrop follow
+  automatically through `fb_view_*`.
+- SMS-mode Game Gear games could now use the same path (not done).
+- Test ROM: Sonic the Hedgehog (`.sms`, repo root, gitignored). Mid-frame
+  palette banks not yet exercised (Labyrinth Zone's water line would).
 - `tms.c` (SG-1000 / legacy TMS9918 modes) says "GPL v2" without "or later":
   resolve or rewrite before SG-1000 or MSX-conversion games.
 - PAUSE is an NMI (`gg_set_input(..., pause)`); map it to START. Two buttons.
 - Optional FM (YM2413, Japanese consoles): emu2413 is MIT if ever wanted.
 
 **NES:**
-- Needs Phase 3a video too (256×240; 5:4 horizontally, ~1.2 vertically fills
-  320×288 at nearly the right aspect).
+- Video is ready: indexed frames (above). 256×240 → 320×288 (1.25 × 1.2).
+  NES palette RAM is 32 entries (5 bits) — the same bank scheme fits; put the
+  emphasis bits into the bank snapshot too.
 - Core: audit before choosing. pico-infonesPlus (InfoNES) runs on RP2040/RP2350
   — check every file's licence, and expect to write the APU ourselves as with
   the PSG.
