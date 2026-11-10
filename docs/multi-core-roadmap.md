@@ -496,7 +496,10 @@ User un-held the Master System (and wants NES next), choosing the native
   32, the core moves to the next bank on a mid-frame palette change). Core1
   scales 5:4 across (`render_scanline_idx`, a b c d → a b c d d) and by the
   same ratio down, centred in the 288-line window (SMS 192 → 240, 224 → 280,
-  NES 240 → 288); CRT scanlines are off for them, BFI/phosphor stay.
+  NES 240 → 288). CRT scanlines for them are a fixed mask at the panel's line
+  pitch, every other line DIMMED (`SMS_SCANLINE_DIM_PCT`, 50%; HW-approved) --
+  black GB-style lines can't work at 1.25x, and alternating-parity black lines
+  blurred to a flat dim on this panel (rejected). BFI/phosphor as on GB.
   **Zero extra RAM:** two buffers laid over the three idle GB framebuffers
   (buffer k = LUT + 178 rows in fb<k>, 90 more in half k of fb2), so the RGB
   buffers keep their addresses for the apps that alias/free them.

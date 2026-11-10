@@ -93,6 +93,19 @@ static void write_panel_ppm(const char *path)
 			win[voff + oy][o++] = sfb[r][x + 3];
 		}
 	}
+	/* GG_HOST_SCANLINE_DIM=<pct>: the device's scanline mask for indexed frames
+	   (every other window line dimmed, gpu.h SMS_SCANLINE_DIM_PCT). */
+	const char *dim = getenv("GG_HOST_SCANLINE_DIM");
+	if (dim) {
+		const unsigned k = (unsigned)atoi(dim) * 256u / 100u;
+		for (unsigned oy = 1; oy < out_h; oy += 2)
+			for (unsigned x = 0; x < 320; x++) {
+				const unsigned p = win[voff + oy][x];
+				win[voff + oy][x] = (uint16_t)(((((p >> 11) & 0x1F) * k >> 8) << 11) |
+				                               ((((p >> 5) & 0x3F) * k >> 8) << 5) |
+				                               (((p & 0x1F) * k) >> 8));
+			}
+	}
 	write_ppm_buf(path, &win[0][0], 320, 288);
 }
 

@@ -93,12 +93,13 @@ extern bool emu_active;         // defined in global.h
 // 4 bright phases per 60Hz cycle at 240Hz BFI: 100%→70%→35%→10%.
 static const uint8_t phosphor_levels[4] = {100, 85, 65, 45};
 
-// scanlines_drawn: false for frames the scanline pattern can't apply to
-// (indexed frames scaled 1.25x, e.g. Master System) -- no black lines, so no
-// compensation for them.
-static inline uint16_t crt_compensated_brightness(uint16_t base, bool scanlines_drawn) {
+// scanline_gain: the boost for the scanlines actually drawn this frame --
+// 1.25 for the GB-style black lines, less for the dimmed mask indexed frames
+// get (SMS_SCANLINE_DIM_PCT), 1.0 when none are drawn. Only applied in the
+// modes that have scanlines.
+static inline uint16_t crt_compensated_brightness(uint16_t base, float scanline_gain) {
     float comp = (float)base;
-    if ((crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) && scanlines_drawn) comp *= 1.25f;
+    if (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) comp *= scanline_gain;
     // BFI and Phosphor both use 2× to compensate for 50% dark duty cycle.
     if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH || crt_mode == CRT_PHOSPHOR) comp *= 2.0f;
     return (uint16_t)(comp > (float)MAX_BRIGHTNESS ? (float)MAX_BRIGHTNESS : comp);
@@ -204,6 +205,8 @@ static bool fb_indexed = false;
 static bool fb_mode_seen = false;
 // core0 -> core1: draw black from the next line on, whatever the mode (switches).
 static bool fb_blank = false;
+// core1 only: the shown frame's LUT dimmed for the scanline mask (SMS_SCANLINE_DIM_PCT).
+static uint16_t idx_dim_lut[FB_IDX_LUT_N];
 
 static inline uint8_t *fb_idx_row(const fb_idx_t *f, unsigned r) {
     return r < f->split ? f->rows_a + r * FB_IDX_W
@@ -300,10 +303,9 @@ void __no_inline_not_in_flash_func(render_loop)() {
     static uint32_t  idx_voff  = 0;     // first of them within the game window
     static uint32_t  win_line  = 0;     // game-window lines scanned so far this frame
 #endif
-    // CRT scanlines need the exact 2x vertical of the 160x144 frames; set per
-    // frame (false while indexed frames are scanned). Drives the brightness
-    // compensation so it only makes up for black lines actually drawn.
-    static bool scanlines_drawable = true;
+    // Set per frame: the backlight boost for the scanlines this frame actually
+    // draws (GB-style black lines, or the dimmed mask of indexed frames).
+    static float scanline_gain = 1.25f;
 
     while (true) {
         if (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE) ||
@@ -390,7 +392,26 @@ void __no_inline_not_in_flash_func(render_loop)() {
                     idx_voff  = (FB_WIN_H - idx_out_h) / 2u;
                 }
                 win_line = 0;
-                scanlines_drawable = !idx_mode;
+                // Mask of dimmed lines: average light (100 + DIM) / 2 percent,
+                // made up with the same perceptual weighting as the GB lines
+                // (their 50% loss gets 1.25x): half the loss (50% dim -> 1.125x).
+                scanline_gain = !idx_mode ? 1.25f
+                              : 1.0f + 0.5f * (100 - SMS_SCANLINE_DIM_PCT) / 100.0f * 0.5f;
+#if SMS_SCANLINE_DIM_PCT > 0
+                // The dimmed copy of the frame's palette the mask lines use.
+                // The shown buffer's LUT doesn't change while it is shown, so
+                // once per refresh is enough (~3k cycles, between lines).
+                if (idx_mode && idx_cur && idx_h &&
+                    (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH)) {
+                    const uint32_t k = (SMS_SCANLINE_DIM_PCT * 256u) / 100u;
+                    for (unsigned i = 0; i < FB_IDX_LUT_N; i++) {
+                        const uint32_t p = idx_cur->lut[i];
+                        idx_dim_lut[i] = (uint16_t)(((((p >> 11) & 0x1Fu) * k >> 8) << 11) |
+                                                    ((((p >> 5) & 0x3Fu) * k >> 8) << 5) |
+                                                    (((p & 0x1Fu) * k) >> 8));
+                    }
+                }
+#endif
 #endif
                 // Grab newest ready buffer (and clear mailbox)
                 framebuffer_t *next = __atomic_exchange_n(&ready_fb, NULL, __ATOMIC_ACQUIRE);
@@ -442,7 +463,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
                               || crt_mode == CRT_PHOSPHOR) && crt_guard;
                 if (!strobing) {
                     bool sl = (crt_mode == CRT_SCANLINES) && crt_guard;
-                    lcd_set_pwm_direct(sl ? crt_compensated_brightness(lcd_led_duty_cycle, scanlines_drawable)
+                    lcd_set_pwm_direct(sl ? crt_compensated_brightness(lcd_led_duty_cycle, scanline_gain)
                                          : lcd_led_duty_cycle);
                 }
                 // Phosphor: reset decay step every 2 display frames (60Hz cycle).
@@ -463,7 +484,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
         // BFI/Phosphor: fire at every toggle boundary (every BFI_SCANLINES_PER_TOGGLE scanlines).
         if ((scanline_count % BFI_SCANLINES_PER_TOGGLE == 0) && crt_active) {
             bool bright = ((scanline_count / BFI_SCANLINES_PER_TOGGLE) % 2 == 0);
-            uint16_t comp = crt_compensated_brightness(lcd_led_duty_cycle, scanlines_drawable);
+            uint16_t comp = crt_compensated_brightness(lcd_led_duty_cycle, scanline_gain);
 
             if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH) {
                 // Hard BFI: full bright or full dark (CRT_STROBE_PCT = 0).
@@ -502,9 +523,14 @@ void __no_inline_not_in_flash_func(render_loop)() {
 #if NATIVE_320_OUTPUT
         if (idx_now) {
             uint32_t oy = win_line - idx_voff;   // wraps above the picture: fails < idx_out_h
+            // Scanline mask: every other panel line through the dimmed LUT.
+            bool dim_line = SMS_SCANLINE_DIM_PCT > 0
+                         && (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) && crt_active
+                         && (oy & 1u);
             if (in_window && !blank_now && oy < idx_out_h) {
                 uint32_t r = (oy * idx_h) / idx_out_h;
-                render_scanline_idx(scanline_buffer, fb_idx_row(idx_cur, r), idx_cur->lut);
+                render_scanline_idx(scanline_buffer, fb_idx_row(idx_cur, r),
+                                    dim_line ? idx_dim_lut : idx_cur->lut);
             } else {
                 render_scanline(scanline_buffer, black_fb);
             }
