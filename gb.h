@@ -205,9 +205,24 @@ static void gb_core_set_input(uint8_t buttons)
 	gb.direct.joypad = (uint8_t)~buttons;
 }
 
+#if ENABLE_SOUND
+// minigb_apu: audio_callback() takes its length in BYTES (4 per stereo frame).
+static void gb_core_audio_render(int16_t *stereo)
+{
+	audio_callback(NULL, stereo, AUDIO_BUFFER_SIZE_BYTES);
+}
+#endif
+
 static const emu_core_t gb_core = {
 	.name      = "Game Boy",
 	.set_input = gb_core_set_input,
+#if ENABLE_SOUND
+	.audio_init          = audio_init,
+	.audio_render        = gb_core_audio_render,
+	.audio_drain         = audio_drain_frame,
+	.audio_extend_window = audio_extend_window,
+	.audio_reset_window  = audio_reset_window,
+#endif
 };
 
 static const emu_core_t *const g_core = &gb_core;
