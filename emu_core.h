@@ -10,6 +10,35 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+// MARK: - Systems
+// What the FRONT END knows about each system, whether or not its core is the
+// one running: where its files live on the SD card. GB's folder is "GBC" for
+// historical reasons; every other system mirrors its layout exactly:
+//   <dir>/<rom>                       ROMs
+//   <dir>/Saves/<game>/save.sav       battery save
+//   <dir>/Saves/<game>/stateN.sta     save states
+//   <dir>/Saves/<game>/screenshotN.png
+//   <dir>/last_exit.rgb565            ROM-picker backdrop
+// (docs/multi-core-roadmap.md §0.)
+typedef enum {
+	EMU_SYS_GB = 0,
+	EMU_SYS_COUNT
+} emu_sys_t;
+
+typedef struct {
+	const char *dir;   // SD folder, no trailing slash
+} emu_sys_info_t;
+
+static const emu_sys_info_t emu_sys_info[EMU_SYS_COUNT] = {
+	[EMU_SYS_GB] = { .dir = "GBC" },
+};
+
+// The system of the game being played (or about to be). Only GB exists so far;
+// launching a ROM will set this once a second system does (roadmap Phase 1).
+static emu_sys_t g_emu_sys = EMU_SYS_GB;
+
+static inline const char *emu_dir(void) { return emu_sys_info[g_emu_sys].dir; }
+
 // MARK: - Frame size
 // The game frame every core hands to the front end, and the size of the
 // triple-buffered framebuffer_t that core1 scans out (gpu.h). Every system
