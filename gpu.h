@@ -401,8 +401,13 @@ void __no_inline_not_in_flash_func(render_loop)() {
                 // The dimmed copy of the frame's palette the mask lines use.
                 // The shown buffer's LUT doesn't change while it is shown, so
                 // once per refresh is enough (~3k cycles, between lines).
+                // Only when the mask is actually drawn: not under the menu, and
+                // never in battery save (180 MHz: ~4.3k cycles a line).
                 if (idx_mode && idx_cur && idx_h &&
-                    (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH)) {
+                    (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH) &&
+                    __atomic_load_n(&emu_active, __ATOMIC_ACQUIRE) &&
+                    run_mode != MODE_POWERSAVE &&
+                    !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE)) {
                     const uint32_t k = (SMS_SCANLINE_DIM_PCT * 256u) / 100u;
                     for (unsigned i = 0; i < FB_IDX_LUT_N; i++) {
                         const uint32_t p = idx_cur->lut[i];
