@@ -53,6 +53,7 @@
 #include "dr_flac.h"
 
 /* Main Modularization */
+#include "emu_core.h" /* emulator-core interface; gb.h implements it for GB */
 #include "prototypes.h"
 #include "global.h"
 // Reusable stack high-water probe (no-op unless built with STACK_PROBE_DEBUG=1).
@@ -60,7 +61,6 @@
 #include "stack_probe.h"
 #include "leds.h"
 #include "gpu.h"
-#include "emu_core.h" /* emulator-core interface; gb.h implements it for GB */
 #include "gb.h"
 #if ENABLE_PSRAM
 #include "psram.h"
@@ -913,7 +913,7 @@ while(true)
 	bool rom_restarting = false;
 restart_rom:
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&gb_active, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&emu_active, true, __ATOMIC_RELEASE);
 
 
 	// MARK: - Initialise GB context

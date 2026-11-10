@@ -20,7 +20,7 @@
 // mp3_build_menu_items(), so editing a row in those menus updates it here too.
 // No game/track is running here, so the builders' PREFS scope hides every
 // live-only action and the setters fall back to value-only edits (guarded by
-// gb_active / is_mp3_app); the values persist and apply on the next launch.
+// emu_active / is_mp3_app); the values persist and apply on the next launch.
 //
 // Include order: AFTER sd.h (bars, run_settings_screen, launcher enum, system
 // settings save), in_game_menu.h + mp3_menu.h (shared model + builders) and

@@ -10,6 +10,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+// MARK: - Frame size
+// The game frame every core hands to the front end, and the size of the
+// triple-buffered framebuffer_t that core1 scans out (gpu.h). Every system
+// renders into 160x144 until the native 320x288 output mode (roadmap Phase 3a);
+// the UI surface (lvgl_fb, DISP_HOR_RES x DISP_VER_RES) is the same size today.
+#define EMU_FB_W 160
+#define EMU_FB_H 144
+
 // MARK: - Front-end buttons
 // ACTIVE-HIGH (1 = held) -- the opposite of the GB core's joypad byte. The bit
 // positions match walnut's JOYPAD_* so the GB adapter is one inverted store;

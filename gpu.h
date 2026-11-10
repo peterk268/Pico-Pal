@@ -59,7 +59,7 @@ static inline void refresh_cgb_palette_cache(struct gb_s *gb);
 #endif
 extern uint8_t wash_out_level; // defined later in this file
 extern uint8_t crt_mode;       // defined in global.h
-extern bool gb_active;         // defined in global.h
+extern bool emu_active;         // defined in global.h
 #define CRT_OFF       0
 #define CRT_SCANLINES 1
 #define CRT_BFI       2
@@ -109,10 +109,10 @@ static uint16_t *black_fb = NULL;
 bool black_fb_init(void) {
     if (black_fb) return true;  // already allocated
 
-    black_fb = (uint16_t *)malloc(sizeof(uint16_t) * LCD_WIDTH);
+    black_fb = (uint16_t *)malloc(sizeof(uint16_t) * EMU_FB_W);
     if (!black_fb) return false;
 
-    memset(black_fb, 0, sizeof(uint16_t) * LCD_WIDTH);
+    memset(black_fb, 0, sizeof(uint16_t) * EMU_FB_W);
     return true;
 }
 void black_fb_deinit(void) {
@@ -127,7 +127,7 @@ void black_fb_deinit(void) {
 typedef enum { FB_FREE = 0, FB_READY = 1, FB_DISPLAYED = 2 } fb_state_t;
 
 typedef struct {
-    uint16_t data[LCD_HEIGHT][LCD_WIDTH];
+    uint16_t data[EMU_FB_H][EMU_FB_W];
     uint32_t state;   // store fb_state_t values here
 } framebuffer_t;
 
@@ -149,9 +149,14 @@ static framebuffer_t *ready_fb = NULL;  // atomic pointer
 static framebuffer_t *freed_fb = NULL; // core1->core0 mailbox
 
 // Alias with 2D array syntax
-static uint16_t (*lvgl_fb)[LCD_WIDTH];
-#define lvgl_fb_bytes   ((size_t)LCD_WIDTH * (size_t)LCD_HEIGHT * sizeof(uint16_t))
-#define LVGL_BUF1_BYTES ((size_t)LCD_WIDTH * (size_t)LV_BUF_LINES * sizeof(lv_color_t))
+static uint16_t (*lvgl_fb)[DISP_HOR_RES];
+#define lvgl_fb_bytes   ((size_t)DISP_HOR_RES * (size_t)DISP_VER_RES * sizeof(uint16_t))
+#define LVGL_BUF1_BYTES ((size_t)DISP_HOR_RES * (size_t)LV_BUF_LINES * sizeof(lv_color_t))
+
+// core1 scans the UI surface and the game frame through the same 160x144
+// path (render_loop), so the two must stay the same size until Phase 3a.
+_Static_assert(DISP_HOR_RES == EMU_FB_W && DISP_VER_RES == EMU_FB_H,
+               "UI surface and game frame share the 160x144 scan-out path");
 // Alias backbuffer as 1D LVGL buffer
 static lv_color_t *lv_buf1;
 
@@ -329,7 +334,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
             // BFI and Phosphor manage the backlight themselves per-scanline below.
             // This also handles restoring normal brightness when those modes are disabled.
             {
-                bool crt_guard = __atomic_load_n(&gb_active, __ATOMIC_ACQUIRE)
+                bool crt_guard = __atomic_load_n(&emu_active, __ATOMIC_ACQUIRE)
                               && run_mode != MODE_POWERSAVE
                               && !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE);
                 bool strobing = (crt_mode == CRT_BFI || crt_mode == CRT_BOTH
@@ -350,7 +355,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
         framebuffer_t *fb = __atomic_load_n(&front_fb, __ATOMIC_ACQUIRE);
 
         // Common CRT guard: BFI and scanlines both require GB gameplay, no power save, no GUI.
-        bool crt_active = __atomic_load_n(&gb_active, __ATOMIC_ACQUIRE)
+        bool crt_active = __atomic_load_n(&emu_active, __ATOMIC_ACQUIRE)
                        && (run_mode != MODE_POWERSAVE)
                        && !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE);
 
@@ -383,7 +388,7 @@ void __no_inline_not_in_flash_func(render_loop)() {
         bool is_content_scanline = scanlines_active ? is_even_scanline : true;
         bool advance_y = scanlines_active ? is_even_scanline : !is_even_scanline;
 
-        render_scanline(scanline_buffer, (y < LCD_HEIGHT)
+        render_scanline(scanline_buffer, (y < EMU_FB_H)
         && is_content_scanline
         && (!ADD_TOP_PADDING || (top_padding_counter > g_top_padding))
         ? (__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE) ? lvgl_fb[y] : fb->data[y]) : black_fb);
@@ -589,7 +594,7 @@ static bool lvgl_alloc_buffers() {
         if (!p) return false;
 
         memset(p, 0, lvgl_fb_bytes);
-        lvgl_fb = (uint16_t (*)[LCD_WIDTH])p;   // LCD_WIDTH must == hor_res
+        lvgl_fb = (uint16_t (*)[DISP_HOR_RES])p;
     }
 
     // LVGL draw buffer (partial buffer, LVGL flushes chunks)
@@ -708,7 +713,7 @@ void __no_inline_not_in_flash_func(render_scanline)(struct scanvideo_scanline_bu
     uint16_t *colour_buf = raw_scanline_prepare(dest, VGA_MODE.width); // VGA_MODE.width = 320
 
 #if ENABLE_V_SCANLINES
-    for (int x = 0; x < LCD_WIDTH; x++) {
+    for (int x = 0; x < EMU_FB_W; x++) {
         colour_buf[x * 2]     = fb[x];     // original pixel
         colour_buf[x * 2 + 1] = 0x0000;    // black pixel
     }
@@ -732,110 +737,61 @@ void __no_inline_not_in_flash_func(render_scanline)(struct scanvideo_scanline_bu
 // with scanvideo_set_display_enable() in scanvideo.c instead.
 
 #if ENABLE_LCD
-// MARK: CORE0 LCD RETRIEVE LINE
-void lcd_draw_line(struct gb_s *gb, const uint8_t pixels[LCD_WIDTH],
-                   const uint_fast8_t line)
-{
-    // Write THIS line into the current write buffer (core0-only pointer)
-    uint16_t *dst = write_fb->data[line];
+// MARK: CORE0 FRAME HANDOFF (any core)
+// A core renders each line into emu_fb_line(line) and calls fb_publish_frame()
+// once after the last line of the frame. The palette/format conversion into
+// that row is the core's own business (GB: lcd_draw_line() in gb.h).
 
-#if WALNUT_FULL_GBC_SUPPORT
-    if (gb->cgb.cgbMode) {
-        if (manual_palette_selected == -1) {
-            refresh_cgb_palette_cache(gb);
-            const uint8_t *src = pixels;
-            uint16_t *out = dst;
-            for (unsigned int x = 0; x < LCD_WIDTH; x += 8) {
-                out[0] = cgb_palette_rgb565_cache[src[0] & 0x3F];
-                out[1] = cgb_palette_rgb565_cache[src[1] & 0x3F];
-                out[2] = cgb_palette_rgb565_cache[src[2] & 0x3F];
-                out[3] = cgb_palette_rgb565_cache[src[3] & 0x3F];
-                out[4] = cgb_palette_rgb565_cache[src[4] & 0x3F];
-                out[5] = cgb_palette_rgb565_cache[src[5] & 0x3F];
-                out[6] = cgb_palette_rgb565_cache[src[6] & 0x3F];
-                out[7] = cgb_palette_rgb565_cache[src[7] & 0x3F];
-                src += 8;
-                out += 8;
-            }
-        } else {
-            // Force 4-color manual palette regardless of CGB palette number / OAM mark
-            const uint8_t *src = pixels;
-            uint16_t *out = dst;
-            for (unsigned x = 0; x < LCD_WIDTH; x++) {
-                uint8_t p = *src++;
-                uint8_t row = (p & 0x20) ? 1 : 2;  // sprite->1, bg->2 (pick whatever you want)
-                *out++ = (*palette)[row][p & LCD_COLOUR];
-            }
-        }
-    } else
-#endif
-    {
-        const uint16_t (*pal)[4] = *palette;
-        const uint8_t *src = pixels;
-        uint16_t *out = dst;
-        for (unsigned int x = 0; x < LCD_WIDTH; x += 8) {
-            uint8_t p0 = src[0], p1 = src[1], p2 = src[2], p3 = src[3];
-            uint8_t p4 = src[4], p5 = src[5], p6 = src[6], p7 = src[7];
-            out[0] = pal[(p0 & LCD_PALETTE_ALL) >> 4][p0 & LCD_COLOUR];
-            out[1] = pal[(p1 & LCD_PALETTE_ALL) >> 4][p1 & LCD_COLOUR];
-            out[2] = pal[(p2 & LCD_PALETTE_ALL) >> 4][p2 & LCD_COLOUR];
-            out[3] = pal[(p3 & LCD_PALETTE_ALL) >> 4][p3 & LCD_COLOUR];
-            out[4] = pal[(p4 & LCD_PALETTE_ALL) >> 4][p4 & LCD_COLOUR];
-            out[5] = pal[(p5 & LCD_PALETTE_ALL) >> 4][p5 & LCD_COLOUR];
-            out[6] = pal[(p6 & LCD_PALETTE_ALL) >> 4][p6 & LCD_COLOUR];
-            out[7] = pal[(p7 & LCD_PALETTE_ALL) >> 4][p7 & LCD_COLOUR];
-            src += 8;
-            out += 8;
-        }
+// Row `line` of the frame core0 is building (core0-only pointer).
+static inline uint16_t *emu_fb_line(uint_fast16_t line) {
+    return write_fb->data[line];
+}
+
+// End of frame: publish this buffer as READY for core1 and rotate core0 onto a
+// free one. core1 picks the newest READY buffer at its next vsync.
+static inline void fb_publish_frame(void) {
+    // 1) Pull any buffer core1 just freed (so we know what's actually free)
+    framebuffer_t *ret = __atomic_exchange_n(&freed_fb, NULL, __ATOMIC_ACQUIRE);
+    if (ret) {
+        // Safety: ensure it's marked free (core1 should have done this already)
+        __atomic_store_n(&ret->state, FB_FREE, __ATOMIC_RELEASE);
+        free_fb = ret;
     }
 
-    // End of frame: publish this buffer as READY
-    if (line == (LCD_HEIGHT - 1)) {
+    // 2) Publish finished frame (drop older if still pending)
+    __atomic_store_n(&write_fb->state, FB_READY, __ATOMIC_RELEASE);
 
-        // 1) Pull any buffer core1 just freed (so we know what's actually free)
-        framebuffer_t *ret = __atomic_exchange_n(&freed_fb, NULL, __ATOMIC_ACQUIRE);
-        if (ret) {
-            // Safety: ensure it's marked free (core1 should have done this already)
-            __atomic_store_n(&ret->state, FB_FREE, __ATOMIC_RELEASE);
-            free_fb = ret;
-        }
+    framebuffer_t *prev_pending =
+        __atomic_exchange_n(&ready_fb, write_fb, __ATOMIC_ACQ_REL);
 
-        // 2) Publish finished frame (drop older if still pending)
-        __atomic_store_n(&write_fb->state, FB_READY, __ATOMIC_RELEASE);
+    if (prev_pending) {
+        // We are dropping it (it never got displayed) — reclaim it
+        __atomic_store_n(&prev_pending->state, FB_FREE, __ATOMIC_RELEASE);
 
-        framebuffer_t *prev_pending =
-            __atomic_exchange_n(&ready_fb, write_fb, __ATOMIC_ACQ_REL);
-
-        if (prev_pending) {
-            // We are dropping it (it never got displayed) — reclaim it
-            __atomic_store_n(&prev_pending->state, FB_FREE, __ATOMIC_RELEASE);
-
-            // Optional: keep it as the free buffer candidate
-            free_fb = prev_pending;
-        }
-
-        __sev();
-
-        // 3) Rotate to a free buffer for the next frame
-        if (free_fb && (__atomic_load_n(&free_fb->state, __ATOMIC_ACQUIRE) == FB_FREE)) {
-            framebuffer_t *tmp = write_fb;
-            write_fb = free_fb;
-            free_fb  = tmp;     // old write_fb becomes our spare candidate
-            // Optional: mark new write_fb as "in progress" if you add such a state
-        } else {
-            // No free buffer available -> drop next frame by reusing write_fb
-            // Optional: drop counter here
-        }
-
-        // framebuffer_t *front_fb_local = __atomic_load_n(&front_fb, __ATOMIC_ACQUIRE);
-        // framebuffer_t *write_fb_local = __atomic_load_n(&write_fb, __ATOMIC_ACQUIRE);
-        // framebuffer_t *freed_fb_local  = __atomic_load_n(&free_fb,  __ATOMIC_ACQUIRE);
-        // if (front_fb_local == write_fb_local || front_fb_local == freed_fb_local || write_fb_local == freed_fb_local) {
-        //     printf("FB ptrs: front=%p write=%p free=%p\n", front_fb_local, write_fb_local, freed_fb_local);
-        //     printf("E: framebuffer alias detected!\n");
-        // }
-
+        // Optional: keep it as the free buffer candidate
+        free_fb = prev_pending;
     }
+
+    __sev();
+
+    // 3) Rotate to a free buffer for the next frame
+    if (free_fb && (__atomic_load_n(&free_fb->state, __ATOMIC_ACQUIRE) == FB_FREE)) {
+        framebuffer_t *tmp = write_fb;
+        write_fb = free_fb;
+        free_fb  = tmp;     // old write_fb becomes our spare candidate
+        // Optional: mark new write_fb as "in progress" if you add such a state
+    } else {
+        // No free buffer available -> drop next frame by reusing write_fb
+        // Optional: drop counter here
+    }
+
+    // framebuffer_t *front_fb_local = __atomic_load_n(&front_fb, __ATOMIC_ACQUIRE);
+    // framebuffer_t *write_fb_local = __atomic_load_n(&write_fb, __ATOMIC_ACQUIRE);
+    // framebuffer_t *freed_fb_local  = __atomic_load_n(&free_fb,  __ATOMIC_ACQUIRE);
+    // if (front_fb_local == write_fb_local || front_fb_local == freed_fb_local || write_fb_local == freed_fb_local) {
+    //     printf("FB ptrs: front=%p write=%p free=%p\n", front_fb_local, write_fb_local, freed_fb_local);
+    //     printf("E: framebuffer alias detected!\n");
+    // }
 }
 #endif
 

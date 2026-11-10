@@ -151,7 +151,7 @@ bool battery_resume_pending = false;
 bool force_auto_load = false;
 // CRT mode: 0=off, 1=scanlines only, 2=BFI only, 3=both (reduced strobe)
 uint8_t crt_mode = 0;
-bool gb_active = false; // true only during GB gameplay, not in mp3/imu modes
+bool emu_active = false; // true only during gameplay (any core), not in mp3/imu modes
 bool is_mp3_app = false; // set to true if mp3 app is selected at boot (IOX_B_B state)
 
 // Last app launched from the home screen (launcher_app_t value, defined in
