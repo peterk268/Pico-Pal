@@ -53,4 +53,19 @@ typedef struct emu_core {
 	const char *name;
 	// Buttons the game sees for the next frame (active-high EMU_BTN_* mask).
 	void (*set_input)(uint8_t buttons);
+
+	// Audio. Every core renders exactly AUDIO_SAMPLES stereo int16 frames per
+	// call into the front end's buffer: core0 is paced by the I2S drain, so all
+	// cores share the same 738-sample frame (roadmap §4).
+	void (*audio_init)(void);               // new session: sound chip to power-on state
+	void (*audio_render)(int16_t *stereo);  // one frame of AUDIO_SAMPLES stereo frames
+	// Battery save: apply this frame's sound-register writes WITHOUT synthesis.
+	// Skipping audio outright freezes the sound chip's live state and loses
+	// every write made meanwhile (the battery-save APU-freeze bug), so every
+	// core must implement this.
+	void (*audio_drain)(void);
+	// Turbo: fold a skipped frame's sound into the next render (continuous,
+	// pitched-up fast-forward audio); reset drops that window when turbo ends.
+	void (*audio_extend_window)(void);
+	void (*audio_reset_window)(void);
 } emu_core_t;

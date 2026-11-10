@@ -1025,7 +1025,7 @@ restart_rom:
     // MARK: - Audio Init
 #if ENABLE_SOUND
 	// Initialize audio emulation
-	audio_init();
+	g_core->audio_init();
 
 	putstdio("AUDIO ");
 #endif
@@ -1296,16 +1296,17 @@ restart_rom:
 		// snapshot -- silent until the game happens to rewrite NR50/NR51/NR52,
 		// which is why it came back "sometimes, eventually". This is the same
 		// bookkeeping minus the per-sample synthesis, which is the part battery
-		// save is actually trying to skip. See audio_drain_frame().
+		// save is actually trying to skip. See audio_drain_frame() (the GB
+		// core's audio_drain).
 		if (run_mode == MODE_POWERSAVE) {
-			audio_drain_frame();
+			g_core->audio_drain();
 		} else
 #endif
 		{
 			// if its not frame skip and not skipping audio frame and not enabling skipping then play audio
 			if (!should_skip_audio_frame || !gb.direct.frame_skip || !SKIP_AUDIO_FRAMES_IN_FRAME_SKIP) {
 				read_volume(&i2s_config);
-				audio_callback(NULL, (int16_t *)stream, AUDIO_BUFFER_SIZE_BYTES);
+				g_core->audio_render((int16_t *)stream);
 #if ENABLE_ESP
 				if (g_bt_streaming) {
 					// BT owns the audio: tee this frame's 16-bit PCM to the ESP and
@@ -1350,7 +1351,7 @@ restart_rom:
 				// events, extend the merge window so the next rendered buffer
 				// folds both frames in -> continuous (pitched-up) fast-forward
 				// audio rather than every-other-frame dropouts.
-				audio_extend_window();
+				g_core->audio_extend_window();
 			}
 # if SKIP_AUDIO_FRAMES_IN_FRAME_SKIP
 			should_skip_audio_frame = !should_skip_audio_frame;

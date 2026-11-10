@@ -544,7 +544,7 @@ static void ig_set_mode_normal(void) {
     run_mode = MODE_NORMAL;
     gb.direct.frame_skip = false;
 #if ENABLE_SOUND
-    audio_reset_window(); // drop any half-built turbo merge window
+    g_core->audio_reset_window(); // drop any half-built turbo merge window
 #endif
 }
 
@@ -583,7 +583,7 @@ static void ig_set_mode_powersave(void) {
 #endif
     gb.direct.frame_skip = true;
 #if ENABLE_SOUND
-    audio_reset_window(); // drop any half-built turbo merge window
+    g_core->audio_reset_window(); // drop any half-built turbo merge window
 #endif
 }
 
