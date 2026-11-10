@@ -124,3 +124,20 @@ static void mbc7_get_accel(struct gb_s *gb, int16_t *x, int16_t *y)
 #endif
 }
 
+/* ============================================================================
+ * GB core adapter (emu_core.h). The front end reaches the GB core through
+ * g_core; the rest of the vtable is filled in as Phase 0 moves each piece
+ * behind it (docs/multi-core-roadmap.md §9).
+ * ==========================================================================*/
+static void gb_core_set_input(uint8_t buttons)
+{
+	// The core's joypad byte is ACTIVE-LOW in the same JOYPAD_* bit layout.
+	gb.direct.joypad = (uint8_t)~buttons;
+}
+
+static const emu_core_t gb_core = {
+	.name      = "Game Boy",
+	.set_input = gb_core_set_input,
+};
+
+static const emu_core_t *const g_core = &gb_core;

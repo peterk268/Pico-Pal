@@ -159,17 +159,7 @@ bool is_mp3_app = false; // set to true if mp3 app is selected at boot (IOX_B_B 
 // used to pre-select an icon on the launcher. 0 == APP_GAMES default.
 uint8_t last_used_app = 0;
 
-static struct
-{
-	bool a	: 1;
-	bool b	: 1;
-	bool select	: 1;
-	bool start	: 1;
-	bool right	: 1;
-	bool left	: 1;
-	bool up	: 1;
-	bool down	: 1;
-} prev_joypad_bits;
+// Button edge state lives in emu_core.h (emu_btn / emu_btn_prev).
 
 /* Multicore command structure. */
 union core_cmd {
