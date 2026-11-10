@@ -54,6 +54,14 @@ typedef struct emu_core {
 	// Buttons the game sees for the next frame (active-high EMU_BTN_* mask).
 	void (*set_input)(uint8_t buttons);
 
+	// Frame. frame_begin() runs once per frame BEFORE run_frame(), for work that
+	// lives outside the CPU loop (GB: the cart's wall clock). run_frame()
+	// emulates exactly one video frame. With frame skip on (turbo, battery save)
+	// a core draws only every other frame; it is off by default after a load.
+	void (*frame_begin)(void);
+	void (*run_frame)(void);
+	void (*set_frame_skip)(bool on);
+
 	// Audio. Every core renders exactly AUDIO_SAMPLES stereo int16 frames per
 	// call into the front end's buffer: core0 is paced by the I2S drain, so all
 	// cores share the same 738-sample frame (roadmap §4).
