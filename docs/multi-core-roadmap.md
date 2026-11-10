@@ -13,9 +13,12 @@ without porting each feature again.
 
 ## 0. Decisions (2026-11-10)
 
-- **Licence:** no preference beyond "open source". Use **GPL-2.0-or-later**: it is
-  the only GPL choice that can include a GPL-2.0-only core like SMS Plus. Write it
-  into NOTICE.md when the first core is vendored.
+- **Licence:** no preference beyond "open source". Use **GPLv3** (corrected
+  2026-11-10; was GPL-2.0-or-later). The tree already ships Apache-2.0 code
+  (ALAC, esp-serial-flasher, FatFs_SPI), which is GPLv3-compatible but NOT
+  GPLv2-compatible, so GPLv3 was the only workable choice anyway. SMS Plus is
+  "GPL v2 or later" and fits under it. Write it into NOTICE.md when the first
+  core is vendored.
 - **Order:** Phase 0 → Game Gear → native 320×288 prototype → Master System.
 - **Launcher:** one Games icon. The ROM picker shows a GBC / GG system tab only
   when a `GG/` folder exists.
@@ -343,20 +346,43 @@ copied in by `load_game_ram()`, donated to the heap for non-game apps).
 
 ## 8. Licensing (check before vendoring anything)
 
-The firmware is GPL ("your chosen GPL version") with an RPSL linking exception
-for Helix AAC (NOTICE.md).
+The firmware is **GPLv3** (§0) with an RPSL linking exception for Helix AAC
+(NOTICE.md). Anything GPL-2.0-*or-later*, LGPL, MIT, zlib, BSD or Apache-2.0
+fits; GPL-2.0-*only* and anything non-commercial does not.
 
-- **SMS Plus / SMS Plus GX:** GPL family; at least one packaging lists the
-  libretro fork as **GPL-2.0-only**. A GPL-2.0-only file can't be combined with
-  a GPL-3 project, so **pick GPLv2(-or-later) for the firmware** or choose a fork
-  with a compatible licence.
-- **Its Z80 core came from MAME.** MAME was relicensed (BSD-3 / GPL-2+) in 2016,
-  but older copies carry the old *non-commercial* MAME header. Check the
-  `z80.c` header in whatever fork is vendored. If it's the old one, swap in a
-  permissively licensed Z80 core.
+**Audit of pico-smsplus (fhoedemakers, commit 5697fe6, 2026-11-08), done 2026-11-10:**
+
+| Part | Files | Licence | Verdict |
+|---|---|---|---|
+| Wrapper + its edits | repo LICENSE | GPLv3 | ✅ fine under GPLv3 |
+| SMS Plus core (Charles MacDonald) | `system.c` (header intact); `sms.c`, `vdp.c`, `render.c`, `loadrom.c` (headers stripped, same origin) | GPL-2.0-or-later | ✅ use; restore the header on vendoring |
+| TMS9918 modes | `tms.c` ("from SMS Plus GX … GPL v2") | v2 — "or later" not stated | ⚠️ not needed for GG; resolve before SG-1000 |
+| **Z80 CPU** | `z80.c` (Juergen Buchmueller, MAME 2000) | **"freeware for non-commercial purposes"**, retroactively changeable | ❌ **replace** |
+| **SN76489 PSG** | `sn76496.c` (MAME-derived, header stripped) | unclear, old MAME | ❌ **replace** |
+| YM2413 FM | `emu2413/` (Okazaki 2020) | MIT | ✅ but not needed (Japanese SMS FM unit only) |
+
+**Replacements:**
+- **Z80 → [superzazu/z80](https://github.com/superzazu/z80)** (MIT, C99,
+  1.8k lines, passes zexdoc/zexall, IM 0/1/2 + NMI). Its per-access
+  function-pointer callbacks are slower than walnut's inlined fetch; add the
+  same kind of direct ROM page-table fast path (MIT allows it). Fallback:
+  floooh/chips `z80.h` (zlib), the older *instruction-stepped* tag. The
+  current version is cycle-stepped and much slower.
+- **PSG → our own SN76489**: 3 tone channels + LFSR noise + the GG stereo
+  register (port 0x06). Small, documented chip; writing it ourselves also gives
+  `audio_drain` / turbo-window behaviour that matches the interface.
+- Not chosen: redcode/Z80 (LGPL-3.0; fine legally but heavier than needed).
+
+**Memory (good news):** pico-smsplus has already removed SMS Plus's big PC-era
+buffers. The 64 KB priority table (`lut.h`) is `const` in flash and there is no
+pattern cache, so the state is about 16 KB VRAM + 8 KB RAM + registers, with
+cart RAM behind a pointer (→ PSRAM). Open question for the bench: does a
+flash-resident `lut` cost speed here, where it shares the XIP cache with ROM
+fetches?
+
 - **Genesis Plus GX and PicoDrive are non-commercial.** They are excluded for a
   product being sold.
-- Add every new core to NOTICE.md's table on the day it's vendored.
+- Add every new component to NOTICE.md's table on the day it's vendored.
 
 ---
 
@@ -394,7 +420,17 @@ unchanged except where noted.
    the tilt overlay use `g_core->uses_motion()` (GB: MBC7). Per-core power
    profile moves to Phase 1 with the GG bench (§5).
 
-**Phase 1: Game Gear bring-up.**
+**Phase 1: Game Gear bring-up.** Benchmark **PASSED 2026-11-10** (device,
+340 MHz, Sonic Triple Trouble gameplay): emulated frame avg ~5.3 ms of the
+16.7 ms budget (31%), worst 7.8 ms (a tile-cache overflow frame), uncapped
+~188 fps (GBC: ~94). Triple Trouble drops ~18% of frames in busy stretches:
+the game's own slowdown, confirmed by running MAME's Z80 on the same input
+(17.4%, same wait loop and stretches). Battery save: 5.3 ms x 340/180 =
+~10 ms per frame at 180 MHz, so GG can keep audio and every frame there.
+Built: ext/smsplus (vendored), ext/z80 (ours, from superzazu), cores/gg (PSG,
+glue), gg_core.h (video hand-off), gg_bench.h, tools/gg_host (headless PC
+build: screenshots + WAV). Fixed on the way: LSB_FIRST (byte-swapped
+background tiles), PSG DC offset, 227 -> 228 cycles per line.
 1. Licence audit (§8), then vendor the core under `ext/`.
 2. `EMU_BENCH` headless run: frame cost at 340 MHz on the heaviest GG titles.
    Go/no-go point.

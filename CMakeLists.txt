@@ -94,6 +94,17 @@ set(RP2350_GBC_APP_SOURCES
     # removed and its own tjpgdcnf.h (RGB565 out, descaling on). LVGL's own
     # SJPG decoder stays disabled; jpeg.h drives TJpgDec directly.
     ext/tjpgd/tjpgd.c
+    # Game Gear / Master System core (docs/multi-core-roadmap.md Phase 1):
+    # SMS Plus video/system hardware (GPL-2+, via pico-smsplus, GPLv3), our Z80
+    # (superzazu/z80, MIT, modified) and our own SN76489 PSG + platform glue.
+    # Hot code and state go in the GG slice of the game-only RAM region.
+    ext/smsplus/sms.c
+    ext/smsplus/vdp.c
+    ext/smsplus/render.c
+    ext/smsplus/loadrom.c
+    ext/z80/z80.c
+    cores/gg/gg_psg.c
+    cores/gg/gg_system.c
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})

@@ -3,3 +3,9 @@ build
 __pycache__
 *.pyc
 .DS_Store
+
+# Game ROMs: never commit (copyrighted; the repo is public)
+*.gg
+*.sms
+*.gb
+*.gbc

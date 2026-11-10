@@ -152,6 +152,12 @@
 #define USE_IPS_LCD 1
 #define ENABLE_FRAME_DEBUGGING 0
 #define ENABLE_FPS_MONITORING 1
+// Game Gear core benchmark (gg_bench.h, roadmap Phase 1 go/no-go): with 1,
+// holding RIGHT at power-on plays the first GG/*.gg and prints frame timing
+// every 5 s. Debug only -- back to 0 once the numbers are in.
+#ifndef GG_BENCH
+#define GG_BENCH 1
+#endif
 /* Log LCD ON/OFF transitions and draw_line call counts to serial.
  * Useful for diagnosing black screen issues (e.g. with GB Studio games). */
 #define DEBUG_LCD_STATE 0
