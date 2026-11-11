@@ -1,0 +1,230 @@
+# Pokémon Emerald on the Pico Pal: parked plan
+
+Written 2026-11-11. **ON HOLD by the user's decision. Nothing here is built.**
+This records the research and the decisions so the idea can be picked up later
+without redoing the research. Companion doc: `docs/gba-dumping.md` (cartridge
+side, phases P0–P3).
+
+---
+
+## 0. Decisions already made (don't relitigate)
+
+- **Pokémon Emerald only.** No general GBA emulator.
+- **Yoshi's Island (Super Mario Advance 3) dropped.** No decompilation exists,
+  so it could only run through a full GBA emulator, and it's a CPU-heavy game.
+  The user may revisit it through a future SNES core instead.
+- **As legal as possible.** The firmware ships **no Nintendo-derived code or
+  data**. Every byte of the game comes from the user's own ROM file or their own
+  cartridge. That rules out shipping a build of the pret decompilation (see §1).
+- **Everything happens on the Pico Pal.** No PC step for the user.
+- **PSRAM-first storage.** Put as much of the ROM data as fits in PSRAM. Code
+  stays in flash (house rule: no executing from PSRAM).
+- **Play Cartridge for a real Emerald cart is wanted**, as well as a ROM file on
+  SD.
+
+---
+
+## 1. Prior art: mattdeeds/pokeemerald-rp2350
+
+https://github.com/mattdeeds/pokeemerald-rp2350 (Show HN, 2026-08-06)
+
+- **What it is:** a **source port**. It compiles the pret pokeemerald
+  decompilation (C) for Cortex-M33. It never reads a `.gba`. The README says no
+  ROM is needed.
+- **Hardware:** WeAct RP2350B, 16 MB QSPI flash (a hard minimum), 252 MHz,
+  1.15 V. PSRAM unused.
+- **Size:** the README says the image is 11.7 MB. PORTING.md's section sizes add
+  up to 13.3 MB:
+
+  | Section | Size |
+  |---|---|
+  | Code (`.text`) | 1.97 MB |
+  | Graphics, maps, tables (`.rodata`) | 9.58 MB |
+  | Event scripts | 1.06 MB |
+  | Music and samples | 0.68 MB |
+
+  The whole image runs in place from flash.
+- **SRAM:** about 378 KB, covering EWRAM 250 KB, IWRAM 30 KB, VRAM 96 KB and
+  palette/OAM 2 KB.
+- **Cores:**
+  - Core0 runs the game logic, about 0.3 ms per frame.
+  - Core1 runs a software PPU into a full 240×160 RGB565 frame, about 12 ms per
+    frame typical. The OBJ-window intro cinematic takes 20–25 ms.
+- **Output:** 640×480p60 over HSTX.
+- **Audio:** m4a rewritten in C, 13440 Hz over I2S. Mixing is tied to the frame
+  rate.
+- **Saves:** 128 KB in the last flash sectors, using `flash_safe_execute`.
+- **Gaps:**
+  - The cartridge clock is dead (time reads zero).
+  - DPCM and reverse instruments are stubbed out.
+  - No link, RFU or multiboot.
+  - Mystery Gift download doesn't work.
+- **Licence:** the `rp2350/` directory is **MIT**. The rest is the pret
+  decompilation, which carries **no licence**. That second part is why we don't
+  ship it: it is a reconstruction of Nintendo's code. Projects like Ship of
+  Harkinian do ship decomp code and pull assets from the ROM, but that model has
+  drawn DMCA takedowns.
+
+**Reusable for us (MIT):**
+- `rp2350/ppu.c`: modes 0–4, affine, sprites, windows, blending. Per-scanline
+  window masks, 8-pixel tile spans.
+- `rp2350/bios.c`: SWI HLE (CpuSet, LZ77UnComp, BgAffineSet, Div, Sqrt…). It has
+  a known ObjAffineSet stride bug that was fixed by hand.
+
+**Not reusable:** their m4a C rewrite (`rp2350/m4a_1.c`). It is derived from
+Nintendo's SDK sound engine, so we'd recompile the ROM's own m4a instead.
+
+---
+
+## 2. The approach: on-device static recompile of the user's ROM (the `.pp` file)
+
+### What the firmware ships
+1. **The recompiler**: GBA ARM/Thumb (ARMv4T) to Cortex-M33 Thumb-2.
+2. **An Emerald "recipe"**: addresses and flags only, no code or data. It lists:
+   - every function entry and whether it's ARM or Thumb,
+   - jump-table targets,
+   - code that the game copies into IWRAM, with its ROM source range,
+   - the functions to replace with HLE (BIOS calls).
+
+   It is built once on a PC, using the decomp's symbol map as a guide. Function
+   addresses are facts about the ROM, not expression. (Not legal advice;
+   confirm before shipping.)
+3. **Our own runtime**: `ppu.c`, `bios.c`, the GBA I/O emulation, saves and the
+   clock.
+
+### What happens on the Pico Pal
+1. **The user provides the ROM**, either as a `.gba` on SD or a dump of their own
+   cart (§4).
+2. **Verify the ROM.** SHA1 must equal clean US Emerald. Anything else is refused.
+   Recipes for other regions can be added later.
+3. **First launch only:** recompile using the recipe, then write the native code
+   into a **reserved flash slot**. Also write it to SD as a `.pp` so the slot can
+   be reinstalled. Estimate: 1–2 minutes behind a progress bar. One-time flash
+   writes are fine for wear.
+4. **Every launch:** check the slot against the `.pp` hash. Load the ROM data into
+   PSRAM, about 7.5 MB at the SD limit of about 2.4 MB/s, so about 3 s. Then
+   jump into the translated code.
+
+### Why this is tractable when a general GBA recompiler isn't
+The hard part of static recompilation is finding all the code: indirect jumps,
+jump tables, code copied to RAM. Here it is solved **once, offline, for one known
+ROM**, and shipped as the recipe. The device only does a mechanical
+per-instruction translation. Old (ARMv4T) Thumb code maps almost one-to-one onto
+Thumb-2, and it uses mostly r0–r7, which leaves host r8–r12 free as scratch.
+
+### Translation costs to design around
+- **Every load and store needs GBA address translation.** The GBA's regions
+  (EWRAM 0x02, IWRAM 0x03, I/O 0x04, VRAM 0x06, ROM 0x08, save 0x0E) don't exist
+  at those addresses on the RP2350. That means a top-byte table lookup of about
+  3–5 instructions per access, and I/O writes call a handler. This is the main
+  runtime overhead.
+- **The guest stack lives in IWRAM.** SP holds a GBA address, so it has to be
+  mapped too.
+- **ARM to Thumb interworking.** The M33 has no ARM state, so ARM-mode guest code
+  (m4a mixer, IRQ handler) is translated to Thumb-2. BX/BLX targets go through
+  the recipe's dispatch table.
+- **PC-relative literal loads and branches** must be relocated.
+- **Interrupts** (VBlank, HBlank, timers, DMA) are taken at block boundaries.
+  Emerald is frame-driven through VBlankIntrWait.
+- **Mid-frame effects:** HBlank IRQ and HBlank DMA effects (battle intros,
+  weather) need per-scanline register capture for the frame-at-once PPU.
+
+### Performance estimate (unmeasured)
+- **Game logic:** native is 0.3 ms per frame. Recompiled, maybe 5–10× slower,
+  so 1.5–3 ms.
+- **PPU:** about 12 ms at 252 MHz, so about 9 ms at our 340 MHz.
+- **m4a mixing:** about 1–2 ms.
+- **Total:** about 12–14 ms of a 16.7 ms frame, so it **could all run on core0**
+  and leave core1 on scanout. That sidesteps the "core1 is busy" problem.
+- The intro cinematic will probably drop frames.
+
+### Storage budget
+
+| Item | Size |
+|---|---|
+| Flash total | 16 MB |
+| Firmware | ~4.5 MB |
+| **Free flash** | **~11.5 MB** |
+| PSRAM free while the game runs | ~7.5 MB |
+| Translated code (guess) | 2–4 MB |
+| ROM data, trailing padding dropped (unmeasured) | ≤ ~14 MB |
+
+- **Layout:** PSRAM holds the first ~7.5 MB of ROM data. Flash holds the code and
+  the overflow. The ROM-address mapping is a single compare to pick the PSRAM or
+  flash base.
+- Both PSRAM and flash sit behind the shared QMI cache. ROM data is only touched
+  when the game copies or decompresses it into VRAM/EWRAM, or reads scripts, so
+  it is not on the hot path.
+- **SRAM:** games mode has about 337 KB of heap, against the 378 KB Emerald
+  needs. Move EWRAM (256 KB) to PSRAM. The game logic is light enough to take
+  it. VRAM, palette, OAM and IWRAM stay in SRAM.
+- **Display:** 240×160 into the native 320 output mode.
+
+Recompressing the ROM won't help much: most Emerald graphics are already LZ77.
+
+---
+
+## 3. GBA hardware still to emulate
+
+- DMA (immediate, VBlank, HBlank, sound FIFO).
+- Timers.
+- IRQ controller.
+- Key input.
+- DirectSound FIFO plus PSG channels, resampled into our I2S path. Pace it with
+  the existing 738-samples-per-frame scheme.
+- The flash save chip's command protocol at 0x0E000000 (128 KB, Macronix or
+  Sanyo IDs).
+- The **S-3511 RTC** behind the cart GPIO port (ROM 0x080000C4/C6/C8).
+  - Emulate it from **our** RTC as a metronome, the same model as
+    `docs/cart-saves-rtc.md`.
+  - Never jam absolute time.
+  - The register values belong to the game and its save.
+  - This gives a working in-game clock (berries, tides) even when the real
+    cart's clock battery is dead. The source port can't do that.
+
+---
+
+## 4. Play Cartridge with a real Emerald cart
+
+Same shape as GB Play Cartridge (`cart_app.h`, `cart_run_job`), with no
+parallel layer. It depends on `docs/gba-dumping.md`, which waits on **real v6
+hardware** passing P0.
+
+1. **Probe.** The GBA header says game code `BPEE`. Look the cart up in
+   `/settings/carts.bin`.
+2. **First time:**
+   - P1 dump, ~16 MB at an estimated 0.5–1 MB/s, so about 15–30 s.
+   - SHA1 check.
+   - §2 recompile.
+   - One progress screen covers all of it.
+3. **Each launch:**
+   - P2 save read (128 KB flash chip).
+   - P3 clock read, read-only. Never write the cart clock.
+   - Load the data into PSRAM and play.
+4. **Write-back on every save path** (switch-off, sleep, low battery). This is
+   P2b, writing the cart's flash chip. Skip the write when the save CRC is
+   unchanged, as GB does.
+
+Running straight off the cart isn't possible. The cart bus goes through the ESP
+at dump speeds, far too slow to execute from, so the one-time dump is required.
+
+The ROM-file path and the cartridge path meet at the SHA1 check. After that
+they're identical.
+
+---
+
+## 5. Phases when this is picked back up
+
+The emulation track can start any time on a PC. The cartridge track waits for v6.
+
+| Phase | Work | Gate |
+|---|---|---|
+| E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table |
+| E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace |
+| E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + `ppu.c` + `bios.c`, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator |
+| E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware |
+| E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio | Save/reload round-trip; berries grow |
+| C1 | Play Cartridge integration (needs `gba-dumping.md` P1/P2/P3 done) | Dump to SHA1 match to play to write-back verified on a different-content test |
+
+**Needed from the user to start E0/E2:** an Emerald `.gba` in the repo root
+(gitignored, like the other test ROMs). Don't search their files for one.
