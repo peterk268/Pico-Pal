@@ -28,6 +28,7 @@
 static uint32_t expand[256][2] NES_BSS(nes_ppu_expand);
 static uint8_t  rev[256] NES_BSS(nes_ppu_rev);
 static uint32_t bgrow[66] NES_BSS(nes_ppu_bgrow);   /* 33 tiles x 8 pixels */
+int32_t nes_vbl_dot NES_BSS(nes_vbl_dot);
 
 void nes_ppu_reset(void)
 {
@@ -47,6 +48,7 @@ void nes_ppu_reset(void)
 	nes.fine_x = nes.w = 0;
 	nes.ctrl = nes.mask = 0;
 	nes.status = 0;
+	nes_vbl_dot = 0;
 	nes.oam_addr = 0;
 	nes.data_buf = 0;
 	nes.odd_frame = 0;
@@ -89,6 +91,9 @@ uint8_t NES_HOT(nes_ppu_read)(uint16_t reg)
 {
 	switch (reg & 7) {
 	case 2: {   /* PPUSTATUS: reading clears vblank and the write toggle */
+		/* nes.cyc3 is the instruction's start; an absolute read (LDA/BIT
+		   $2002) happens on its 4th cycle, 9 dots later. */
+		if (nes_vbl_dot && nes.cyc3 + 9 >= nes_vbl_dot) nes_vbl_start();
 		const uint8_t r = (uint8_t)((nes.status & 0xE0) | (nes.open_bus & 0x1F));
 		nes.status &= 0x7F;
 		nes.w = 0;

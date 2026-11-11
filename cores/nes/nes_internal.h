@@ -114,6 +114,21 @@ void nes_cpu_reset(void);
 void nes_cpu_run(int32_t until_dot);        /* run until cyc3 >= until_dot */
 
 /* nes_ppu.c */
+/* Vblank start (frame dot) the frame loop is running the CPU toward; 0 = not
+ * armed. The CPU runs whole instructions, so the one straddling that dot used
+ * to see the flag only after it finished -- by then the NMI was taken first
+ * and its handler's $2002 read ate the flag. A $2002 poll loop with NMI on
+ * (SMB3's game-over END -> $841D) then never exits; on hardware the poll wins
+ * the race within a frame or two. A $2002 read inside that instruction now
+ * raises vblank itself (nes_vbl_start). Set and cleared within one
+ * nes_run_frame, so not part of the save state. */
+extern int32_t nes_vbl_dot;
+static inline void nes_vbl_start(void)
+{
+	nes_vbl_dot = 0;
+	nes.status |= 0x80;
+	if (nes.ctrl & 0x80) nes.nmi_pending = 1;
+}
 void    nes_ppu_reset(void);
 uint8_t nes_ppu_read(uint16_t reg);         /* $2000-$2007 (mirrored) */
 void    nes_ppu_write(uint16_t reg, uint8_t val);
