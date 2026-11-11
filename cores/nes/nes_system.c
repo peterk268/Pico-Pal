@@ -13,6 +13,7 @@
 #include "nes_internal.h"
 #include "nes_apu.h"
 #include "nes_api.h"
+#include <limits.h>
 
 nes_state_t nes NES_BSS(nes_state);
 nes_map_t   nes_map NES_BSS(nes_map);
@@ -71,7 +72,7 @@ uint8_t NES_HOT(nes_read_io)(uint16_t addr)
 {
 	if (addr < 0x4000) return nes_ppu_read(addr);
 	if (addr >= 0x6000) {
-		if (addr < 0x8000) return nes.prg_ram[addr & 0x1FFF];
+		if (addr < 0x8000) return nes_map.prg6[addr & 0x1FFF];
 		return nes_map.prg[(addr >> 13) & 3][addr & 0x1FFF];
 	}
 	switch (addr) {
@@ -83,22 +84,34 @@ uint8_t NES_HOT(nes_read_io)(uint16_t addr)
 		return (uint8_t)(0x40 | r);
 	}
 	case 0x4017: return 0x40;   /* no second controller */
-	default: return 0;
+	default:
+		if (addr >= 0x4020) return nes_mapper_read_lo(addr);
+		return (uint8_t)(addr >> 8);   /* open bus */
 	}
 }
 
 void NES_HOT(nes_write_io)(uint16_t addr, uint8_t val)
 {
 	if (addr < 0x4000) { nes_ppu_write(addr, val); return; }
-	if (addr >= 0x8000) { nes_mapper_write(addr, val); return; }
-	if (addr >= 0x6000) { nes.prg_ram[addr & 0x1FFF] = val; nes.prg_ram_used = 1; return; }
+	if (addr >= 0x8000) {
+		uint8_t *w = nes_map.prg_w[(addr >> 13) & 3];   /* MMC5 RAM in PRG space */
+		if (w) { w[addr & 0x1FFF] = val; nes.prg_ram_used = 1; }
+		nes_mapper_write(addr, val);
+		return;
+	}
+	if (addr >= 0x6000) {
+		if (nes_map.prg6_w) { nes_map.prg6_w[addr & 0x1FFF] = val; nes.prg_ram_used = 1; }
+		if (nes.mapper == 34) nes_mapper_write_lo(addr, val);   /* NINA-001 registers */
+		return;
+	}
 	if (addr == 0x4014) { nes_ppu_oam_dma(val); return; }
 	if (addr == 0x4016) {
 		nes.strobe = val & 1;
 		if (nes.strobe) nes.pad_shift = nes.pad;
 		return;
 	}
-	if (addr <= 0x4017) nes_apu_write(addr, val);
+	if (addr <= 0x4017) { nes_apu_write(addr, val); return; }
+	if (addr >= 0x4020) nes_mapper_write_lo(addr, val);
 }
 
 /* ---- Audio modes (as cores/gg/gg_system.c) ------------------------------ */
@@ -135,10 +148,70 @@ void NES_HOT(nes_audio_frame)(int16_t *stereo)
 /* ---- Frame -------------------------------------------------------------- */
 static uint8_t line_buf[NES_SCREEN_W] __attribute__((aligned(4))) NES_BSS(nes_line_buf);
 
-/* The MMC3 sees one A12 rise per rendered line: when the sprite patterns are
-   fetched from $1000 (~dot 260; agnes found 270 right for Kirby), or the next
-   line's background when that is at $1000 (~dot 324). */
-static inline int32_t mmc3_dot(void) { return (nes.ctrl & 0x10) ? 324 : 270; }
+/* Run the CPU to `dot`, stopping on the way where an IRQ source the CPU can
+   see fires between the frame loop's own stops: the APU frame counter / DMC
+   and the FME-7's cycle counter. (Their state is otherwise only brought up to
+   date when the game touches their registers.) */
+static void NES_HOT(run_to)(int32_t dot)
+{
+	while (nes.cyc3 < dot) {
+		int32_t stop = dot;
+		int32_t ai = nes_apu_irq_dot();
+		if (ai <= nes.cyc3) {   /* already due: raise it, look again */
+			nes_apu_sync(nes.cyc3);
+			ai = nes_apu_irq_dot();
+			if (ai <= nes.cyc3) ai = INT32_MAX;
+		}
+		if (ai < stop) stop = ai;
+		int32_t mi = INT32_MAX;
+		if (nes_map.cycle_irq) {
+			mi = nes_mapper_irq_dot();
+			if (mi <= nes.cyc3) { nes_mapper_sync(nes.cyc3); mi = nes_mapper_irq_dot(); if (mi <= nes.cyc3) mi = INT32_MAX; }
+			if (mi < stop) stop = mi;
+		}
+		nes_cpu_run(stop);
+		if (ai <= nes.cyc3) nes_apu_sync(nes.cyc3);
+		if (mi <= nes.cyc3) nes_mapper_sync(nes.cyc3);
+	}
+}
+
+/* Run to a PPU event's dot and raise it (a $2002 read on the way may have).
+   Arm it early (arm()) when the frame loop stops just before its dot,
+   so a read in the instruction straddling that stop sees it too. */
+#define ODD_SKIP_DOT 337   /* rendering on at this pre-render dot: the frame skips one */
+#define NMI_LATE_DOTS 5   /* vblank this close to the end of an instruction: NMI after the next (ppu_vbl_nmi 05) */
+static inline void arm(int32_t dot, uint8_t evt) { nes_evt_dot = dot; nes_evt = evt; }
+
+static void NES_HOT(run_event)(int32_t dot, uint8_t evt)
+{
+	arm(dot, evt);
+	run_to(dot);
+	if (nes_evt) {
+		/* Vblank in the last CPU cycle of the instruction: the NMI waits for
+		   the next one (the CPU polled before it rose). */
+		const bool late = evt == NES_EVT_VBL && nes.cyc3 - dot < NMI_LATE_DOTS;
+		nes_ppu_fire();
+		if (late && nes.nmi_pending) nes.nmi_pending = 2;
+	}
+}
+
+/* The MMC3 counter is clocked by A12's rise once per rendered line: when the
+   sprite patterns are fetched from $1000 (8x16 sprites: always, their unused
+   slots fetch tile $FF) with the background at $0000, or when the next line's
+   background comes from $1000 with the sprites at $0000. Both tables equal:
+   no rise the MMC3's filter lets through. The dots are where the IRQ lands
+   for the CPU to the cycle (mmc3_test 4-scanline_timing), not the fetch's. */
+#define MMC3_DOT_SPR 266
+#define MMC3_DOT_BG  (MMC3_DOT_SPR + 64)
+#define MMC3_DOT_PRE (MMC3_DOT_SPR - 256)   /* pre-render's first background fetch */
+static inline int32_t mmc3_dot(void)
+{
+	const bool bg_hi = nes.ctrl & 0x10;
+	const bool spr_hi = (nes.ctrl & 0x20) || (nes.ctrl & 0x08);
+	if (!bg_hi && spr_hi) return MMC3_DOT_SPR;
+	if (bg_hi && !spr_hi) return MMC3_DOT_BG;
+	return -1;
+}
 
 void NES_HOT(nes_run_frame)(bool render)
 {
@@ -147,34 +220,53 @@ void NES_HOT(nes_run_frame)(bool render)
 	if (audio_half) { n = spf / 2; buf = snd + audio_slot * n; }
 	nes_apu_begin_frame(buf, n, NES_FRAME_DOTS);
 
-	const bool mmc3 = nes.mapper == 4;
+	const bool mmc3 = nes_map.a12;
+	const bool mmc5 = nes_map.mmc5;
 	for (int line = 0; line < 240; line++) {
 		const int32_t base = line * NES_DOTS_PER_LINE;
+		const bool on = nes.mask & 0x18;
 		const bool shown = render && line >= NES_CROP_TOP && line < NES_CROP_TOP + NES_SCREEN_H;
+		if (mmc5 && !on) nes_mapper_mmc5_idle();
 		const int hit = nes_ppu_line(line, shown ? line_buf : NULL);
 		if (shown) nes_line_out((unsigned)(line - NES_CROP_TOP), line_buf);
-		if (hit) { nes_cpu_run(base + hit); nes.status |= 0x40; }
-		if (mmc3 && (nes.mask & 0x18)) { nes_cpu_run(base + mmc3_dot()); nes_mapper_scanline(); }
-		nes_cpu_run(base + NES_DOTS_PER_LINE);
+		if (hit) run_event(base + hit, NES_EVT_S0);
+		if (mmc3 && on) {
+			const int32_t md = mmc3_dot();
+			if (md >= 0) { run_to(base + md); nes_mapper_scanline(); }
+		}
+		if (mmc5 && on && line < 239) { run_to(base + 337); nes_mapper_mmc5_line(line); }
+		run_to(base + NES_DOTS_PER_LINE);
 	}
+	if (mmc5) nes_mapper_mmc5_idle();   /* line 240: no fetches */
 	/* 240 idle; vblank from line 241 dot 1. */
-	nes_vbl_dot = 241 * NES_DOTS_PER_LINE + 1;
-	nes_cpu_run(nes_vbl_dot);
-	if (nes_vbl_dot) nes_vbl_start();   /* else a $2002 read already raised it */
+	run_event(241 * NES_DOTS_PER_LINE + 1, NES_EVT_VBL);
 	/* Pre-render line 261: flags cleared at dot 1, scroll reload at 280. */
 	const int32_t pre = 261 * NES_DOTS_PER_LINE;
-	nes_cpu_run(pre + 1);
-	nes.status &= 0x1F;
-	if (nes.mask & 0x18) {
-		const int32_t md = mmc3_dot();
-		if (mmc3 && md < 280) { nes_cpu_run(pre + md); nes_mapper_scanline(); }
-		nes_cpu_run(pre + 280);
+	arm(pre + 1, NES_EVT_VCLR);
+	for (int line = 242; line <= 261; line++) run_to(line * NES_DOTS_PER_LINE);
+	run_event(pre + 1, NES_EVT_VCLR);
+	const bool on = nes.mask & 0x18;
+	if (on) {
+		const int32_t md = mmc3 ? mmc3_dot() : -1;
+		/* Background at $1000: A12 was low through vblank, so the line's
+		   first pattern fetch is a rise too (a second clock this line). */
+		if (mmc3 && (nes.ctrl & 0x10)) { run_to(pre + MMC3_DOT_PRE); nes_mapper_scanline(); }
+		if (md >= 0 && md < 280) { run_to(pre + md); nes_mapper_scanline(); }
+		run_to(pre + 280);
 		nes_ppu_prerender();
-		if (mmc3 && md >= 280) { nes_cpu_run(pre + md); nes_mapper_scanline(); }
+		if (md >= 280) { run_to(pre + md); nes_mapper_scanline(); }
+		if (mmc5) { run_to(pre + 337); nes_mapper_mmc5_line(-1); }
 	}
-	nes_cpu_run(NES_FRAME_DOTS);
-	nes.cyc3 -= NES_FRAME_DOTS;
-	nes_apu_end_frame();
+	/* Odd frames with rendering on (at dot 339) are one dot short: dot 340 of
+	   the pre-render line is skipped. */
+	run_to(pre + ODD_SKIP_DOT);
+	const int32_t len = NES_FRAME_DOTS - ((nes.odd_frame && (nes_ppu_mask_at(pre + ODD_SKIP_DOT) & 0x18)) ? 1 : 0);
+	run_to(len);
+	nes.cyc3 -= len;
+	nes.abs_shift = (uint16_t)((nes.abs_shift + len) % 6);
+	nes_ppu_frame_end(len);
+	nes_apu_end_frame(len);
+	nes_mapper_frame_end(len);
 	nes.odd_frame ^= 1;
 	if (audio_half) { audio_last = audio_slot; audio_slot ^= 1; }
 }
@@ -192,18 +284,25 @@ static void power_on(void)
 {
 	memset(nes.ram, 0, sizeof(nes.ram));
 	memset(nes.vram, 0, sizeof(nes.vram));
-	memset(nes.palette, 0, sizeof(nes.palette));
+	/* Palette RAM at power: what a real console holds (blargg's power_up_palette). */
+	static const uint8_t pal0[32] = {
+		0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C,
+		0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08 };
+	memcpy(nes.palette, pal0, sizeof(nes.palette));
 	memset(nes.oam, 0, sizeof(nes.oam));
-	memset(nes.chr_ram, 0, sizeof(nes.chr_ram));
+	if (nes.mapper != 5) memset(nes.chr_ram, 0, sizeof(nes.chr_ram));   /* MMC5: PRG RAM bank 1 */
 	nes.mirror = hdr_mirror;
 	nes.pad = nes.pad_shift = nes.strobe = 0;
 	nes.cyc3 = 0;
+	nes.abs_shift = 0;
 	nes_mapper_init();
 	nes_ppu_reset();
 	nes_apu_reset();
 	nes_cpu_reset();
 	pal_dirty = 1;
 }
+
+_Static_assert(sizeof(nes_state_t) == 22872, "nes_state_t changed: old save states would load wrong");
 
 bool nes_load(const uint8_t *rom, size_t size, unsigned samples_per_frame)
 {
@@ -224,9 +323,15 @@ bool nes_load(const uint8_t *rom, size_t size, unsigned samples_per_frame)
 	nes_map.prg_size = prg;
 	nes_map.chr_off = prg_off + prg;
 	nes_map.chr_size = chr;
-	nes.mapper = (uint8_t)((f6 >> 4) | (f7 & 0xF0));
-	/* DiskDude!-style junk in bytes 7-15 of old dumps: trust only the low nibble. */
-	if (memcmp(rom + 7, "DiskDude!", 9) == 0) nes.mapper = f6 >> 4;
+	/* Mapper number: low nibble in byte 6, high in byte 7 -- unless bytes
+	   7-15 are an old dumper's junk ("DiskDude!" and friends: a non-NES 2.0
+	   header with anything in bytes 12-15), then only the low nibble. */
+	const bool nes2 = (f7 & 0x0C) == 0x08;
+	const bool junk = !nes2 && (rom[12] | rom[13] | rom[14] | rom[15]);
+	unsigned mapper = (f6 >> 4) | (junk ? 0 : (f7 & 0xF0));
+	if (nes2 && (rom[8] & 0x0F)) mapper = 0x100;   /* plane 1+: none we have */
+	if (mapper > 255) { load_err = "mapper not supported"; return false; }
+	nes.mapper = (uint8_t)mapper;
 	nes.battery = (f6 >> 1) & 1;
 	hdr_mirror = (f6 & 8) ? NES_MIRROR_FOUR_SCREEN : (f6 & 1) ? NES_MIRROR_VERTICAL : NES_MIRROR_HORIZONTAL;
 	nes.mirror = hdr_mirror;
@@ -236,6 +341,8 @@ bool nes_load(const uint8_t *rom, size_t size, unsigned samples_per_frame)
 	audio_half = audio_slot = audio_last = 0;
 	memset(snd, 0, sizeof(snd));
 	memset(nes.prg_ram, 0, sizeof(nes.prg_ram));
+	memset(nes.chr_ram, 0, sizeof(nes.chr_ram));
+	memset(nes_mmc5_wram_hi, 0, sizeof(nes_mmc5_wram_hi));
 	nes_cpu_bad_ops = 0;
 	nes_apu_set_synth(true);
 	power_on();
@@ -251,18 +358,52 @@ void nes_reset(void)
 	nes.prg_ram_used = used;
 }
 
+void nes_soft_reset(void)
+{
+	nes.ctrl = nes.mask = 0;
+	nes.w = 0;
+	nes.t = 0;
+	nes.fine_x = 0;
+	nes.data_buf = 0;
+	nes_apu_write(0x4015, 0);
+	nes_apu_soft_reset();   /* frame counter restarts in the mode it had */
+	nes.irq = 0;
+	nes.nmi_pending = 0;
+	nes.sp = (uint8_t)(nes.sp - 3);
+	nes.fi = 1;
+	nes.pc = (uint16_t)(nes_read(0xFFFC) | (nes_read(0xFFFD) << 8));
+	pal_dirty = 1;
+}
+
 uint32_t nes_debug_bad_ops(void) { return nes_cpu_bad_ops; }
 
 /* ---- Battery RAM -------------------------------------------------------- */
-uint8_t *nes_sram(size_t *size) { if (size) *size = sizeof(nes.prg_ram); return nes.prg_ram; }
+/* 8 KB ($6000-$7FFF) for every board but MMC5, whose 32 KB is three pieces
+   (nes_internal.h): the .sav is the chunks in bank order. */
+uint8_t *nes_sram_chunk(unsigned i, size_t *size)
+{
+	uint8_t *p = NULL;
+	size_t n = 0;
+	switch (i) {
+	case 0: p = nes.prg_ram; n = sizeof(nes.prg_ram); break;
+	case 1: if (nes.mapper == 5) { p = nes.chr_ram; n = sizeof(nes.chr_ram); } break;
+	case 2: if (nes.mapper == 5) { p = nes_mmc5_wram_hi; n = sizeof(nes_mmc5_wram_hi); } break;
+	default: break;
+	}
+	if (size) *size = n;
+	return p;
+}
+
+uint8_t *nes_sram(size_t *size) { return nes_sram_chunk(0, size); }
 bool nes_has_battery(void) { return nes.battery; }
 bool nes_sram_in_use(void) { return nes.battery && nes.prg_ram_used; }
 void nes_sram_loaded(void) { nes.prg_ram_used = 1; }
 
 /* ---- Save states -------------------------------------------------------- */
 /* Payload: the block sizes (a build whose structs changed refuses the file),
-   the whole machine state, the APU. Page tables and the RGB565 palette are
-   derived and rebuilt on load. */
+   the whole machine state, the APU, then -- FME-7 and MMC5 only -- their
+   registers (nes_x) and MMC5's upper PRG RAM. Page tables and the RGB565
+   palette are derived and rebuilt on load. */
 typedef struct { uint32_t state, apu; } nes_state_sizes_t;
 
 static nes_state_sizes_t state_sizes(void)
@@ -273,10 +414,12 @@ static nes_state_sizes_t state_sizes(void)
 	return z;
 }
 
+static size_t wram_hi_size(void) { return nes.mapper == 5 ? sizeof(nes_mmc5_wram_hi) : 0; }
+
 uint32_t nes_state_size(void)
 {
 	const nes_state_sizes_t z = state_sizes();
-	return (uint32_t)sizeof(z) + z.state + z.apu;
+	return (uint32_t)(sizeof(z) + z.state + z.apu + nes_mapper_ext_size() + wram_hi_size());
 }
 
 bool nes_state_save(nes_io_fn write, void *ctx)
@@ -284,7 +427,10 @@ bool nes_state_save(nes_io_fn write, void *ctx)
 	const nes_state_sizes_t z = state_sizes();
 	size_t apu_size = 0;
 	void *apu = nes_apu_state(&apu_size);
-	return write(ctx, &z, sizeof(z)) && write(ctx, &nes, sizeof(nes)) && write(ctx, apu, apu_size);
+	if (!(write(ctx, &z, sizeof(z)) && write(ctx, &nes, sizeof(nes)) && write(ctx, apu, apu_size))) return false;
+	if (nes_mapper_ext_size() && !write(ctx, &nes_x.r, nes_mapper_ext_size())) return false;
+	if (wram_hi_size() && !write(ctx, nes_mmc5_wram_hi, wram_hi_size())) return false;
+	return true;
 }
 
 bool nes_state_load(const void *payload, size_t len)
@@ -305,7 +451,11 @@ bool nes_state_load(const void *payload, size_t len)
 	void *apu = nes_apu_state(&apu_size);
 	const bool synth = nes_apu_get_synth();   /* battery save is the front end's, not the file's */
 	memcpy(apu, p, apu_size);
+	p += apu_size;
 	nes_apu_set_synth(synth);
+	if (nes_mapper_ext_size()) { memcpy(&nes_x.r, p, nes_mapper_ext_size()); p += nes_mapper_ext_size(); }
+	if (wram_hi_size()) memcpy(nes_mmc5_wram_hi, p, wram_hi_size());
+	nes_evt = NES_EVT_NONE;
 	nes_mapper_update();   /* page tables from the mapper registers */
 	pal_dirty = 1;
 	return true;

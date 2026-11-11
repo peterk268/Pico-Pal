@@ -533,6 +533,41 @@ User un-held the Master System (and wants NES next), choosing the native
   hardware behaviour); states bit-identical; audio clean; turbo seams clean.
 - Memory: code slice 34 KB (GB 44.8), state 27.7 KB (GB 58.2) -- no growth.
 
+**NES hardening 2026-11-11 (host-verified; NOT yet on HW).** Trigger: SMB3
+froze on GAME OVER -> END (`$841D: LDA $2002 / BPL` with NMI on: the NMI was
+always taken first and its handler's $2002 read ate the vblank flag).
+- Test gate: `tools/nes_host/run_tests.sh` (~40 s): nestest against
+  Nintendulator's log (8991 instructions, cycles included), 98 blargg protocol
+  tests that must PASS (tests_pass.txt), 97 screen-only tests by picture hash
+  (tests_screens.txt: old blargg, sprite hit, MMC3 IRQ, Holy Mapperel, MMC5),
+  and a save/play/load/replay check on every game in NES/. Known failures with
+  reasons: tests_known_fail.txt. ROMs in NES/tests (git-ignored, fetched:
+  christopherpow/nes-test-roms + pinobatch/holy-mapperel 0.02). Baseline before
+  this work: 41 protocol passes.
+- CPU: every I/O access at its own cycle; all unofficial opcodes (cold, in
+  flash); RMW writes old then new (MMC1 `INC $FFFF` reset); dummy reads on I/O;
+  CLI / SEI / PLP interrupt latency; NMI one instruction late when enabled in
+  vblank or raised in an instruction's last cycle.
+- PPU: vblank set / sprite-0 / vblank clear are events a $2002 read (or a $2000
+  write) inside the straddling instruction sees at its own dot, with the
+  read-suppression race; odd-frame dot skip; open bus driven by reads; power-up
+  palette; sprite evaluation (overflow) whenever rendering is on.
+- APU: frame-counter IRQ on cycles 29828-29830, $4017 3/4-cycle delay, power /
+  reset lead; the frame loop stops exactly on frame / DMC / FME-7 IRQs.
+- Mappers: MMC1 ignores consecutive-cycle writes, SUROM 512 KB; MMC3 clocked
+  by $2006 / $2007 A12 rises too, dot-exact (incl. the pre-render extra clock
+  with BG at $1000). New: MMC5 (5; PRG/CHR modes, A/B sets, ExRAM modes, fill,
+  scanline IRQ, multiplier; no split/sound), AxROM (7), MMC2 (9, Punch-Out!!),
+  MMC4 (10), Color Dreams (11), BNROM/NINA-001 (34), GxROM (66), FME-7 (69, no
+  5B sound), Camerica (71), TxSROM (118), UNROM-7408 (180), Namco 108 (206).
+  Holy Mapperel: every supported board detected with correct sizes; remaining
+  detail codes are WRAM-disable / MMC6 read-only, left out on purpose.
+- Saves: nes_state_t unchanged (22872 bytes, _Static_assert) -- old states
+  load; FME-7 / MMC5 append their registers (MMC5 + 16 KB of its 32 KB WRAM).
+  .sav is chunked (nes_sram_chunk): MMC5 32 KB, everything else 8 KB as before.
+- Memory: code slice 40.3 KB, state 44.5 KB -- both still under GB's, heap
+  start unchanged. Host speed 109.6 us/frame (SMB3) vs 112.0 before.
+
 **Phase 3a: native 320×288 output prototype (GBC only).** Switch the boot mode to
 320 wide / `xscale = 1` and move the 2× doubling to core1. Pass condition: GBC and
 every UI screen look identical, there are no white lines under the worst-case

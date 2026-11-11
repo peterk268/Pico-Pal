@@ -16,6 +16,7 @@
  */
 #include "nes_internal.h"
 #include "nes_apu.h"
+#include <limits.h>
 
 static const uint8_t NES_RODATA(len_table)[32] = {
 	10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
@@ -73,10 +74,14 @@ typedef struct {
 static apu_t apu NES_BSS(nes_apu);
 static int16_t *out_buf NES_BSS(nes_apu_out);
 
-/* Frame-counter events in dots (CPU cycles x 3, the .5 rounded up). */
-static const int32_t NES_RODATA(fc4)[4] = { 7457 * 3 + 2, 14913 * 3 + 2, 22371 * 3 + 2, 29829 * 3 + 2 };
-static const int32_t NES_RODATA(fc5)[5] = { 7457 * 3 + 2, 14913 * 3 + 2, 22371 * 3 + 2, 29829 * 3 + 2, 37281 * 3 + 2 };
+/* Frame-counter events in dots (CPU cycles x 3) after the counter's reset.
+   4-step: quarter, quarter+half, quarter, then the IRQ flag on three cycles
+   in a row (29828 / 29829 / 29830) with quarter+half on the middle one; the
+   last is also cycle 0 of the next sequence. 5-step: no IRQ. */
+static const int32_t NES_RODATA(fc4)[6] = { 7457 * 3, 14913 * 3, 22371 * 3, 29828 * 3, 29829 * 3, 29830 * 3 };
+static const int32_t NES_RODATA(fc5)[5] = { 7457 * 3, 14913 * 3, 22371 * 3, 29829 * 3, 37281 * 3 };
 #define FC4_LEN (29830 * 3)
+#define POWER_FC_LEAD 7   /* CPU cycles the power-on sequence started before cycle 0 */
 #define FC5_LEN (37282 * 3)
 
 /* ---- Units -------------------------------------------------------------- */
@@ -132,11 +137,12 @@ static void NES_HOT(frame_counter_event)(void)
 {
 	const int s = apu.fc_step;
 	if (!apu.fc_mode5) {
-		quarter_frame();
-		if (s == 1 || s == 3) half_frame();
-		if (s == 3 && !apu.fc_inhibit) nes.irq |= NES_IRQ_FRAME;
-		apu.fc_step = (uint8_t)((s + 1) & 3);
-		apu.fc_next = (s == 3) ? apu.fc_next + (FC4_LEN - fc4[3] + fc4[0]) : apu.fc_next + (fc4[s + 1] - fc4[s]);
+		if (s < 3 || s == 4) quarter_frame();
+		if (s == 1 || s == 4) half_frame();
+		if (s >= 3 && !apu.fc_inhibit) nes.irq |= NES_IRQ_FRAME;
+		apu.fc_step = (uint8_t)(s >= 5 ? 0 : s + 1);
+		/* Step 5 is cycle 0 of the next sequence: step 0 comes fc4[0] later. */
+		apu.fc_next = (s >= 5) ? apu.fc_next + fc4[0] : apu.fc_next + (fc4[s + 1] - fc4[s]);
 	} else {
 		if (s != 3) quarter_frame();
 		if (s == 1 || s == 4) half_frame();
@@ -304,12 +310,34 @@ void NES_HOT(nes_apu_begin_frame)(int16_t *buf, unsigned n, int32_t frame_dots)
 	apu.next_sample = (int32_t)(frame_dots / (int32_t)n);
 }
 
-void NES_HOT(nes_apu_end_frame)(void)
+void NES_HOT(nes_apu_end_frame)(int32_t len)
 {
-	nes_apu_sync(apu.frame_dots);
+	nes_apu_sync(len);
 	while (apu.sample_ix < apu.n_samples) emit_sample();   /* rounding: never short */
-	apu.now -= apu.frame_dots;
-	apu.fc_next -= apu.frame_dots;
+	apu.now -= len;
+	apu.fc_next -= len;
+}
+
+/* The next dot the frame counter or the DMC raises its IRQ (INT32_MAX: none
+   coming, or already raised), so the frame loop can stop the CPU there. */
+int32_t NES_HOT(nes_apu_irq_dot)(void)
+{
+	int32_t best = INT32_MAX;
+	if (!apu.fc_mode5 && !apu.fc_inhibit && !(nes.irq & NES_IRQ_FRAME)) {
+		int32_t t = apu.fc_next;
+		for (int s = apu.fc_step; s < 3 && s < 5; s++) t += fc4[s + 1] - fc4[s];
+		best = t;
+	}
+	if (apu.dmc.irq_en && !apu.dmc.loop && apu.dmc.left && !(nes.irq & NES_IRQ_DMC)) {
+		/* Fetches happen as the sample buffer empties: when the bits left in the
+		   shift register run out, then every 8 output steps. The IRQ comes with
+		   the fetch of the last byte. */
+		const int32_t per = 3 * dmc_table[apu.dmc.rate];
+		int32_t t = apu.dmc.buf_full ? apu.now + apu.dmc.timer + (apu.dmc.bits - 1) * per : apu.now;
+		t += (int32_t)(apu.dmc.left - 1) * 8 * per;
+		if (t < best) best = t;
+	}
+	return best;
 }
 
 void NES_HOT(nes_apu_set_synth)(bool on) { apu.synth = on; }
@@ -372,6 +400,7 @@ void NES_HOT(nes_apu_write)(uint16_t addr, uint8_t v)
 	case 0x4012: apu.dmc.addr_start = (uint16_t)(0xC000 + v * 64); break;
 	case 0x4013: apu.dmc.len_start = (uint16_t)(v * 16 + 1); break;
 	case 0x4015:
+		nes.irq &= (uint8_t)~NES_IRQ_DMC;   /* first: a 1-byte start below raises it again */
 		apu.enabled = v & 0x1F;
 		if (!(v & 1)) apu.p[0].len = 0;
 		if (!(v & 2)) apu.p[1].len = 0;
@@ -383,16 +412,19 @@ void NES_HOT(nes_apu_write)(uint16_t addr, uint8_t v)
 			apu.dmc.left = apu.dmc.len_start;
 			dmc_fetch();
 		}
-		nes.irq &= (uint8_t)~NES_IRQ_DMC;
 		break;
-	case 0x4017:
+	case 0x4017: {
 		apu.fc_mode5 = v >> 7;
 		apu.fc_inhibit = (v >> 6) & 1;
 		if (apu.fc_inhibit) nes.irq &= (uint8_t)~NES_IRQ_FRAME;
+		/* The sequence restarts 3 CPU cycles after the write on an even
+		   cycle, 4 on an odd one (it waits for an APU cycle boundary). */
+		const int32_t delay = 3 * (3 + (int32_t)nes_cpu_odd(apu.now));
 		apu.fc_step = 0;
-		apu.fc_next = apu.now + (apu.fc_mode5 ? fc5[0] : fc4[0]);
+		apu.fc_next = apu.now + delay + (apu.fc_mode5 ? fc5[0] : fc4[0]);
 		if (apu.fc_mode5) { quarter_frame(); half_frame(); }
 		break;
+	}
 	default:
 		break;
 	}
@@ -412,10 +444,21 @@ void nes_apu_reset(void)
 	apu.tri.timer = 3;
 	apu.noise.timer = 3 * noise_table[0];
 	apu.dmc.timer = 3 * dmc_table[0];
-	apu.fc_next = fc4[0];
+	/* At power it is as if $00 were written to $4017 9-12 cycles before the
+	   first instruction (apu_reset/4017_timing): 3-4 of write delay, so the
+	   sequence started ~7 cycles before cycle 0. */
+	apu.fc_next = fc4[0] - 3 * POWER_FC_LEAD;
 	apu.n_samples = 1;
 	apu.frame_dots = NES_FRAME_DOTS;
 	apu.next_sample = NES_FRAME_DOTS;
+}
+
+void nes_apu_soft_reset(void)
+{
+	/* RESET: the last value is written again, as long before the first
+	   instruction as at power. */
+	nes_apu_write(0x4017, (uint8_t)((apu.fc_mode5 << 7) | (apu.fc_inhibit << 6)));
+	apu.fc_next = apu.now + (apu.fc_mode5 ? fc5[0] : fc4[0]) - 3 * POWER_FC_LEAD;
 }
 
 void *nes_apu_state(size_t *size)

@@ -116,15 +116,24 @@ static void nes_core_load_battery(bool hold_sd_busy)
 {
 	// Same shape as gg_core_load_battery: gg_sd_close always runs, so the LCD
 	// comes back (unless hold_sd_busy) whatever happened in between.
+	// The .sav is the core's battery RAM chunks back to back (MMC5: three); a
+	// shorter file (an 8 KB save from another emulator) fills what it has.
 	gg_sd_job_t j;
 	if (gg_sd_open(&j, SAVE_BATTERY, -1, FA_READ) && nes_has_battery()) {
+		FSIZE_t left = f_size(j.fil);
+		unsigned total = 0;
+		bool ok = true;
 		size_t size = 0;
-		uint8_t *sram = nes_sram(&size);
-		const FSIZE_t fsz = f_size(j.fil);
-		UINT want = (UINT)(fsz < (FSIZE_t)size ? fsz : (FSIZE_t)size), br = 0;
-		if (want && f_read(j.fil, sram, want, &br) == FR_OK && br == want) {
+		uint8_t *chunk;
+		for (unsigned i = 0; ok && left && (chunk = nes_sram_chunk(i, &size)) != NULL; i++) {
+			UINT want = (UINT)(left < (FSIZE_t)size ? left : (FSIZE_t)size), br = 0;
+			ok = f_read(j.fil, chunk, want, &br) == FR_OK && br == want;
+			left -= want;
+			total += br;
+		}
+		if (ok && total) {
 			nes_sram_loaded();
-			printf("I NES .sav loaded (%u bytes)\n", (unsigned)br);
+			printf("I NES .sav loaded (%u bytes)\n", total);
 		}
 	}
 	gg_sd_close(&j, hold_sd_busy);
@@ -141,9 +150,12 @@ static void nes_core_save_battery(bool hold_sd_busy)
 	}
 	gg_sd_job_t j;
 	if (gg_sd_open(&j, SAVE_BATTERY, -1, FA_CREATE_ALWAYS | FA_WRITE)) {
+		bool ok = true;
 		size_t size = 0;
-		uint8_t *sram = nes_sram(&size);
-		if (gg_fil_write(j.fil, sram, size)) printf("I NES .sav written: %s\n", j.path);
+		uint8_t *chunk;
+		for (unsigned i = 0; ok && (chunk = nes_sram_chunk(i, &size)) != NULL; i++)
+			ok = gg_fil_write(j.fil, chunk, size);
+		if (ok) printf("I NES .sav written: %s\n", j.path);
 		else printf("E NES .sav write failed: %s\n", j.path);
 	}
 	gg_sd_close(&j, hold_sd_busy);

@@ -14,3 +14,6 @@ __pycache__
 # Host harness binaries
 /tools/gg_host/gg_host
 /tools/nes_host/nes_host
+
+# NES test ROMs + logs (tools/nes_host --test; fetched, not ours)
+/NES/tests/
