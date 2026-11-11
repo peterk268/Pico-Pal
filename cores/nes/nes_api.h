@@ -33,6 +33,10 @@ void nes_unload(void);
 
 /* Console reset (Restart Game): battery RAM kept. */
 void nes_reset(void);
+/* The console's RESET button: RAM, VRAM and mapper registers survive, the CPU
+ * restarts from the reset vector (SP - 3, I set), PPU control / mask and the
+ * APU's channel enables are cleared. (blargg's multi-part tests ask for it.) */
+void nes_soft_reset(void);
 
 /* One frame. render false: nothing drawn (turbo / battery-save frame skip). */
 void nes_run_frame(bool render);
@@ -46,8 +50,12 @@ void nes_audio_frame(int16_t *stereo);
 void nes_set_audio_turbo(bool on);
 void nes_set_audio_synth(bool on);
 
-/* Battery RAM ($6000-$7FFF, 8 KB). nes_has_battery(): the cartridge header
- * says it is battery-backed -- only then is there a .sav. */
+/* Battery RAM. nes_has_battery(): the cartridge header says it is
+ * battery-backed -- only then is there a .sav. The .sav is the chunks
+ * nes_sram_chunk(0, 1, ...) back to back until one returns NULL: 8 KB
+ * ($6000-$7FFF) on every board but MMC5 (32 KB in three chunks).
+ * nes_sram() is chunk 0. */
+uint8_t *nes_sram_chunk(unsigned i, size_t *size);
 uint8_t *nes_sram(size_t *size);
 bool nes_has_battery(void);
 bool nes_sram_in_use(void);

@@ -342,6 +342,19 @@ reference `ext/agnes/` (MIT), harness `tools/nes_host/`.
 - Memory: 2 KB RAM + 2 KB VRAM + up to 8 KB CHR-RAM + mapper state fits the
   state slice easily; mapper code is the code-slice risk.
 - Saves: `.sav` = PRG-RAM for battery carts; states as for GG.
+- **Test gate** (added 2026-11-11 after an SMB3 hang): `tools/nes_host/run_tests.sh`
+  runs nestest, blargg's test ROMs and Holy Mapperel from NES/tests plus a
+  state check on every game. Run it after ANY change to cores/nes; a hang
+  report gets a host repro first (`nes_host <rom> --script`: input + RAM pokes).
+  Do the same for the next core: find its CPU log test and test-ROM set first.
+- **Code-slice budget bites through inlining**, not features: always-inline
+  I/O paths copied into 256 opcode cases took the CPU from 22 to 40 KB. Inline
+  only the ROM/RAM fast path, put I/O out of line, and put rare code (the
+  unofficial opcodes, MMC5 / FME-7 bank logic) in flash -- check
+  `arm-none-eabi-objdump -h` against the GB slice after every core change.
+- Never change `nes_state_t`'s size (a `_Static_assert` guards it): old save
+  states must keep loading. New mapper state goes in `nes_x`, saved only for
+  those mappers.
 
 ---
 
