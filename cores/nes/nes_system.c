@@ -158,9 +158,9 @@ void NES_HOT(nes_run_frame)(bool render)
 		nes_cpu_run(base + NES_DOTS_PER_LINE);
 	}
 	/* 240 idle; vblank from line 241 dot 1. */
-	nes_cpu_run(241 * NES_DOTS_PER_LINE + 1);
-	nes.status |= 0x80;
-	if (nes.ctrl & 0x80) nes.nmi_pending = 1;
+	nes_vbl_dot = 241 * NES_DOTS_PER_LINE + 1;
+	nes_cpu_run(nes_vbl_dot);
+	if (nes_vbl_dot) nes_vbl_start();   /* else a $2002 read already raised it */
 	/* Pre-render line 261: flags cleared at dot 1, scroll reload at 280. */
 	const int32_t pre = 261 * NES_DOTS_PER_LINE;
 	nes_cpu_run(pre + 1);
