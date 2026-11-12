@@ -16,6 +16,7 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "esp_link_names.h"
 #include "esp_link_wifi.h"
 
 static const char *TAG = "esp_link_wifi";
@@ -34,6 +35,18 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
         if (s_stations > 0) s_stations--;
     }
+}
+
+/* The picopal.local / picopal responders (esp_link_names.c) start when the
+ * first client is handed an address. Not on WIFI_EVENT_AP_START: the lwIP
+ * netif is only added by esp_netif's OWN handler for that event, and the order
+ * between it and ours is not something to lean on -- whereas a client holding
+ * a DHCP lease proves the netif is up. No client can look a name up before it
+ * has an address anyway. names_start is idempotent, so later clients are no-ops. */
+static void ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)id; (void)data;
+    esp_link_names_start(s_ap_netif);
 }
 
 bool esp_link_wifi_ap_up(void)     { return s_up; }
@@ -90,6 +103,8 @@ int32_t esp_link_wifi_ap_start(const char *ssid, const char *pass, uint8_t chann
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                         &wifi_event, NULL, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED,
+                               &ip_event, NULL);
 
     wifi_config_t wc = {0};
     memcpy(wc.ap.ssid, ssid, ssid_len);
@@ -109,6 +124,7 @@ int32_t esp_link_wifi_ap_start(const char *ssid, const char *pass, uint8_t chann
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ap start: %s", esp_err_to_name(err));
         esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, &ip_event);
         esp_wifi_deinit();
         esp_netif_destroy_default_wifi(s_ap_netif);
         s_ap_netif = NULL;
@@ -128,6 +144,8 @@ void esp_link_wifi_ap_stop(void)
     s_stations = 0;
 
     esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event);
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, &ip_event);
+    esp_link_names_stop();      /* before the netif it points at goes away */
     esp_wifi_stop();
     esp_wifi_deinit();
     if (s_ap_netif) {

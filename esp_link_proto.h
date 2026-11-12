@@ -404,6 +404,12 @@ typedef struct {
  * screen, so both firmwares have to agree on it. */
 #define ESP_LINK_AP_IP "192.168.4.1"
 
+/* The same page by name (fw 1.62+, esp_link_names.c): mDNS answers
+ * "<this>.local", plain DNS answers "<this>" and "<this>.local". Lower case,
+ * one DNS label. The screen shows http://<this>.local with the IP under it as
+ * the fallback for a client that resolves neither. */
+#define ESP_LINK_AP_HOSTNAME "picopal"
+
 typedef struct {
     char    ssid[33];    /* NUL-terminated, 1..32 chars                       */
     char    pass[33];    /* NUL-terminated, 8..63 chars (WPA2's own limit)    */
