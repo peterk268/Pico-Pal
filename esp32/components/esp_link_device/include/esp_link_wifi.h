@@ -5,7 +5,8 @@
  * HOSTS one. The ESP comes up as a WPA2 access point whose SSID and password
  * the RP2350 puts on screen, the user joins it from a phone or laptop (which
  * does have a keyboard), and the file manager in esp_link_http.c serves the
- * leased SD card at http://192.168.4.1/.
+ * leased SD card at http://192.168.4.1/ -- also reachable as
+ * http://picopal.local/ (esp_link_names.c).
  *
  * The credentials arrive from the RP2350 rather than being decided here: it
  * owns the screen that displays them, and deriving them on the side that shows

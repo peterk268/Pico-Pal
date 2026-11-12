@@ -13,9 +13,10 @@
 //         exists on boards built with ENABLE_ESP=0.
 //
 //   Wi-Fi the ESP32 raises its own WPA2 access point and serves the card as a
-//         web file manager at http://192.168.4.1/. The handheld has no
-//         keyboard, so it never joins a network -- it HOSTS one, displays the
-//         password, and you type that on a device that does have a keyboard.
+//         web file manager at http://picopal.local/ (or http://192.168.4.1/).
+//         The handheld has no keyboard, so it never joins a network -- it
+//         HOSTS one, displays the password, and you type that on a device that
+//         does have a keyboard.
 //
 // THE APP OPENS IN USB MODE. It is instant, needs no credentials typed off a
 // 160x144 screen, charges the battery while it runs, is several times faster
@@ -859,7 +860,11 @@ static ft_action_t ft_run_wifi(ft_ui_t *ui, const char **fail_msg) {
     lv_label_set_text(ui->ssid, buf);
     snprintf(buf, sizeof(buf), "Password: %s", pass);
     lv_label_set_text(ui->pass, buf);
-    lv_label_set_text(ui->url, "http://" ESP_LINK_AP_IP);
+    // The name is what people type; the IP stays on screen, in the grey
+    // counters row, for a client that resolves neither mDNS nor our DNS. The
+    // counts take that row over once files move -- by then they are connected.
+    lv_label_set_text(ui->url, "http://" ESP_LINK_AP_HOSTNAME ".local");
+    lv_label_set_text(ui->count, "or http://" ESP_LINK_AP_IP);
     lv_label_set_text(ui->head, "Wi-Fi Transfer");
     lv_label_set_text(ui->stat, "Handing over the card...");
     ft_pump();
@@ -977,7 +982,7 @@ static ft_action_t ft_run_wifi(ft_ui_t *ui, const char **fail_msg) {
                         last_files = files;
                         last_kib   = kib;
                         if (files == 0) {
-                            lv_label_set_text(ui->count, "");
+                            lv_label_set_text(ui->count, "or http://" ESP_LINK_AP_IP);
                         } else {
                             char sz[16];
                             ft_fmt_kib(sz, sizeof(sz), kib);
