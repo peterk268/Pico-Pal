@@ -50,20 +50,21 @@ here.
 
 ## 2. Credentials
 
-Both are **derived from the ESP's MAC address**, not stored:
+- SSID: `PicoPal-XXXX` (last two MAC bytes). A name, not a secret.
+- Password: 10 characters drawn from the RP2350's **hardware TRNG**
+  (`get_rand_32()`, pico_rand), rolled on the first Wi-Fi session and stored in
+  `/settings/wifi.txt`. Stable across sessions (a phone remembers the network);
+  deleting the file rolls a new one next time.
 
-- SSID: `PicoPal-XXXX` (last two MAC bytes)
-- Password: 8 characters, FNV-1a over all six MAC bytes plus a fixed salt
+The alphabet omits `0 O 1 l I` — this gets read off a 160x144 screen and typed
+on a phone, and those are exactly where that goes wrong. 10 of 31 symbols is
+~49.5 bits.
 
-Stable across reboots (a phone remembers the network), unique per device, no
-settings field, no factory step, no user input. The alphabet omits `0 O 1 l I` —
-this gets read off a 160x144 screen and typed on a phone, and those are exactly
-where that goes wrong.
-
-The SSID exposes the last two MAC bytes, so the password folds in all six; it is
-not derivable from the network name. This is a WPA2 key for an AP that exists
-for a few minutes at a time, not a credential — the threat model is "the person
-holding the device is shown the password".
+**Why not derive it from the MAC (as it was until 2026-11-13):** the password
+was FNV-1a over the MAC plus a fixed salt. The SoftAP's BSSID (STA MAC + 1 on
+IDF) is in every beacon and the salt is in the firmware, so it was computable
+off the air. EN 18031-1 (RED Art. 3.3 cybersecurity, needed for CE) rejects
+per-device passwords derived from public information like a MAC. Do not go back.
 
 ## 3. Session shape
 
