@@ -49,6 +49,7 @@
 // ============================================================================
 
 #include <stdarg.h>
+#include "pico/rand.h"
 
 #ifndef FT_LOOP_MS
 #define FT_LOOP_MS      33
@@ -93,37 +94,90 @@
 
 // ---------------------------------------------------------------- credentials
 //
-// Both are derived from the ESP's MAC rather than stored: they are then stable
-// across reboots (so a phone remembers the network), unique per device, and
-// need no settings-file field, no factory step and no user input on a device
-// with no keyboard.
+// SSID: derived from the ESP's MAC. It is a name, not a secret, and the AP
+// broadcasts its MAC as the BSSID anyway.
+//
+// PASSWORD: RANDOM, from the RP2350's hardware TRNG (pico_rand), generated the
+// first time Wi-Fi is used and kept in /settings/wifi.txt so a phone remembers
+// the network across sessions. It used to be FNV-1a(MAC + fixed salt) -- but
+// the SoftAP BSSID (= STA MAC + 1 on IDF) is in every beacon and the salt is in
+// the firmware, so anyone in radio range could compute it without ever seeing
+// the screen. EN 18031-1 (RED cybersecurity) rejects exactly that: per-device
+// passwords must not be derivable from public information such as a MAC.
+//
+// Deleting /settings/wifi.txt (over USB, or from the web file manager itself)
+// rolls a new password on the next Wi-Fi session.
 //
 // The alphabet deliberately omits 0/O/1/l/I — this password gets read off a
 // 160x144 screen and typed on a phone, and those four are where that goes wrong.
+// 10 symbols from 31 = ~49.5 bits: out of reach of an offline WPA2 handshake
+// crack, still short enough to type.
 static const char ft_pw_alphabet[] = "abcdefghjkmnpqrstuvwxyz23456789";
+#define FT_PW_LEN        10
+#define FT_PW_FILE_PATH  SETTINGS_DIR "/wifi.txt"
 
 static void ft_make_ssid(const uint8_t mac[6], char *out, size_t n) {
     snprintf(out, n, "PicoPal-%02X%02X", mac[4], mac[5]);
 }
 
-static void ft_make_password(const uint8_t mac[6], char *out, size_t n) {
-    // FNV-1a over the whole MAC plus a fixed salt. The SSID already exposes the
-    // last two MAC bytes, so a password derived from those alone would be
-    // readable off the air; folding in all six keeps the other four secret.
-    uint32_t h = 2166136261u;
-    const uint8_t salt[] = { 'P','P','x','f','e','r' };
-    for (int i = 0; i < 6; i++) { h ^= mac[i];  h *= 16777619u; }
-    for (int i = 0; i < 6; i++) { h ^= salt[i]; h *= 16777619u; }
-
-    const size_t alpha_n = sizeof(ft_pw_alphabet) - 1;
-    size_t i = 0;
-    // 8 characters from a 31-symbol alphabet, re-stirring the hash each step so
-    // consecutive characters are not a simple function of one another.
-    for (; i < 8 && i + 1 < n; i++) {
-        out[i] = ft_pw_alphabet[h % alpha_n];
-        h = (h / alpha_n) * 2654435761u + 0x9E3779B9u;
+static bool ft_password_valid(const char *pw, size_t len) {
+    if (len != FT_PW_LEN) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!strchr(ft_pw_alphabet, pw[i]) || pw[i] == '\0') return false;
     }
-    out[i] = '\0';
+    return true;
+}
+
+static void ft_random_password(char out[FT_PW_LEN + 1]) {
+    const unsigned alpha_n = sizeof(ft_pw_alphabet) - 1;            // 31
+    const unsigned limit   = 256u - (256u % alpha_n);               // 248: no modulo bias
+    size_t i = 0;
+    while (i < FT_PW_LEN) {
+        uint32_t r = get_rand_32();
+        for (int b = 0; b < 4 && i < FT_PW_LEN; b++, r >>= 8) {
+            unsigned byte = r & 0xFFu;
+            if (byte < limit) out[i++] = ft_pw_alphabet[byte % alpha_n];
+        }
+    }
+    out[FT_PW_LEN] = '\0';
+}
+
+// Needs the card MOUNTED. Loads the stored password, or rolls and stores a new
+// one when the file is missing or not something we wrote. A failed write still
+// returns a usable random password -- it just won't survive to the next session.
+static void ft_load_or_create_password(char *out, size_t n) {
+    FIL *f = (FIL *)calloc(1, sizeof(FIL));
+    char buf[FT_PW_LEN + 4] = {0};
+    UINT br = 0;
+
+    if (f && f_open(f, FT_PW_FILE_PATH, FA_READ) == FR_OK) {
+        f_read(f, buf, sizeof(buf) - 1, &br);
+        f_close(f);
+        while (br > 0 && (buf[br - 1] == '\n' || buf[br - 1] == '\r')) buf[--br] = '\0';
+        if (ft_password_valid(buf, br)) {
+            snprintf(out, n, "%s", buf);
+            free(f);
+            return;
+        }
+        printf("[file_transfer] %s unusable, rolling a new password\n", FT_PW_FILE_PATH);
+    }
+
+    char pw[FT_PW_LEN + 1];
+    ft_random_password(pw);
+    snprintf(out, n, "%s", pw);
+
+    if (f) {
+        f_mkdir(SETTINGS_DIR);
+        UINT bw = 0;
+        if (f_open(f, FT_PW_FILE_PATH, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
+            f_write(f, pw, FT_PW_LEN, &bw);
+            f_write(f, "\n", 1, &bw);
+            f_close(f);
+        } else {
+            printf("[file_transfer] could not write %s\n", FT_PW_FILE_PATH);
+        }
+        free(f);
+    }
 }
 
 #endif /* ENABLE_ESP */
@@ -824,7 +878,15 @@ static ft_action_t ft_run_wifi(ft_ui_t *ui, const char **fail_msg) {
         goto wifi_finish;
     }
     ft_make_ssid(info.mac, ssid, sizeof(ssid));
-    ft_make_password(info.mac, pass, sizeof(pass));
+
+    // The password lives on the card (see ft_load_or_create_password), so the
+    // card has to be ours for a moment before the ESP ever sees it. Step 2
+    // re-mounts and then unmounts for the handover, exactly as before.
+    if (!sd_mount_retry("file_transfer-pw")) {
+        *fail_msg = "SD card not readable";
+        goto wifi_finish;
+    }
+    ft_load_or_create_password(pass, sizeof(pass));
 
     // --- 1. Radio up. This also stops Bluetooth on the ESP (the two stacks
     //        cannot share its RAM), so it takes a couple of seconds. ---

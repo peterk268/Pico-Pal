@@ -283,6 +283,8 @@ target_link_libraries(RP2350_GBC
         flasher
         pico_hdmi
         pico_stdlib pico_stdio pico_bootrom pico_multicore pico_stdio  pico_multicore
+        # get_rand_32() (RP2350 TRNG) for the Wi-Fi transfer password.
+        pico_rand
         hardware_clocks hardware_pio hardware_vreg hardware_pio hardware_pwm
         hardware_sync hardware_pll hardware_spi hardware_irq hardware_dma hardware_flash hardware_i2c pico_aon_timer hardware_powman
         hardware_sleep hardware_adc
