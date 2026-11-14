@@ -159,6 +159,52 @@ Thumb-2, and it uses mostly r0–r7, which leaves host r8–r12 free as scratch.
   needs. Move EWRAM (256 KB) to PSRAM. The game logic is light enough to take
   it. VRAM, palette, OAM and IWRAM stay in SRAM.
 - **Display:** 240×160 into the native 320 output mode.
+- **Idea (2026-11-14): fill the whole 320×288 output natively.** Because we run
+  recompiled native code rather than emulating, we can patch the game itself to
+  draw a bigger view. The alternative is letterboxing 240×160, which leaves
+  about 58% of the screen black. The overworld would show **20×18 tiles instead
+  of 15×10**, or 2.4× the map. The patches ship as part of the recipe (address +
+  replacement, like an IPS patch), so the legal model doesn't change. Open
+  questions:
+  - GBA text BGs wrap at 256 px (32 tiles), and 320×288 overflows them in
+    **both** directions. That means switching to 512×512 BG maps (screen size
+    3), which triples BG VRAM per layer. The overworld's metatile streaming into
+    the BG ring buffer, the camera bounds and the sprite culling all assume a
+    240×160 viewport, so all of them need patching.
+  - The view becomes much taller: 10:9 instead of 3:2. The overworld is fine,
+    because maps have border metatiles. Menus, battles and the bag are drawn for
+    240×160. Centre them on a backdrop at first, and widen them one by one
+    later. Battles could instead be scaled up 1.33× to 320×213. The width
+    sets that limit: 320 / 240 = 1.33.
+  - The PPU has **2.4× the pixels** (92,160 vs 38,400). Scaling the reference's
+    ~12 ms at 252 MHz gives ~9 ms at 340 MHz for 240×160, and about **21 ms for
+    320×288**. That's well over the 16.7 ms frame budget on core1. It needs a
+    faster PPU, or rendering split across cores. One fallback is 320×288 for the
+    overworld (mostly 2 BG layers + sprites, the cheap case) and 240×160 for
+    heavy scenes.
+  - Frame memory: a 320×288 RGB565 frame is 180 KB. GBA blending produces
+    arbitrary 15-bit colours, so the 8-bit indexed path SMS/NES use doesn't
+    apply. **It fits in SRAM.** Emerald doesn't run the GB core, so the 103 KB
+    game-RAM block is donated, giving about 432 KB of heap. (The full 520 KB
+    isn't available; firmware statics, stacks and scanvideo/audio buffers keep
+    about 88 KB.) Native code doesn't remove the GBA RAM itself, because that's
+    the game's own memory. With EWRAM in PSRAM:
+    VRAM ~102 (96 + extra 512×512 screenblocks) + IWRAM/pal/OAM 34 + frame 180
+    = **~316 KB**, which leaves about 115 KB. Only **one** frame fits; double
+    buffering would need about 496 KB. So the renderer has to stay ahead of the
+    scanout on a single buffer to avoid tearing.
+  - **Hot code in SRAM.** Spend part of the ~115 KB spare on the hottest
+    functions. The GB core already does this with `.game_code`. It matters more
+    here, because EWRAM and ROM data in PSRAM share the 16 KB QMI/XIP cache with
+    flash code, and the two evict each other. Candidates, in order:
+    1. The PPU's scanline and sprite inner loops on core1. These decide whether
+       320×288 makes 16.7 ms.
+    2. The m4a mixer.
+    3. LZ77/CpuSet/memcpy helpers.
+    4. The hottest recompiled game functions.
+    Pick them by profiling the `tools/gba_host` build, not by guessing. Budget
+    about 32–64 KB, which leaves headroom for line buffers and audio.
+  - Do it after E4: get a correct 240×160 game first, then widen it.
 
 Recompressing the ROM won't help much: most Emerald graphics are already LZ77.
 
