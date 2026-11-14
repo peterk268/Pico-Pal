@@ -95,6 +95,10 @@ void in_ram(vdp_ctrl_w)(int data) {
         /* Save data for later */
         vdp.latch = data;
 
+        /* The first byte already sets the address's low byte (SMS VDP; FluBBa's
+           VDPTEST "1byte wr sets rd/wr adr", Genesis Plus GX does the same) */
+        if (!IS_SG) vdp.addr = (vdp.addr & 0x3F00) | (data & 0xFF);
+
         /* Set pending flag */
         vdp.pending = 1;
     } else {
@@ -169,6 +173,7 @@ int in_ram(vdp_ctrl_r)(void) {
 
     /* Clear pending interrupt and sprite collision flags */
     vdp.status &= ~(0x80 | 0x40 | 0x20);
+    vdp.line_irq = 0;
 
     /* Lower the IRQ line */
     if (sms.irq == 1) {
@@ -231,6 +236,10 @@ void in_ram(vdp_data_w)(int data) {
             break;
     }
 
+    /* A data write also loads the read buffer (VDPTEST "VRAM/CRAM wr set
+       VDPbuffer") */
+    vdp.buffer = data;
+
     /* Bump the VRAM address */
     vdp.addr = (vdp.addr + 1) & 0x3FFF;
 }
@@ -277,12 +286,12 @@ void in_ram(vdp_run)(void) {
 
         if (vdp.left == 0) {
             vdp.left = vdp.reg[10];
-            vdp.status |= 0x40;
+            vdp.line_irq = 1;
         } else {
             vdp.left -= 1;
         }
 
-        if ((vdp.status & 0x40) && (vdp.reg[0] & 0x10)) {
+        if (vdp.line_irq && (vdp.reg[0] & 0x10)) {
             sms.irq = 1;
             z80_set_irq_line(0, ASSERT_LINE);
         }

@@ -1,0 +1,48 @@
+# What the GG/SMS core is known to get wrong in its test ROMs, and why it is
+# left. The screen tests (tests_screens.txt) hash these pictures as they are,
+# so a fix shows up as CHANGED: look at the picture, then --update.
+#
+# FluBBa's SMS VDP Test (VDPTEST.sms 1.31), as of 2026-11-14:
+#   data test 18/18, misc test 7/16, sprite test 15/19.
+#
+# The VDP is line-based (SMS Plus): every register effect, interrupt and flag
+# happens at the start of a line, and the H counter is computed from the CPU's
+# cycle count within the line instead of a real dot clock with a TH latch.
+# Making it dot-accurate is a rewrite of vdp.c / sms.c's frame loop and costs
+# RAM-resident code; no game we know of needs it.
+#
+# misc test:
+#   HCounter keeps value      - $7F returns the live count; the real one holds
+#                               the value latched by the last TH edge
+#   HC change on TH 0->1      - no TH latch (light gun games only)
+#   HCounter correct          - approximate table, not dot-exact
+#   VCounter chg time         - V counter changes at the line start, not ~HC F4
+#   HCounter mirrors          - follows from the above
+#   Frame IRQ HCount          - interrupts fire at the line start
+#   Line IRQ VCount           - the line interrupt fires at the START of the line
+#                               after the counter underflows, not at HC ~F4 of
+#                               the line before: a handler reads a V counter one
+#                               lower than on hardware. The picture is right
+#                               (the write still lands before the next line is
+#                               drawn), so raster effects look correct.
+#   Line IRQ HCount           - as above
+#   VINT flag HCount          - as above
+#
+# sprite test:
+#   Offscreen Y, col          - sprites are evaluated on active lines only
+#   Spr col correct HC        - collision is per line, not per dot
+#   No disp, spr ovr          - overflow IS counted with the display off
+#                               (render_sprite_flags), yet this still fails;
+#                               not investigated. It "passed" before
+#                               2026-11-14 only because the line-interrupt
+#                               flag sat in status bit 6.
+#   Spr ovr correct HC        - per line, not per dot
+#
+# sverx's SMS Test Suite 0.38 main screen: "Model: Game Gear (Single ASIC)" in
+#   Master System mode. Its probe writes port $3E (memory control: BIOS / card /
+#   cartridge enables) and expects the cartridge to vanish; we do not emulate
+#   port $3E (no BIOS, no card slot), so it concludes "no $3E = Game Gear".
+#   Games never switch their own cartridge off.
+#
+# Fuse per-instruction tests: see fuse_known.txt (HALT's PC convention, BIT
+#   n,(HL) MEMPTR seeding) -- harness conventions, not CPU bugs.

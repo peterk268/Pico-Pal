@@ -568,6 +568,34 @@ always taken first and its handler's $2002 read ate the vblank flag).
 - Memory: code slice 40.3 KB, state 44.5 KB -- both still under GB's, heap
   start unchanged. Host speed 109.6 us/frame (SMB3) vs 112.0 before.
 
+**GG / SMS test gate 2026-11-14 (host-verified; NOT yet on HW).** The NES
+gate's twin: `tools/gg_host/run_tests.sh` (~1.5 min; `--quick` skips the long
+CPU runs). Test files in GG/tests (git-ignored; sources in
+tools/gg_host/tests/README.md).
+- Z80 alone (`tools/gg_host/z80_test.c`): prelim, ZEXDOC + ZEXALL under CP/M
+  (all OK), Fuse's 1335 per-instruction tests (registers, T-states, memory;
+  5 known harness-convention differences in fuse_known.txt).
+- ZEXDOC + ZEXALL 0.20 as SMS ROMs through the whole console: PASS.
+- Screen hashes (tests_screens.txt): FluBBa's VDPTEST pages, V counter, port,
+  paging, SMS Test Suite, sound / palette tests. Known failures + reasons:
+  tests_known_fail.txt (the VDP is line-based: H counter, IRQ dot timing).
+- Every game: state replay, drawn-vs-skipped equivalence (`--skip-test`: the
+  whole machine every 100 frames + audio), hang sweep.
+- Stress, ASan + UBSan: every game and test ROM under random input with
+  random save / load / reset / turbo / frame skip (`--fuzz`), plus random-byte
+  ROMs in GG and SMS mode.
+Fixed on the way: OTDR 5 T-states short per repeat; ED 4E/6E not IM 0; block
+I/O flags; PSG DC blocker int32 overflow (a full-scale pop on a >32767 step;
+Sonic Chaos does it); VDP data write loads the read buffer, first control byte
+sets the low address; the line-IRQ flag leaked into status bit 6 (= sprite
+overflow); no sprite overflow at all; zoomed sprites drew the wrong lower half;
+collision / overflow were only computed on DRAWN lines, so frame skip (turbo,
+battery save) and the Game Gear's off-window lines changed the emulation.
+VDPTEST: data 14->18/18, sprite 12->15/19, misc 7/16 (unchanged). All three
+games bit-identical to before over 4000 frames. GG code slice +288 B (tile
+cache index + used flags still fit the code gap, 432 B spare);
+render_sprite_flags lives in flash. Host tile cache = the device's 462.
+
 **Phase 3a: native 320×288 output prototype (GBC only).** Switch the boot mode to
 320 wide / `xscale = 1` and move the 2× doubling to core1. Pass condition: GBC and
 every UI screen look identical, there are no white lines under the worst-case

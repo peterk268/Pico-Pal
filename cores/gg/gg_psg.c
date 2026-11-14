@@ -53,13 +53,16 @@ static const int16_t psg_vol[16] = {
 
 static inline __attribute__((always_inline)) int16_t psg_dc_block(int ch, int32_t x)
 {
-	const int32_t y = ((x - psg.dc_x[ch]) << 16) + (int32_t)(((int64_t)psg.dc_y[ch] * PSG_DC_R) >> 16);
+	/* 64-bit: a step of more than 32767 between samples (all four channels
+	   flipping at once; Sonic Chaos does it) overflowed the 16.16 sum and
+	   wrapped into a full-scale pop. The state saturates at the output's range,
+	   which only changes anything when the output clips anyway. */
+	int64_t y = (int64_t)(x - psg.dc_x[ch]) * 65536 +(((int64_t)psg.dc_y[ch] * PSG_DC_R) >> 16);
+	if (y > (int64_t)32767 << 16) y = (int64_t)32767 << 16;
+	else if (y < (int64_t)-32768 * 65536) y = (int64_t)-32768 * 65536;
 	psg.dc_x[ch] = x;
-	psg.dc_y[ch] = y;
-	int32_t out = y >> 16;
-	if (out > 32767) out = 32767;
-	else if (out < -32768) out = -32768;
-	return (int16_t)out;
+	psg.dc_y[ch] = (int32_t)y;
+	return (int16_t)(y >> 16);
 }
 
 /* Reciprocals for the box filter (1..7 ticks per sample), 16.16. */

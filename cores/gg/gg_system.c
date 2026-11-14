@@ -214,6 +214,13 @@ static bool alloc_buffers(void)
 		cacheStore = arena_take(&a2, e2, (size_t)tiles * 64u);
 	} else {
 		tiles = 512;
+#ifdef GG_HOST
+		/* The device's count (the state gap holds 462 tiles in the current
+		   layout), so host runs evict as the device does.
+		   GG_HOST_CACHE_TILES=n overrides it. */
+		tiles = getenv("GG_HOST_CACHE_TILES") ? atoi(getenv("GG_HOST_CACHE_TILES")) : 462;
+		if (tiles < 64 || tiles > 512) tiles = 512;
+#endif
 		cacheStore = malloc((size_t)tiles * 64u);
 		heap_bufs |= HEAP_STORE;
 	}
@@ -326,6 +333,10 @@ void in_ram(gg_run_frame)(bool render)
 }
 
 uint32_t gg_debug_vint_pc(void) { return vint_pc; }
+uint32_t gg_debug_pc(void) { return cpu.pc; }
+uint32_t gg_debug_cache_evictions(void) { return gg_cache_evictions; }
+uint8_t *gg_debug_ram(void) { return work_ram; }
+bool gg_debug_dead(void) { return cpu.halted && !cpu.iff1 && !cpu.nmi_pending; }
 
 void gg_set_input(uint8_t pad, bool start, bool pause)
 {

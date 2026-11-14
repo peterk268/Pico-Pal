@@ -39,6 +39,7 @@ typedef int16_t INT16;
 // it in free space of the game-only RAM region): up to 512.
 extern int gg_cache_tiles;
 #define CACHEDTILES gg_cache_tiles
+extern uint32 gg_cache_evictions;   /* render.c: overflow evictions (gg_debug_cache_evictions) */
 
 extern int16 *cachePtr;                  /// [512 * 4];            // 512 * 4 *2    (tile+attr<<9) -> cache tile store index (i<<6); -1 if not cached
 extern uint8 *cacheStore;                // [CACHEDTILES * 64]; // Tile store

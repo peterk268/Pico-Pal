@@ -44,6 +44,7 @@ uint8 is_vram_dirty;
 
 int cacheKillPtr = 0;
 int freePtr = 0;
+uint32 gg_cache_evictions;   /* tile cache overflows (debug count) */
 
 /* Pixel look-up table */
 // uint8 lut[0x10000];
@@ -99,7 +100,6 @@ uint8 *in_ram(getCache)(int tile, int attr)
     int b0, b1, b2, b3;
     int i0, i1, i2, i3;
     int p;
-    static bool isoverFlowed = false;
     // See if we have this in cache.
     if (cachePtr[tile + (attr << 9)] != -1)
         return &cacheStore[cachePtr[tile + (attr << 9)]];
@@ -120,11 +120,10 @@ uint8 *in_ram(getCache)(int tile, int attr)
 
         if (n == CACHEDTILES)
         {
-            // Print only once
-            if ( ! isoverFlowed ) {
-                printf("Eek, tile cache overflow\n");
-                isoverFlowed = true;
-            }
+            /* Out of cache: evict. Counted, not printed (tools/gg_host
+               reports it; each tile is drawn as soon as it is fetched, so an
+               eviction costs time, not pixels). */
+            gg_cache_evictions++;
             // Crap, out of cache. Kill a tile.
             vramMarkTileDirty(cacheKillPtr++);
             if (cacheKillPtr >= 512)
@@ -363,6 +362,7 @@ void in_ram(render_line)(int line)
     /* Ensure we're within the viewport range */
     if ((line < frame_vstart) || (line >= frame_vend)) {
         // Hack to render emulator display center correctly vertically by drawing black lines on top and bottom.
+        render_sprite_flags(line);   /* Game Gear: active lines outside the window */
         sms_render_line(line - frame_shift, 0);
         return;
     }
@@ -397,6 +397,7 @@ void in_ram(render_line)(int line)
     if ((!(vdp.reg[1] & 0x40)) || (((vdp.reg[2] & 1) == 0) && (IS_SMS) && !IS_224_MODE))
     {
         __builtin_memset(linebuf + (vp_hstart << 3), BACKDROP_COLOR, BMP_WIDTH);
+        render_sprite_flags(line);   /* overflow still counts with the display off */
     }
     else
     {
@@ -626,9 +627,14 @@ void in_ram(render_obj)(int line)
             /* Bump sprite count */
             count += 1;
 
-            /* Too many sprites on this line ? */
-            if ((vdp.limit) && (count == 9))
-                return;
+            /* Too many sprites on this line? The ninth sets SPRITE OVERFLOW
+               (status bit 6). Only on lines that are drawn: a skipped frame or
+               a line outside the Game Gear window does not evaluate sprites. */
+            if (count == 9) {
+                vdp.status |= 0x40;
+                if (vdp.limit)
+                    return;
+            }
 
             /* X position shift */
             if (vdp.reg[0] & 0x08)
@@ -661,8 +667,14 @@ void in_ram(render_obj)(int line)
             if (vdp.reg[1] & 0x01)
             {
                 int x;
-                ctp = getCache((n & 0x1ff) + ((line - yp) >> 3), (n >> 9) & 3);
-                uint8 *cache_ptr = (uint8 *)&ctp[(((line - yp) >> 1) << 3)];
+                /* RP2350-GBC: zoom doubles each pattern row, so the pattern
+                   row is (line - yp) / 2. Upstream took the tile from the
+                   unhalved line: the lower half of a zoomed 8x8 sprite came
+                   from the next tile, and a zoomed 8x16 one read past its
+                   64-byte cache slot. */
+                const int row = (line - yp) >> 1;
+                ctp = getCache((n & 0x1ff) + (row >> 3), (n >> 9) & 3);
+                uint8 *cache_ptr = (uint8 *)&ctp[(row & 7) << 3];
 
                 /* Draw sprite line */
                 for (x = start; x < end; x += 1)
@@ -712,6 +724,97 @@ void in_ram(render_obj)(int line)
                     }
                 }
             }
+        }
+    }
+}
+
+/* RP2350-GBC: the sprite status flags of an active line that is NOT drawn --
+   a skipped frame (turbo / battery-save frame skip), a Game Gear line outside
+   its window, a line with the display off. Upstream only set them while
+   drawing, so the emulation took a different path whenever it did not draw:
+   ZEXALL's Mode 4 check (five stacked sprites, wait for COLLISION) failed
+   with frame skip, and a game testing collision behaved differently in turbo.
+   Overflow: the ninth sprite on the line (also with the display off). Collision:
+   two opaque sprite pixels on one spot, display on only; checked pixel by
+   pixel only when two sprites' X ranges overlap, so a typical line costs the
+   Y scan alone. Kept out of RAM: it is not the drawing path. */
+void render_sprite_flags(int line)
+{
+    if (IS_TMS_MODE || line >= VDP_LINES)
+        return;
+    if ((vdp.status & 0x60) == 0x60)
+        return;   /* both already set: nothing to learn until a status read */
+
+    const int display = (vdp.reg[1] & 0x40) != 0;
+    int width = 8;
+    int height = (vdp.reg[1] & 0x02) ? 16 : 8;
+    const int zoom = vdp.reg[1] & 0x01;
+    if (zoom) { width *= 2; height *= 2; }
+    const uint8 *st = (const uint8 *)&vdp.vram[vdp.satb];
+    const int end_marker = IS_224_MODE ? -1 : 208;
+
+    int xs[8], ns[8], ys[8], count = 0, i;
+    for (i = 0; i < 64; i += 1) {
+        int yp = st[i];
+        if (yp == end_marker)
+            break;
+        yp += 1;
+        if (yp > 240)
+            yp -= 256;
+        if (line < yp || line >= yp + height)
+            continue;
+        if (count == 8) {
+            vdp.status |= 0x40;   /* overflow */
+            break;
+        }
+        int xp = st[0x80 + (i << 1)];
+        if (vdp.reg[0] & 0x08)
+            xp -= 8;
+        xs[count] = xp;
+        ns[count] = st[0x81 + (i << 1)];
+        ys[count] = yp;
+        count++;
+    }
+
+    if (!display || (vdp.status & 0x20) || count < 2)
+        return;
+
+    /* Any two sprites whose X ranges meet on screen? */
+    int overlap = 0, a, b;
+    for (a = 0; a < count && !overlap; a++)
+        for (b = a + 1; b < count; b++)
+            if (xs[a] < xs[b] + width && xs[b] < xs[a] + width &&
+                xs[a] + width > 0 && xs[b] + width > 0 && xs[a] < 256 && xs[b] < 256) {
+                overlap = 1;
+                break;
+            }
+    if (!overlap)
+        return;
+
+    /* Pixel check: one bit per screen column, set by each opaque pixel. */
+    uint32 seen[8] = { 0 };
+    for (a = 0; a < count; a++) {
+        int n = ns[a];
+        if (vdp.reg[6] & 0x04)
+            n |= 0x0100;
+        if (vdp.reg[1] & 0x02)
+            n &= 0x01FE;
+        /* The pattern row, as render_obj() draws it (zoom doubles lines) */
+        const int row = zoom ? (line - ys[a]) >> 1 : line - ys[a];
+        const uint8 *ctp = getCache((n & 0x1ff) + (row >> 3), 0);
+        const uint8 *px = &ctp[(row & 7) << 3];
+        int x;
+        for (x = 0; x < width; x++) {
+            const int sx = xs[a] + x;
+            if (sx < 0 || sx >= 256)
+                continue;
+            if (!px[zoom ? (x >> 1) : x])
+                continue;
+            if (seen[sx >> 5] & (1u << (sx & 31))) {
+                vdp.status |= 0x20;   /* collision */
+                return;
+            }
+            seen[sx >> 5] |= 1u << (sx & 31);
         }
     }
 }
