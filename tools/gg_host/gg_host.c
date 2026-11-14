@@ -509,11 +509,14 @@ static bool load_device_state(const char *path)
 	}
 	uint8_t *o = m.buf + sizeof hs;
 	const uint8_t *s = p + sizeof ds;
-	/* Z80: cyc, run_end (u32 -> u64); keep their difference, the rest as is */
+	/* Z80: cyc, run_end (u32 -> u64); keep their difference AND the distance
+	   to the device's 2^32 wrap (placed below 2^64 here), so a state saved
+	   near the wrap wraps on the host at the same moment, as on the device. */
 	uint32_t cyc32, end32;
 	memcpy(&cyc32, s, 4);
 	memcpy(&end32, s + 4, 4);
-	const uint64_t cyc = 1000000, end = cyc + (uint64_t)(int64_t)(int32_t)(end32 - cyc32);
+	const uint64_t cyc = 0xFFFFFFFF00000000ull | cyc32,
+	               end = cyc + (uint64_t)(int64_t)(int32_t)(end32 - cyc32);
 	memcpy(o, &cyc, 8);
 	memcpy(o + 8, &end, 8);
 	memcpy(o + 16, s + 8, ds.z80 - 8u);
