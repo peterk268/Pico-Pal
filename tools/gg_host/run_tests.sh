@@ -22,7 +22,8 @@
 #     .ppm is left in $OUT) and re-record with --update. Known failures on
 #     those screens and why: tests_known_fail.txt.
 #  4. Every game: save/play/load/replay identical; drawn vs frame-skipped runs
-#     identical (whole machine + audio); no hang (sweep).
+#     identical (whole machine + audio); no hang (sweep), also across the
+#     device's 32-bit cycle-counter wrap (GG_HOST_CYC_WRAP_IN).
 #  5. Stress, sanitized build (ASan + UBSan): every game and test ROM under
 #     random input with random save / load / reset / turbo / frame skip, and
 #     random-byte ROMs (the CPU runs garbage: every opcode, mapper write and
@@ -96,6 +97,10 @@ echo "$games" | { while IFS= read -r g; do
 	case "$r" in *IDENTICAL*) ;; *) echo "  SKIP DIFFERENT: $b: $r"; exit 1 ;; esac
 	r=$("$GH" "$g" --sweep 4000 | tail -1)
 	case "$r" in *STUCK*) echo "  STUCK: $b: $r"; exit 1 ;; esac
+	# The device's 32-bit cycle counter wraps after ~20 min of play: start
+	# 1 s short of it, so every game crosses the wrap at frame ~60.
+	w=$(GG_HOST_CYC_WRAP_IN=3579545 "$GH" "$g" --sweep 1000 | tail -1)
+	case "$w" in *STUCK*) echo "  STUCK AT CYCLE WRAP: $b: $w"; exit 1 ;; esac
 	echo "  ok $b ($r)"
 done; } || fail=1
 

@@ -53,6 +53,9 @@
  * enough to get Sonic moving through a zone. GG_HOST_SCRIPT=0: no input.
  * GG_HOST_STATE=<stateN.sta>: start from a save state made ON THE DEVICE
  * (GG/Saves/<game>/), e.g. just before a hang, then run any mode from there.
+ * GG_HOST_CYC_WRAP_IN=<n>: start with the Z80's cycle counter n T-states
+ * short of wrapping, as the device's 32-bit one does after ~20 min of play
+ * (a plain `cyc < end` there froze the CPU for the next 20 minutes).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -534,6 +537,14 @@ static bool load_device_state(const char *path)
  * power-on, once drawing every frame and once skipping frames at random (as
  * turbo and battery save do), and compare the save-state payload -- the whole
  * machine -- every 100 frames, and the audio every frame. */
+/* GG_HOST_CYC_WRAP_IN=n: start with the CPU's cycle counter n T-states short
+   of wrapping (the device's is 32-bit and wraps after ~20 min of play). */
+static void cycles_wrap_in(void)
+{
+	const char *e = getenv("GG_HOST_CYC_WRAP_IN");
+	if (e) gg_debug_cycles_wrap_in(strtoull(e, NULL, 0));
+}
+
 static int run_skip_test(const uint8_t *rom, size_t size, bool gg, unsigned spf, int frames)
 {
 	const size_t ss = gg_state_size();
@@ -545,6 +556,7 @@ static int run_skip_test(const uint8_t *rom, size_t size, bool gg, unsigned spf,
 	int bad_at = -1, bad_audio = -1;
 	for (int pass = 0; pass < 2 && bad_at < 0; pass++) {
 		if (!gg_load(rom, size, gg, spf)) { printf("reload failed\n"); return 1; }
+		cycles_wrap_in();
 		rng_state = 12345;
 		for (int f = 0; f < frames; f++) {
 			script_input(f);
@@ -598,6 +610,7 @@ int main(int argc, char **argv)
 	if (getenv("GG_HOST_SCRIPT")) script_on = atoi(getenv("GG_HOST_SCRIPT"));
 	/* GG_HOST_STATE=stateN.sta: start from a state saved on the device. */
 	if (getenv("GG_HOST_STATE") && !load_device_state(getenv("GG_HOST_STATE"))) return 1;
+	cycles_wrap_in();
 	if (strcmp(argv[2], "--state-test") == 0) return state_test(out);
 	if (strcmp(argv[2], "--test") == 0)
 		return run_test(atoi(argv[3]), argc > 4 ? argv[4] : NULL, argc > 5 ? argv[5] : NULL);
