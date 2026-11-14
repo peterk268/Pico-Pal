@@ -9,6 +9,8 @@
  *  - z80_run() executes a cycle budget and fast-forwards HALT;
  *  - hot code is placed in the GG core's slice of the game-only RAM region;
  *  - stdio / debug output removed;
+ *  - 2026-11-14: z80_run() compares cycle counts as a signed difference, so
+ *    the 32-bit counters wrapping (~20 min of play) don't stop the CPU;
  *  - 2026-11-14 (tools/gg_host z80_test, Fuse's tests): OTDR's 5 extra
  *    T-states while repeating (OTIR/INIR/INDR had them), ED 4E / 6E = IM 0,
  *    INI/IND/OUTI/OUTD and their repeats set every flag (block_io_flags),
@@ -828,7 +830,11 @@ void Z80_HOT(z80_set_int)(z80* const z, bool level, uint8_t data) {
 void Z80_HOT(z80_run)(z80* const z, unsigned long cycles) {
   z->run_end += cycles;
   const unsigned long end = z->run_end;
-  while (z->cyc < end) {
+  // Compared as a signed difference: cyc and run_end are 32-bit on the
+  // device and wrap after 2^32 T-states (~20 min at 3.58 MHz, carried across
+  // save states). A plain `cyc < end` stops running the CPU at the wrap --
+  // the game freezes for the next ~20 minutes while the frame loop goes on.
+  while ((long)(end - z->cyc) > 0) {
     if (z->halted && !z->nmi_pending && !(z->irq_line && z->iff1) &&
         z->iff_delay == 0) {
       const unsigned long nops = (end - z->cyc + 3) / 4;
