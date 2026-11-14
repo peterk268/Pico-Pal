@@ -50,3 +50,22 @@ in flash), `loadrom.c/h`, `types.h`, `system.h`.
   reset or state load `getCache()`'s overflow path could spin forever.
 - `sms.c` `sms_reset()`: no longer clears cart RAM (the console's reset doesn't;
   Restart Game must keep the battery save). The glue clears it on ROM load.
+- Test gate fixes 2026-11-14 (tools/gg_host/run_tests.sh; FluBBa's VDPTEST,
+  ZEXALL's Mode 4 probe, sverx's SMS Test Suite):
+  - `vdp.c`: a data-port write also loads the read buffer; the first control
+    byte already sets the address's low byte (Mode 4 only).
+  - `vdp.h` / `vdp.c`: the line-interrupt pending flag is `vdp.line_irq`
+    (in what was tail padding: same sizeof, old states load). Upstream kept it
+    in status bit 6, which is SPRITE OVERFLOW on the chip, so every status
+    read with a line interrupt pending showed a phantom overflow.
+  - `render.c` `render_obj()`: the ninth sprite on a line sets overflow; zoomed
+    sprites take pattern row (line - y) / 2 (upstream took the tile from the
+    unhalved line: wrong lower half, and a zoomed 8x16 sprite read past its
+    cache slot).
+  - `render.c` `render_sprite_flags()` (new, in flash): collision / overflow
+    for active lines that are not drawn -- skipped frames (`sms.c`), Game Gear
+    lines outside the window, display off. Upstream only set them while
+    drawing, so frame skip changed the emulation (ZEXALL's Mode 4 probe failed
+    under turbo / battery save).
+  - `render.c`: tile cache overflow is counted (`gg_cache_evictions`), not
+    printed.

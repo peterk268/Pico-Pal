@@ -33,6 +33,7 @@ void render_bg_gg(int line);
 void render_bg_sms(int line);
 
 void render_obj(int line);
+void render_sprite_flags(int line);   /* sprite status flags of an undrawn line */
 
 void render_line(int line);
 

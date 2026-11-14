@@ -1,0 +1,9 @@
+# FluBBa's SMS VDP Test (VDPTEST.sms 1.31): "SMS VDP Test" from the menu with
+# button 2, then button 2 for each next page. With run_tests.sh's frame counts:
+#   690 data test, 1090 misc test, 1490 sprite test, 1890 X-scroll latch,
+#   2290 H counter values.
+300 310 2
+700 710 2
+1100 1110 2
+1500 1510 2
+1900 1910 2

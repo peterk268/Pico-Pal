@@ -53,6 +53,7 @@ void in_ram(sms_frame)(int skip_render) {
 
         /* Draw the current frame */
         if (!skip_render) render_line(vdp.line);
+        else render_sprite_flags(vdp.line);   /* collision / overflow still happen */
 
         /* Run the Z80 for a line */
         z80_execute(CYCLES_PER_LINE);

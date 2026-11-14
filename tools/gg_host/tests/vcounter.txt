@@ -1,0 +1,2 @@
+# Charles MacDonald's V counter test (SMS port): button 2 = next page.
+300 310 2

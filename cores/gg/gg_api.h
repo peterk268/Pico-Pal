@@ -57,6 +57,14 @@ void gg_run_frame(bool render);
  * anywhere else is one where the GAME ran out of time (slowdown a real Game
  * Gear has too). Used by gg_bench.h and tools/gg_host to count lag frames. */
 uint32_t gg_debug_vint_pc(void);
+/* Debug: the CPU's PC now (tools/gg_host hang check), and how many times the
+ * Mode 4 tile cache has overflowed and evicted since boot (a speed cost). */
+uint32_t gg_debug_pc(void);
+uint32_t gg_debug_cache_evictions(void);
+/* Debug (tools/gg_host): the 8 KB work RAM ($C000-$DFFF), and whether the CPU
+ * is HALTed with interrupts off -- dead until an NMI (PAUSE on the SMS). */
+uint8_t *gg_debug_ram(void);
+bool gg_debug_dead(void);
 
 /* Buttons for the next frame. `start` is the Game Gear START button (port
  * $00); `pause` is the Master System PAUSE button (an NMI). */

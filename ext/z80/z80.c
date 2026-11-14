@@ -8,7 +8,11 @@
  *    holds /INT low until its status register is read; NMI stays an edge;
  *  - z80_run() executes a cycle budget and fast-forwards HALT;
  *  - hot code is placed in the GG core's slice of the game-only RAM region;
- *  - stdio / debug output removed.
+ *  - stdio / debug output removed;
+ *  - 2026-11-14 (tools/gg_host z80_test, Fuse's tests): OTDR's 5 extra
+ *    T-states while repeating (OTIR/INIR/INDR had them), ED 4E / 6E = IM 0,
+ *    INI/IND/OUTI/OUTD and their repeats set every flag (block_io_flags),
+ *    IN r,(C) and LD A,I / LD A,R set bits 3/5 of F.
  */
 #include "z80.h"
 
@@ -584,40 +588,61 @@ static void Z80_HOT(in_r_c)(z80* const z, uint8_t* r) {
   *r = cpu_readport(z->c);
   z->zf = *r == 0;
   z->sf = *r >> 7;
+  z->yf = GET_BIT(5, *r);
+  z->xf = GET_BIT(3, *r);
   z->pf = parity(*r);
   z->nf = 0;
   z->hf = 0;
 }
 
-static void Z80_HOT(ini)(z80* const z) {
+// Flags of INI/IND/OUTI/OUTD (Sean Young, "The Undocumented Z80 Documented"):
+// S Z Y X from the decremented B, N = bit 7 of the byte moved, H = C = carry
+// out of `k` (the byte plus C+-1 for input, plus L after the step for output),
+// P = parity of (k & 7) ^ B. Checked by tools/gg_host z80_test --fuse.
+static __attribute__((noinline)) void Z80_HOT(block_io_flags)(z80* const z, uint8_t val, unsigned k) {
+  z->sf = z->b >> 7;
+  z->zf = z->b == 0;
+  z->yf = GET_BIT(5, z->b);
+  z->xf = GET_BIT(3, z->b);
+  z->nf = val >> 7;
+  z->hf = z->cf = k > 0xFF;
+  z->pf = parity((uint8_t)((k & 7) ^ z->b));
+}
+
+static __attribute__((noinline)) void Z80_HOT(ini)(z80* const z) {
   uint8_t val = cpu_readport(z->c);
   wb(z, get_hl(z), val);
   set_hl(z, get_hl(z) + 1);
-  z->b -= 1;
-  z->zf = z->b == 0;
-  z->nf = 1;
   z->mem_ptr = get_bc(z) + 1;
+  z->b -= 1;
+  block_io_flags(z, val, (unsigned)val + ((z->c + 1) & 0xFF));
 }
 
-static void Z80_HOT(ind)(z80* const z) {
-  ini(z);
-  set_hl(z, get_hl(z) - 2);
-  z->mem_ptr = get_bc(z) - 2;
+static __attribute__((noinline)) void Z80_HOT(ind)(z80* const z) {
+  uint8_t val = cpu_readport(z->c);
+  wb(z, get_hl(z), val);
+  set_hl(z, get_hl(z) - 1);
+  z->mem_ptr = get_bc(z) - 1;
+  z->b -= 1;
+  block_io_flags(z, val, (unsigned)val + ((z->c - 1) & 0xFF));
 }
 
-static void Z80_HOT(outi)(z80* const z) {
-  cpu_writeport(z->c, rb(z, get_hl(z)));
+static __attribute__((noinline)) void Z80_HOT(outi)(z80* const z) {
+  uint8_t val = rb(z, get_hl(z));
+  z->b -= 1;
+  cpu_writeport(z->c, val);
   set_hl(z, get_hl(z) + 1);
-  z->b -= 1;
-  z->zf = z->b == 0;
-  z->nf = 1;
   z->mem_ptr = get_bc(z) + 1;
+  block_io_flags(z, val, (unsigned)val + z->l);
 }
 
-static void Z80_HOT(outd)(z80* const z) {
-  outi(z);
-  set_hl(z, get_hl(z) - 2);
-  z->mem_ptr = get_bc(z) - 2;
+static __attribute__((noinline)) void Z80_HOT(outd)(z80* const z) {
+  uint8_t val = rb(z, get_hl(z));
+  z->b -= 1;
+  cpu_writeport(z->c, val);
+  set_hl(z, get_hl(z) - 1);
+  z->mem_ptr = get_bc(z) - 1;
+  block_io_flags(z, val, (unsigned)val + z->l);
 }
 
 static void Z80_HOT(daa)(z80* const z) {
@@ -1553,6 +1578,8 @@ void Z80_HOT(exec_opcode_ed)(z80* const z, uint8_t opcode) {
     z->a = z->i;
     z->sf = z->a >> 7;
     z->zf = z->a == 0;
+    z->yf = GET_BIT(5, z->a);
+    z->xf = GET_BIT(3, z->a);
     z->hf = 0;
     z->nf = 0;
     z->pf = z->iff2;
@@ -1562,6 +1589,8 @@ void Z80_HOT(exec_opcode_ed)(z80* const z, uint8_t opcode) {
     z->a = z->r;
     z->sf = z->a >> 7;
     z->zf = z->a == 0;
+    z->yf = GET_BIT(5, z->a);
+    z->xf = GET_BIT(3, z->a);
     z->hf = 0;
     z->nf = 0;
     z->pf = z->iff2;
@@ -1680,6 +1709,7 @@ void Z80_HOT(exec_opcode_ed)(z80* const z, uint8_t opcode) {
     outd(z);
     if (z->b > 0) {
       z->pc -= 2;
+      z->cyc += 5;   // 21 T-states while repeating, as OTIR (was missing)
     }
   } break; // otdr
 
@@ -1751,7 +1781,9 @@ void Z80_HOT(exec_opcode_ed)(z80* const z, uint8_t opcode) {
   case 0x7C: z->a = subb(z, 0, z->a, 0); break; // neg
 
   case 0x46:
-  case 0x66: z->interrupt_mode = 0; break; // im 0
+  case 0x4E:   // undocumented IM 0/1 = IM 0
+  case 0x66:
+  case 0x6E: z->interrupt_mode = 0; break; // im 0
   case 0x56:
   case 0x76: z->interrupt_mode = 1; break; // im 1
   case 0x5E:

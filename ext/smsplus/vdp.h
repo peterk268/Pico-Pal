@@ -43,6 +43,12 @@ typedef struct {
     int line;
     int left;
     uint8 limit;
+    /* Line interrupt pending. Internal: status bit 6 is SPRITE OVERFLOW on the
+       real chip, and upstream kept this flag there, so every status read with
+       a line interrupt pending showed a phantom overflow (VDPTEST). It sits in
+       what was tail padding: sizeof(t_vdp) and old save states are unchanged
+       (gg_state_load checks the size; the padding was saved as zero). */
+    uint8 line_irq;
 } t_vdp;
 
 /* Global data */
