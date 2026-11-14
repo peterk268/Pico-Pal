@@ -6529,6 +6529,23 @@ void save_system_settings_if_changed(uint16_t lcd_brightness, uint16_t button_br
                                      uint8_t last_used_app,
                                      bool hold_sd_busy);
 
+// Power-off (switch or battery-die) from the ROM picker / home screen. Neither
+// in-game Exit item writes system.bin -- only gameplay's own power-off does --
+// so brightness/palette/wash-out edits made in the in-game menu (and the resume
+// pointer Exit & Save just advanced) would otherwise die with the session.
+// Same argument mapping as gameplay's switch-off (main.c); diff-gated, so a
+// no-change power-off costs no write. hold_sd_busy=true: panel stays down.
+static void menu_power_off_save_settings(void) {
+#if TIE_PWR_LED_TO_LCD
+    pwr_led_duty_cycle = lcd_led_duty_cycle;
+#endif
+    save_system_settings_if_changed(lcd_led_duty_cycle, button_led_duty_cycle,
+                                    low_power ? prev_pwr_led_duty_cycle : pwr_led_duty_cycle,
+                                    manual_palette_selected, wash_out_level,
+                                    last_filename_raw, auto_load_state, crt_mode,
+                                    battery_resume_pending, last_used_app, true);
+}
+
 // The resume pointer names a ROM that is no longer on the card (deleted or moved
 // over USB / WiFi, or from a PC): forget it ON THE CARD too, so neither START in
 // the picker, a power-on hold-START nor a battery resume keeps reaching for it.
@@ -6731,10 +6748,11 @@ void rom_file_selector() {
 		watchdog_update();   // power is latched for the whole picker session
 
 		// Switch flipped off: power is latched, so this is our software window.
-		// Light power-off — the picker changes no system settings; persist ONLY
-		// the step total, settle the card, drop the latch. Mirrors the music
-		// switch-off (mp3.h main loop).
+		// Persist system.bin if a game session left it dirty (in-game menu edits
+		// survive Exit w/o Save into here), then the step total, settle the card,
+		// drop the latch. Mirrors the music switch-off (mp3.h main loop).
 		if (!gpio_read(GPIO_SW_OUT)) {
+			menu_power_off_save_settings();
 			step_counter_sample();
 			step_counter_save();
 #if ENABLE_ESP
@@ -6759,7 +6777,8 @@ void rom_file_selector() {
         }
 #if ENABLE_BAT_MONITORING
 		if (low_power_shutdown) {
-			// Persist today's step total on battery-die too (matches gameplay).
+			// Persist settings + today's step total on battery-die too (matches gameplay).
+			menu_power_off_save_settings();
 			step_counter_sample();
 			step_counter_save();
 #if ENABLE_ESP
@@ -8964,7 +8983,8 @@ launcher_app_t run_launcher(void) {
         if (low_power_shutdown) {
             mp3_prefetch_discard();   // unmount the card if a scan was in flight
             rom_prefetch_discard();
-            // Persist today's step total on battery-die too (matches gameplay).
+            // Persist settings + today's step total on battery-die too (matches gameplay).
+            menu_power_off_save_settings();
             step_counter_sample();
             step_counter_save();
 #if ENABLE_ESP
@@ -8982,13 +9002,14 @@ launcher_app_t run_launcher(void) {
 #endif
         // Switch flipped off: power is latched for the whole session, so this is
         // our software window. Tear down any in-flight scan first (releases the
-        // SD mount), then do the light power-off: the launcher changes no system
-        // settings, so persist ONLY the step total, settle the card, drop the
-        // latch. watchdog_reboot as a fallback so a spurious read can't wedge us
-        // with power latched.
+        // SD mount), then persist system.bin if a game session left it dirty
+        // (in-game menu edits ride Exit -> picker -> home without a write), the
+        // step total, settle the card, drop the latch. watchdog_reboot as a
+        // fallback so a spurious read can't wedge us with power latched.
         if (!gpio_read(GPIO_SW_OUT)) {
             mp3_prefetch_discard();   // close dir + unmount so steps.bin can mount
             rom_prefetch_discard();
+            menu_power_off_save_settings();
             step_counter_sample();
             step_counter_save();
 #if ENABLE_ESP
