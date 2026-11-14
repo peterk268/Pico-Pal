@@ -65,6 +65,12 @@ uint32_t gg_debug_cache_evictions(void);
  * is HALTed with interrupts off -- dead until an NMI (PAUSE on the SMS). */
 uint8_t *gg_debug_ram(void);
 bool gg_debug_dead(void);
+#ifdef GG_HOST
+/* Host only: move the CPU's cycle counter to `wrap_in` T-states before it
+ * wraps (keeping the current slice), as on the device after ~20 min of play,
+ * where it is 32-bit. The host's is 64-bit and would never get there. */
+void gg_debug_cycles_wrap_in(uint64_t wrap_in);
+#endif
 
 /* Buttons for the next frame. `start` is the Game Gear START button (port
  * $00); `pause` is the Master System PAUSE button (an NMI). */

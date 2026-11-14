@@ -337,6 +337,14 @@ uint32_t gg_debug_pc(void) { return cpu.pc; }
 uint32_t gg_debug_cache_evictions(void) { return gg_cache_evictions; }
 uint8_t *gg_debug_ram(void) { return work_ram; }
 bool gg_debug_dead(void) { return cpu.halted && !cpu.iff1 && !cpu.nmi_pending; }
+#ifdef GG_HOST
+void gg_debug_cycles_wrap_in(uint64_t wrap_in)
+{
+	const unsigned long c = (unsigned long)(0 - wrap_in);
+	cpu.run_end = c + (cpu.run_end - cpu.cyc);
+	cpu.cyc = c;
+}
+#endif
 
 void gg_set_input(uint8_t pad, bool start, bool pause)
 {
