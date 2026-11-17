@@ -28,6 +28,9 @@ __pycache__
 /GBA/ref/
 # Emerald recipe outputs + mGBA coverage traces (tools/gba_recipe)
 /tools/gba_recipe/out/
+# GBA host harness binary + screenshots
+/tools/gba_host/gba_host
+/tools/gba_host/out/
 
 # GG / SMS test files (tools/gg_host/run_tests.sh; fetched, not ours)
 /GG/tests/

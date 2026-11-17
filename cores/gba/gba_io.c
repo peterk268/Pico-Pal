@@ -1,0 +1,440 @@
+/* GBA I/O registers, DMA, timers, IRQs, DirectSound FIFOs and the frame
+ * scheduler. In-house code (GPLv3). See gba.h. */
+#include "gba.h"
+#include <string.h>
+
+static const uint32_t timer_prescale[4] = { 1, 64, 256, 1024 };
+
+/* cycles executed in the current CPU slice that the timers have not seen yet */
+static void sync(gba_t *g) {
+	int32_t done = g->slice_len - g->run_budget;
+	if (done > g->slice_synced) {
+		gba_timers_advance(g, (uint32_t) (done - g->slice_synced));
+		g->slice_synced = done;
+	}
+}
+
+static uint64_t now(const gba_t *g) {
+	return g->cycles + (uint64_t) (g->slice_len - g->run_budget);
+}
+
+/* ---------------------------------------------------------------- IRQ */
+void gba_irq_raise(gba_t *g, uint16_t bits) {
+	gba_io16_set(g, REG_IF, gba_io16(g, REG_IF) | bits);
+}
+
+int gba_irq_pending(gba_t *g) {
+	return (gba_io16(g, REG_IME) & 1) && (gba_io16(g, REG_IE) & gba_io16(g, REG_IF) & 0x3FFF);
+}
+
+/* ---------------------------------------------------------------- DirectSound */
+static void fifo_reset(gba_t *g, int ch) {
+	g->dsound.head[ch] = 0;
+	g->dsound.count[ch] = 0;
+}
+
+static void fifo_push(gba_t *g, int ch, uint16_t v) {
+	for (int i = 0; i < 2; ++i) {
+		if (g->dsound.count[ch] < 32) {
+			g->dsound.fifo[ch][(g->dsound.head[ch] + g->dsound.count[ch]) & 31] = (int8_t) (v >> (8 * i));
+			++g->dsound.count[ch];
+		}
+	}
+}
+
+static void fifo_pop(gba_t *g, int ch) {
+	if (g->dsound.count[ch]) {
+		g->dsound.latch[ch] = g->dsound.fifo[ch][g->dsound.head[ch]];
+		g->dsound.head[ch] = (g->dsound.head[ch] + 1) & 31;
+		--g->dsound.count[ch];
+	}
+	if (g->dsound.count[ch] <= 16) {
+		/* refill: the DMA channel (1 or 2) in "special" timing aimed at this FIFO */
+		uint32_t fifo = 0x040000A0u + 4u * (uint32_t) ch;
+		for (int d = 1; d <= 2; ++d) {
+			gba_dma_t *dm = &g->dma[d];
+			if (dm->active && ((dm->cnt >> 12) & 3) == 3 && (dm->dst & ~3u) == fifo) {
+				gba_dma_trigger(g, 0x10 | d);
+			}
+		}
+	}
+}
+
+/* ---------------------------------------------------------------- DMA */
+static void dma_run(gba_t *g, int i) {
+	gba_dma_t *d = &g->dma[i];
+	uint16_t cnt = d->cnt;
+	int timing = (cnt >> 12) & 3;
+	int word = (cnt >> 10) & 1;
+	int dctl = (cnt >> 5) & 3, sctl = (cnt >> 7) & 3;
+	uint32_t count = d->count;
+	int fifo = (timing == 3 && (i == 1 || i == 2));
+	if (fifo) {
+		word = 1;
+		count = 4;
+		dctl = 2;
+	}
+	int step = word ? 4 : 2;
+	int32_t sstep = sctl == 0 ? step : sctl == 1 ? -step : 0;
+	int32_t dstep = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
+	uint32_t s = d->src, t = d->dst;
+	for (uint32_t n = 0; n < count; ++n) {
+		if (word) {
+			gba_write32(g, t & ~3u, gba_read32(g, s & ~3u));
+		} else {
+			gba_write16(g, t & ~1u, gba_read16(g, s & ~1u));
+		}
+		s += (uint32_t) sstep;
+		t += (uint32_t) dstep;
+	}
+	g->dma_stall += count * 2 + 2;
+	d->src = s;
+	if (!fifo) {
+		d->dst = t;
+	}
+	if (cnt & 0x4000) {
+		gba_irq_raise(g, (uint16_t) (IRQ_DMA0 << i));
+	}
+	if ((cnt & 0x0200) && timing != 0) {
+		/* repeat: reload the count (and the destination for mode 3) */
+		uint32_t base = REG_DMA0SAD + 12u * (uint32_t) i;
+		uint32_t c = gba_io16(g, base + 8);
+		d->count = c ? c : (i == 3 ? 0x10000u : 0x4000u);
+		if (dctl == 3) {
+			d->dst = gba_io16(g, base + 4) | ((uint32_t) gba_io16(g, base + 6) << 16);
+		}
+	} else {
+		d->active = 0;
+		d->cnt &= 0x7FFF;
+		gba_io16_set(g, REG_DMA0SAD + 12u * (uint32_t) i + 10, d->cnt);
+	}
+}
+
+void gba_dma_trigger(gba_t *g, int timing) {
+	if (timing & 0x10) { /* one specific FIFO channel */
+		dma_run(g, timing & 3);
+		return;
+	}
+	for (int i = 0; i < 4; ++i) {
+		if (g->dma[i].active && ((g->dma[i].cnt >> 12) & 3) == timing) {
+			dma_run(g, i);
+		}
+	}
+}
+
+static void dma_control_write(gba_t *g, int i, uint16_t v) {
+	gba_dma_t *d = &g->dma[i];
+	uint16_t old = d->cnt;
+	uint32_t base = REG_DMA0SAD + 12u * (uint32_t) i;
+	d->cnt = v;
+	if ((v & 0x8000) && !(old & 0x8000)) {
+		uint32_t src = gba_io16(g, base) | ((uint32_t) gba_io16(g, base + 2) << 16);
+		uint32_t dst = gba_io16(g, base + 4) | ((uint32_t) gba_io16(g, base + 6) << 16);
+		uint32_t c = gba_io16(g, base + 8);
+		d->src = src & (i == 0 ? 0x07FFFFFFu : 0x0FFFFFFFu);
+		d->dst = dst & (i == 3 ? 0x0FFFFFFFu : 0x07FFFFFFu);
+		d->count = c ? (c & (i == 3 ? 0xFFFFu : 0x3FFFu)) : (i == 3 ? 0x10000u : 0x4000u);
+		if (!d->count) {
+			d->count = i == 3 ? 0x10000u : 0x4000u;
+		}
+		d->active = 1;
+		if (((v >> 12) & 3) == 0) {
+			dma_run(g, i);
+		}
+	} else if (!(v & 0x8000)) {
+		d->active = 0;
+	}
+}
+
+/* ---------------------------------------------------------------- timers */
+static void timer_overflow(gba_t *g, int i);
+
+static void timer_tick(gba_t *g, int i, uint32_t ticks) {
+	gba_timer_t *t = &g->timer[i];
+	t->counter += ticks;
+	while (t->counter >= 0x10000u) {
+		t->counter = t->counter - 0x10000u + t->reload;
+		timer_overflow(g, i);
+	}
+}
+
+static void timer_overflow(gba_t *g, int i) {
+	if (g->timer[i].cnt & 0x40) {
+		gba_irq_raise(g, (uint16_t) (IRQ_TIMER0 << i));
+	}
+	uint16_t sc = gba_io16(g, REG_SOUNDCNT_H);
+	if (i < 2) {
+		if (((sc >> 10) & 1) == i) {
+			fifo_pop(g, 0);
+		}
+		if (((sc >> 14) & 1) == i) {
+			fifo_pop(g, 1);
+		}
+	}
+	if (i < 3) {
+		gba_timer_t *n = &g->timer[i + 1];
+		if ((n->cnt & 0x84) == 0x84) { /* enabled + count-up */
+			timer_tick(g, i + 1, 1);
+		}
+	}
+}
+
+void gba_timers_advance(gba_t *g, uint32_t cycles) {
+	for (int i = 0; i < 4; ++i) {
+		gba_timer_t *t = &g->timer[i];
+		if ((t->cnt & 0x80) && !(t->cnt & 0x04)) {
+			uint32_t p = timer_prescale[t->cnt & 3];
+			t->accum += cycles;
+			uint32_t ticks = t->accum / p;
+			t->accum -= ticks * p;
+			if (ticks) {
+				timer_tick(g, i, ticks);
+			}
+		}
+	}
+}
+
+uint32_t gba_timers_next_event(gba_t *g) {
+	uint32_t best = 0xFFFFFFFFu;
+	for (int i = 0; i < 4; ++i) {
+		gba_timer_t *t = &g->timer[i];
+		if ((t->cnt & 0x80) && !(t->cnt & 0x04)) {
+			uint32_t p = timer_prescale[t->cnt & 3];
+			uint32_t c = (0x10000u - t->counter) * p - t->accum;
+			if (c < best) {
+				best = c;
+			}
+		}
+	}
+	return best;
+}
+
+/* ---------------------------------------------------------------- registers */
+static int32_t affine_ref(gba_t *g, uint32_t off) {
+	uint32_t v = gba_io16(g, off) | ((uint32_t) gba_io16(g, off + 2) << 16);
+	return (int32_t) (v << 4) >> 4;  /* 28-bit signed */
+}
+
+uint16_t gba_io_read16(gba_t *g, uint32_t off) {
+	switch (off) {
+	case REG_DISPSTAT: {
+		uint16_t v = gba_io16(g, REG_DISPSTAT) & 0xFF38;
+		if (g->vcount >= 160 && g->vcount < 227) {
+			v |= 1;
+		}
+		if (now(g) - g->line_start >= GBA_CYCLES_HDRAW) {
+			v |= 2;
+		}
+		if (g->vcount == (v >> 8)) {
+			v |= 4;
+		}
+		return v;
+	}
+	case REG_VCOUNT:
+		return g->vcount;
+	case REG_TM0CNT_L: case REG_TM0CNT_L + 4: case REG_TM0CNT_L + 8: case REG_TM0CNT_L + 12:
+		sync(g);
+		return (uint16_t) g->timer[(off - REG_TM0CNT_L) >> 2].counter;
+	case REG_KEYINPUT:
+		return (uint16_t) (~g->keys & 0x3FF);
+	case REG_DMA0SAD + 10: case REG_DMA0SAD + 22: case REG_DMA0SAD + 34: case REG_DMA0SAD + 46:
+		return g->dma[(off - REG_DMA0SAD) / 12].cnt;
+	default:
+		return gba_io16(g, off);
+	}
+}
+
+void gba_io_write16(gba_t *g, uint32_t off, uint16_t v) {
+	switch (off) {
+	case REG_DISPSTAT:
+		gba_io16_set(g, off, (uint16_t) ((gba_io16(g, off) & 7) | (v & 0xFF38)));
+		return;
+	case REG_VCOUNT:
+		return;
+	case REG_BG2X: case REG_BG2X + 2: case REG_BG2Y: case REG_BG2Y + 2:
+	case REG_BG3X: case REG_BG3X + 2: case REG_BG3Y: case REG_BG3Y + 2:
+		gba_io16_set(g, off, v);
+		/* writing a reference point reloads the internal one immediately */
+		g->bg_ref_x[0] = affine_ref(g, REG_BG2X);
+		g->bg_ref_y[0] = affine_ref(g, REG_BG2Y);
+		g->bg_ref_x[1] = affine_ref(g, REG_BG3X);
+		g->bg_ref_y[1] = affine_ref(g, REG_BG3Y);
+		return;
+	case REG_FIFO_A: case REG_FIFO_A + 2:
+		fifo_push(g, 0, v);
+		return;
+	case REG_FIFO_B: case REG_FIFO_B + 2:
+		fifo_push(g, 1, v);
+		return;
+	case REG_SOUNDCNT_H:
+		if (v & 0x0800) {
+			fifo_reset(g, 0);
+		}
+		if (v & 0x8000) {
+			fifo_reset(g, 1);
+		}
+		gba_io16_set(g, off, v & 0x770F);
+		return;
+	case REG_DMA0SAD + 10: case REG_DMA0SAD + 22: case REG_DMA0SAD + 34: case REG_DMA0SAD + 46: {
+		int i = (int) ((off - REG_DMA0SAD) / 12);
+		gba_io16_set(g, off, v);
+		dma_control_write(g, i, v);
+		return;
+	}
+	case REG_TM0CNT_L: case REG_TM0CNT_L + 4: case REG_TM0CNT_L + 8: case REG_TM0CNT_L + 12:
+		sync(g);
+		g->timer[(off - REG_TM0CNT_L) >> 2].reload = v;
+		gba_io16_set(g, off, v);
+		return;
+	case REG_TM0CNT_L + 2: case REG_TM0CNT_L + 6: case REG_TM0CNT_L + 10: case REG_TM0CNT_L + 14: {
+		sync(g);
+		gba_timer_t *t = &g->timer[(off - REG_TM0CNT_L) >> 2];
+		if ((v & 0x80) && !(t->cnt & 0x80)) {
+			t->counter = t->reload;
+			t->accum = 0;
+		}
+		t->cnt = v & 0xC7;
+		gba_io16_set(g, off, t->cnt);
+		/* a newly started timer may overflow before the current slice ends */
+		if (g->run_budget > 0) {
+			uint32_t ne = gba_timers_next_event(g);
+			if ((uint32_t) g->run_budget > ne) {
+				g->slice_len -= g->run_budget - (int32_t) ne;
+				g->run_budget = (int32_t) ne;
+			}
+		}
+		return;
+	}
+	case REG_IF:
+		gba_io16_set(g, off, gba_io16(g, off) & (uint16_t) ~v);
+		return;
+	case REG_KEYINPUT:
+		return;
+	case REG_POSTFLG: /* POSTFLG (byte) + HALTCNT (byte) */
+		g->io[REG_POSTFLG] = (uint8_t) v;
+		if (!(v & 0x8000)) {
+			g->cpu.halted = 1;
+		}
+		return;
+	default:
+		gba_io16_set(g, off, v);
+		return;
+	}
+}
+
+void gba_io_write8(gba_t *g, uint32_t off, uint8_t v) {
+	if (off == REG_HALTCNT) {
+		if (!(v & 0x80)) {
+			g->cpu.halted = 1;
+		}
+		return;
+	}
+	if (off == REG_IF || off == REG_IF + 1) {
+		uint16_t m = (uint16_t) (off & 1 ? v << 8 : v);
+		gba_io16_set(g, REG_IF, gba_io16(g, REG_IF) & (uint16_t) ~m);
+		return;
+	}
+	if (off >= REG_FIFO_A && off < REG_FIFO_B + 4) {
+		int ch = off >= REG_FIFO_B;
+		if (g->dsound.count[ch] < 32) {
+			g->dsound.fifo[ch][(g->dsound.head[ch] + g->dsound.count[ch]) & 31] = (int8_t) v;
+			++g->dsound.count[ch];
+		}
+		return;
+	}
+	uint32_t a = off & ~1u;
+	uint16_t cur = gba_io16(g, a);
+	uint16_t nv = off & 1 ? (uint16_t) ((cur & 0x00FF) | (v << 8)) : (uint16_t) ((cur & 0xFF00) | v);
+	gba_io_write16(g, a, nv);
+}
+
+/* ---------------------------------------------------------------- scheduler */
+static void run_cycles(gba_t *g, uint32_t n) {
+	while (n) {
+		uint32_t slice = n;
+		uint32_t ne = gba_timers_next_event(g);
+		if (ne < slice) {
+			slice = ne ? ne : 1;
+		}
+		if (g->cpu.halted) {
+			if (gba_io16(g, REG_IE) & gba_io16(g, REG_IF) & 0x3FFF) {
+				g->cpu.halted = 0;
+				continue;
+			}
+			g->cycles += slice;
+			gba_timers_advance(g, slice);
+			n -= slice;
+			continue;
+		}
+		g->slice_len = (int32_t) slice;
+		g->run_budget = (int32_t) slice;
+		g->slice_synced = 0;
+		g->dma_stall = 0;
+		int32_t done = gba_cpu_run(g, (int32_t) slice);
+		/* the slice may have been shortened by a timer write */
+		if (done > g->slice_len) {
+			done = g->slice_len;
+		}
+		done += (int32_t) g->dma_stall;
+		if ((uint32_t) done > n) {
+			done = (int32_t) n;
+		}
+		if (done < 1) {
+			done = 1;
+		}
+		uint32_t unsynced = (uint32_t) done - (uint32_t) g->slice_synced;
+		g->slice_len = 0;
+		g->run_budget = 0;
+		g->slice_synced = 0;
+		g->cycles += (uint32_t) done;
+		gba_timers_advance(g, unsynced);
+		n -= (uint32_t) done;
+	}
+}
+
+static void set_vcount(gba_t *g, uint16_t line) {
+	g->vcount = line;
+	uint16_t ds = gba_io16(g, REG_DISPSTAT);
+	if ((ds & 0x20) && line == (ds >> 8)) {
+		gba_irq_raise(g, IRQ_VCOUNT);
+	}
+}
+
+void gba_run_frame(gba_t *g) {
+	for (int line = 0; line < GBA_LINES; ++line) {
+		g->line_start = g->cycles;
+		set_vcount(g, (uint16_t) line);
+		if (line == 160) {
+			if (gba_io16(g, REG_DISPSTAT) & 0x08) {
+				gba_irq_raise(g, IRQ_VBLANK);
+			}
+			gba_dma_trigger(g, 1);
+			gba_ppu_vblank_latch(g);
+		}
+		run_cycles(g, GBA_CYCLES_HDRAW);
+		if (line < 160) {
+			gba_ppu_render_line(g, line);
+			gba_ppu_affine_line_step(g);
+		}
+		if (gba_io16(g, REG_DISPSTAT) & 0x10) {
+			gba_irq_raise(g, IRQ_HBLANK);
+		}
+		if (line < 160) {
+			gba_dma_trigger(g, 2);
+		}
+		run_cycles(g, GBA_CYCLES_HBLANK);
+	}
+	++g->frame;
+}
+
+void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
+	memset(g, 0, offsetof(gba_t, rom));
+	memset(&g->dma, 0, sizeof(*g) - offsetof(gba_t, dma));
+	memset(g->flash, 0xFF, sizeof(g->flash));
+	g->rom = rom;
+	g->rom_size = rom_size;
+	gba_bios_init(g);
+	gba_cpu_reset(g);
+	gba_io16_set(g, REG_KEYINPUT, 0x3FF);
+	g->rtc.status = 0x40;  /* 24-hour mode, no power-loss flag */
+}
