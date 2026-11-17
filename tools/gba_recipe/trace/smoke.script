@@ -1,0 +1,9 @@
+# Smoke test: boot, let the intro cinematic play, reach the title, open the menu.
+hold - 900
+shot tools/gba_recipe/out/smoke_0900.ppm
+hold - 1500
+shot tools/gba_recipe/out/smoke_2400.ppm
+tap START 1 60
+shot tools/gba_recipe/out/smoke_title_start.ppm
+tap START 1 90
+shot tools/gba_recipe/out/smoke_menu.ppm
