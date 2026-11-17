@@ -26,6 +26,8 @@ __pycache__
 # GBA reference sources (pret decomp, agbcc, pokeemerald-rp2350): local
 # measurement/recipe input only, never committed or shipped (docs/gba-emerald.md)
 /GBA/ref/
+# Emerald recipe outputs + mGBA coverage traces (tools/gba_recipe)
+/tools/gba_recipe/out/
 
 # GG / SMS test files (tools/gg_host/run_tests.sh; fetched, not ours)
 /GG/tests/

@@ -266,7 +266,7 @@ The emulation track can start any time on a PC. The cartridge track waits for v6
 | Phase | Work | Gate |
 |---|---|---|
 | E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table. **DONE 2026-11-17 (§6)** |
-| E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace |
+| E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace. **Built 2026-11-17 (§8); PASS on scripted traces, needs human-played traces (battle etc.)** |
 | E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + `ppu.c` + `bios.c`, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator |
 | E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware |
 | E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio | Save/reload round-trip; berries grow |
@@ -360,3 +360,101 @@ beside the code.
 
 None of them is an on-device recompiler, so §2's approach is still novel. All
 of them gate on the same SHA1.
+
+---
+
+## 8. E1: the recipe and its gate (built 2026-11-17)
+
+Everything is in `tools/gba_recipe/` and uses the Python standard library only.
+`out/` is gitignored.
+
+| File | What it does |
+|---|---|
+| `gen_recipe.py` | ROM (SHA1-checked) + pret ELF → `out/emerald_usa.recipe` (shippable, 98 KB) + `out/emerald_usa.txt` (report with names, dev only). Also runs the audit. |
+| `check_trace.py` | The gate: checks merged mGBA traces against the recipe. |
+| `armv4t.py`, `elf32.py` | ARMv4T control-flow classifier; minimal ELF32 reader. |
+| `run_gate.sh` | One command: regenerate, rerun the scripted traces, check every trace in `out/traces/`. |
+| `trace/build_tracer.sh` | Clones mGBA 0.10.5 into `GBA/ref/mgba`, applies `mgba-0.10.5-pptrace.patch` + `pp_trace.h`, builds the Qt app + libmgba + `out/pp_trace_run`. |
+| `trace/play_traced.sh` | Plays Emerald in the patched Qt mGBA. Quitting normally writes a trace to `out/traces/`. |
+| `trace/*.script` | Headless input scripts (`smoke`: intro to title; `newgame`: Birch, naming, truck, save, menus, wander). |
+
+**Input.** The pret ELF has to be relinked with `--emit-relocs` so that every
+code address stored in data is visible:
+`make -W ld_script.ld compare "LDFLAGS=-Map <abs>/pokeemerald.map --emit-relocs"`.
+It still produces `pokeemerald.gba: OK`.
+
+**Recipe v1 sections.** All lists are sorted and stored as LEB128 deltas of
+`addr|thumb`:
+- `CODE`: 26,665 ARM/Thumb ranges, taken from the `$a`/`$t`/`$d` mapping
+  symbols. The device translates them linearly, so it never decodes data as
+  code. The linear sweep finds 0 undecodable instructions and 0 direct
+  branches leaving code of their own mode.
+- `FUNC`: 15,856 function entries.
+- `FPTR`: 7,605 indirect-call targets, from the ABS32 relocations whose value is
+  a code address.
+- `JTAB`: 6,611 jump-table targets.
+- `XMOD`: 19 code addresses the code computes for itself: `adr rN` + `bx rN`
+  mode switches in m4a, `adr lr, IntrMain_RetAddr`, the GameCube-link state
+  machine's `adr` + `mov pc`, and returns after ARM `mov lr, pc`.
+- `HWEN`: the reset vector.
+- `COPY`: copies to a fixed RAM address: IntrMain → IntrMain_Buffer and
+  SoundMainRAM → SoundMainRAM_Buffer.
+- `PICS`: position-independent routines copied to a RAM address chosen at
+  runtime:
+  - ReadFlash1, ReadFlash_Core and VerifyFlashSector_Core go into **stack
+    buffers**;
+  - IntrSIO32 goes into a caller-supplied struct, 0x960 bytes.
+
+  On an indirect jump into RAM outside every COPY, the runtime **compares the
+  RAM bytes with these** and runs the matching ROM translation. The checker
+  does the same.
+- `ZERO`: zero-filled ROM gaps, which the loader maps without storing them.
+
+Return sites after a BL are derived on the device. 15,826 of the 16,553
+indirect jumps are returns (agbcc returns with `pop {rN}; bx rN`). That leaves
+**727 real indirect jumps**, and the trace verifies their targets.
+
+**Audit (from emerald-3ds).** No 12-byte run of the recipe occurs anywhere in
+the ROM. Low-entropy windows (≤ 4 distinct bytes) are skipped, because evenly
+spaced entries give periodic deltas that match ROM tables by coincidence.
+
+**Tracer.** `pp_trace.h` hooks mGBA's `ARMStep`/`ThumbStep`. It records:
+- a bitmap of executed PCs per mode;
+- every non-sequential edge;
+- the 16 bytes at the target of each edge into RAM, used for the PIC match.
+
+The headless runner also prints every DMA or CpuSet from ROM code into RAM.
+That's how the IntrSIO32 copy was found.
+
+**Gate status 2026-11-17: PASS** on the scripted traces (17.5k frames):
+- 616 indirect jumps and 3,950 returns verified;
+- 9 PIC copies matched;
+- 7.1% of the code and 1,794 of 15,856 functions executed.
+
+Bugs the gate caught on the way, all fixed:
+- the Thumb bit missing on jump-table entries;
+- the IntrSIO32 copy;
+- stack-copied flash routines;
+- `adr`-based mode switches;
+- IRQ returns into a RAM copy.
+
+**Still needed:** coverage of what the scripts can't reach, at least a wild
+battle, a trainer battle, a Pokémon Center, the PC, a shop, Pokédex, party and
+summary screens, evolution, and reloading a save.
+
+**Decided 2026-11-17: the user does this coverage on real hardware**, reporting
+as they play through. Playing the game through on the handheld is easier than
+on a PC emulator. That makes two things **requirements for E2/E3**, not
+nice-to-haves:
+- **Miss fallback.** An indirect jump to an address the dispatch table doesn't
+  know must not crash the game. Run that block in a small ARMv4T interpreter
+  (slow but correct) until it returns to known code. This is gbarecomp's
+  approach, minus its JIT.
+- **Miss log.** Append every miss to `/emerald/misses.txt` on SD, with the
+  source PC, the target and the mode. The user sends the file over, the fix goes
+  into `gen_recipe.py`, and the next recipe has no fallback there.
+  `tools/gba_host` should print the same lines, so the PC harness and the
+  device report misses identically.
+
+Optional at any time: play in `trace/play_traced.sh` (Cmd-Q to save the trace),
+then `run_gate.sh --no-run`. That checks the same thing before hardware exists.
