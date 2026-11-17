@@ -23,5 +23,9 @@ __pycache__
 # NES test ROMs + logs (tools/nes_host --test; fetched, not ours)
 /NES/tests/
 
+# GBA reference sources (pret decomp, agbcc, pokeemerald-rp2350): local
+# measurement/recipe input only, never committed or shipped (docs/gba-emerald.md)
+/GBA/ref/
+
 # GG / SMS test files (tools/gg_host/run_tests.sh; fetched, not ours)
 /GG/tests/
