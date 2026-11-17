@@ -1,8 +1,7 @@
 # Pokémon Emerald on the Pico Pal: parked plan
 
-Written 2026-11-11. **ON HOLD by the user's decision. Nothing here is built.**
-This records the research and the decisions so the idea can be picked up later
-without redoing the research. Companion doc: `docs/gba-dumping.md` (cartridge
+Written 2026-11-11. **ACTIVE again since 2026-11-17 (chosen over SNES).** E0 is
+done (see §6); E1 is next. Companion doc: `docs/gba-dumping.md` (cartridge
 side, phases P0–P3).
 
 ---
@@ -146,8 +145,9 @@ Thumb-2, and it uses mostly r0–r7, which leaves host r8–r12 free as scratch.
 | Firmware | ~4.5 MB |
 | **Free flash** | **~11.5 MB** |
 | PSRAM free while the game runs | ~7.5 MB |
-| Translated code (guess) | 2–4 MB |
-| ROM data, trailing padding dropped (unmeasured) | ≤ ~14 MB |
+| Translated code (estimate from E0: guest Thumb is 1.69 MB; a native M33 compile of the same C is 1.68 MB, before address-translation bloat) | ~3–5 MB |
+| ROM content, trailing 0xFF and two internal 0x00 gaps dropped (E0, measured) | 12.66 MB |
+| of which non-code data (E0, measured) | 10.76 MB |
 
 - **Layout:** PSRAM holds the first ~7.5 MB of ROM data. Flash holds the code and
   the overflow. The ROM-address mapping is a single compare to pick the PSRAM or
@@ -265,12 +265,98 @@ The emulation track can start any time on a PC. The cartridge track waits for v6
 
 | Phase | Work | Gate |
 |---|---|---|
-| E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table |
+| E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table. **DONE 2026-11-17 (§6)** |
 | E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace |
 | E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + `ppu.c` + `bios.c`, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator |
 | E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware |
 | E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio | Save/reload round-trip; berries grow |
 | C1 | Play Cartridge integration (needs `gba-dumping.md` P1/P2/P3 done) | Dump to SHA1 match to play to write-back verified on a different-content test |
 
-**Needed from the user to start E0/E2:** an Emerald `.gba` in the repo root
-(gitignored, like the other test ROMs). Don't search their files for one.
+**ROM provided 2026-11-17:** `Pokemon - Emerald Version.gba` in the repo root
+(gitignored). SHA1 `f3ae088181bf583e55daf962a92bb46f4f1d07b7`, which is clean
+US Emerald (`BPEE`, the same hash as pret's `rom.sha1`).
+
+---
+
+## 6. E0 results (measured 2026-11-17)
+
+### Reference builds (local only, never committed)
+Everything lives in `GBA/ref/` (gitignored):
+
+| Tree | Build | Result |
+|---|---|---|
+| `agbcc/` | `sh build.sh` from the tree root, then `sh install.sh <abs path to pokeemerald>` | agbcc, old_agbcc, agbcc_arm, libgcc.a, libc.a |
+| `pokeemerald/` (pret) | `make tools` then `make compare` | **`pokeemerald.gba: OK`** (byte-identical to the user's ROM) |
+| `pokeemerald-rp2350/` | `make tools`, `make -k modern` (assets only), `rp2350/gen_sound_assets.sh`, `rp2350/build_objs.sh`, cmake + `ninja emerald` | `emerald.elf` / 12.3 MB `.bin` |
+
+macOS build gotchas:
+- Put `/opt/homebrew/bin` first in PATH. The `/usr/local` libpng and
+  pkg-config are x86_64 and fail to link on arm64. Homebrew's arm64 `libpng` and
+  `pkgconf` are installed.
+- System `arm-none-eabi` 13.2 is enough for pret. Use
+  `~/.pico-sdk/toolchain/14_2_Rel1` for the rp2350 port, with
+  `PICO_SDK_PATH=~/.pico-sdk/sdk/2.2.0`.
+- The rp2350 fork's own GBA `make modern` fails on `main.c`
+  (`WasmRunFrame` is undeclared, and GCC 14 makes that an error). Use `make -k`;
+  the assets are all generated anyway.
+- `midi.cfg` is missing `.mid` on the `mus_rg_encounter_gym_leader` key, so
+  `gen_sound_assets.sh` skips it. Run `mid2agb` by hand with
+  `-E -R50 -G_rg_encounter_boy -V090`.
+- Don't flash that `emerald.uf2` to a Pico Pal. It's built for a WeAct
+  RP2350B with HSTX video.
+
+### ROM layout (from the matching `pokeemerald.elf`)
+
+| Section | GBA address | Size |
+|---|---|---|
+| `.text` (Thumb + ARM code, literal pools) | 0x08000000 | 1,947,260 |
+| `script_data` | 0x081DB67C | 1,062,644 |
+| `lib_text` | 0x082DED70 | 42,944 |
+| `.rodata` | 0x082E9530 | 6,368,012 |
+| `song_data` | 0x088FC03C | 684,052 |
+| `lib_rodata` | 0x089A3050 | 1,056 |
+| `multiboot_data` | 0x089A3470 | 191,700 |
+| *zero gap* | 0x089D2144 | *1,236,668* |
+| `anim_mon_front_pic_data` | 0x08B00000 | 625,448 |
+| *zero gap* | 0x08B98B28 | *423,128* |
+| `gfx_data` | 0x08C00000 | 2,346,852 |
+| *trailing 0xFF* | 0x08E3CF64 | *1,843,356* |
+
+- **The used extent ends at 0x08E3CF64 (14.24 MB).** Dropping the two 0x00
+  gaps leaves **12.66 MB of real content**. Of that, 10.76 MB is non-code
+  data. The loader can map these gaps to a shared zero page, and the
+  ROM-address mapping then needs a 3-way range check.
+- **Code:** 15,856 typed functions, all in ROM, none linked at RAM addresses.
+  - By mapping symbols, **1.69 MB is Thumb, only 4.2 KB is ARM** (16 regions:
+    m4a `SoundMainRAM_*`, the SIO32/RFU interrupt code). 298 KB of `.text` is
+    literal pools or data.
+  - ARM translation is a tiny corner of the work.
+  - Code copied to RAM, such as `SoundMainRAM` into IWRAM, is copied from ROM at
+    runtime. The recipe has to list those source ranges explicitly, because
+    nothing is linked at RAM addresses.
+- **The recipe is small:** about 16k entries at about 4 B each is about 64 KB,
+  plus jump tables.
+- **Game RAM (GBA build):** EWRAM 249,700 B and IWRAM 30,892 B.
+- **The native M33 source port, for comparison:** `.text` 1.68 MB (game plus
+  SDK plus PPU), `.rodata` 10.05 MB. EWRAM 256 KB and IWRAM 31.7 KB fill SRAM
+  completely; the WeAct board has none spare.
+
+### Storage verdict
+ROM data is 10.76 MB, plus about 3–5 MB of translated code, which comes to
+about 14–16 MB. Against that we have about 7.5 MB of PSRAM plus about 11.5 MB of
+free flash. **It fits**, with about 3.3 MB of data overflowing into flash
+beside the code.
+
+---
+
+## 7. Other Emerald ports (survey 2026-11-17)
+
+| Project | Approach | Licence | Takeaway for us |
+|---|---|---|---|
+| [mstan/EmeraldRecomp](https://github.com/mstan/EmeraldRecomp) + [gbarecomp](https://github.com/mstan/gbarecomp) | **Static recomp** of the ROM's ARM/Thumb into C++ on PC (Win/Linux/Android). Symbol metadata `variants/emerald/symbols/emerald_usa.toml` (from pret). The user supplies the ROM and the **real BIOS** (BIOS is recompiled, not HLE'd). Unresolved PCs fall back to an interpreter, then an sljit JIT. `GBARECOMP_STRICT_STATIC=1` fails on the first missed PC. SHA1-gated. AI-assisted (R.A.I.D. community). | PolyForm **Noncommercial** | Closest to §2, but PC-side and not a model for an MCU (C++, JIT, recompiles the BIOS). **Ideas to take:** a strict mode for the E1 gate, and an interpreter fallback for a missed PC instead of a crash. **Code not reusable** if the Pico Pal is sold. |
+| [ZallaxDev/emerald-3ds](https://github.com/ZallaxDev/emerald-3ds) | Decomp **source port** (ARM11, Citro3D GPU compositor at 400×240, voxel 3D option). The release ships `emerald3ds.recipe`, not data. A builder makes `emerald3ds.pak` from the user's ROM with ops C (copy ROM range), F (fill), Z (LZ77), R (record remap), L (literal, capped), V (voxel). `tools/release_audit.py --rom` proves the literal pool contains no run of ROM bytes. Supports BPEE/BPES/BPEF/BPEI/BPED/(BPEJ). | CC BY-NC-SA 4.0 | Ships compiled decomp code, so it's not our legal model for code. **Its recipe audit is worth copying:** add a CI check that our recipe and patches contain no ROM byte runs. SD writes on the render thread cost 50–500 ms on hardware, so logging is threaded. |
+| [psspssr/pokeemerald-3Ds-dualscreen-thor](https://github.com/psspssr/pokeemerald-3Ds-dualscreen-thor) | The emerald-3ds source plus an Android shim (GLES 3.0 emulating Citro3D, AAudio) for the **AYN Thor**. armv7 only. | MIT shim, CC BY-NC-SA origin | Untested on a real Thor. Its README says the APK includes "matching game data", which is legally murky. Nothing for us. |
+| [Goldoire/pokeemerald-dualscreen](https://github.com/Goldoire/pokeemerald-dualscreen) | Decomp source port for dual-screen Android (Thor). The user picks a ROM on first launch (SHA1 f3ae0881…) and it "restores the game data once". | (not read) | Same SHA1 gate as ours. Nothing new. |
+
+None of them is an on-device recompiler, so §2's approach is still novel. All
+of them gate on the same SHA1.
