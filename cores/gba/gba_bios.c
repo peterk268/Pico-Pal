@@ -1,0 +1,373 @@
+/* GBA BIOS, high-level emulated. In-house code (GPLv3). See gba.h.
+ *
+ * No Nintendo BIOS code is used or needed. The BIOS image holds only the IRQ
+ * entry/exit stubs below (six instructions of our own); every SWI the game
+ * makes is emulated here in C. Emerald uses SWIs 0x00 01 02 05 06 08 0A 0B
+ * 0C 0E 0F 11 12 14 15 25 2A (gen_recipe.py's linear sweep).
+ */
+#include "gba.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CPU (g->cpu)
+#define R (g->cpu.r)
+
+#define BIOS_IF_ADDR 0x03007FF8u   /* the game's IRQ handler ORs handled bits here */
+
+static int16_t sin_tab[256];       /* sin(2*pi*i/256) in 1.14 fixed point */
+
+static void put32(gba_t *g, uint32_t a, uint32_t v) {
+	g->bios[a] = (uint8_t) v;
+	g->bios[a + 1] = (uint8_t) (v >> 8);
+	g->bios[a + 2] = (uint8_t) (v >> 16);
+	g->bios[a + 3] = (uint8_t) (v >> 24);
+}
+
+void gba_bios_init(gba_t *g) {
+	memset(g->bios, 0, sizeof(g->bios));
+	/* 0x18: IRQ vector */
+	put32(g, BIOS_IRQ_VECTOR, 0xEA000042);          /* b 0x128 */
+	/* 0x128: save the scratch registers and call the game's handler */
+	put32(g, BIOS_IRQ_ENTRY + 0x0, 0xE92D500F);     /* stmfd sp!, {r0-r3, r12, lr} */
+	put32(g, BIOS_IRQ_ENTRY + 0x4, 0xE3A00301);     /* mov r0, #0x04000000 */
+	put32(g, BIOS_IRQ_ENTRY + 0x8, 0xE28FE000);     /* add lr, pc, #0  (lr = 0x138) */
+	put32(g, BIOS_IRQ_ENTRY + 0xC, 0xE510F004);     /* ldr pc, [r0, #-4]  ([0x03007FFC]) */
+	/* 0x138: return from the IRQ */
+	put32(g, BIOS_IRQ_RETURN + 0x0, 0xE8BD500F);    /* ldmfd sp!, {r0-r3, r12, lr} */
+	put32(g, BIOS_IRQ_RETURN + 0x4, 0xE25EF004);    /* subs pc, lr, #4 */
+	for (int i = 0; i < 256; ++i) {
+		sin_tab[i] = (int16_t) lrint(sin(i * 6.283185307179586 / 256.0) * 16384.0);
+	}
+}
+
+/* ---------------------------------------------------------------- helpers */
+static uint32_t isqrt(uint32_t v) {
+	uint32_t r = 0, bit = 1u << 30;
+	while (bit > v) {
+		bit >>= 2;
+	}
+	while (bit) {
+		if (v >= r + bit) {
+			v -= r + bit;
+			r = (r >> 1) + bit;
+		} else {
+			r >>= 1;
+		}
+		bit >>= 2;
+	}
+	return r;
+}
+
+static int32_t arctan(int32_t i) {
+	int32_t a = -((i * i) >> 14);
+	int32_t b = ((0xA9 * a) >> 14) + 0x390;
+	b = ((b * a) >> 14) + 0x91C;
+	b = ((b * a) >> 14) + 0xFB6;
+	b = ((b * a) >> 14) + 0x16AA;
+	b = ((b * a) >> 14) + 0x2081;
+	b = ((b * a) >> 14) + 0x3651;
+	b = ((b * a) >> 14) + 0xA2F9;
+	return (i * b) >> 16;
+}
+
+static uint32_t arctan2(int32_t x, int32_t y) {
+	if (!y) {
+		return x >= 0 ? 0 : 0x8000;
+	}
+	if (!x) {
+		return y >= 0 ? 0x4000 : 0xC000;
+	}
+	if (y >= 0) {
+		if (x >= 0) {
+			if (x >= y) {
+				return (uint32_t) arctan((y << 14) / x);
+			}
+		} else if (-x >= y) {
+			return (uint32_t) (arctan((y << 14) / x) + 0x8000);
+		}
+		return (uint32_t) (0x4000 - arctan((x << 14) / y));
+	}
+	if (x <= 0) {
+		if (-x > -y) {
+			return (uint32_t) (arctan((y << 14) / x) + 0x8000);
+		}
+	} else if (x >= -y) {
+		return (uint32_t) (arctan((y << 14) / x) + 0x10000) & 0xFFFF;
+	}
+	return (uint32_t) (0xC000 - arctan((x << 14) / y));
+}
+
+/* write a decompressed byte buffer: 16-bit units (VRAM-safe) when possible */
+static void write_out(gba_t *g, uint32_t dst, const uint8_t *buf, uint32_t n, int vram16) {
+	uint32_t i = 0;
+	if (!(dst & 1)) {
+		for (; i + 1 < n; i += 2) {
+			gba_write16(g, dst + i, (uint16_t) (buf[i] | (buf[i + 1] << 8)));
+		}
+	}
+	for (; i < n; ++i) {
+		if (vram16) {
+			uint32_t a = (dst + i) & ~1u;
+			uint16_t old = gba_read16(g, a);
+			uint16_t v = (dst + i) & 1 ? (uint16_t) ((old & 0x00FF) | (buf[i] << 8)) : (uint16_t) ((old & 0xFF00) | buf[i]);
+			gba_write16(g, a, v);
+		} else {
+			gba_write8(g, dst + i, buf[i]);
+		}
+	}
+}
+
+static uint32_t lz77(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
+	uint32_t hdr = gba_read32(g, src & ~3u);
+	uint32_t size = hdr >> 8;
+	if ((hdr & 0xF0) != 0x10 || size == 0 || size > 0x40000) {
+		gba_host_log("LZ77 bad header %08x at %08x\n", hdr, src);
+		return 0;
+	}
+	uint8_t *out = malloc(size);
+	uint32_t s = src + 4, o = 0;
+	while (o < size) {
+		uint8_t flags = gba_read8(g, s++);
+		for (int b = 0; b < 8 && o < size; ++b, flags <<= 1) {
+			if (flags & 0x80) {
+				uint8_t b0 = gba_read8(g, s++), b1 = gba_read8(g, s++);
+				uint32_t len = (uint32_t) (b0 >> 4) + 3;
+				uint32_t disp = (((uint32_t) (b0 & 0xF) << 8) | b1) + 1;
+				for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
+					out[o] = o >= disp ? out[o - disp] : 0;
+				}
+			} else {
+				out[o++] = gba_read8(g, s++);
+			}
+		}
+	}
+	write_out(g, dst, out, size, vram16);
+	free(out);
+	return size;
+}
+
+static uint32_t rl(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
+	uint32_t hdr = gba_read32(g, src & ~3u);
+	uint32_t size = hdr >> 8;
+	if ((hdr & 0xF0) != 0x30 || size == 0 || size > 0x40000) {
+		gba_host_log("RL bad header %08x at %08x\n", hdr, src);
+		return 0;
+	}
+	uint8_t *out = malloc(size);
+	uint32_t s = src + 4, o = 0;
+	while (o < size) {
+		uint8_t f = gba_read8(g, s++);
+		if (f & 0x80) {
+			uint32_t len = (uint32_t) (f & 0x7F) + 3;
+			uint8_t v = gba_read8(g, s++);
+			for (uint32_t k = 0; k < len && o < size; ++k) {
+				out[o++] = v;
+			}
+		} else {
+			uint32_t len = (uint32_t) (f & 0x7F) + 1;
+			for (uint32_t k = 0; k < len && o < size; ++k) {
+				out[o++] = gba_read8(g, s++);
+			}
+		}
+	}
+	write_out(g, dst, out, size, vram16);
+	free(out);
+	return size;
+}
+
+static uint32_t cpu_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t ctl) {
+	uint32_t count = ctl & 0x1FFFFF;
+	int fill = (ctl >> 24) & 1;
+	if (ctl & (1u << 26)) {
+		src &= ~3u;
+		dst &= ~3u;
+		uint32_t v = gba_read32(g, src);
+		for (uint32_t i = 0; i < count; ++i) {
+			gba_write32(g, dst + 4 * i, fill ? v : gba_read32(g, src + 4 * i));
+		}
+	} else {
+		src &= ~1u;
+		dst &= ~1u;
+		uint16_t v = gba_read16(g, src);
+		for (uint32_t i = 0; i < count; ++i) {
+			gba_write16(g, dst + 2 * i, fill ? v : gba_read16(g, src + 2 * i));
+		}
+	}
+	return count;
+}
+
+static uint32_t cpu_fast_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t ctl) {
+	uint32_t count = ((ctl & 0x1FFFFF) + 7) & ~7u;
+	int fill = (ctl >> 24) & 1;
+	src &= ~3u;
+	dst &= ~3u;
+	uint32_t v = gba_read32(g, src);
+	for (uint32_t i = 0; i < count; ++i) {
+		gba_write32(g, dst + 4 * i, fill ? v : gba_read32(g, src + 4 * i));
+	}
+	return count;
+}
+
+static void bg_affine_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t n) {
+	for (uint32_t i = 0; i < n; ++i, src += 20, dst += 16) {
+		int32_t ox = (int32_t) gba_read32(g, src), oy = (int32_t) gba_read32(g, src + 4);
+		int32_t cx = (int16_t) gba_read16(g, src + 8), cy = (int16_t) gba_read16(g, src + 10);
+		int32_t sx = (int16_t) gba_read16(g, src + 12), sy = (int16_t) gba_read16(g, src + 14);
+		uint32_t th = gba_read16(g, src + 16) >> 8;
+		int32_t sn = sin_tab[th], cs = sin_tab[(th + 64) & 255];
+		int32_t pa = (sx * cs) >> 14, pb = -((sx * sn) >> 14);
+		int32_t pc = (sy * sn) >> 14, pd = (sy * cs) >> 14;
+		gba_write16(g, dst, (uint16_t) pa);
+		gba_write16(g, dst + 2, (uint16_t) pb);
+		gba_write16(g, dst + 4, (uint16_t) pc);
+		gba_write16(g, dst + 6, (uint16_t) pd);
+		gba_write32(g, dst + 8, (uint32_t) (ox - (pa * cx + pb * cy)));
+		gba_write32(g, dst + 12, (uint32_t) (oy - (pc * cx + pd * cy)));
+	}
+}
+
+static void obj_affine_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t n, uint32_t stride) {
+	for (uint32_t i = 0; i < n; ++i, src += 8) {
+		int32_t sx = (int16_t) gba_read16(g, src), sy = (int16_t) gba_read16(g, src + 2);
+		uint32_t th = gba_read16(g, src + 4) >> 8;
+		int32_t sn = sin_tab[th], cs = sin_tab[(th + 64) & 255];
+		gba_write16(g, dst, (uint16_t) ((sx * cs) >> 14));
+		gba_write16(g, dst + stride, (uint16_t) (-((sx * sn) >> 14)));
+		gba_write16(g, dst + 2 * stride, (uint16_t) ((sy * sn) >> 14));
+		gba_write16(g, dst + 3 * stride, (uint16_t) ((sy * cs) >> 14));
+		dst += 4 * stride;
+	}
+}
+
+static void register_ram_reset(gba_t *g, uint32_t f) {
+	if (f & 0x01) memset(g->ewram, 0, sizeof(g->ewram));
+	if (f & 0x02) memset(g->iwram, 0, sizeof(g->iwram) - 0x200);
+	if (f & 0x04) memset(g->pal, 0, sizeof(g->pal));
+	if (f & 0x08) memset(g->vram, 0, sizeof(g->vram));
+	if (f & 0x10) memset(g->oam, 0, sizeof(g->oam));
+	if (f & 0x80) {
+		/* display, BG, window, blend and DMA/timer registers */
+		for (uint32_t off = 0; off < 0x60; off += 2) {
+			gba_io_write16(g, off, 0);
+		}
+		gba_io_write16(g, REG_DISPCNT, 0x0080);
+		gba_io_write16(g, 0x20, 0x100);  /* BG2PA */
+		gba_io_write16(g, 0x26, 0x100);  /* BG2PD */
+		gba_io_write16(g, 0x30, 0x100);  /* BG3PA */
+		gba_io_write16(g, 0x36, 0x100);  /* BG3PD */
+	}
+}
+
+static void soft_reset(gba_t *g) {
+	uint8_t to_ram = g->iwram[0x7FFA];
+	memset(g->iwram + 0x7E00, 0, 0x200);
+	CPU.bank_r13[2] = 0x03007FA0;
+	CPU.bank_r13[3] = 0x03007FE0;
+	CPU.bank_r14[2] = CPU.bank_r14[3] = 0;
+	CPU.bank_spsr[2] = CPU.bank_spsr[3] = 0;
+	gba_cpu_set_mode(g, MODE_SYS);
+	CPU.cpsr = MODE_SYS;
+	R[13] = 0x03007F00;
+	R[14] = 0;
+	for (int i = 0; i < 13; ++i) {
+		R[i] = 0;
+	}
+	CPU.next_pc = to_ram ? 0x02000000 : 0x08000000;
+}
+
+/* ---------------------------------------------------------------- dispatch */
+int gba_bios_swi(gba_t *g, uint32_t num, int thumb) {
+	if (num < 64) {
+		++g->swi_count[num];
+	}
+	switch (num) {
+	case 0x00:
+		soft_reset(g);
+		return 20;
+	case 0x01:
+		register_ram_reset(g, R[0]);
+		return 200;
+	case 0x02:
+		CPU.halted = 1;
+		return 0;
+	case 0x03: /* Stop: treat as Halt */
+		CPU.halted = 1;
+		return 0;
+	case 0x04:
+	case 0x05: {
+		uint16_t mask = num == 5 ? IRQ_VBLANK : (uint16_t) R[1];
+		int discard = num == 5 ? 1 : (int) (R[0] & 1);
+		gba_io16_set(g, REG_IME, 1);
+		if (!CPU.intr_wait && discard) {
+			gba_write16(g, BIOS_IF_ADDR, gba_read16(g, BIOS_IF_ADDR) & (uint16_t) ~mask);
+		}
+		uint16_t f = gba_read16(g, BIOS_IF_ADDR);
+		if (f & mask) {
+			gba_write16(g, BIOS_IF_ADDR, f & (uint16_t) ~mask);
+			CPU.intr_wait = 0;
+			return 0;
+		}
+		/* halt, then run this SWI again after the IRQ handler returns */
+		CPU.intr_wait = 1;
+		CPU.halted = 1;
+		CPU.next_pc -= thumb ? 2 : 4;
+		return 0;
+	}
+	case 0x06:
+	case 0x07: {
+		int32_t n = (int32_t) (num == 6 ? R[0] : R[1]), d = (int32_t) (num == 6 ? R[1] : R[0]);
+		if (d == 0) {
+			gba_host_log("BIOS Div by zero\n");
+			R[0] = n < 0 ? 0xFFFFFFFFu : 1;
+			R[1] = (uint32_t) n;
+			R[3] = 1;
+			return 20;
+		}
+		if (n == INT32_MIN && d == -1) {
+			R[0] = (uint32_t) INT32_MIN;
+			R[1] = 0;
+			R[3] = (uint32_t) INT32_MIN;
+			return 20;
+		}
+		int32_t q = n / d, r = n % d;
+		R[0] = (uint32_t) q;
+		R[1] = (uint32_t) r;
+		R[3] = (uint32_t) (q < 0 ? -q : q);
+		return 40;
+	}
+	case 0x08:
+		R[0] = isqrt(R[0]);
+		return 40;
+	case 0x09:
+		R[0] = (uint32_t) arctan((int16_t) R[0]) & 0xFFFF;
+		return 40;
+	case 0x0A:
+		R[0] = arctan2((int16_t) R[0], (int16_t) R[1]);
+		return 60;
+	case 0x0B:
+		return (int) cpu_set(g, R[0], R[1], R[2]) * 2 + 10;
+	case 0x0C:
+		return (int) cpu_fast_set(g, R[0], R[1], R[2]) + 10;
+	case 0x0E:
+		bg_affine_set(g, R[0], R[1], R[2]);
+		return 40 * (int) R[2] + 10;
+	case 0x0F:
+		obj_affine_set(g, R[0], R[1], R[2], R[3]);
+		return 30 * (int) R[2] + 10;
+	case 0x11:
+	case 0x12:
+		return (int) lz77(g, R[0], R[1], num == 0x12) * 2 + 20;
+	case 0x14:
+	case 0x15:
+		return (int) rl(g, R[0], R[1], num == 0x15) * 2 + 20;
+	case 0x25: /* MultiBoot: no link partner */
+		R[0] = 1;
+		return 10;
+	case 0x2A: /* SoundGetJumpList: not used for playback by Emerald */
+		return 10;
+	default:
+		gba_host_log("unhandled SWI %02x at %08x\n", num, CPU.next_pc - (thumb ? 2 : 4));
+		return 10;
+	}
+}

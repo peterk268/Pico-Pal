@@ -1,0 +1,833 @@
+/* ARMv4T (ARM7TDMI) interpreter. In-house code (GPLv3). See gba.h.
+ *
+ * Two jobs: the reference the recompiler is checked against (tools/gba_host
+ * runs both and compares), and the device's fallback for code the recipe did
+ * not list (docs/gba-emerald.md section 8). Clarity over speed.
+ *
+ * PC model: while an instruction at address A runs, r[15] reads as A+8 (ARM)
+ * or A+4 (Thumb), and cpu.next_pc holds A+4 / A+2. Anything that writes the PC
+ * writes next_pc instead.
+ */
+#include "gba.h"
+#include <string.h>
+
+#define CPU (g->cpu)
+#define R (g->cpu.r)
+
+static inline uint32_t ror32(uint32_t v, unsigned s) {
+	s &= 31;
+	return s ? (v >> s) | (v << (32 - s)) : v;
+}
+
+static int bank_of(uint32_t mode) {
+	switch (mode & 0x1F) {
+	case MODE_FIQ: return 1;
+	case MODE_IRQ: return 2;
+	case MODE_SVC: return 3;
+	case MODE_ABT: return 4;
+	case MODE_UND: return 5;
+	default: return 0;
+	}
+}
+
+void gba_cpu_set_mode(gba_t *g, uint32_t mode) {
+	int ob = bank_of(CPU.cpsr), nb = bank_of(mode);
+	if (ob != nb) {
+		CPU.bank_r13[ob] = R[13];
+		CPU.bank_r14[ob] = R[14];
+		CPU.bank_spsr[ob] = CPU.spsr;
+		int of = ob == 1, nf = nb == 1;
+		if (of != nf) {
+			memcpy(CPU.bank_fiq[of], &R[8], 5 * sizeof(uint32_t));
+			memcpy(&R[8], CPU.bank_fiq[nf], 5 * sizeof(uint32_t));
+		}
+		R[13] = CPU.bank_r13[nb];
+		R[14] = CPU.bank_r14[nb];
+		CPU.spsr = CPU.bank_spsr[nb];
+	}
+	CPU.cpsr = (CPU.cpsr & ~0x1Fu) | (mode & 0x1F);
+}
+
+static void write_cpsr(gba_t *g, uint32_t v) {
+	gba_cpu_set_mode(g, v & 0x1F);
+	CPU.cpsr = v;
+}
+
+void gba_cpu_reset(gba_t *g) {
+	memset(&CPU, 0, sizeof(CPU));
+	/* state the real BIOS leaves when it jumps to the cartridge */
+	CPU.cpsr = MODE_SYS;
+	CPU.bank_r13[2] = 0x03007FA0;  /* IRQ */
+	CPU.bank_r13[3] = 0x03007FE0;  /* SVC */
+	R[13] = 0x03007F00;
+	CPU.next_pc = 0x08000000;
+}
+
+static void take_irq(gba_t *g) {
+	uint32_t old = CPU.cpsr;
+	gba_cpu_set_mode(g, MODE_IRQ);
+	CPU.spsr = old;
+	CPU.cpsr = (CPU.cpsr & ~PSR_T) | PSR_I;
+	R[14] = CPU.next_pc + 4;
+	CPU.next_pc = BIOS_IRQ_VECTOR;
+}
+
+/* ---------------------------------------------------------------- flags */
+static inline int cond_pass(uint32_t cpsr, uint32_t c) {
+	int n = !!(cpsr & PSR_N), z = !!(cpsr & PSR_Z), cy = !!(cpsr & PSR_C), v = !!(cpsr & PSR_V);
+	switch (c) {
+	case 0x0: return z;
+	case 0x1: return !z;
+	case 0x2: return cy;
+	case 0x3: return !cy;
+	case 0x4: return n;
+	case 0x5: return !n;
+	case 0x6: return v;
+	case 0x7: return !v;
+	case 0x8: return cy && !z;
+	case 0x9: return !cy || z;
+	case 0xA: return n == v;
+	case 0xB: return n != v;
+	case 0xC: return !z && n == v;
+	case 0xD: return z || n != v;
+	case 0xE: return 1;
+	default: return 0;
+	}
+}
+
+static inline void set_nz(gba_t *g, uint32_t r) {
+	CPU.cpsr = (CPU.cpsr & ~(PSR_N | PSR_Z)) | (r & PSR_N) | (r ? 0 : PSR_Z);
+}
+
+static inline void set_c(gba_t *g, int c) {
+	CPU.cpsr = c ? CPU.cpsr | PSR_C : CPU.cpsr & ~PSR_C;
+}
+
+static inline uint32_t do_add(gba_t *g, uint32_t a, uint32_t b, uint32_t cin, int s) {
+	uint64_t wide = (uint64_t) a + b + cin;
+	uint32_t r = (uint32_t) wide;
+	if (s) {
+		set_nz(g, r);
+		set_c(g, wide >> 32);
+		CPU.cpsr = (~(a ^ b) & (a ^ r) & 0x80000000u) ? CPU.cpsr | PSR_V : CPU.cpsr & ~PSR_V;
+	}
+	return r;
+}
+
+/* a - b - (1 - cin); cin = 1 for plain SUB/CMP */
+static inline uint32_t do_sub(gba_t *g, uint32_t a, uint32_t b, uint32_t cin, int s) {
+	uint32_t borrow = 1 - cin;
+	uint32_t r = a - b - borrow;
+	if (s) {
+		set_nz(g, r);
+		set_c(g, (uint64_t) a >= (uint64_t) b + borrow);
+		CPU.cpsr = ((a ^ b) & (a ^ r) & 0x80000000u) ? CPU.cpsr | PSR_V : CPU.cpsr & ~PSR_V;
+	}
+	return r;
+}
+
+static inline void wreg(gba_t *g, int rd, uint32_t v) {
+	if (rd == 15) {
+		CPU.next_pc = v & ((CPU.cpsr & PSR_T) ? ~1u : ~3u);
+	} else {
+		R[rd] = v;
+	}
+}
+
+/* ---------------------------------------------------------------- loads */
+static inline uint32_t ld32_rot(gba_t *g, uint32_t a) {
+	return ror32(gba_read32(g, a & ~3u), (a & 3) * 8);
+}
+static inline uint32_t ld16_rot(gba_t *g, uint32_t a) {
+	uint32_t v = gba_read16(g, a & ~1u);
+	return a & 1 ? ror32(v, 8) : v;
+}
+static inline uint32_t ld16_signed(gba_t *g, uint32_t a) {
+	if (a & 1) {
+		return (uint32_t) (int32_t) (int8_t) gba_read8(g, a);
+	}
+	return (uint32_t) (int32_t) (int16_t) gba_read16(g, a);
+}
+
+/* ---------------------------------------------------------------- ARM */
+static uint32_t shifter(gba_t *g, uint32_t op, int *carry) {
+	int c = !!(CPU.cpsr & PSR_C);
+	if (op & 0x02000000) { /* immediate */
+		uint32_t rot = ((op >> 8) & 0xF) * 2;
+		uint32_t v = ror32(op & 0xFF, rot);
+		*carry = rot ? (int) (v >> 31) : c;
+		return v;
+	}
+	int rm = op & 0xF;
+	int type = (op >> 5) & 3;
+	uint32_t v = R[rm];
+	uint32_t amt;
+	if (op & 0x10) { /* shift by register: PC reads one instruction further */
+		if (rm == 15) {
+			v += 4;
+		}
+		amt = R[(op >> 8) & 0xF] & 0xFF;
+		if (amt == 0) {
+			*carry = c;
+			return v;
+		}
+		switch (type) {
+		case 0:
+			if (amt < 32) { *carry = (v >> (32 - amt)) & 1; return v << amt; }
+			*carry = amt == 32 ? (int) (v & 1) : 0;
+			return 0;
+		case 1:
+			if (amt < 32) { *carry = (v >> (amt - 1)) & 1; return v >> amt; }
+			*carry = amt == 32 ? (int) (v >> 31) : 0;
+			return 0;
+		case 2:
+			if (amt < 32) { *carry = (v >> (amt - 1)) & 1; return (uint32_t) ((int32_t) v >> amt); }
+			*carry = (int) (v >> 31);
+			return v >> 31 ? 0xFFFFFFFFu : 0;
+		default:
+			amt &= 31;
+			if (amt == 0) { *carry = (int) (v >> 31); return v; }
+			*carry = (v >> (amt - 1)) & 1;
+			return ror32(v, amt);
+		}
+	}
+	amt = (op >> 7) & 31;
+	switch (type) {
+	case 0:
+		if (amt == 0) { *carry = c; return v; }
+		*carry = (v >> (32 - amt)) & 1;
+		return v << amt;
+	case 1:
+		if (amt == 0) { *carry = (int) (v >> 31); return 0; }
+		*carry = (v >> (amt - 1)) & 1;
+		return v >> amt;
+	case 2:
+		if (amt == 0) { *carry = (int) (v >> 31); return v >> 31 ? 0xFFFFFFFFu : 0; }
+		*carry = (v >> (amt - 1)) & 1;
+		return (uint32_t) ((int32_t) v >> amt);
+	default:
+		if (amt == 0) { /* RRX */
+			*carry = (int) (v & 1);
+			return ((uint32_t) c << 31) | (v >> 1);
+		}
+		*carry = (v >> (amt - 1)) & 1;
+		return ror32(v, amt);
+	}
+}
+
+static int arm_data_proc(gba_t *g, uint32_t op) {
+	int opc = (op >> 21) & 0xF;
+	int s = (op >> 20) & 1;
+	int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+	int sc;
+	uint32_t b = shifter(g, op, &sc);
+	uint32_t a = R[rn];
+	if (rn == 15 && !(op & 0x02000000) && (op & 0x10)) {
+		a += 4;
+	}
+	int cin = !!(CPU.cpsr & PSR_C);
+	int logic_s = s && rd != 15;
+	int arith_s = s && rd != 15;
+	uint32_t r = 0;
+	int write = 1;
+	switch (opc) {
+	case 0x0: r = a & b; break;
+	case 0x1: r = a ^ b; break;
+	case 0x2: r = do_sub(g, a, b, 1, arith_s); break;
+	case 0x3: r = do_sub(g, b, a, 1, arith_s); break;
+	case 0x4: r = do_add(g, a, b, 0, arith_s); break;
+	case 0x5: r = do_add(g, a, b, (uint32_t) cin, arith_s); break;
+	case 0x6: r = do_sub(g, a, b, (uint32_t) cin, arith_s); break;
+	case 0x7: r = do_sub(g, b, a, (uint32_t) cin, arith_s); break;
+	case 0x8: r = a & b; write = 0; break;
+	case 0x9: r = a ^ b; write = 0; break;
+	case 0xA: do_sub(g, a, b, 1, 1); write = 0; break;
+	case 0xB: do_add(g, a, b, 0, 1); write = 0; break;
+	case 0xC: r = a | b; break;
+	case 0xD: r = b; break;
+	case 0xE: r = a & ~b; break;
+	case 0xF: r = ~b; break;
+	}
+	int logical = opc <= 1 || opc == 8 || opc == 9 || opc >= 0xC;
+	if (logical && (logic_s || (s && !write))) {
+		set_nz(g, r);
+		set_c(g, sc);
+	}
+	if (write) {
+		if (rd == 15 && s) { /* exception return: CPSR = SPSR */
+			write_cpsr(g, CPU.spsr);
+			CPU.next_pc = r & ((CPU.cpsr & PSR_T) ? ~1u : ~3u);
+		} else {
+			wreg(g, rd, r);
+		}
+	}
+	return rd == 15 && write ? 3 : 1;
+}
+
+static int arm_psr(gba_t *g, uint32_t op) {
+	int spsr = (op >> 22) & 1;
+	if ((op & 0x0FBF0FFF) == 0x010F0000) { /* MRS */
+		R[(op >> 12) & 0xF] = spsr ? CPU.spsr : CPU.cpsr;
+		return 1;
+	}
+	/* MSR */
+	uint32_t v;
+	if (op & 0x02000000) {
+		v = ror32(op & 0xFF, ((op >> 8) & 0xF) * 2);
+	} else {
+		v = R[op & 0xF];
+	}
+	uint32_t mask = 0;
+	if (op & (1 << 16)) mask |= 0x000000FF;
+	if (op & (1 << 17)) mask |= 0x0000FF00;
+	if (op & (1 << 18)) mask |= 0x00FF0000;
+	if (op & (1 << 19)) mask |= 0xFF000000;
+	if (spsr) {
+		if (bank_of(CPU.cpsr)) {
+			CPU.spsr = (CPU.spsr & ~mask) | (v & mask);
+		}
+	} else {
+		if ((CPU.cpsr & 0x1F) == MODE_USR) {
+			mask &= 0xFF000000;
+		}
+		uint32_t nv = (CPU.cpsr & ~mask) | (v & mask);
+		nv = (nv & ~PSR_T) | (CPU.cpsr & PSR_T); /* MSR never changes the state bit */
+		write_cpsr(g, nv);
+	}
+	return 1;
+}
+
+static int arm_halfword(gba_t *g, uint32_t op) {
+	int p = (op >> 24) & 1, u = (op >> 23) & 1, w = (op >> 21) & 1, l = (op >> 20) & 1;
+	int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+	int sh = (op >> 5) & 3;
+	uint32_t off = (op & 0x00400000) ? (((op >> 4) & 0xF0) | (op & 0xF)) : R[op & 0xF];
+	uint32_t base = R[rn];
+	uint32_t addr = p ? (u ? base + off : base - off) : base;
+	uint32_t wb = u ? base + off : base - off;
+	if (l) {
+		uint32_t v = sh == 1 ? ld16_rot(g, addr) : sh == 2 ? (uint32_t) (int32_t) (int8_t) gba_read8(g, addr) : ld16_signed(g, addr);
+		if (!p || w) {
+			if (rn != rd) {
+				R[rn] = wb;
+			}
+		}
+		wreg(g, rd, v);
+		return 3;
+	}
+	uint32_t v = R[rd] + (rd == 15 ? 4 : 0);
+	gba_write16(g, addr & ~1u, (uint16_t) v);
+	if (!p || w) {
+		R[rn] = wb;
+	}
+	return 2;
+}
+
+static int arm_single(gba_t *g, uint32_t op) {
+	int i = (op >> 25) & 1, p = (op >> 24) & 1, u = (op >> 23) & 1, bt = (op >> 22) & 1;
+	int w = (op >> 21) & 1, l = (op >> 20) & 1;
+	int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF;
+	uint32_t off;
+	if (i) {
+		/* register offset with an immediate shift. In this encoding bit 25 set
+		 * means "register", the opposite of data processing, so clear it before
+		 * handing the word to shifter(). */
+		int dummy;
+		off = shifter(g, op & ~0x02000010u, &dummy);
+	} else {
+		off = op & 0xFFF;
+	}
+	uint32_t base = R[rn];
+	uint32_t addr = p ? (u ? base + off : base - off) : base;
+	uint32_t wb = u ? base + off : base - off;
+	if (l) {
+		uint32_t v = bt ? gba_read8(g, addr) : ld32_rot(g, addr);
+		if (!p || w) {
+			if (rn != rd) {
+				R[rn] = wb;
+			}
+		}
+		wreg(g, rd, v);
+		return rd == 15 ? 5 : 3;
+	}
+	uint32_t v = R[rd] + (rd == 15 ? 4 : 0);
+	if (bt) {
+		gba_write8(g, addr, (uint8_t) v);
+	} else {
+		gba_write32(g, addr & ~3u, v);
+	}
+	if (!p || w) {
+		R[rn] = wb;
+	}
+	return 2;
+}
+
+static int arm_block(gba_t *g, uint32_t op) {
+	int p = (op >> 24) & 1, u = (op >> 23) & 1, s = (op >> 22) & 1, w = (op >> 21) & 1, l = (op >> 20) & 1;
+	int rn = (op >> 16) & 0xF;
+	uint32_t list = op & 0xFFFF;
+	uint32_t base = R[rn];
+	int n = __builtin_popcount(list);
+	if (!list) { /* ARMv4 quirk: transfers r15, base moves by 0x40 */
+		list = 1u << 15;
+		n = 16;
+	}
+	uint32_t start, nbase;
+	if (u) {
+		start = p ? base + 4 : base;
+		nbase = base + 4u * (uint32_t) n;
+	} else {
+		start = p ? base - 4u * (uint32_t) n : base - 4u * (uint32_t) n + 4;
+		nbase = base - 4u * (uint32_t) n;
+	}
+	/* S bit without PC in a load: user-bank registers (rare; approximated) */
+	int user_bank = s && !(l && (list & 0x8000));
+	uint32_t saved_mode = CPU.cpsr & 0x1F;
+	if (user_bank && bank_of(saved_mode)) {
+		gba_cpu_set_mode(g, MODE_SYS);
+	}
+	uint32_t a = start;
+	int first = 1;
+	for (int r = 0; r < 16; ++r) {
+		if (!(list & (1u << r))) {
+			continue;
+		}
+		if (l) {
+			uint32_t v = gba_read32(g, a & ~3u);
+			if (r == 15) {
+				if (s) {
+					write_cpsr(g, CPU.spsr);
+				}
+				CPU.next_pc = v & ((CPU.cpsr & PSR_T) ? ~1u : ~3u);
+			} else {
+				R[r] = v;
+			}
+		} else {
+			uint32_t v = R[r] + (r == 15 ? 4 : 0);
+			if (r == rn && !first && w) {
+				v = nbase; /* base stored after the first transfer: the new value */
+			}
+			gba_write32(g, a & ~3u, v);
+		}
+		first = 0;
+		a += 4;
+	}
+	if (user_bank && bank_of(saved_mode)) {
+		gba_cpu_set_mode(g, saved_mode);
+	}
+	if (w && !(l && (list & (1u << rn)))) {
+		R[rn] = nbase;
+	}
+	return n + 2;
+}
+
+static int step_arm(gba_t *g, uint32_t pc) {
+	uint32_t op = gba_read32(g, pc);
+	if (pc < GBA_BIOS_SIZE) {
+		CPU.last_bios_fetch = op;
+	}
+	R[15] = pc + 8;
+	CPU.next_pc = pc + 4;
+	if (!cond_pass(CPU.cpsr, op >> 28)) {
+		return 1;
+	}
+	switch ((op >> 25) & 7) {
+	case 0:
+		if ((op & 0x0FFFFFF0) == 0x012FFF10) { /* BX */
+			uint32_t t = R[op & 0xF];
+			if (t & 1) {
+				CPU.cpsr |= PSR_T;
+				CPU.next_pc = t & ~1u;
+			} else {
+				CPU.next_pc = t & ~3u;
+			}
+			return 3;
+		}
+		if ((op & 0x0FC000F0) == 0x00000090) { /* MUL / MLA */
+			int rd = (op >> 16) & 0xF, rn = (op >> 12) & 0xF, rs = (op >> 8) & 0xF, rm = op & 0xF;
+			uint32_t r = R[rm] * R[rs] + ((op & 0x00200000) ? R[rn] : 0);
+			R[rd] = r;
+			if (op & 0x00100000) {
+				set_nz(g, r);
+			}
+			return 3;
+		}
+		if ((op & 0x0F8000F0) == 0x00800090) { /* UMULL / UMLAL / SMULL / SMLAL */
+			int hi = (op >> 16) & 0xF, lo = (op >> 12) & 0xF, rs = (op >> 8) & 0xF, rm = op & 0xF;
+			uint64_t r;
+			if (op & 0x00400000) {
+				r = (uint64_t) ((int64_t) (int32_t) R[rm] * (int64_t) (int32_t) R[rs]);
+			} else {
+				r = (uint64_t) R[rm] * (uint64_t) R[rs];
+			}
+			if (op & 0x00200000) {
+				r += ((uint64_t) R[hi] << 32) | R[lo];
+			}
+			R[lo] = (uint32_t) r;
+			R[hi] = (uint32_t) (r >> 32);
+			if (op & 0x00100000) {
+				CPU.cpsr = (CPU.cpsr & ~(PSR_N | PSR_Z)) | ((uint32_t) (r >> 32) & PSR_N) | (r ? 0 : PSR_Z);
+			}
+			return 4;
+		}
+		if ((op & 0x0FB00FF0) == 0x01000090) { /* SWP / SWPB */
+			int rn = (op >> 16) & 0xF, rd = (op >> 12) & 0xF, rm = op & 0xF;
+			uint32_t a = R[rn];
+			if (op & 0x00400000) {
+				uint8_t t = gba_read8(g, a);
+				gba_write8(g, a, (uint8_t) R[rm]);
+				R[rd] = t;
+			} else {
+				uint32_t t = ld32_rot(g, a);
+				gba_write32(g, a & ~3u, R[rm]);
+				R[rd] = t;
+			}
+			return 4;
+		}
+		if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {
+			return arm_halfword(g, op);
+		}
+		/* fall through */
+	case 1:
+		if ((op & 0x01900000) == 0x01000000) { /* TST/TEQ/CMP/CMN with S=0: PSR transfer */
+			return arm_psr(g, op);
+		}
+		return arm_data_proc(g, op);
+	case 2:
+	case 3:
+		if ((op & 0x02000010) == 0x02000010) {
+			++g->unknown_op;
+			return 1;
+		}
+		return arm_single(g, op);
+	case 4:
+		return arm_block(g, op);
+	case 5: {
+		int32_t off = (int32_t) (op << 8) >> 6;
+		if (op & 0x01000000) {
+			R[14] = pc + 4;
+		}
+		CPU.next_pc = (uint32_t) ((int32_t) (pc + 8) + off);
+		return 3;
+	}
+	case 7:
+		if ((op & 0x0F000000) == 0x0F000000) {
+			return 3 + gba_bios_swi(g, (op >> 16) & 0xFF, 0);
+		}
+		/* fall through */
+	default:
+		++g->unknown_op;
+		return 1;
+	}
+}
+
+/* ---------------------------------------------------------------- Thumb */
+static int step_thumb(gba_t *g, uint32_t pc) {
+	uint16_t op = gba_read16(g, pc);
+	R[15] = pc + 4;
+	CPU.next_pc = pc + 2;
+	switch (op >> 13) {
+	case 0: {
+		int rd = op & 7, rs = (op >> 3) & 7;
+		if ((op >> 11) == 3) { /* add/sub */
+			uint32_t b = (op & 0x0400) ? (uint32_t) ((op >> 6) & 7) : R[(op >> 6) & 7];
+			R[rd] = (op & 0x0200) ? do_sub(g, R[rs], b, 1, 1) : do_add(g, R[rs], b, 0, 1);
+			return 1;
+		}
+		int amt = (op >> 6) & 31;
+		uint32_t v = R[rs];
+		int c = !!(CPU.cpsr & PSR_C);
+		switch ((op >> 11) & 3) {
+		case 0:
+			if (amt) { c = (v >> (32 - amt)) & 1; v <<= amt; }
+			break;
+		case 1:
+			if (!amt) { c = (int) (v >> 31); v = 0; }
+			else { c = (v >> (amt - 1)) & 1; v >>= amt; }
+			break;
+		default:
+			if (!amt) { c = (int) (v >> 31); v = v >> 31 ? 0xFFFFFFFFu : 0; }
+			else { c = (v >> (amt - 1)) & 1; v = (uint32_t) ((int32_t) v >> amt); }
+			break;
+		}
+		R[rd] = v;
+		set_nz(g, v);
+		set_c(g, c);
+		return 1;
+	}
+	case 1: {
+		int rd = (op >> 8) & 7;
+		uint32_t imm = op & 0xFF;
+		switch ((op >> 11) & 3) {
+		case 0: R[rd] = imm; set_nz(g, imm); break;
+		case 1: do_sub(g, R[rd], imm, 1, 1); break;
+		case 2: R[rd] = do_add(g, R[rd], imm, 0, 1); break;
+		default: R[rd] = do_sub(g, R[rd], imm, 1, 1); break;
+		}
+		return 1;
+	}
+	case 2:
+		if ((op >> 10) == 0x10) { /* ALU */
+			int rd = op & 7, rs = (op >> 3) & 7;
+			uint32_t a = R[rd], b = R[rs];
+			int cin = !!(CPU.cpsr & PSR_C);
+			switch ((op >> 6) & 0xF) {
+			case 0x0: R[rd] = a & b; set_nz(g, R[rd]); break;
+			case 0x1: R[rd] = a ^ b; set_nz(g, R[rd]); break;
+			case 0x2: { /* LSL */
+				uint32_t s = b & 0xFF;
+				if (s) {
+					if (s < 32) { set_c(g, (a >> (32 - s)) & 1); a <<= s; }
+					else { set_c(g, s == 32 ? (int) (a & 1) : 0); a = 0; }
+				}
+				R[rd] = a; set_nz(g, a); return 2;
+			}
+			case 0x3: { /* LSR */
+				uint32_t s = b & 0xFF;
+				if (s) {
+					if (s < 32) { set_c(g, (a >> (s - 1)) & 1); a >>= s; }
+					else { set_c(g, s == 32 ? (int) (a >> 31) : 0); a = 0; }
+				}
+				R[rd] = a; set_nz(g, a); return 2;
+			}
+			case 0x4: { /* ASR */
+				uint32_t s = b & 0xFF;
+				if (s) {
+					if (s < 32) { set_c(g, (a >> (s - 1)) & 1); a = (uint32_t) ((int32_t) a >> s); }
+					else { set_c(g, (int) (a >> 31)); a = a >> 31 ? 0xFFFFFFFFu : 0; }
+				}
+				R[rd] = a; set_nz(g, a); return 2;
+			}
+			case 0x5: R[rd] = do_add(g, a, b, (uint32_t) cin, 1); break;
+			case 0x6: R[rd] = do_sub(g, a, b, (uint32_t) cin, 1); break;
+			case 0x7: { /* ROR */
+				uint32_t s = b & 0xFF;
+				if (s) {
+					s &= 31;
+					if (s) { set_c(g, (a >> (s - 1)) & 1); a = ror32(a, s); }
+					else { set_c(g, (int) (a >> 31)); }
+				}
+				R[rd] = a; set_nz(g, a); return 2;
+			}
+			case 0x8: set_nz(g, a & b); break;
+			case 0x9: R[rd] = do_sub(g, 0, b, 1, 1); break;
+			case 0xA: do_sub(g, a, b, 1, 1); break;
+			case 0xB: do_add(g, a, b, 0, 1); break;
+			case 0xC: R[rd] = a | b; set_nz(g, R[rd]); break;
+			case 0xD: R[rd] = a * b; set_nz(g, R[rd]); return 3;
+			case 0xE: R[rd] = a & ~b; set_nz(g, R[rd]); break;
+			default: R[rd] = ~b; set_nz(g, R[rd]); break;
+			}
+			return 1;
+		}
+		if ((op >> 10) == 0x11) { /* hi-register ops / BX */
+			int rd = (op & 7) | ((op >> 4) & 8), rs = (op >> 3) & 0xF;
+			uint32_t b = R[rs];
+			switch ((op >> 8) & 3) {
+			case 0: wreg(g, rd, R[rd] + b); return rd == 15 ? 3 : 1;
+			case 1: do_sub(g, R[rd], b, 1, 1); return 1;
+			case 2: wreg(g, rd, b); return rd == 15 ? 3 : 1;
+			default:
+				if (b & 1) {
+					CPU.next_pc = b & ~1u;
+				} else {
+					CPU.cpsr &= ~PSR_T;
+					CPU.next_pc = b & ~3u;
+				}
+				return 3;
+			}
+		}
+		if ((op >> 11) == 9) { /* ldr rd, [pc, #imm] */
+			uint32_t a = ((pc + 4) & ~3u) + (uint32_t) (op & 0xFF) * 4;
+			R[(op >> 8) & 7] = gba_read32(g, a);
+			return 3;
+		}
+		{ /* load/store with register offset */
+			int rd = op & 7;
+			uint32_t a = R[(op >> 3) & 7] + R[(op >> 6) & 7];
+			if (!(op & 0x0200)) {
+				switch ((op >> 10) & 3) {
+				case 0: gba_write32(g, a & ~3u, R[rd]); return 2;
+				case 1: gba_write8(g, a, (uint8_t) R[rd]); return 2;
+				case 2: R[rd] = ld32_rot(g, a); return 3;
+				default: R[rd] = gba_read8(g, a); return 3;
+				}
+			}
+			switch ((op >> 10) & 3) {
+			case 0: gba_write16(g, a & ~1u, (uint16_t) R[rd]); return 2;
+			case 1: R[rd] = (uint32_t) (int32_t) (int8_t) gba_read8(g, a); return 3;
+			case 2: R[rd] = ld16_rot(g, a); return 3;
+			default: R[rd] = ld16_signed(g, a); return 3;
+			}
+		}
+	case 3: { /* load/store with immediate offset */
+		int rd = op & 7;
+		uint32_t imm = (op >> 6) & 31;
+		uint32_t base = R[(op >> 3) & 7];
+		if (op & 0x1000) { /* byte */
+			uint32_t a = base + imm;
+			if (op & 0x0800) { R[rd] = gba_read8(g, a); return 3; }
+			gba_write8(g, a, (uint8_t) R[rd]);
+			return 2;
+		}
+		uint32_t a = base + imm * 4;
+		if (op & 0x0800) { R[rd] = ld32_rot(g, a); return 3; }
+		gba_write32(g, a & ~3u, R[rd]);
+		return 2;
+	}
+	case 4:
+		if ((op >> 12) == 8) { /* ldrh/strh immediate */
+			int rd = op & 7;
+			uint32_t a = R[(op >> 3) & 7] + ((op >> 6) & 31) * 2;
+			if (op & 0x0800) { R[rd] = ld16_rot(g, a); return 3; }
+			gba_write16(g, a & ~1u, (uint16_t) R[rd]);
+			return 2;
+		} else { /* sp-relative */
+			int rd = (op >> 8) & 7;
+			uint32_t a = R[13] + (uint32_t) (op & 0xFF) * 4;
+			if (op & 0x0800) { R[rd] = ld32_rot(g, a); return 3; }
+			gba_write32(g, a & ~3u, R[rd]);
+			return 2;
+		}
+	case 5:
+		if ((op >> 12) == 10) { /* add rd, pc/sp, #imm */
+			int rd = (op >> 8) & 7;
+			uint32_t imm = (uint32_t) (op & 0xFF) * 4;
+			R[rd] = (op & 0x0800) ? R[13] + imm : ((pc + 4) & ~3u) + imm;
+			return 1;
+		}
+		if ((op >> 8) == 0xB0) { /* add sp, #+-imm */
+			uint32_t imm = (uint32_t) (op & 0x7F) * 4;
+			R[13] = (op & 0x80) ? R[13] - imm : R[13] + imm;
+			return 1;
+		}
+		if (((op >> 9) & 3) == 2) { /* push / pop */
+			uint32_t list = op & 0xFF;
+			if (op & 0x0800) { /* pop */
+				uint32_t a = R[13];
+				int n = 0;
+				for (int r = 0; r < 8; ++r) {
+					if (list & (1u << r)) { R[r] = gba_read32(g, a & ~3u); a += 4; ++n; }
+				}
+				if (op & 0x0100) { /* pop {pc}: stays in Thumb on ARMv4T */
+					CPU.next_pc = gba_read32(g, a & ~3u) & ~1u;
+					a += 4;
+					++n;
+				}
+				R[13] = a;
+				return n + 2;
+			}
+			int n = __builtin_popcount(list) + ((op & 0x0100) ? 1 : 0);
+			uint32_t a = R[13] - 4u * (uint32_t) n;
+			R[13] = a;
+			for (int r = 0; r < 8; ++r) {
+				if (list & (1u << r)) { gba_write32(g, a & ~3u, R[r]); a += 4; }
+			}
+			if (op & 0x0100) {
+				gba_write32(g, a & ~3u, R[14]);
+			}
+			return n + 1;
+		}
+		++g->unknown_op;
+		return 1;
+	case 6:
+		if ((op >> 12) == 12) { /* ldmia / stmia */
+			int rb = (op >> 8) & 7;
+			uint32_t list = op & 0xFF;
+			uint32_t a = R[rb];
+			if (!list) { /* ARMv4 quirk */
+				if (op & 0x0800) {
+					CPU.next_pc = gba_read32(g, a & ~3u) & ~1u;
+				} else {
+					gba_write32(g, a & ~3u, pc + 6);
+				}
+				R[rb] = a + 0x40;
+				return 3;
+			}
+			int n = __builtin_popcount(list);
+			uint32_t end = a + 4u * (uint32_t) n;
+			int first = 1;
+			for (int r = 0; r < 8; ++r) {
+				if (!(list & (1u << r))) {
+					continue;
+				}
+				if (op & 0x0800) {
+					R[r] = gba_read32(g, a & ~3u);
+				} else {
+					gba_write32(g, a & ~3u, (r == rb && !first) ? end : R[r]);
+				}
+				first = 0;
+				a += 4;
+			}
+			if (!((op & 0x0800) && (list & (1u << rb)))) {
+				R[rb] = end;
+			}
+			return n + 2;
+		} else {
+			uint32_t cond = (op >> 8) & 0xF;
+			if (cond == 0xF) {
+				return 3 + gba_bios_swi(g, op & 0xFF, 1);
+			}
+			if (cond == 0xE) {
+				++g->unknown_op;
+				return 1;
+			}
+			if (cond_pass(CPU.cpsr, cond)) {
+				CPU.next_pc = (uint32_t) ((int32_t) (pc + 4) + (int32_t) (int8_t) (op & 0xFF) * 2);
+				return 3;
+			}
+			return 1;
+		}
+	default:
+		switch ((op >> 11) & 3) {
+		case 0: { /* b */
+			int32_t off = (int32_t) ((uint32_t) (op & 0x7FF) << 21) >> 20;
+			CPU.next_pc = (uint32_t) ((int32_t) (pc + 4) + off);
+			return 3;
+		}
+		case 2: { /* bl prefix */
+			int32_t off = (int32_t) ((uint32_t) (op & 0x7FF) << 21) >> 9;
+			R[14] = (uint32_t) ((int32_t) (pc + 4) + off);
+			return 1;
+		}
+		case 3: { /* bl suffix */
+			uint32_t t = R[14] + ((uint32_t) (op & 0x7FF) << 1);
+			R[14] = (pc + 2) | 1;
+			CPU.next_pc = t & ~1u;
+			return 3;
+		}
+		default:
+			++g->unknown_op;
+			return 1;
+		}
+	}
+}
+
+int32_t gba_cpu_run(gba_t *g, int32_t cycles) {
+	(void) cycles;
+	while (g->run_budget > 0) {
+		if (CPU.halted) {
+			break;
+		}
+		if (!(CPU.cpsr & PSR_I) && gba_irq_pending(g)) {
+			take_irq(g);
+		}
+		uint32_t pc = CPU.next_pc;
+		if (pc == g->idle_pc && !gba_irq_pending(g)) {
+			/* Idle loop: nothing can change until an IRQ, so halt until one.
+			 * After the wake the loop body must run once to see what the IRQ
+			 * changed, so only every other arrival at the loop head halts. */
+			if (!g->idle_waited) {
+				g->idle_waited = 1;
+				CPU.halted = 1;
+				++g->idle_skips;
+				break;
+			}
+			g->idle_waited = 0;
+		}
+		int c = (CPU.cpsr & PSR_T) ? step_thumb(g, pc) : step_arm(g, pc);
+		g->run_budget -= c;
+		++g->instructions;
+	}
+	return g->slice_len - g->run_budget;
+}

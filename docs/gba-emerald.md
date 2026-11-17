@@ -267,9 +267,9 @@ The emulation track can start any time on a PC. The cartridge track waits for v6
 |---|---|---|
 | E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table. **DONE 2026-11-17 (§6)** |
 | E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace. **Built 2026-11-17 (§8); PASS on scripted traces, needs human-played traces (battle etc.)** |
-| E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + `ppu.c` + `bios.c`, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator |
+| E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + PPU + BIOS HLE, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator. **Runtime + interpreter done 2026-11-17 (§9); recompiler, audio, states and battle check still to do** |
 | E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware |
-| E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio | Save/reload round-trip; berries grow |
+| E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio. **Front-end integration** per `docs/adding-a-core.md` §7: the `.gba` shows in the ROM picker; a SHA1 check at launch (anything that isn't clean US Emerald gets a clear "not supported" message); a first-launch recompile progress screen, then direct launches; the shared in-game menu through the `g_core` vtable, with system-specific rows hidden; save states taken at the frame boundary (the only point where all guest state is in memory, which is also where the menu opens); Archive; screenshots | Save/reload round-trip; berries grow; state save/load bit-identical |
 | C1 | Play Cartridge integration (needs `gba-dumping.md` P1/P2/P3 done) | Dump to SHA1 match to play to write-back verified on a different-content test |
 
 **ROM provided 2026-11-17:** `Pokemon - Emerald Version.gba` in the repo root
@@ -458,3 +458,66 @@ nice-to-haves:
 
 Optional at any time: play in `trace/play_traced.sh` (Cmd-Q to save the trace),
 then `run_gate.sh --no-run`. That checks the same thing before hardware exists.
+
+---
+
+## 9. E2: the GBA runtime and host harness (started 2026-11-17)
+
+### What exists
+All of this is in-house, GPLv3 code. No Nintendo code, and nothing vendored.
+- **mattdeeds `ppu.c` was not used.** It is a port of pokeemerald-wasm's
+  `app.js`, and that upstream's licence couldn't be confirmed. It also draws a
+  whole frame from the final register state, which misses mid-frame effects.
+- **mattdeeds `bios.c` was not used.** It is tied to the decomp's own headers.
+
+| File | What |
+|---|---|
+| `cores/gba/gba.h` | State (one struct, ready for save states), API, register map. |
+| `cores/gba/gba_cpu.c` | ARMv4T interpreter (ARM + Thumb). This is the recompiler's reference and the device's miss fallback. |
+| `cores/gba/gba_mem.c` | Memory map: VRAM mirroring, 8-bit write rules, GPIO and flash hooks. |
+| `cores/gba/gba_io.c` | I/O registers, DMA (immediate, VBlank, HBlank, sound FIFO), timers, IRQs, DirectSound FIFOs, the frame scheduler. Timers sync lazily, and a CPU slice ends at the next timer overflow. |
+| `cores/gba/gba_bios.c` | BIOS emulated in C: all 17 SWIs Emerald uses. The BIOS image holds only 6 of our own instructions (the IRQ entry/exit stubs). IntrWait halts and reruns after each IRQ. |
+| `cores/gba/gba_ppu.c` | **Scanline** renderer, drawn at each line's HBlank from the live registers, so HBlank effects need no register capture. Text and affine BGs, bitmap modes 3–5, mosaic, normal and affine sprites, semi-transparent sprites, the OBJ window, WIN0/WIN1/outside, alpha blending and fades. |
+| `cores/gba/gba_cart.c` | Flash 1M (Macronix C2 09; the game's own library detects 128 KB) and the S-3511A RTC. The RTC follows the host clock plus an offset the game can move (the metronome rule). |
+| `tools/gba_host/` | `build.sh`, `gba_host` (runs the same `.script` files as the mGBA runner, plus `peek ADDR N`), `compare_ppm.py` (pixel diff against mGBA, writes diff images), `*.script`. |
+
+### Results (interpreter only, no recompiler yet)
+- **The new-game script runs 17,586 frames**, through the intro, title,
+  Birch, naming, truck, house, a flash save, the menus and upstairs. Zero
+  undefined instructions.
+- **Pixel-identical to mGBA** at the save screen (frame 8,338) and at both
+  overworld frames (14,422 and 17,586).
+- The other screenshots differ by 1–6%. Each one checked is timing phase,
+  not a bug: a half-printed text box, the truck shake one pixel apart, our
+  instant flash save against mGBA's timed one. mGBA charges ROM wait states,
+  so heavy frames lag there and not here. That's why scripts must tolerate a
+  few frames of drift: the intro ignores START during a palette fade, on
+  real hardware too.
+- **Idle loop.** WaitForVBlank busy-polls `gMain.intrCheck` (at 0x080008C6),
+  so reaching that address with no IRQ pending counts as a Halt. The loop body
+  still runs once after each wake. That cut the guest instructions per frame
+  from 159k to the real 41k, and the pictures stay identical. On the device
+  this moves into the recipe as an `IDLE` entry.
+- **CPU load (scripted run):** **41,378 guest instructions per frame on
+  average; the busiest frame is 196,621** (frame 3,101, a scene load).
+  Device estimate:
+  - **Recompiled**, at about 5 host cycles per guest instruction: 0.6 ms
+    average and 2.9 ms worst at 340 MHz.
+  - **Interpreter only**, at about 40 host cycles per instruction (unmeasured
+    on the M33): ~4.9 ms average, ~23 ms worst. It already fits the average
+    budget on core0 with the PPU on core1, and drops a frame on scene loads.
+    So the interpreter is a real fallback, and the recompiler is mainly about
+    peaks, battery and heat.
+
+### Still to do in E2
+1. **Audio.** The DirectSound FIFOs are emulated; next is mixing them with
+   the four PSG channels, then a WAV and its RMS/clip/DC checks as for GG.
+2. **Save states.** Round-trip bit-identically (`--state-test`, as in
+   gg_host).
+3. **Battle coverage** in a script, compared against mGBA.
+4. **The recompiler.** Translate the recipe's CODE ranges to Thumb-2. The
+   host has no Cortex-M33, so the plan is to emit into a buffer and run it
+   under a test-only M33 emulator (Unicorn), lockstep against the interpreter
+   block by block (registers and the memory written). That checks the real
+   device bytes on the PC. Misses go to the interpreter and get logged
+   (`/emerald/misses.txt`).

@@ -1,0 +1,13 @@
+# debug: does input reach the game? gMain (0x030022c0): +0x20 vblankCounter1,
+# +0x28 heldKeysRaw/newKeysRaw/heldKeys/newKeys. gPaletteFade at 0x02037fd4.
+hold - 1200
+peek 030022e0 24
+peek 02037fd4 12
+hold START 2
+peek 030022e0 24
+peek 02037fd4 12
+peek 04000130 2
+hold START 28
+peek 030022e0 24
+hold - 120
+shot tools/gba_host/out/input_1.ppm

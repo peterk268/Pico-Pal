@@ -189,6 +189,15 @@ int main(int argc, char** argv) {
 			vf->close(vf);
 		} else if (!strcmp(cmd, "shot") && n >= 2) {
 			shot(a1);
+		} else if (!strcmp(cmd, "peek") && n >= 2) {
+			/* same as tools/gba_host: hex dump of guest memory, for diffing the two */
+			uint32_t a = (uint32_t) strtoul(a1, NULL, 16);
+			int len = n >= 3 ? atoi(a2) : 16;
+			printf("frame %lu peek %08x:", frames, a);
+			for (int i = 0; i < len; ++i) {
+				printf(" %02x", core->busRead8(core, a + (uint32_t) i));
+			}
+			printf("\n");
 		} else {
 			fprintf(stderr, "line %d: bad command\n", lineno);
 			return 2;
