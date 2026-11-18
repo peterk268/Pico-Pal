@@ -38,6 +38,7 @@ int gba_state_load(gba_t *g, const uint8_t *buf, size_t len) {
 	/* keep what belongs to this instance, not to the saved machine */
 	const uint8_t *rom = g->rom;
 	uint32_t rom_size = g->rom_size;
+	const gba_rom_map_t *rom_map = g->rom_map;
 	int n_seg = g->n_ckpt_seg;
 	__typeof__(g->ckpt_seg) seg;
 	memcpy(seg, g->ckpt_seg, sizeof(seg));
@@ -50,6 +51,7 @@ int gba_state_load(gba_t *g, const uint8_t *buf, size_t len) {
 
 	g->rom = rom;
 	g->rom_size = rom_size;
+	g->rom_map = rom_map;
 	g->n_ckpt_seg = n_seg;
 	memcpy(g->ckpt_seg, seg, sizeof(seg));
 	g->native_ready = nr;

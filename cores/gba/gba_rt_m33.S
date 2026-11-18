@@ -1,0 +1,502 @@
+/* Emerald runtime helpers for the recompiled code, Cortex-M33 (Thumb-2).
+ * In-house code (GPLv3). docs/gba-emerald.md section 11.
+ *
+ * The generated code (gba_rec.c) calls these with BL; the register convention
+ * and each helper's contract are in gba_rec.h. Everything here preserves the
+ * guest flags (APSR NZCV) and guest r0-r10, and never touches the context's
+ * scratch words (the generated code keeps those live across calls). Host SP
+ * is ours: the generated code never uses it (guest SP lives in r8).
+ *
+ * Memory: a guest address a selects an entry {base, mask, split, delta} of a
+ * table in the context: USAT(a >> 24, 4) for stores (16 regions), USAT(a >>
+ * 20, 8) for loads (1 MB granularity, so every ROM chunk can live anywhere).
+ * mask 0 = the C slow path (I/O, BIOS, save chip, cart GPIO stores, byte
+ * stores to video memory...), else off = a & mask and host = base + off
+ * (+ delta when off < split).
+ *
+ * Position independent (no absolute addresses): the host test tools run this
+ * exact blob in Unicorn, the firmware links it. gba_rt_table gives every
+ * entry point as an offset from the table.
+ */
+	.syntax unified
+	.cpu cortex-m33
+	.thumb
+
+/* gba_rec_ctx_t (gba_rec.h) */
+#define C_LR       20
+#define C_EVENT    24
+#define C_GR       36
+#define C_SP       68
+#define C_BUDGET   72
+#define C_FLAGS    76
+#define C_REASON   80
+#define C_EXIT_PC  84
+#define C_HOST_SP  88
+#define C_SLOW     96
+#define C_DISP     100
+#define C_DISP_MSK 104
+#define T_ST       112
+#define T_ST8      368
+#define T_LD       624
+
+/* exit reasons / slow ops (gba_rec.h) */
+#define EX_CKPT    1
+#define EX_MISS    2
+#define EX_INTERP  3
+#define OP_LD8     0
+#define OP_LD16R   1
+#define OP_LDS8    2
+#define OP_LDS16   3
+#define OP_LD32R   4
+#define OP_LD32A   5
+#define OP_ST8     6
+#define OP_ST16    7
+#define OP_ST32    8
+#define OP_SWI     9
+#define OP_PUSH    10
+#define OP_POP     11
+#define OP_POPPC   12
+
+	.section .text.gba_rt, "ax", %progbits
+	.balign 4
+
+/* entry offsets, in REC_H_* order, then enter, the slow trap and the stop pad */
+	.global gba_rt_table
+gba_rt_table:
+	.word h_ld8 - gba_rt_table
+	.word h_ld16r - gba_rt_table
+	.word h_lds8 - gba_rt_table
+	.word h_lds16 - gba_rt_table
+	.word h_ld32r - gba_rt_table
+	.word h_ld32a - gba_rt_table
+	.word h_st8 - gba_rt_table
+	.word h_st16 - gba_rt_table
+	.word h_st32 - gba_rt_table
+	.word h_swi - gba_rt_table
+	.word h_call - gba_rt_table
+	.word h_push - gba_rt_table
+	.word h_pop - gba_rt_table
+	.word h_poppc - gba_rt_table
+	.word h_check - gba_rt_table
+	.word h_dispatch - gba_rt_table
+	.word h_exit - gba_rt_table
+	.word h_interp - gba_rt_table
+	.word enter - gba_rt_table
+	.word slow_trap - gba_rt_table
+	.word stop_pad - gba_rt_table
+
+/* 31 x "subw r9, r9, #1" before each foldable helper: entry k = helper - 4k */
+.macro LADDER
+	.rept 31
+	subw	r9, r9, #1
+	.endr
+.endm
+
+/* r12 = guest address -> r1 = host address; clobbers r0, r2, r12.
+ * Region with mask 0: branch to \slow (r0-r2 garbage, r12 intact). */
+.macro XLATE tab, slow
+	.if \tab == T_LD
+	usat	r0, #8, r12, asr #20
+	.else
+	usat	r0, #4, r12, asr #24
+	.endif
+	add.w	r0, r10, r0, lsl #4
+	ldr.w	r1, [r0, #(\tab + 4)]
+	cbz	r1, \slow
+	and.w	r1, r1, r12
+	ldr.w	r2, [r0, #(\tab + 8)]
+	sub.w	r2, r1, r2
+	asr.w	r2, r2, #31
+	ldr.w	r12, [r0, #(\tab + 12)]
+	and.w	r2, r2, r12
+	ldr.w	r12, [r0, #\tab]
+	add.w	r1, r1, r2
+	add.w	r1, r1, r12
+.endm
+
+/* C slow path: gba_rt_slow(ctx, op, a = r12, v = r11) via slow_call. On entry
+ * the host stack holds guest r0-r2 (when \popped) above the return address
+ * into the generated code; afterwards only that return address is left. */
+.macro SLOW op, popped=1
+	.if \popped
+	pop	{r0, r1, r2}
+	.endif
+	str.w	r0, [r10, #C_GR]
+	str.w	r1, [r10, #(C_GR + 4)]
+	str.w	r2, [r10, #(C_GR + 8)]
+	str.w	r3, [r10, #(C_GR + 12)]
+	mov	r2, r12
+	mov	r3, r11
+	movw	r1, #\op
+	bl	slow_call
+.endm
+
+/* ------------------------------------------------------------ loads */
+	LADDER
+h_ld8:
+	push	{r0, r1, r2, lr}
+	XLATE	T_LD, 1f
+	ldrb.w	r12, [r1]
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_LD8
+	pop	{pc}
+
+	LADDER
+h_ld16r:
+	push	{r0, r1, r2, lr}
+	XLATE	T_LD, 1f
+	bic.w	r2, r1, #1
+	ldrh.w	r12, [r2]
+	and.w	r1, r1, #1
+	lsl.w	r1, r1, #3
+	ror.w	r12, r12, r1          /* odd address: rotated */
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_LD16R
+	pop	{pc}
+
+	LADDER
+h_lds8:
+	push	{r0, r1, r2, lr}
+	XLATE	T_LD, 1f
+	ldrsb.w	r12, [r1]
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_LDS8
+	pop	{pc}
+
+	LADDER
+h_lds16:
+	push	{r0, r1, r2, lr}
+	XLATE	T_LD, 1f
+	bic.w	r2, r1, #1
+	ldrh.w	r12, [r2]
+	and.w	r1, r1, #1
+	lsl.w	r1, r1, #3
+	add.w	r1, r1, #16
+	lsl.w	r12, r12, #16
+	asr.w	r12, r12, r1          /* odd address: the high byte, sign-extended */
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_LDS16
+	pop	{pc}
+
+	LADDER
+h_ld32r:
+	push	{r0, r1, r2, lr}
+	XLATE	T_LD, 1f
+	bic.w	r2, r1, #3
+	ldr.w	r12, [r2]
+	and.w	r1, r1, #3
+	lsl.w	r1, r1, #3
+	ror.w	r12, r12, r1          /* unaligned: rotated */
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_LD32R
+	pop	{pc}
+
+	LADDER
+h_ld32a:
+	push	{r0, r1, r2, lr}
+	XLATE	T_LD, 1f
+	bic.w	r1, r1, #3
+	ldr.w	r12, [r1]
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_LD32A
+	pop	{pc}
+
+/* ------------------------------------------------------------ stores (r11 = value) */
+	LADDER
+h_st8:
+	push	{r0, r1, r2, lr}
+	XLATE	T_ST8, 1f
+	strb.w	r11, [r1]
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_ST8
+	pop	{pc}
+
+	LADDER
+h_st16:
+	push	{r0, r1, r2, lr}
+	XLATE	T_ST, 1f
+	bic.w	r1, r1, #1
+	strh.w	r11, [r1]
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_ST16
+	pop	{pc}
+
+	LADDER
+h_st32:
+	push	{r0, r1, r2, lr}
+	XLATE	T_ST, 1f
+	bic.w	r1, r1, #3
+	str.w	r11, [r1]
+	pop	{r0, r1, r2, pc}
+1:	SLOW	OP_ST32
+	pop	{pc}
+
+/* ------------------------------------------------------------ SWI: r12 = number, r11 = next pc | 1 */
+	LADDER
+h_swi:
+	push	{lr}
+	SLOW	OP_SWI, 0             /* exits from slow_call if control flow changed */
+	pop	{pc}
+
+/* ------------------------------------------------------------ CALL: BL; .word guest lr */
+	LADDER
+h_call:
+	ldrh.w	r12, [lr, #-1]
+	ldrh.w	r11, [lr, #1]
+	orr.w	r12, r12, r11, lsl #16
+	str.w	r12, [r10, #C_LR]
+	add.w	lr, lr, #4
+	bx	lr
+
+/* ------------------------------------------------------------ PUSH / POP / POPPC: BL; .hword list | n << 12 */
+	LADDER
+h_push:
+	push	{r0, r1, r2, lr}
+	ldrh.w	r11, [lr, #-1]
+	lsr.w	r12, r11, #12
+	sub.w	r12, r8, r12, lsl #2
+	XLATE	T_ST, 1f
+	b.n	3f
+1:	ldr.w	r0, [sp, #12]         /* return past the list */
+	add.w	r0, r0, #2
+	str.w	r0, [sp, #12]
+	mov	r12, r11
+	SLOW	OP_PUSH
+	pop	{pc}
+3:	lsr.w	r12, r11, #12
+	sub.w	r8, r8, r12, lsl #2
+	bic.w	r12, r1, #3
+	pop	{r0, r1, r2}
+	mrs	lr, apsr              /* lr is on the stack */
+	.irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+	tst.w	r11, #(1 << \reg)
+	it	ne
+	strne.w	r\reg, [r12], #4
+	.endr
+	tst.w	r11, #0x100
+	itt	ne
+	ldrne.w	r11, [r10, #C_LR]
+	strne.w	r11, [r12]
+	msr	apsr_nzcvq, lr
+	pop	{lr}
+	add.w	lr, lr, #2
+	bx	lr
+
+	LADDER
+h_pop:
+	push	{r0, r1, r2, lr}
+	ldrh.w	r11, [lr, #-1]
+	mov	r12, r8
+	XLATE	T_LD, 1f
+	b.n	3f
+1:	ldr.w	r0, [sp, #12]
+	add.w	r0, r0, #2
+	str.w	r0, [sp, #12]
+	mov	r12, r11
+	SLOW	OP_POP
+	pop	{pc}
+3:	bic.w	r12, r1, #3
+	pop	{r0, r1, r2}
+	mrs	lr, apsr
+	.irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+	tst.w	r11, #(1 << \reg)
+	it	ne
+	ldrne.w	r\reg, [r12], #4
+	.endr
+	lsr.w	r11, r11, #12
+	add.w	r8, r8, r11, lsl #2
+	msr	apsr_nzcvq, lr
+	pop	{lr}
+	add.w	lr, lr, #2
+	bx	lr
+
+	LADDER
+h_poppc:
+	push	{r0, r1, r2, lr}
+	ldrh.w	r11, [lr, #-1]
+	mov	r12, r8
+	XLATE	T_LD, 1f
+	b.n	3f
+1:	mov	r12, r11
+	SLOW	OP_POPPC              /* r12 = the popped pc */
+	pop	{lr}                  /* no return: dispatch */
+	orr.w	r12, r12, #1
+	b.w	h_dispatch
+3:	bic.w	r12, r1, #3
+	pop	{r0, r1, r2}
+	mrs	lr, apsr
+	.irp reg, 0, 1, 2, 3, 4, 5, 6, 7
+	tst.w	r11, #(1 << \reg)
+	it	ne
+	ldrne.w	r\reg, [r12], #4
+	.endr
+	ldr.w	r12, [r12]
+	orr.w	r12, r12, #1          /* pop {pc} stays in Thumb on ARMv4T */
+	lsr.w	r11, r11, #12
+	add.w	r8, r8, r11, lsl #2
+	msr	apsr_nzcvq, lr
+	pop	{lr}
+	b.w	h_dispatch
+
+/* ------------------------------------------------------------ CHECK: BL; .word guest pc | T
+ * leave native code if the budget is spent (r9 <= 0) or an event is pending.
+ * Flag-free: bit 31 of (r9 - 1) | event << 31 indexes a table branch. */
+h_check:
+	ldr.w	r12, [r10, #C_EVENT]
+	sub.w	r11, r9, #1
+	orr.w	r12, r11, r12, lsl #31
+	lsr.w	r12, r12, #31
+	tbb	[pc, r12]
+2:	.byte	(3f - 2b) / 2, (4f - 2b) / 2
+3:	add.w	lr, lr, #4
+	bx	lr
+4:	ldrh.w	r12, [lr, #-1]
+	ldrh.w	r11, [lr, #1]
+	orr.w	r12, r12, r11, lsl #16
+	mov.w	r11, #EX_CKPT
+	b.w	exit_flags
+
+/* ------------------------------------------------------------ DISPATCH: r12 = guest target, bit 0 = Thumb
+ * open-addressing hash of the allowed entries: pairs {pc | T, host | 1},
+ * slot (key * 0x9E3779B1 >> 12) & mask, linear probing, key 0 = empty */
+	.balign 4
+h_dispatch:
+	push	{r0, r1, r2}
+	mrs	r11, apsr
+	tst.w	r12, #1
+	it	eq
+	biceq.w	r12, r12, #3          /* ARM: word aligned */
+	movw	r0, #0x79B1
+	movt	r0, #0x9E37
+	mul	r1, r12, r0
+	ldr.w	r0, [r10, #C_DISP_MSK]
+	and.w	r1, r0, r1, lsr #12
+	ldr.w	r2, [r10, #C_DISP]
+1:	ldr.w	lr, [r2, r1, lsl #3]
+	cmp	lr, r12
+	beq.n	2f
+	cmp	lr, #0
+	beq.n	3f
+	add.w	r1, r1, #1
+	and.w	r1, r1, r0
+	b.n	1b
+2:	add.w	r2, r2, r1, lsl #3
+	ldr.w	lr, [r2, #4]
+	msr	apsr_nzcvq, r11
+	pop	{r0, r1, r2}
+	bx	lr
+3:	msr	apsr_nzcvq, r11
+	pop	{r0, r1, r2}
+	mov.w	r11, #EX_MISS
+	b.w	exit_flags
+
+/* ------------------------------------------------------------ EXIT: r12 = pc | T, r11 = guest APSR */
+h_exit:
+	str.w	r11, [r10, #C_FLAGS]
+	str.w	r12, [r10, #C_EXIT_PC]
+	mov.w	r11, #EX_CKPT
+	str.w	r11, [r10, #C_REASON]
+	b.w	exit_regs
+
+/* ------------------------------------------------------------ INTERP: r12 = pc | T */
+h_interp:
+	mov.w	r11, #EX_INTERP
+	/* fall through */
+
+/* r11 = reason, r12 = pc | T, guest flags in APSR */
+exit_flags:
+	str.w	r11, [r10, #C_REASON]
+	str.w	r12, [r10, #C_EXIT_PC]
+	mrs	r11, apsr
+	str.w	r11, [r10, #C_FLAGS]
+exit_regs:
+	str.w	r0, [r10, #C_GR]
+	str.w	r1, [r10, #(C_GR + 4)]
+	str.w	r2, [r10, #(C_GR + 8)]
+	str.w	r3, [r10, #(C_GR + 12)]
+	str.w	r4, [r10, #(C_GR + 16)]
+	str.w	r5, [r10, #(C_GR + 20)]
+	str.w	r6, [r10, #(C_GR + 24)]
+	str.w	r7, [r10, #(C_GR + 28)]
+	str.w	r8, [r10, #C_SP]
+	str.w	r9, [r10, #C_BUDGET]
+exit_ret:                             /* context complete: back to gba_rt_enter's caller */
+	ldr.w	r0, [r10, #C_HOST_SP]
+	mov	sp, r0
+	add	sp, sp, #4
+	pop	{r4-r11, pc}
+
+/* ------------------------------------------------------------ slow_call
+ * r0-r3 already in ctx.gr; r1 = op, r2 = a, r3 = v. Spills the rest of the
+ * guest state, calls ctx->slow(ctx, op, a, v), reloads everything (the C side
+ * may change any of it), r12 = its result. If it set an exit reason (SWI
+ * changed control flow), leaves native code instead of returning. */
+slow_call:
+	push	{lr}                  /* + the generated code's return = 8-byte aligned */
+	str.w	r4, [r10, #(C_GR + 16)]
+	str.w	r5, [r10, #(C_GR + 20)]
+	str.w	r6, [r10, #(C_GR + 24)]
+	str.w	r7, [r10, #(C_GR + 28)]
+	str.w	r8, [r10, #C_SP]
+	str.w	r9, [r10, #C_BUDGET]
+	mrs	r4, apsr
+	str.w	r4, [r10, #C_FLAGS]
+	mov	r0, r10
+	ldr.w	r4, [r10, #C_SLOW]
+	blx	r4
+	mov	r12, r0
+	ldr.w	r4, [r10, #C_REASON]
+	cbz	r4, 1f
+	b.w	exit_ret
+1:	ldr.w	r4, [r10, #C_FLAGS]
+	msr	apsr_nzcvq, r4
+	ldr.w	r0, [r10, #C_GR]
+	ldr.w	r1, [r10, #(C_GR + 4)]
+	ldr.w	r2, [r10, #(C_GR + 8)]
+	ldr.w	r3, [r10, #(C_GR + 12)]
+	ldr.w	r4, [r10, #(C_GR + 16)]
+	ldr.w	r5, [r10, #(C_GR + 20)]
+	ldr.w	r6, [r10, #(C_GR + 24)]
+	ldr.w	r7, [r10, #(C_GR + 28)]
+	ldr.w	r8, [r10, #C_SP]
+	ldr.w	r9, [r10, #C_BUDGET]
+	pop	{pc}
+
+/* ------------------------------------------------------------ gba_rt_enter(ctx, host_pc | 1)
+ * runs native code from host_pc with the guest state in ctx until it exits;
+ * the context then holds the guest state, exit_reason and exit_pc. */
+	.global gba_rt_enter
+	.type gba_rt_enter, %function
+	.thumb_func
+gba_rt_enter:
+enter:
+	push	{r4-r11, lr}
+	sub	sp, sp, #4            /* 40 bytes: stays 8-byte aligned */
+	mov	r2, sp
+	str.w	r2, [r0, #C_HOST_SP]
+	mov	r10, r0
+	mov	r12, r1
+	ldr.w	r11, [r10, #C_FLAGS]
+	msr	apsr_nzcvq, r11
+	ldr.w	r0, [r10, #C_GR]
+	ldr.w	r1, [r10, #(C_GR + 4)]
+	ldr.w	r2, [r10, #(C_GR + 8)]
+	ldr.w	r3, [r10, #(C_GR + 12)]
+	ldr.w	r4, [r10, #(C_GR + 16)]
+	ldr.w	r5, [r10, #(C_GR + 20)]
+	ldr.w	r6, [r10, #(C_GR + 24)]
+	ldr.w	r7, [r10, #(C_GR + 28)]
+	ldr.w	r8, [r10, #C_SP]
+	ldr.w	r9, [r10, #C_BUDGET]
+	bx	r12
+	.size gba_rt_enter, . - gba_rt_enter
+
+/* host tests: ctx->slow points here and a Unicorn hook does the C call */
+	.balign 4
+slow_trap:
+	bx	lr
+	nop
+/* host tests: gba_rt_enter is called with lr = here, and the run stops here */
+stop_pad:
+	nop
+	nop

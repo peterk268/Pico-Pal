@@ -192,6 +192,18 @@ typedef struct {
 	uint32_t time_offset;         /* seconds added to the host clock (game sets the time) */
 } gba_rtc_t;
 
+/* The ROM as 16 chunks of 1 MB: chunk c holds ROM offsets [c MB, c+1 MB).
+ * Only the first len bytes are stored; the rest of the chunk reads as fill.
+ * Lets the device keep each chunk in PSRAM or flash and drop Emerald's zero
+ * gaps (14.24 MB flat, 12.48 MB stored). gba_reset() installs a flat map of
+ * the ROM it is given; gba_set_rom_map() replaces it. */
+typedef struct gba_rom_map {
+	const uint8_t *ptr[16];
+	uint32_t len[16];
+	uint8_t fill[16];
+} gba_rom_map_t;
+#define GBA_ROM_CHUNK 0x100000u
+
 typedef struct gba {
 	gba_cpu_t cpu;
 
@@ -204,8 +216,9 @@ typedef struct gba {
 	uint8_t  oam[GBA_OAM_SIZE];
 	uint8_t  flash[GBA_FLASH_SIZE];
 
-	const uint8_t *rom;
+	const uint8_t *rom;           /* flat ROM (host tools); reads go through rom_map */
 	uint32_t rom_size;
+	const gba_rom_map_t *rom_map;
 
 	gba_dma_t   dma[4];
 	gba_timer_t timer[4];
@@ -268,6 +281,7 @@ typedef struct gba {
 
 /* ---------------------------------------------------------------- API */
 void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size);
+void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map);  /* kept across reset and state loads */
 void gba_run_frame(gba_t *g);                 /* one full 228-line frame */
 
 /* memory (GBA addresses; the CPU and the recompiled code use these) */

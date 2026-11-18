@@ -11,16 +11,19 @@
  * Guest r8-r12 and r14 live in the context.
  *
  * Helpers (host-provided, within BL range of the code; all preserve r0-r10
- * except as stated, and the flags). Helper h lives at helper[h]; the
- * "foldable" ones (*) have 32 entry points 4 bytes apart, and entry k first
- * subtracts k cycles from r9: the cycles of the instructions before the call,
- * folded into the call instead of a separate SUBW (code size).
+ * except as stated, and the flags; they never touch the context's scratch
+ * words, which the generated code keeps live across calls). Helper h lives at
+ * helper[h]; the "foldable" ones (*) have 32 entry points 4 bytes apart, and
+ * entry k (helper[h] - 4k) first subtracts k cycles from r9: the cycles of the
+ * instructions before the call, folded into the call instead of a separate
+ * SUBW (code size).
  *   LD* *    r12 = guest address           -> r12 = value
  *   ST* *    r12 = guest address, r11 = value
  *   SWI *    r12 = SWI number, r11 = guest PC after the SWI | 1
  *   CALL *   BL; .word guest LR     sets the guest LR, returns past the word
  *            (a guest BL is: BL call; .word lr; B.W target)
- *   PUSH *   BL; .hword list        Thumb push (bits 0-7 r0-r7, bit 8 lr), r8 -= 4n
+ *   PUSH *   BL; .hword list        Thumb push (bits 0-7 r0-r7, bit 8 lr, bits
+ *                                   12-15 n = register count), r8 -= 4n
  *   POP *    BL; .hword list        Thumb pop without pc
  *   POPPC *  BL; .hword list        Thumb pop {.., pc}: then dispatches (no return)
  *   CHECK    BL; .word guest PC|T   a checkpoint: leaves native code if r9 <= 0
@@ -54,15 +57,42 @@ enum {
 };
 #define REC_H_FOLDABLE  (REC_H_POPPC + 1)  /* helpers with 32 cycle-folding entries */
 #define REC_FOLD_MAX    31
-#define REC_HELPER_STRIDE 128              /* bytes between helpers (32 entries x 4) */
+/* Folding entry k of helper h is at helper[h] - 4 * k: each foldable helper is
+ * preceded by a ladder of 31 "subw r9, r9, #1", so entering k slots early
+ * subtracts exactly k cycles. */
+#define REC_HELPER_STRIDE 128              /* host test layout: bytes per helper */
 #define REC_CHECK_SIZE  8                  /* BL check + .word: entering past a checkpoint */
 
+/* One region-table entry (used by the device helpers, gba_rt_m33.S): off =
+ * guest address & mask (mask 0 = take the C slow path); host = base + off, or
+ * base + delta + off when off < split. Stores index the tables by a >> 24
+ * (16 MB regions), loads by a >> 20 (1 MB: each ROM chunk has its own entry).
+ * The split covers the VRAM mirror and the stored part of a ROM chunk (the
+ * rest of the chunk reads from a shared zero block). */
+typedef struct { uint32_t base, mask, split, delta; } gba_rt_region_t;
+
 typedef struct {
-	uint32_t r8_12[5];   /* guest r8-r12 */
-	uint32_t lr;         /* guest r14 */
-	uint32_t event;      /* nonzero: leave native code at the next checkpoint */
-	uint32_t scratch;
-	uint32_t scratch2;
+	uint32_t r8_12[5];   /* 0   guest r8-r12 */
+	uint32_t lr;         /* 20  guest r14 */
+	uint32_t event;      /* 24  nonzero: leave native code at the next checkpoint */
+	uint32_t scratch;    /* 28 */
+	uint32_t scratch2;   /* 32 */
+	/* used by the device runtime (gba_rt_m33.S + gba_rt.c) */
+	uint32_t gr[8];      /* 36  guest r0-r7 while not running native */
+	uint32_t sp;         /* 68  guest r13 */
+	int32_t  budget;     /* 72  r9 */
+	uint32_t flags;      /* 76  guest NZCV */
+	uint32_t exit_reason;/* 80 */
+	uint32_t exit_pc;    /* 84  guest pc | T */
+	uint32_t host_sp;    /* 88 */
+	uint32_t g;          /* 92  gba_t * (in the C runtime's address space) */
+	uint32_t slow;       /* 96  slow-path handler: gba_rt_slow (device) / hooked trampoline (host) */
+	uint32_t disp_table; /* 100 dispatch hash: pairs {guest pc|T, host addr|1}, key 0 = empty */
+	uint32_t disp_mask;  /* 104 entries - 1 */
+	uint32_t pad;        /* 108 */
+	gba_rt_region_t st[16];   /* 112 16/32-bit stores, by a >> 24 */
+	gba_rt_region_t st8[16];  /* 368 byte stores, by a >> 24 */
+	gba_rt_region_t ld[256];  /* 624 loads, by a >> 20 (saturated: >= 0x10000000 -> 255) */
 } gba_rec_ctx_t;
 
 #define REC_CTX_R8       0
@@ -70,6 +100,13 @@ typedef struct {
 #define REC_CTX_EVENT    24
 #define REC_CTX_SCRATCH  28
 #define REC_CTX_SCRATCH2 32
+
+/* exit reasons (gba_rec_ctx_t.exit_reason) */
+enum { REC_EX_NONE, REC_EX_CKPT, REC_EX_MISS, REC_EX_INTERP, REC_EX_SWI };
+
+/* slow-path operations (gba_rt_slow) */
+enum { REC_OP_LD8, REC_OP_LD16R, REC_OP_LDS8, REC_OP_LDS16, REC_OP_LD32R, REC_OP_LD32A,
+       REC_OP_ST8, REC_OP_ST16, REC_OP_ST32, REC_OP_SWI, REC_OP_PUSH, REC_OP_POP, REC_OP_POPPC };
 
 #define REC_MAX_SEG 4
 

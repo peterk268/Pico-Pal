@@ -16,6 +16,22 @@ static inline uint32_t ld32(const uint8_t *p) { return (uint32_t) p[0] | ((uint3
 static inline void st16(uint8_t *p, uint16_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); }
 static inline void st32(uint8_t *p, uint32_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); p[2] = (uint8_t) (v >> 16); p[3] = (uint8_t) (v >> 24); }
 
+/* ROM bytes through the chunk map (gba.h); off < rom_size */
+static inline uint8_t rom_byte(const gba_rom_map_t *m, uint32_t off) {
+	uint32_t c = off >> 20, i = off & (GBA_ROM_CHUNK - 1);
+	return i < m->len[c] ? m->ptr[c][i] : m->fill[c];
+}
+static inline uint16_t rom_ld16(const gba_rom_map_t *m, uint32_t off) {
+	uint32_t c = off >> 20, i = off & (GBA_ROM_CHUNK - 1);
+	if (i + 1 < m->len[c]) return ld16(m->ptr[c] + i);
+	return (uint16_t) (rom_byte(m, off) | (rom_byte(m, off + 1) << 8));
+}
+static inline uint32_t rom_ld32(const gba_rom_map_t *m, uint32_t off) {
+	uint32_t c = off >> 20, i = off & (GBA_ROM_CHUNK - 1);
+	if (i + 3 < m->len[c]) return ld32(m->ptr[c] + i);
+	return rom_ld16(m, off) | ((uint32_t) rom_ld16(m, off + 2) << 16);
+}
+
 static uint16_t rom_read16(gba_t *g, uint32_t a) {
 	uint32_t off = a & 0x1FFFFFF;
 	uint16_t v;
@@ -23,7 +39,7 @@ static uint16_t rom_read16(gba_t *g, uint32_t a) {
 		return v;
 	}
 	if (off + 1 < g->rom_size) {
-		return ld16(g->rom + off);
+		return rom_ld16(g->rom_map, off);
 	}
 	return (uint16_t) (off >> 1);  /* open bus past the end of the ROM */
 }
@@ -96,7 +112,7 @@ uint32_t gba_read32(gba_t *g, uint32_t a) {
 			return gba_read16(g, a) | ((uint32_t) gba_read16(g, a + 2) << 16);
 		}
 		if (off + 3 < g->rom_size) {
-			return ld32(g->rom + off);
+			return rom_ld32(g->rom_map, off);
 		}
 		return (off >> 1 & 0xFFFF) | (((off >> 1) + 1) << 16);
 	}

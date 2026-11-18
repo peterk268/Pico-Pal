@@ -232,9 +232,10 @@ static void write_reg(gba_rec_t *r, int gr, int hreg) {
 /* where to compute a result for guest register gr */
 static int dst_reg(int gr, int scratch) { return gr < 8 ? gr : gr == 13 ? 8 : scratch; }
 
-/* BL to helper h with the pending cycles folded into its entry point (entry k
- * subtracts k from r9 first), so the helper still sees the exact budget and no
- * separate SUBW is needed. Larger amounts, or non-foldable helpers: flush. */
+/* BL to helper h with the pending cycles folded into its entry point (entry k,
+ * at helper[h] - 4k, runs k "subw r9, #1" first), so the helper still sees the
+ * exact budget and no separate SUBW is needed. Larger amounts, or non-foldable
+ * helpers: flush. */
 static void call_helper(ctx_t *c, int h) {
 	uint32_t k = c->pending;
 	if (h >= REC_H_FOLDABLE || k > REC_FOLD_MAX) {
@@ -244,7 +245,7 @@ static void call_helper(ctx_t *c, int h) {
 	c->pending = 0;
 	uint32_t at = c->r->size;
 	e32(c->r, 0, 0);
-	enc_branch(c->r, at, c->r->helper[h] + 4 * k, 1);
+	enc_branch(c->r, at, c->r->helper[h] - 4 * k, 1);
 }
 
 static void ld(int h, int rd) { call_helper(cur, h); mov_reg(cur->r, rd, 12); }
@@ -495,8 +496,10 @@ static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t 
 			return;
 		}
 		{ /* push / pop: one helper call, the register list in a halfword after it
-		   * (bits 0-7 = r0-r7, bit 8 = lr for push / pc for pop) */
+		   * (bits 0-7 = r0-r7, bit 8 = lr for push / pc for pop; bits 12-15 =
+		   * the register count, as the M33 has no popcount) */
 			uint32_t list = hw & 0x1FF;
+			list |= (uint32_t) __builtin_popcount(list) << 12;
 			if (!(hw & 0x0800)) {
 				call_helper(c, REC_H_PUSH);
 			} else if (hw & 0x0100) {
