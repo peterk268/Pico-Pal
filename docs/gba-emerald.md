@@ -1,8 +1,91 @@
 # Pokémon Emerald on the Pico Pal: parked plan
 
-Written 2026-11-11. **ACTIVE again since 2026-11-17 (chosen over SNES).** E0 is
-done (see §6); E1 is next. Companion doc: `docs/gba-dumping.md` (cartridge
-side, phases P0–P3).
+Written 2026-11-11. Active 2026-11-17 to 2026-11-18 (chosen over SNES).
+**PARKED 2026-11-18 by the user** (see "Parked" right below). Companion doc:
+`docs/gba-dumping.md` (cartridge side, phases P0–P3).
+
+---
+
+## Parked (2026-11-18): read this first
+
+**The user's reasons:**
+- It wasn't converging on 60 fps fast enough to look worth it.
+- He never liked the ROM being split between flash and PSRAM.
+  - The split is structural, not a bug. The ROM's 12.5 MB of content plus
+    4.4 MB of translated code doesn't fit in 8 MB of PSRAM. Flash (16 MB,
+    one XIP window) also holds the ~4.5 MB firmware.
+  - No layout on this hardware avoids the split. Any restart has to accept
+    it, or move the cold ROM chunks to SD.
+
+**Where it stopped.** It runs on hardware: new-game boot, blind, uncapped.
+
+| | Run 1 | Run 3 (on HW) | After PPU pass 2 (model only) |
+|---|---|---|---|
+| Frame | ~72 ms (~13 fps) | ~31–34 ms (~30 fps) | not measured |
+| PPU | ~57 ms | 21–27 ms | ~7–13 ms (2.2–4.4M M33 instructions) |
+| Game | ~15 ms | ~10 ms (EWRAM still in PSRAM) | unchanged |
+
+- **Run 3's output:** 8 ROM chunks in PSRAM and 6 in flash. SRAM was down to
+  18 KB free once the machine was placed. The `chunks 0-F:` map was cut off by
+  the 400-byte info buffer (now 1 KB).
+- **The PPU model column** comes from `tools/gba_host/ppu_m33` (below). It
+  matched run 3 within ~10%, but it was never confirmed on hardware.
+- **To reach 60 fps, still to do:**
+  - move the PPU to core1, so a frame costs max(PPU, game) instead of the sum;
+    this needs per-line register capture;
+  - speed up the game side (EWRAM split into SRAM; flash XIP-cache contention);
+  - build the on-device translator, the real app, the sound output path and
+    saves.
+- **Estimate:** weeks, not days. Every step is shown bit-exact on the PC
+  before it goes to hardware.
+
+**Where the work is:**
+- **Committed (branch v5, up to `084ddf9`):** phases E0–E3 up to the first
+  on-device test, i.e. the recipe generator, interpreter, recompiler, runtime,
+  `.pp` image and host tools.
+- **In the git stash `gba-emerald PARKED 2026-11-18`** (`git stash list`):
+  everything after that commit.
+  - The bench run-3 fixes: `gba_memory_t` split, states v3, largest-first ROM
+    chunk placement, `GBA_HOT` PPU in SRAM, display buffers freed.
+  - **PPU passes 1 and 2:** pixel-identical, about 3× fewer M33 instructions
+    than run 3. Details in "PPU pass 1" and "PPU pass 2" below.
+  - **The every-frame PPU gate:** `tools/gba_host/ppu_frames.sha1`, plus
+    `--fbhash` and `--ppu-time` in gba_host, checked by `run_tests.sh`.
+  - **The M33 cost model `tools/gba_host/ppu_m33/`:** gba_ppu.c built for the
+    M33 and run in Unicorn on `dump` snapshots. It counts instructions per
+    function.
+  - `GBA_BENCH` stays 0 in the working tree; the stash holds `gba_bench.h`'s
+    changes, not the flag.
+- **To resume:** `git stash apply` that entry onto v5. Then run
+  `tools/gba_host/run_tests.sh`, which must print ALL PASS (it did at
+  parking). Next step: confirm the pass-2 PPU on hardware, then core1.
+- **On the device:** the bench wrote the `.pp` image and the ROM chunks into
+  flash from 0x104C0000 up. Nothing reads them in normal builds; the Game Boy
+  loader (4 MB offset) rewrites its own area on every launch.
+
+**Lessons worth keeping (they apply to any future core):**
+- **Bench with the RAM a game session gets.** Run 1 left everything in PSRAM
+  and was ~2× slower for that alone.
+- **Host timings mislead for the M33.** Use the Unicorn instruction model
+  (`ppu_m33/run.sh`); it tracked the device at ~0.8 IPC.
+- **Emerald leaves no-op state switched on, and a renderer that trusts it
+  pays per pixel:**
+  - BLDCNT mode 1 with no targets;
+  - a full-screen WIN0 enabling every layer;
+  - the BG mosaic bit with a 1-pixel size;
+  - 128 OAM entries parked at y=160 instead of disabled.
+- **A state hash that skips the frame buffer doesn't test the PPU.** Gate the
+  pixels directly.
+
+**Not the reason, but for the record:** mattdeeds/pokeemerald-rp2350 hits
+60 fps because it compiles the decompilation natively:
+- game logic takes ~0.3 ms;
+- all GBA RAM sits in SRAM;
+- nothing simulates the hardware;
+- its PPU runs on core1, after a 45× optimization pass.
+
+The "ship nothing Nintendo-derived" rule (§0) is what made our route this
+much harder.
 
 ---
 
@@ -833,19 +916,32 @@ RIGHT is the GG bench, and UP/DOWN/A/B/START are fast-boot shortcuts.
 
 **What it does:**
 - **Writes the image to the flash slot at 0x104C0000.**
-  - Only 64 KB blocks that differ are rewritten, so a second run writes
-    nothing. The CRC is checked afterwards.
+  - Only 4 KB sectors that differ are rewritten, so a second run writes
+    nothing (0 of 1,406 in ~4 s). The CRC is checked afterwards.
   - It refuses if the image wasn't made for this slot, or if its `blob_crc`
     doesn't match the firmware's own `gba_rt_table..gba_rt_end`.
   - It refuses if `__flash_binary_end` reaches the slot.
   - It refuses if core1 didn't stop. Flash is written only while
     `shutdown_lcd(false, true)` has reset core1, with interrupts off around
-    each erase/program, from a 64 KB SRAM staging buffer: the source can't be
+    each erase/program, from a 4 KB SRAM staging buffer: the source can't be
     in PSRAM while the QMI is busy.
-- **Loads the ROM chunk by chunk**: PSRAM while `malloc`/`psram_malloc` last,
-  the rest into flash after the image. That tells us what PSRAM really holds.
-- **Puts `gba_t` (227 KB, of which `frame_buf` is 75 KB) in SRAM if it fits**,
-  and EWRAM and the save chip wherever `malloc` puts them. Each is reported.
+    - **First hardware run (2026-11-18):** "no 64 KB of SRAM for the flash
+      staging buffer". The boot heap had no contiguous 64 KB of SRAM, and
+      nothing was written. Now a **static 4 KB buffer** (bench builds only)
+      with 4 KB sector erase/program.
+- **Frees the display buffers** and leaves the LCD off with core1 reset. It
+  then allocates the machine hottest first:
+  - `gba_t` (41 KB), the ctx, EWRAM and the frame buffer, in SRAM where they
+    fit;
+  - VRAM in the game-only region;
+  - the save chip and BIOS stub in the main PSRAM pool.
+
+  See "Hardware runs" below.
+- **Loads the ROM chunk by chunk:** chunk 0 first, then largest first. Each
+  goes to the main PSRAM pool, else the explicit heap, else flash after the
+  image. It prints the placement (`chunks 0-F: ...`) and what's left.
+- **Reprints every 5 s:** the heap state at start, the heap after freeing the
+  display, the image and ROM results, and the timing.
 - **Runs frames uncapped, with no picture or sound.** The PPU still draws
   every line into `frame_buf`.
 - **Prints:** frame avg/max in µs out of 16,735; the PPU vs game split (the
@@ -861,17 +957,196 @@ RIGHT is the GG bench, and UP/DOWN/A/B/START are fast-boot shortcuts.
   B), across toolchains 13.3 and 14.2.
 
 **Core changes for the device:**
-- **EWRAM and the save array now live outside `gba_t`**, via
-  `gba_set_memory()`. Save states are now version 2, with both appended.
+- **`gba_memory_t`:** EWRAM, the save chip, VRAM, the BIOS and the frame
+  buffer live outside `gba_t`. Save states are version 3.
 - **A portable `timegm`:** newlib has none.
-- **Placement is still TODO:** all of the core runs from flash for now. After
-  the numbers come in, move the PPU/interpreter hot paths and the helper blob
-  to SRAM.
+- **`GBA_HOT`** puts the PPU code in SRAM. The helper blob can't move: the
+  generated code BLs to it, and flash can't reach SRAM.
+
+### Hardware runs (2026-11-18)
+All runs are blind (no picture or sound), uncapped, from the new-game boot.
+
+**Run 1: it runs, ~72 ms/frame (~13 fps).**
+- **Load.** The image write rewrote 1,391 of 1,406 sectors in 84 s. ROM:
+  8 chunks (6,997 KB) went to PSRAM and 6 (5,778 KB) to flash, in 89 s. Flash
+  was full to within ~120 KB of 16 MB.
+- **Timing.** PPU ~57 ms, game ~15 ms. Per frame: 64–177 native entries and
+  ~25 slow calls (the first window, at boot, had 2,462: the AgbRFU timer poll).
+- **Heap at boot:** SRAM 240 of 301–307 KB used, largest free block **48 KB**;
+  PSRAM main pool 6,397 KB, explicit heap 1,789 KB, both empty.
+- **Cause: everything was in PSRAM.** That includes `gba_t` with IWRAM (the
+  guest stack), VRAM, palette and OAM. The PPU reads VRAM, palette and OAM per
+  pixel, and its code ran from flash through the same 16 KB QMI cache, so the
+  two thrash.
+
+**The user's feedback: far too slow; the target is 60 fps.** The bench
+should give the game the RAM the way a game session does, not run with the
+boot/launcher memory still held. The SRAM at boot belongs to the display:
+- GB's three frame buffers `fb0`–`fb2`: ~138 KB;
+- LVGL's 320×240 frame buffer plus its draw buffer: ~150 KB.
+
+**Fixes since run 1** (in `gba_bench.h` and the core):
+- **`gba_memory_t`:** EWRAM, the save chip, VRAM, the BIOS stub and
+  `frame_buf` all live outside `gba_t`, set with `gba_set_memory()` before
+  `gba_reset()`. `gba_t` is now **41 KB**. Save states are version 3: `gba_t`,
+  then EWRAM, the flash save and VRAM. `gba_rt_addrs_t` gained `ewram` and
+  `vram`.
+- **The bench frees the display buffers** (`fb_deinit`, `black_fb_deinit`,
+  `lvgl_free_buffers`) and keeps the LCD off, with core1 still reset from the
+  flash phase. Measured: **SRAM 15 KB used of 301, largest free block 225 KB**.
+- **SRAM allocation, hottest first:** `gba_t` → ctx → EWRAM → frame buffer.
+  **VRAM goes in the idle game-only region** (105 KB of SRAM,
+  `__game_ram_start__`).
+- **EWRAM still lands in PSRAM:** it needs 256 KB contiguous and the largest
+  block is 225 KB.
+  - Possible fix: split it over two SRAM holes. The region tables'
+    `{split, delta}` already allow two pieces; the C side (`gba_mem.c`,
+    `gba_bios.c`, `gba_state.c`, the host hash) would need an `ewram_ptr(off)`.
+  - Total SRAM needed would be 41 + 5 + 256 + 96 = 398 KB against
+    286 + 105 = 391 KB, so the frame buffer goes to PSRAM and something
+    small still has to give.
+- **PPU code in SRAM:** the `GBA_HOT(name)` macro in `gba.h` puts a function
+  in `.time_critical.gba.<name>` on the device and does nothing on the host.
+  It's applied to all of `gba_ppu.c`'s per-line functions. Verified in the
+  ELF: `gba_ppu_render_line` and `render_text_bg` / `render_affine_bg` are at
+  0x2000xxxx; sprites and windows are inlined. `--gc-sections` drops it from
+  builds that never reach the core.
+- **4 KB static flash staging buffer** (`gba_stage`, bench builds only). With
+  a 64 KB `malloc` the boot heap had no 64 KB of SRAM, which was the very
+  first attempt's failure.
+
+**Run 2: "no room for ROM chunk 13" (my placement regression).**
+- **What happened:** the save chip and BIOS stub had moved to the explicit
+  PSRAM heap, which cost one ROM chunk its place there, so flash overflowed.
+- **Fix, built and waiting for run 3:**
+  - Save chip and BIOS go back to the main pool.
+  - **ROM chunk placement:** chunk 0 first (it must be in PSRAM: writable
+    GPIO bytes), then the rest **largest first**, each into the main PSRAM
+    pool, else the explicit heap, else flash.
+  - The output now prints the placement as `chunks 0-F: PPPPPX...` (P main
+    pool, X explicit heap, F flash), plus PSRAM, explicit-heap and flash use
+    afterwards.
+- **Expected:** main pool 813 KB of machine + 5 × 1 MB + chunk E; the
+  explicit heap takes ~2 more; flash takes the rest with ~1 MB to spare.
+
+**State at the handoff (2026-11-18):** `GBA_BENCH` is **1** in settings.h
+(left on for the user's runs; set it back to 0 when the bench is done).
+`build/RP2350_GBC.uf2` is the run-3 build. Since PPU pass 1 (below) it also
+has the faster PPU, so run 3 measures both changes together. Nothing is
+committed.
+
+**PPU pass 1 (2026-11-18, host-verified, not on HW yet):** pixel-identical,
+and **954 → ~300 µs/frame on the Mac (3.2×)**. Host timings only show
+direction (see the reference port's PORTING.md: host benchmarks lie both
+ways).
+- **Text BGs without mosaic:** one map entry and one 32-bit tile row per
+  8-pixel span (`render_text_span`).
+- **Affine BGs without mosaic:** stepped by `pa`/`pc`, with no multiply or
+  modulo per pixel.
+- **Windows:** each window is one interval `[a, b)` filled with `memset`, not
+  `in_range` per pixel.
+- **Plain sprites** (no affine, no mosaic): clipped to the screen, with the
+  row terms hoisted.
+- **Compose:** enabled BGs are pre-sorted by (priority, index).
+  - Lines where alpha blending can't happen (no second target, or no first
+    target in mode 1 and no semi-transparent sprite) take a painter's path:
+    BGs drawn back to front, then the sprite on top.
+  - **Emerald leaves BLDCNT mode 1 on with no targets for whole scenes.**
+    Testing `bmode == 1` alone found no lines to speed up.
+- **Halfword/word loads** for VRAM and palette, not byte pairs.
+- **New gate:** `gba_host --fbhash FILE` writes one frame-buffer hash per
+  frame, and `--ppu-time` prints the host µs per frame spent in the PPU.
+  `run_tests.sh` checks every frame of boot, newgame and battle (22,391
+  frames) against `tools/gba_host/ppu_frames.sha1`, since the state hashes
+  never cover `frame_buf`.
+  - The digests come from `--ckpt` runs. The plain interpreter's battle run
+    takes a different path from frame 1539, which isn't a PPU difference.
+- **What's left on the host, by profile:** the two-layer compose for lines
+  that really blend, text spans, then the OBJ scan (128 entries × 160 lines).
+
+**PPU pass 2 (2026-11-18, in the parked stash, pixel-identical, not on HW):**
+measured with the M33 cost model, `tools/gba_host/ppu_m33/run.sh` on 5
+snapshots (intro ×2, title, overworld, battle).
+
+| Snapshot | Run-3 code (M instructions) | Pass 2 (M instructions) |
+|---|---|---|
+| Overworld | 5.85 | 2.22 |
+| Battle | 5.95 | 2.66 |
+| Title | 7.14 | 4.42 |
+| Average | 6.2 | 3.0 |
+
+- **Painters:** BGs paint straight into the output row, back to front, onto a
+  one- or two-deep layer stack (`top_lp`/`sec_*`). There's no `bg_line`
+  round trip except on the mosaic and bitmap paths. Empty tile rows cost
+  nothing per pixel, and an h-flip reverses the 4bpp row once.
+- **A window mask that's uniform across the line is applied once.**
+  `build_windows` returns it, a hidden BG is dropped, and there's no per-pixel
+  test. That covers the overworld's full-screen WIN0.
+- **The mosaic bit with a horizontal size of 1** takes the painter.
+- **Sprites:**
+  - a candidate list is rebuilt only when OAM attributes 0–1 change; every
+    line checks them against a shadow copy, so mid-frame writes are still
+    exact;
+  - the vertical test comes first;
+  - plain sprites draw in 8-pixel tile spans;
+  - only the columns the last line used get cleared. `obj_lo`/`obj_hi` start
+    as the whole line: zeroed .bss reads as black priority-0 sprite pixels,
+    which was a real bug the gate caught.
+- **SWAR alpha blend:** checked equal to the per-channel version on 7.1M
+  cases.
+- **What's left on the title:** the two-layer paint for 3 BGs (2.9M).
+
+### The road to 60 fps (the user's requirement)
+One frame has 16.7 ms. In order:
+1. **Run 3 numbers.** Everything except EWRAM is in SRAM, and the PPU code
+   runs from SRAM. This shows how much was placement.
+2. **The PPU on core1, in parallel with the game on core0.** A frame then
+   costs max(PPU, game) instead of their sum. The other cores already split
+   scanout like this.
+   - It needs scanline-accurate register capture, or per-line handoff, since
+     the game changes registers mid-frame (HBlank IRQ/DMA effects).
+3. **A faster PPU.** Pass 1 is done (above, 3.2× on the host). The native
+   port renders a frame in ~9 ms at 340 MHz on core1 (mattdeeds' ppu.c:
+   ~12 ms at 252 MHz, after a 45× pass from 909 ms). Still open:
+   - a span path for blended lines;
+   - skipping a BG pass when the window mask blocks it on the whole line;
+   - RGB565 straight into the display buffer.
+4. **EWRAM in SRAM** (split, above), if run 3 shows the game side is
+   EWRAM-bound.
+5. **The game side.** The native code (4.4 MB) and the helper blob run from
+   flash and compete with ROM data in the 16 KB XIP cache. The helpers can't
+   move to SRAM: BL from flash can't reach SRAM, since they're 256 MB apart.
+   Measure first. A faster interpreter path for IRQ entry/exit is another
+   option.
+
+### Space (still tight)
+- **The run-1 layout fit with ~120 KB of flash to spare,** with this
+  firmware build (2.7 MB) and the slot at 4.75 MB. The real v6 firmware with
+  BT is ~4.5 MB, per the user.
+- **Planned, not started: a 4-byte dispatch hash entry.** Packed as
+  `tag:8 | kind:2 | host_offset/2:22`. The dispatcher verifies the exact
+  guest pc from the code itself:
+  - kind 1, CHECK sites: the `.word pc` at host+4;
+  - kind 2, return sites: the CALL's `.word lr` at host−8;
+  - kind 3: checkpoint-only.
+
+  The hash goes 1 MB → 512 KB. Needs `ctx.code_base` (the old `pad` field at
+  offset 108), new `h_dispatch` asm (push r0–r4), and `gba_pp_build`/`lookup`
+  changes. An entry with neither word fails the build; ARM `mov lr, pc` sites
+  may need F_CKPT.
+- **The user's idea: cold ROM chunks on SD,** behind a page cache in the slow
+  path. That's the fallback if flash runs out. SD reads take ms and the bus is
+  shared, so only rarely-read data belongs there. Needs host profiling of
+  which ROM chunks are hot.
+- **Other levers:**
+  - the ESP32 image (`esp-link.bin`, ~1.5 MB) on SD instead of embedded (the
+    user's call);
+  - literal pools (~−80 KB).
 
 ### Still to do in E3
 1. ~~`.pp` format~~: done (above).
-2. **Device benchmark: built, waiting for a hardware run** (`gba_bench.h`, see
-   "The device benchmark" below). The full firmware app comes after it:
+2. **Device benchmark: running on hardware** (`gba_bench.h`; see "Hardware
+   runs" above). The full firmware app comes after it:
    - SHA1 the ROM;
    - copy the `.pp` (made by the host tool for now) into the flash slot at
      0x104C0000;
