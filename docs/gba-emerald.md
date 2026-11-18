@@ -267,7 +267,7 @@ The emulation track can start any time on a PC. The cartridge track waits for v6
 |---|---|---|
 | E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table. **DONE 2026-11-17 (§6)** |
 | E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace. **Built 2026-11-17 (§8); PASS on scripted traces, needs human-played traces (battle etc.)** |
-| E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + PPU + BIOS HLE, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator. **Runtime + interpreter done 2026-11-17 (§9); recompiler, audio, states and battle check still to do** |
+| E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + PPU + BIOS HLE, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator. **Runtime + interpreter (§9) and recompiler (§10) done 2026-11-17, bit-exact to the interpreter on 17.6k frames; audio, states and battle check still to do** |
 | E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware |
 | E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio. **Front-end integration** per `docs/adding-a-core.md` §7: the `.gba` shows in the ROM picker; a SHA1 check at launch (anything that isn't clean US Emerald gets a clear "not supported" message); a first-launch recompile progress screen, then direct launches; the shared in-game menu through the `g_core` vtable, with system-specific rows hidden; save states taken at the frame boundary (the only point where all guest state is in memory, which is also where the menu opens); Archive; screenshots | Save/reload round-trip; berries grow; state save/load bit-identical |
 | C1 | Play Cartridge integration (needs `gba-dumping.md` P1/P2/P3 done) | Dump to SHA1 match to play to write-back verified on a different-content test |
@@ -515,9 +515,102 @@ All of this is in-house, GPLv3 code. No Nintendo code, and nothing vendored.
 2. **Save states.** Round-trip bit-identically (`--state-test`, as in
    gg_host).
 3. **Battle coverage** in a script, compared against mGBA.
-4. **The recompiler.** Translate the recipe's CODE ranges to Thumb-2. The
-   host has no Cortex-M33, so the plan is to emit into a buffer and run it
-   under a test-only M33 emulator (Unicorn), lockstep against the interpreter
-   block by block (registers and the memory written). That checks the real
-   device bytes on the PC. Misses go to the interpreter and get logged
-   (`/emerald/misses.txt`).
+4. ~~The recompiler~~: built, see §10.
+
+---
+
+## 10. E2: the recompiler (built 2026-11-17)
+
+`cores/gba/gba_rec.c` translates guest ARMv4T (Thumb **and** ARM) into
+Cortex-M33 Thumb-2. `tools/gba_host/gba_rec_uc.c` runs the output in
+**Unicorn's Cortex-M33 model** (test-only, Homebrew `unicorn`), so the bytes
+tested on the PC are the bytes the device will run. Only the helpers differ:
+here they are Unicorn hooks into the same `gba_read*`/`gba_write*`/BIOS code
+the interpreter uses, and on the device they will be assembly.
+
+### How it works
+- **Registers.** Guest r0–r7 live in host r0–r7, so **46% of Thumb
+  instructions are copied verbatim**: shifts, add/sub, mov/cmp, all 16 ALU
+  ops. The 16-bit encodings mean the same thing on the M33. Guest SP is in
+  r8, the cycle budget in r9 and the context in r10; r11 and r12 are
+  scratch. Guest r8–r12 and LR live in the context. Guest NZCV live in the
+  host flags.
+- **Constants.** PC-relative loads become MOVW/MOVT constants at translation
+  time.
+- **Memory.** Every other load and store goes through helpers (`BL`).
+- **Branches.**
+  - Direct branches are direct host branches.
+  - Indirect jumps go through a dispatcher that only enters recipe-allowed
+    addresses: entries, return sites, and `adr` targets.
+  - Anything else is a **miss**: the interpreter runs it, and it is logged
+    when the target was translated code.
+- **ARM front end.** Shifted-register operands map one to one (Thumb-2 uses
+  the same type/imm5 meanings, including LSR #32 and RRX). Immediates go
+  through a modified-immediate encoder that checks the carry rule.
+  - ARM conditional execution becomes a Bcc.W around the instruction: 1 cycle
+    when skipped, the full cost when executed, exactly as the interpreter.
+  - RSC becomes SBC with the operands swapped.
+  - MRS/MSR, SWP, long multiply and the S-bit LDM go to INTERP stubs. They
+    are rare; IntrMain's mode switches are the main ones.
+- **Segments.** One for ROM code, plus one per recipe COPY, translated **at
+  its RAM address** from the ROM bytes it is copied from (IntrMain_Buffer, and
+  SoundMainRAM_Buffer, the m4a mixer). The PIC flash routines on the stack
+  stay on the interpreter.
+- **Bit-exact timing.**
+  - Every instruction is charged the interpreter's exact cost. Costs are
+    flushed into r9 (SUBW, flag-free) right before anything that can see the
+    budget: helper calls (timer and DISPSTAT reads), branches and block ends.
+  - The budget, IRQs and halts are checked only at **checkpoints**: recipe
+    entries, BL targets, loop heads and the idle loop.
+  - The interpreter has the same checkpoint mode (`gba_t.ckpt_seg`).
+  - So an interpreter run and a recompiled run produce **identical state
+    hashes**, every frame.
+
+### Verified
+`tools/gba_host/run_tests.sh` is the gate. Run it after ANY change to
+cores/gba.
+- **Boot:** 40 per-frame hashes identical.
+- **New game:** 17,586 frames, 293 hashes, all identical. It covers the intro,
+  Birch, naming, the truck, a flash save, the menus and the wander, with the
+  ARM mixer running natively.
+- **The plain interpreter** is still pixel-identical to mGBA at the save
+  screen and both overworld frames.
+- **The interpreter now runs 322 of 41,351 guest instructions per frame
+  (0.8%):**
+  - the BIOS IRQ stub, and the MSRs in IntrMain;
+  - the stack-copied flash routines (~160k instructions in the one frame that
+    loads the save);
+  - misses into code that wasn't translated.
+- **Recipe misses: none.**
+
+### Bugs the hash comparison found
+- **Cycles charged early.** Charging a whole block's cost at its start made
+  a timer read in the middle see too much time spent. Costs are now flushed
+  per helper.
+- **Reference stopping inside a BL.** The reference could stop between the
+  two halves of a Thumb BL, which native code can't. A BL's second half is
+  never a checkpoint.
+- **Lost overshoot (also affected the plain interpreter).** Overshoot past a
+  scheduler slice was being forgiven, so the CPU ran slightly fast. It now
+  carries over as `cycle_debt`, the same rule as the GG playbook.
+
+Debug tools:
+- `GBA_REC_TRACE=from,to` logs every translated checkpoint with an exact
+  cycle time in both modes; diff the two logs.
+- `GBA_INSN_TRACE=t0,t1` logs every interpreted instruction with its cost.
+- The `dump` script command plus `diff_dump.py` diff the full guest state.
+
+### Numbers and what's next
+- **Code size:** 790k guest instructions become **7.2 MB of Thumb-2**, about
+  9 bytes per instruction. That fits next to 3.3 MB of ROM overflow in about
+  11.5 MB of free flash, but only just. The easy cuts:
+  - move each checkpoint's exit path out of line (27k × 36 B ≈ 1 MB, could
+    roughly halve);
+  - share the helper-call address set-up;
+  - drop MOVT when the high half is unchanged.
+- **Device speed (estimate):** 41k guest instructions per frame plus about
+  8.4k helper calls per frame. At about 20 cycles per helper and a few
+  cycles per instruction, that's **roughly 1–1.5 ms per frame on core0 at
+  340 MHz**. Measure in E3.
+- **Still to do in E2:** audio (DirectSound + PSG → WAV), save-state
+  round-trip, a battle in a script, then the device helpers in assembly (E3).

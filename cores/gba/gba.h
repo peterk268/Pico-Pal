@@ -190,6 +190,7 @@ typedef struct gba {
 	int32_t  slice_len;           /* cycles the current slice started with */
 	int32_t  slice_synced;        /* of those, already applied to the timers */
 	uint32_t dma_stall;           /* cycles DMA took from the CPU this slice */
+	int32_t  cycle_debt;          /* CPU overshoot past the last scheduler segment, carried over */
 	uint64_t line_start;          /* g->cycles at the start of the current line */
 
 	/* PPU internal affine reference points (latched at VBlank, +pb/pd per line) */
@@ -202,6 +203,7 @@ typedef struct gba {
 	uint32_t swi_count[64];
 	uint32_t unknown_op;          /* undefined instructions executed */
 	uint64_t instructions;        /* guest instructions executed (perf budget) */
+	uint64_t instr_where[4];      /* interpreter: Thumb ROM, Thumb RAM, ARM ROM, ARM other */
 	uint64_t idle_skips;          /* times the idle loop was turned into a halt */
 
 	/* Idle loop: a busy-wait whose only exit is an IRQ (Emerald's WaitForVBlank
@@ -209,6 +211,24 @@ typedef struct gba {
 	 * as Halt. 0 = off. Supplied by the recipe (IDLE) on the device. */
 	uint32_t idle_pc;
 	uint8_t  idle_waited;         /* halted at idle_pc; next arrival runs the loop once */
+
+	/* Checkpoint mode (the recompiler's timing model, docs/gba-emerald.md
+	 * section 9). Translated code only stops, takes IRQs and halts at
+	 * checkpoints: function entries, loop heads, recipe entries. With
+	 * ckpt_bits set, the interpreter does exactly the same, so an interpreter
+	 * run and a recompiled run are bit-identical. One bit per halfword of
+	 * each translated segment (ROM code, RAM copies); a 0 bit = a translated
+	 * instruction that is not a checkpoint. Outside every segment, and on
+	 * every untranslated halfword, every instruction is a checkpoint. */
+	struct { uint32_t lo, hi; const uint8_t *bits; } ckpt_seg[4];
+	int n_ckpt_seg;
+	/* native runner: at a checkpoint, return 1 to hand the PC to native code */
+	int (*native_ready)(struct gba *g, uint32_t pc);
+	uint8_t  want_native;
+	/* CPU engine used by the scheduler; NULL = gba_cpu_run (interpreter) */
+	int32_t (*cpu_run)(struct gba *g, int32_t cycles);
+	/* debugging: called after every interpreted instruction (pc|T, cycles charged) */
+	void (*insn_hook)(struct gba *g, uint32_t pc_t, int cost);
 } gba_t;
 
 /* ---------------------------------------------------------------- API */
@@ -237,6 +257,11 @@ uint32_t gba_timers_next_event(gba_t *g);     /* cycles until the next overflow 
 void gba_cpu_reset(gba_t *g);
 int32_t gba_cpu_run(gba_t *g, int32_t cycles); /* returns cycles executed */
 void gba_cpu_set_mode(gba_t *g, uint32_t mode);
+int  gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb);
+/* the interpreter's load semantics, shared with the recompiler's helpers */
+uint32_t gba_ld32_rot(gba_t *g, uint32_t a);    /* LDR: unaligned rotates */
+uint32_t gba_ld16_rot(gba_t *g, uint32_t a);    /* LDRH: odd address rotates */
+uint32_t gba_ld16_signed(gba_t *g, uint32_t a); /* LDRSH: odd address = LDRSB */
 
 /* BIOS HLE (gba_bios.c) */
 void gba_bios_init(gba_t *g);

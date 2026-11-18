@@ -1,0 +1,13 @@
+/* tools/gba_host: recompiler runtime on Unicorn (test-only). See gba_rec_uc.c. */
+#ifndef GBA_REC_UC_H
+#define GBA_REC_UC_H
+
+#include "../../cores/gba/gba.h"
+
+/* native = 0: interpreter in checkpoint mode only (the bit-exact reference);
+ * native = 1: recompiled Thumb-2 in Unicorn's Cortex-M33. 0 on success. */
+int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char *recipe_path, int native);
+void gba_rec_uc_attach(gba_t *g);
+void gba_rec_uc_report(void);
+
+#endif
