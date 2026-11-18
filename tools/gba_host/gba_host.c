@@ -1,12 +1,14 @@
 /* tools/gba_host: run the Emerald GBA runtime (cores/gba) natively, headless.
  *
  * usage: gba_host ROM SCRIPT [--sav FILE] [--log-pc N] [--hash N]
- *                 [--ckpt RECIPE | --rec RECIPE]
+ *                 [--ckpt RECIPE | --rec RECIPE | --rt RECIPE]
  *
  *   --ckpt  interpreter in checkpoint mode: the recompiler's timing model
- *   --rec   recompiled Thumb-2 run in Unicorn's Cortex-M33 (test-only)
- *   --hash  print a hash of all guest state every N frames; --ckpt and --rec
- *           runs of the same script must print identical lines
+ *   --rec   recompiled Thumb-2 run in Unicorn's Cortex-M33, helpers as hooks
+ *   --rt    the same with the device's assembly helpers (gba_rt_m33.S) and
+ *           C runtime (gba_rt.c): only the slow path's C call is a hook
+ *   --hash  print a hash of all guest state every N frames; --ckpt, --rec and
+ *           --rt runs of the same script must print identical lines
  *
  * SCRIPT uses the same format as tools/gba_recipe/trace/pp_trace_run (hold /
  * tap / shot), so the same input can be replayed in the mGBA reference and
@@ -224,6 +226,7 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "--hash") && i + 1 < argc) hash_every = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) { recipe = argv[++i]; native = 0; }
 		else if (!strcmp(argv[i], "--rec") && i + 1 < argc) { recipe = argv[++i]; native = 1; }
+		else if (!strcmp(argv[i], "--rt") && i + 1 < argc) { recipe = argv[++i]; native = 2; }
 		else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
 			wav = fopen(argv[++i], "wb");
 			if (!wav) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
@@ -235,7 +238,10 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "cannot read %s\n", argv[1]);
 		return 1;
 	}
-	g = calloc(1, sizeof(*g));
+	/* page aligned: --rt maps the gba_t into Unicorn by pointer */
+	size_t gsz = (sizeof(*g) + 0x3FFF) & ~(size_t) 0x3FFF;
+	if (posix_memalign((void **) &g, 0x4000, gsz)) return 1;
+	memset(g, 0, gsz);
 	gba_reset(g, rom, rom_size);
 	/* WaitForVBlank's poll loop head (ldrh r1, [r2, #0x1c]) in US Emerald.
 	 * Moves into the recipe (IDLE) with E3. GBA_HOST_NO_IDLE=1 disables it. */

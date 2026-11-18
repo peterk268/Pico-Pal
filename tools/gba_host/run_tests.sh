@@ -3,9 +3,11 @@
 # cores/gba or tools/gba_host. Needs the ROM in the repo root, the recipe
 # (tools/gba_recipe/run_gate.sh --no-run makes it) and Homebrew's unicorn.
 #
-#  1. bit-exactness: the recompiled Thumb-2 (Unicorn Cortex-M33) and the
-#     interpreter in checkpoint mode must print identical state hashes on the
-#     boot script (every frame) and the 17.6k-frame new-game script (every 60)
+#  1. bit-exactness: the recompiled Thumb-2 (Unicorn Cortex-M33; --rec with
+#     hooked helpers, --rt with the device's assembly helpers + C runtime) and
+#     the interpreter in checkpoint mode must print identical state hashes on
+#     the boot script (every frame), the 17.6k-frame new-game script (every 60)
+#     and the battle script (every 30)
 #  2. reference: the plain interpreter must stay pixel-identical to mGBA at the
 #     frames that matched when E2 started (needs tools/gba_recipe/out/ng_*.ppm
 #     from tools/gba_recipe/run_gate.sh; skipped if missing)
@@ -25,16 +27,18 @@ mkdir -p "$HERE/out"
 check() { # name script hash_every [extra args]
 	local extra=("${@:4}")   # bash 3.2 + set -u: expand an empty array with ${a[@]+...}
 	"$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.ref"
-	"$BIN" "$ROM" "$2" --rec "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.rec"
-	local n
+	local n mode
 	n=$(wc -l < "$TMP/$1.ref" | tr -d ' ')
-	if [ "$n" -gt 0 ] && cmp -s "$TMP/$1.ref" "$TMP/$1.rec"; then
-		echo "PASS $1: $n state hashes identical (interpreter vs recompiled)"
-	else
-		echo "FAIL $1: first difference:"
-		diff "$TMP/$1.ref" "$TMP/$1.rec" | head -4
-		fail=1
-	fi
+	for mode in rec rt; do
+		"$BIN" "$ROM" "$2" --$mode "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.$mode"
+		if [ "$n" -gt 0 ] && cmp -s "$TMP/$1.ref" "$TMP/$1.$mode"; then
+			echo "PASS $1 ($mode): $n state hashes identical to the interpreter"
+		else
+			echo "FAIL $1 ($mode): first difference:"
+			diff "$TMP/$1.ref" "$TMP/$1.$mode" | head -4
+			fail=1
+		fi
+	done
 }
 check boot "$HERE/boot.script" 1
 check newgame "$HERE/newgame.script" 60
@@ -46,9 +50,9 @@ else
 fi
 
 # save states: save, play, load, replay must be bit-identical (picture, RAM, sound)
-for mode in "" "--rec $RECIPE"; do
+for mode in "" "--rec $RECIPE" "--rt $RECIPE"; do
 	out=$("$BIN" "$ROM" "$HERE/state.script" $mode 2> /dev/null | grep '^statetest')
-	label=${mode:+recompiled}; label=${label:-interpreter}
+	label=${mode%% *}; label=${label#--}; label=${label:-interpreter}
 	if [ -n "$out" ] && ! echo "$out" | grep -q FAIL; then
 		echo "PASS states ($label): $(echo "$out" | grep -c PASS) round trips bit-identical"
 	else

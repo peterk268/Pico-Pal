@@ -142,12 +142,18 @@ Thumb-2, and it uses mostly r0–r7, which leaves host r8–r12 free as scratch.
 | Item | Size |
 |---|---|
 | Flash total | 16 MB |
-| Firmware | ~4.5 MB |
-| **Free flash** | **~11.5 MB** |
+| Firmware | ~4.5 MB estimated; **2.69 MB measured** (2026-11-18 `.bin`). The Emerald slot starts at 4 MB |
+| **Free flash** | **~11.5 MB**; **12 MB** from the 4 MB slot start |
 | PSRAM free while the game runs | ~7.5 MB |
 | Translated code (estimate from E0: guest Thumb is 1.69 MB; a native M33 compile of the same C is 1.68 MB, before address-translation bloat) | ~3–5 MB |
 | ROM content, trailing 0xFF and two internal 0x00 gaps dropped (E0, measured) | 12.66 MB |
 | of which non-code data (E0, measured) | 10.76 MB |
+| **ROM as the device stores it** (§11: 1 MB chunks, each chunk's fill tail dropped) | **12.48 MB**, + a 413 KB zero block |
+
+**Corrected 2026-11-18 (§11):** the "3.3 MB of overflow" below assumed only
+non-code data is needed at runtime. It isn't: the code region is also read as
+data (switch tables, constants), so all 12.48 MB stored must be addressable.
+The real budget is in §11 and is tight.
 
 - **Layout:** PSRAM holds the first ~7.5 MB of ROM data. Flash holds the code and
   the overflow. The ROM-address mapping is a single compare to pick the PSRAM or
@@ -268,7 +274,7 @@ The emulation track can start any time on a PC. The cartridge track waits for v6
 | E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table. **DONE 2026-11-17 (§6)** |
 | E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace. **Built 2026-11-17 (§8); PASS on scripted traces, needs human-played traces (battle etc.)** |
 | E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + PPU + BIOS HLE, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator. **Runtime + interpreter (§9) and recompiler (§10) done 2026-11-17, bit-exact to the interpreter on 17.6k frames; audio, states and battle check still to do** |
-| E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware |
+| E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware. **Started 2026-11-18 (§11): device helpers in assembly + C runtime + chunked ROM, all bit-exact in the host gate; `.pp` format, firmware app and on-device translator still to do** |
 | E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio. **Front-end integration** per `docs/adding-a-core.md` §7: the `.gba` shows in the ROM picker; a SHA1 check at launch (anything that isn't clean US Emerald gets a clear "not supported" message); a first-launch recompile progress screen, then direct launches; the shared in-game menu through the `g_core` vtable, with system-specific rows hidden; save states taken at the frame boundary (the only point where all guest state is in memory, which is also where the menu opens); Archive; screenshots | Save/reload round-trip; berries grow; state save/load bit-identical |
 | C1 | Play Cartridge integration (needs `gba-dumping.md` P1/P2/P3 done) | Dump to SHA1 match to play to write-back verified on a different-content test |
 
@@ -613,8 +619,7 @@ Debug tools:
   cycles per instruction, that's **roughly 1–1.5 ms per frame on core0 at
   340 MHz**. Measure in E3.
 - **E2 is complete** (2026-11-18): battle, code size and states are below.
-  Next is E3: the device helpers in assembly, the recompile-to-flash step and
-  the PSRAM loader.
+  E3 has started: see §11.
 
 ### Battle (2026-11-18)
 `tools/gba_host/battle.script` continues a real battery save in the repo
@@ -682,3 +687,114 @@ present.
   recompiled) and the sound against mGBA. ALL PASS.
 - **The recipe gate** passes on the user's own mGBA play as well: 11.5% of
   the code, every indirect jump verified.
+
+---
+
+## 11. E3: the device runtime (started 2026-11-18)
+
+### What exists, all verified on the host
+- **`cores/gba/gba_rt_m33.S`**: the helpers the generated code calls, in
+  Cortex-M33 assembly. 3.8 KB, position independent; `gba_rt_table` gives every
+  entry as an offset.
+  - **Memory:** a guest address picks an entry `{base, mask, split, delta}`
+    from tables in the context. Stores use `USAT(a >> 24, 4)` (16 regions);
+    loads use `USAT(a >> 20, 8)` (256 entries, 1 MB each, so every ROM chunk
+    can live anywhere). host = base + (a & mask), + delta below the split. The
+    split covers the VRAM mirror and a ROM chunk's zero tail. mask 0 goes to
+    the C slow path: I/O, BIOS, the save chip, cart GPIO stores, and byte
+    stores to video memory. About 13 instructions, flag-free.
+  - **Cycle folding:** each foldable helper is preceded by 31 `subw r9, #1`,
+    so entry *k* = helper − 4*k*. The translator and the hook mode changed to
+    match.
+  - **Push/pop:** translate SP once, then `IT` + post-increment STR/LDR per
+    listed register. The list halfword now carries the register count in
+    bits 12–15, because the M33 has no popcount.
+  - **CHECK** is flag-free: bit 31 of `(r9 − 1) | event << 31` indexes a
+    `TBB`.
+  - **DISPATCH:** an open-addressing hash of the allowed entries
+    `{pc | T, host | 1}`, slot `(key × 0x9E3779B1 >> 12) & mask`, linear
+    probing.
+  - **Enter/exit:** `gba_rt_enter(ctx, host_pc)` saves r4–r11, loads the guest
+    state from the context and jumps; every exit stores it back and returns.
+  - Helpers never touch the context's scratch words: the generated ARM code
+    keeps write-back bases there across calls.
+- **`cores/gba/gba_rt.c`**: the C side, the same code on the device and in the
+  host tests.
+  - The slow path `gba_rt_slow(ctx, op, a, v)` uses the same budget sync and
+    event rules as the hook runner. Its SWI path spills the whole guest state.
+  - It builds the region tables and the dispatch hash.
+  - The run loop alternates native code and the checkpoint-mode interpreter.
+  - It keeps the ROM's GPIO bytes (0xC4–0xC9, the RTC) live inside ROM chunk 0,
+    which must therefore be writable (PSRAM).
+  - It logs recipe misses.
+- **Chunked ROM (`gba_rom_map_t` in `gba.h`):** 16 chunks of {pointer, stored
+  length, fill byte}. The core's ROM reads go through it; `gba_reset` installs
+  a flat map, and the device or the `--rt` test installs a packed one.
+  - Emerald: chunks 0–8 and C are full. 9, B and D end in zeros; A is empty.
+    E is zeros + 17 KB + 0xFF, and F is all 0xFF.
+  - Stored: **12.48 MB instead of 14.24 MB flat**. Zero tails map onto one
+    413 KB zero block. E and F go through the slow path, which costs nothing:
+    the battle run makes **0 slow ROM loads**.
+- **`tools/gba_host --rt`** runs the assembled blob in Unicorn.
+  - Guest memory (the `gba_t`, page-aligned), the context, the packed ROM and
+    the dispatch table are host memory mapped by pointer, so C and assembly
+    share them as on the device.
+  - Only the C call behind `ctx->slow` is a hook. The host stack is checked
+    for balance after every run.
+  - `build.sh` assembles the `.S` with the Pico SDK's `arm-none-eabi-gcc`.
+  - `GBA_RT_SLOW_HIST=1` prints slow calls by op/region/I-O register, and the
+    guest sites of one hot register.
+- **`run_tests.sh`** runs boot, newgame and battle bit-exact in **both** `--rec`
+  and `--rt`, plus state round trips in all three modes. **ALL PASS.**
+
+### Measured
+- **Slow-path C calls:** about **70 per frame** in steady play. That's VCOUNT
+  polls, DMA set-up, sound registers and about 4 SWIs per frame. Everything
+  else stays on the fast path.
+  - The one exception is a burst at boot/Continue: **`AgbRFU_checkID`**
+    (0x082E6D6C, the wireless-adapter probe) busy-waits on TM3CNT, 3.5M reads.
+    It's bounded by guest time, but on the device it will make those few
+    frames slow. Fix later if it shows: an idle-loop special case, or a fast
+    path for timer reads.
+- **Dispatch hash:** 78,580 allowed entries in 131,072 slots (1 MB, 60% full).
+- **Interpreter checkpoint bitmap:** segment 0 spans 0x08000000–0x082E952E,
+  which is 1.53M halfwords, so **190 KB** of bits.
+
+### Flash and PSRAM budget, recomputed
+| | MB |
+|---|---|
+| Slot (16 MB − 4 MB firmware reserve; firmware is 2.69 MB today) | 12.0 |
+| Translated code | 4.75 |
+| Dispatch hash + checkpoint bitmap | 1.19 |
+| ROM chunks not in PSRAM: PSRAM holds chunks 0–6 (7 MB; EWRAM's 256 KB also moves there), flash holds 7–9, B–E (5.48 MB) + the zero block (0.41 MB) | 5.89 |
+| **Total** | **11.83 of 12.0** |
+
+That is too tight to leave as is. The levers, cheapest first:
+- start the slot at 3.5 MB (+0.5 MB);
+- put the zero block in PSRAM if it has room;
+- literal pools for PC-relative constants (about −200 KB);
+- the `BL helper; .hword opcode` load/store form (about −380 KB, slower).
+
+Measure the PSRAM actually free during a game first: the 7.5 MB figure is
+still an estimate.
+
+### Still to do in E3
+1. **`.pp` format.** The code, hash, checkpoint bitmaps, segment table,
+   ROM-chunk layout and the host base address, written by the host tool for
+   the user's own ROM. A loader test in `tools/gba_host` runs the gate from a
+   `.pp` instead of translating.
+2. **Firmware app** (hidden test entry first):
+   - SHA1 the ROM;
+   - copy the `.pp` into the flash slot;
+   - load ROM chunks into PSRAM and flash per the layout;
+   - run frames with the PPU on core1;
+   - **measure the frame time on hardware** (the user flashes).
+3. **On-device translator.** Today's translator keeps a 4-byte host offset per
+   guest halfword (6 MB for segment 0) and the code in RAM. On the device:
+   - pass 1 lays out sizes and fills a compact map in PSRAM;
+   - pass 2 regenerates and streams code to the flash slot.
+   - The gate for it: the bytes must equal the host tool's `.pp`.
+4. Device memory plan for `gba_t`: EWRAM in PSRAM; IWRAM, VRAM, palette and
+   OAM in SRAM. This makes the region bases per-array rather than one struct;
+   the tables already allow it.
+

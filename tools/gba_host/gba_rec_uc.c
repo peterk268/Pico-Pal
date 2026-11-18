@@ -13,6 +13,8 @@
 #include "gba_rec_uc.h"
 #include "../../cores/gba/gba_rec.h"
 #include "../../cores/gba/gba_recipe.h"
+#include "../../cores/gba/gba_rt.h"
+#include "out/gba_rt_blob.h"   /* gba_rt_m33.S assembled by build.sh */
 
 #include <unicorn/unicorn.h>
 #include <stdio.h>
@@ -20,9 +22,14 @@
 #include <string.h>
 
 #define HOST_CODE 0x10000000u
-#define HELPERS   0x0FFF0000u
+#define HELPERS   0x0FFF0000u   /* hook mode: slots; --rt: the assembly blob */
 #define CTX_ADDR  0x0FFE0000u
 #define HSTACK    0x0FF00000u
+/* --rt only: host memory mapped by pointer (normal-memory regions of the M33 map) */
+#define GT_ADDR   0x20000000u   /* the gba_t */
+#define ROMV_ADDR 0x60000000u   /* the ROM's stored chunks, packed (as on the device) */
+#define ZERO_ADDR 0x68000000u   /* zero block for the chunks' zero tails */
+#define DISP_ADDR 0x70000000u   /* dispatch table */
 
 enum { EX_NONE, EX_CKPT, EX_MISS, EX_INTERP, EX_SWI };
 
@@ -153,7 +160,7 @@ static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 	(void) user;
 	uint32_t off = (uint32_t) (addr - HELPERS);
 	int h = (int) (off / REC_HELPER_STRIDE);
-	uint32_t k = (off % REC_HELPER_STRIDE) / 4;
+	uint32_t k = (REC_HELPER_STRIDE - 4 - off % REC_HELPER_STRIDE) / 4;  /* entry k = helper - 4k */
 	if (k) wr(UC_ARM_REG_R9, rd(UC_ARM_REG_R9) - k);  /* cycles folded into this entry */
 	uint32_t a = rd(UC_ARM_REG_R12);
 	int io = (a >> 24) == 4;
@@ -341,6 +348,135 @@ static void attach_segments(gba_t *g) {
 
 static void print_line(const char *line) { fprintf(stderr, "%s\n", line); }
 
+/* ---------------------------------------------------------------- --rt mode
+ * The device runtime itself: gba_rt.c (C) + the gba_rt_m33.S blob. Guest
+ * memory, the context and the dispatch table are host memory mapped into
+ * Unicorn by pointer, so the C side and the assembly share them as on the
+ * device. Only the C call behind ctx->slow is a hook. */
+static gba_rt_t rt;
+static gba_rec_ctx_t *rt_ctx;
+
+static uint32_t blob_entry(int i) {
+	uint32_t v;
+	memcpy(&v, gba_rt_blob_bin + 4 * i, 4);
+	return HELPERS + v;
+}
+
+static uint64_t slow_hist[16][17];   /* [op][region] (region 16 = >= 0x10) */
+static uint32_t io_hist[0x400 / 2][2];   /* I/O accesses by register: [reg][load/store] */
+static uint32_t hot_io = 0x10C, hot_site[64], hot_n[64];   /* call sites of one I/O register */
+static int n_hot;
+
+/* guest pc|T of the instruction whose code contains host address h (host tools) */
+static uint32_t guest_of_host(uint32_t h) {
+	uint32_t best = 0, best_pc = 0;
+	for (int si = 0; si < rec.nseg; ++si) {
+		const gba_rec_seg_t *sg = &rec.seg[si];
+		for (uint32_t i = 0; i < (sg->hi - sg->lo) >> 1; ++i) {
+			uint32_t m = sg->map[i];
+			if (m && rec.host_base + m - 1 <= h && rec.host_base + m - 1 > best) {
+				best = rec.host_base + m - 1;
+				best_pc = (sg->lo + 2 * i) | ((sg->thumb[i >> 3] >> (i & 7)) & 1);
+			}
+		}
+	}
+	return best_pc;
+}
+
+static void slow_hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
+	(void) u; (void) addr; (void) size; (void) user;
+	uint32_t op = rd(UC_ARM_REG_R1), a = rd(UC_ARM_REG_R2);
+	uint32_t reg = a >> 24;
+	if (op < 16) ++slow_hist[op][op >= REC_OP_SWI ? 0 : reg > 15 ? 16 : reg];
+	if (op <= REC_OP_ST32 && reg == 4 && (a & 0xFFFFFF) < 0x400) ++io_hist[(a & 0x3FF) >> 1][op >= REC_OP_ST8];
+	if (op <= REC_OP_ST32 && reg == 4 && (a & 0x3FF) == hot_io && getenv("GBA_RT_SLOW_HIST")) {
+		uint32_t site = mem32(rd(UC_ARM_REG_SP) + 4);   /* slow_call's frame: the generated code's return */
+		int i;
+		for (i = 0; i < n_hot && hot_site[i] != site; ++i) {}
+		if (i == n_hot && n_hot < 64) hot_site[n_hot++] = site;
+		if (i < 64) ++hot_n[i];
+	}
+	wr(UC_ARM_REG_R0, gba_rt_slow(rt_ctx, op, a, rd(UC_ARM_REG_R3)));
+}
+
+static void uc_exec(gba_rec_ctx_t *c, uint32_t host_pc) {
+	(void) c;
+	uint32_t stop = blob_entry(GBA_RT_STOP);
+	wr(UC_ARM_REG_R0, CTX_ADDR);
+	wr(UC_ARM_REG_R1, host_pc);
+	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
+	wr(UC_ARM_REG_LR, stop | 1);
+	uc_err e = uc_emu_start(uc, blob_entry(GBA_RT_ENTER) | 1, stop, 0, 0);
+	if (e != UC_ERR_OK || (rd(UC_ARM_REG_PC) & ~1u) != stop) {
+		fprintf(stderr, "rt: native run failed (host pc %08x, host sp %08x): %s\n", rd(UC_ARM_REG_PC),
+		        rd(UC_ARM_REG_SP), uc_strerror(e));
+		exit(1);
+	}
+	if (rd(UC_ARM_REG_SP) != HSTACK + 0x8000) {
+		fprintf(stderr, "rt: host stack unbalanced (%08x)\n", rd(UC_ARM_REG_SP));
+		exit(1);
+	}
+}
+
+static void *map_ptr(uint32_t addr, size_t size, void *p) {
+	size = (size + 0x3FFF) & ~(size_t) 0x3FFF;
+	if (!p) {
+		if (posix_memalign(&p, 0x4000, size)) return NULL;
+		memset(p, 0, size);
+	}
+	uc_err e = uc_mem_map_ptr(uc, addr, size, UC_PROT_ALL, p);
+	if (e) {
+		fprintf(stderr, "uc_mem_map_ptr %08x: %s\n", addr, uc_strerror(e));
+		return NULL;
+	}
+	return p;
+}
+
+static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
+	if (gba_rt_blob_bin_len > 0x10000) return -1;
+	uc_mem_write(uc, HELPERS, gba_rt_blob_bin, gba_rt_blob_bin_len);
+	rt_ctx = map_ptr(CTX_ADDR, sizeof(gba_rec_ctx_t), NULL);
+	/* the ROM as the device stores it: each 1 MB chunk without its fill tail,
+	 * packed; the C core reads the same bytes through the same map */
+	static gba_rom_map_t map;
+	uint32_t zero_len = gba_rt_rom_layout(rom, rom_size, map.len, map.fill), packed = 0;
+	for (int c = 0; c < 16; ++c) packed += (map.len[c] + 15) & ~15u;
+	uint8_t *view = map_ptr(ROMV_ADDR, packed ? packed : 1, NULL);
+	gba_rt_addrs_t a = { .g = GT_ADDR, .zero = zero_len ? ZERO_ADDR : 0, .zero_len = zero_len, .disp = DISP_ADDR,
+	                     .slow = blob_entry(GBA_RT_SLOW_TRAP) | 1 };
+	uint32_t at = 0;
+	for (int c = 0; c < 16 && view; ++c) {
+		if (!map.len[c]) continue;
+		memcpy(view + at, rom + (uint32_t) c * GBA_ROM_CHUNK, map.len[c]);
+		map.ptr[c] = view + at;
+		a.rom_chunk[c] = ROMV_ADDR + at;
+		at += (map.len[c] + 15) & ~15u;
+	}
+	gba_set_rom_map(g, &map);
+	uint32_t slots = gba_rt_dispatch_slots(&rec);
+	uint32_t *disp = map_ptr(DISP_ADDR, (size_t) slots * 8, NULL);
+	/* gba_host allocates the gba_t page aligned, rounded up to 16 KB */
+	if (!rt_ctx || !view || !disp || !map_ptr(GT_ADDR, sizeof(gba_t), g)) return -1;
+	if (zero_len && !map_ptr(ZERO_ADDR, zero_len, NULL)) return -1;
+	gba_rt_build_dispatch(&rec, disp, slots);
+	fprintf(stderr, "rt: ROM stored as %u KB in chunks (flat %u KB), zero block %u KB\n", packed / 1024, rom_size / 1024,
+	        zero_len / 1024);
+	uint32_t used = 0;
+	for (uint32_t i = 0; i < slots; ++i) used += disp[2 * i] != 0;
+	fprintf(stderr, "rt: blob %u bytes, dispatch %u entries in %u slots (%u KB)\n", gba_rt_blob_bin_len, used, slots,
+	        slots * 8 / 1024);
+	for (int i = 0; i < rec.nseg; ++i) {
+		uint32_t n = (rec.seg[i].hi - rec.seg[i].lo) >> 1, ck = 0;
+		for (uint32_t k = 0; k < n; ++k) ck += (rec.seg[i].ckpt[k >> 3] >> (k & 7)) & 1;
+		fprintf(stderr, "rt: segment %d %08x-%08x: %u halfwords, %u checkpoint bits set\n", i, rec.seg[i].lo, rec.seg[i].hi, n, ck);
+	}
+	gba_rt_init(&rt, g, &rec, rt_ctx, disp, slots, &a, uc_exec);
+	uc_hook hh;
+	uint32_t trap = blob_entry(GBA_RT_SLOW_TRAP);
+	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) slow_hook, NULL, trap, trap);
+	return 0;
+}
+
 int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char *recipe_path, int native) {
 	FILE *f = fopen(recipe_path, "rb");
 	if (!f) {
@@ -366,7 +502,9 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	rec.rom_size = rom_size;
 	rec.rc = &recipe;
 	rec.host_base = HOST_CODE;
-	for (int h = 0; h < REC_H_COUNT; ++h) rec.helper[h] = HELPERS + REC_HELPER_STRIDE * (uint32_t) h;
+	for (int h = 0; h < REC_H_COUNT; ++h) {
+		rec.helper[h] = native == 2 ? blob_entry(h) : HELPERS + REC_HELPER_STRIDE * (uint32_t) (h + 1) - 4;
+	}
 	rec.idle_pc = g->idle_pc;
 	if (gba_rec_translate(&rec)) {
 		fprintf(stderr, "translation failed\n");
@@ -401,11 +539,12 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	uc_mem_map(uc, HOST_CODE, code_len, UC_PROT_ALL);
 	uc_mem_write(uc, HOST_CODE, rec.code, rec.size);
 	uc_mem_map(uc, HELPERS, 0x10000, UC_PROT_ALL);
+	uc_mem_map(uc, HSTACK, 0x10000, UC_PROT_ALL);
+	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
+	if (native == 2) return rt_setup(g, rom, rom_size);
 	uint16_t slot[2] = { 0x4770, 0xBF00 };  /* bx lr; nop */
 	for (uint32_t o = 0; o < REC_HELPER_STRIDE * REC_H_COUNT; o += 4) uc_mem_write(uc, HELPERS + o, slot, 4);
 	uc_mem_map(uc, CTX_ADDR, 0x10000, UC_PROT_ALL);
-	uc_mem_map(uc, HSTACK, 0x10000, UC_PROT_ALL);
-	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
 	uc_hook hh;
 	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) hook, NULL, HELPERS, HELPERS + REC_HELPER_STRIDE * REC_H_COUNT - 1);
 	g->native_ready = native_ready;
@@ -415,6 +554,29 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 
 void gba_rec_uc_report(void) {
 	if (!native_on) return;
+	if (native_on == 2) {
+		printf("native (rt): %llu entries, exits: checkpoint %llu, interp %llu, miss %llu, swi %llu; %llu slow calls\n",
+		       (unsigned long long) rt.st.entries, (unsigned long long) rt.st.exits[REC_EX_CKPT],
+		       (unsigned long long) rt.st.exits[REC_EX_INTERP], (unsigned long long) rt.st.exits[REC_EX_MISS],
+		       (unsigned long long) rt.st.exits[REC_EX_SWI], (unsigned long long) rt.st.slow);
+		for (int i = 0; i < rt.n_miss; ++i) printf("  recipe miss %08x x%u\n", rt.miss_pc[i], rt.miss_n[i]);
+		if (getenv("GBA_RT_SLOW_HIST")) {
+			static const char *ops[] = { "ld8", "ld16r", "lds8", "lds16", "ld32r", "ld32a", "st8", "st16", "st32",
+			                             "swi", "push", "pop", "poppc" };
+			for (int op = 0; op <= REC_OP_POPPC; ++op) {
+				for (int r = 0; r < 17; ++r) {
+					if (slow_hist[op][r]) printf("  slow %-6s region %2x: %llu\n", ops[op], r, (unsigned long long) slow_hist[op][r]);
+				}
+			}
+			for (int i = 0; i < n_hot; ++i) {
+				if (hot_n[i] > 1000) printf("  io %03x read at guest %08x: %u\n", hot_io, guest_of_host(hot_site[i] & ~1u), hot_n[i]);
+			}
+			for (int i = 0; i < 0x200; ++i) {
+				if (io_hist[i][0] + io_hist[i][1] > 1000) printf("  io %03x: %u loads, %u stores\n", i * 2, io_hist[i][0], io_hist[i][1]);
+			}
+		}
+		return;
+	}
 	printf("native: %llu entries, exits: checkpoint %llu, interp %llu, miss %llu, swi %llu; %llu helper calls\n",
 	       (unsigned long long) st.entries, (unsigned long long) st.exits[EX_CKPT],
 	       (unsigned long long) st.exits[EX_INTERP], (unsigned long long) st.exits[EX_MISS],
@@ -427,6 +589,10 @@ void gba_rec_uc_report(void) {
 
 /* Re-apply the per-run hooks after gba_reset() (which clears them). */
 void gba_rec_uc_attach(gba_t *g) {
+	if (native_on == 2) {
+		gba_rt_attach(&rt, g);
+		return;
+	}
 	attach_segments(g);
 	if (native_on) {
 		g->native_ready = native_ready;

@@ -435,12 +435,29 @@ void gba_run_frame(gba_t *g) {
 	++g->frame;
 }
 
+static gba_rom_map_t flat_map;     /* gba_reset's map of a flat ROM */
+static const gba_rom_map_t *custom_map;
+
+void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map) {
+	custom_map = map;
+	g->rom_map = map;
+}
+
 void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
 	memset(g, 0, offsetof(gba_t, rom));
 	memset(&g->dma, 0, sizeof(*g) - offsetof(gba_t, dma));
 	memset(g->flash, 0xFF, sizeof(g->flash));
 	g->rom = rom;
 	g->rom_size = rom_size;
+	if (!custom_map) {
+		for (uint32_t c = 0; c < 16; ++c) {
+			uint32_t lo = c * GBA_ROM_CHUNK;
+			flat_map.ptr[c] = rom ? rom + lo : NULL;
+			flat_map.len[c] = rom_size > lo ? (rom_size - lo < GBA_ROM_CHUNK ? rom_size - lo : GBA_ROM_CHUNK) : 0;
+			flat_map.fill[c] = 0;   /* never read: past rom_size is open bus */
+		}
+	}
+	g->rom_map = custom_map ? custom_map : &flat_map;
 	gba_bios_init(g);
 	gba_cpu_reset(g);
 	gba_io16_set(g, REG_KEYINPUT, 0x3FF);
