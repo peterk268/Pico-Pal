@@ -420,7 +420,13 @@ void gba_run_frame(gba_t *g) {
 		}
 		run_cycles(g, GBA_CYCLES_HDRAW);
 		if (line < 160) {
-			gba_ppu_render_line(g, line);
+			if (gba_prof_now) { /* device benchmark: time spent drawing */
+				uint32_t t0 = gba_prof_now();
+				gba_ppu_render_line(g, line);
+				gba_prof_ppu += gba_prof_now() - t0;
+			} else {
+				gba_ppu_render_line(g, line);
+			}
 			gba_ppu_affine_line_step(g);
 		}
 		if (gba_io16(g, REG_DISPSTAT) & 0x10) {
@@ -435,8 +441,16 @@ void gba_run_frame(gba_t *g) {
 	++g->frame;
 }
 
+uint32_t (*gba_prof_now)(void);
+uint32_t gba_prof_ppu;
+
 static gba_rom_map_t flat_map;     /* gba_reset's map of a flat ROM */
 static const gba_rom_map_t *custom_map;
+
+void gba_set_memory(gba_t *g, uint8_t *ewram, uint8_t *flash) {
+	g->ewram = ewram;
+	g->flash = flash;
+}
 
 void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map) {
 	custom_map = map;
@@ -446,7 +460,8 @@ void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map) {
 void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
 	memset(g, 0, offsetof(gba_t, rom));
 	memset(&g->dma, 0, sizeof(*g) - offsetof(gba_t, dma));
-	memset(g->flash, 0xFF, sizeof(g->flash));
+	memset(g->ewram, 0, GBA_EWRAM_SIZE);
+	memset(g->flash, 0xFF, GBA_FLASH_SIZE);
 	g->rom = rom;
 	g->rom_size = rom_size;
 	if (!custom_map) {

@@ -45,7 +45,7 @@ void gba_flash_write(gba_t *g, uint32_t a, uint8_t v) {
 		if (f->erase_armed) {
 			f->erase_armed = 0;
 			if (a == 0x5555 && v == 0x10) {
-				memset(g->flash, 0xFF, sizeof(g->flash));
+				memset(g->flash, 0xFF, GBA_FLASH_SIZE);
 				f->dirty = 1;
 				return;
 			}
@@ -103,6 +103,19 @@ static void rtc_fill_time(gba_t *g) {
 	g->rtc.out[6] = bcd(tm.tm_sec);
 }
 
+/* timegm() without the libc dependency (newlib on the device has none):
+ * days since 1970-01-01 from the civil date (Howard Hinnant's algorithm) */
+static time_t utc_seconds(const struct tm *tm) {
+	int y = tm->tm_year + 1900, m = tm->tm_mon + 1, d = tm->tm_mday;
+	y -= m <= 2;
+	int era = (y >= 0 ? y : y - 399) / 400;
+	int yoe = y - era * 400;
+	int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+	int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	int64_t days = (int64_t) era * 146097 + doe - 719468;
+	return (time_t) (days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
+}
+
 /* the game wrote a date/time: keep the host clock, move the offset */
 static void rtc_set_time(gba_t *g, const uint8_t *in, int full) {
 	time_t host = (time_t) gba_host_unix_time();
@@ -119,7 +132,7 @@ static void rtc_set_time(gba_t *g, const uint8_t *in, int full) {
 	tm.tm_hour = from_bcd(hms[0] & 0x3F);
 	tm.tm_min = from_bcd(hms[1]);
 	tm.tm_sec = from_bcd(hms[2]);
-	time_t want = timegm(&tm);
+	time_t want = utc_seconds(&tm);
 	g->rtc.time_offset = (uint32_t) (int32_t) (want - host);
 }
 

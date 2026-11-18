@@ -181,6 +181,13 @@
 #ifndef GG_BENCH
 #define GG_BENCH 0
 #endif
+// Emerald benchmark (gba_bench.h, docs/gba-emerald.md section 11): with 1,
+// holding LEFT at power-on loads GBA/emerald.pp into the flash slot and
+// GBA/*.gba into PSRAM/flash, then runs the game blind and prints frame timing
+// every 5 s. Writes flash from 4.75 MB up. Debug only -- 0 in normal builds.
+#ifndef GBA_BENCH
+#define GBA_BENCH 0
+#endif
 // NES frame timing (nes_core.h): 1 prints the emulated-frame time, avg and max
 // in us out of the 16 735 us a frame has, every 300 frames while a NES game
 // runs. Debug only; 0 in normal builds.

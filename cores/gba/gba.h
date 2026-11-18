@@ -208,17 +208,19 @@ typedef struct gba {
 	gba_cpu_t cpu;
 
 	uint8_t  bios[GBA_BIOS_SIZE];
-	uint8_t  ewram[GBA_EWRAM_SIZE];
 	uint8_t  iwram[GBA_IWRAM_SIZE];
 	uint8_t  io[GBA_IO_SIZE];
 	uint8_t  pal[GBA_PAL_SIZE];
 	uint8_t  vram[GBA_VRAM_SIZE];
 	uint8_t  oam[GBA_OAM_SIZE];
-	uint8_t  flash[GBA_FLASH_SIZE];
 
 	const uint8_t *rom;           /* flat ROM (host tools); reads go through rom_map */
 	uint32_t rom_size;
 	const gba_rom_map_t *rom_map;
+	/* the two big blocks live outside the struct (the device keeps them in
+	 * PSRAM, the rest in SRAM): gba_set_memory() before gba_reset() */
+	uint8_t *ewram;               /* GBA_EWRAM_SIZE */
+	uint8_t *flash;               /* GBA_FLASH_SIZE, the save chip */
 
 	gba_dma_t   dma[4];
 	gba_timer_t timer[4];
@@ -282,6 +284,7 @@ typedef struct gba {
 /* ---------------------------------------------------------------- API */
 void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size);
 void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map);  /* kept across reset and state loads */
+void gba_set_memory(gba_t *g, uint8_t *ewram, uint8_t *flash);   /* before gba_reset; kept likewise */
 void gba_run_frame(gba_t *g);                 /* one full 228-line frame */
 
 /* memory (GBA addresses; the CPU and the recompiled code use these) */
@@ -343,6 +346,10 @@ void gba_state_save(const gba_t *g, uint8_t *buf);
 int  gba_state_load(gba_t *g, const uint8_t *buf, size_t len);  /* 0 = ok */
 
 /* host hooks (provided by the harness / front end) */
+/* profiling (device benchmark): when set, gba_run_frame adds the time spent
+ * in gba_ppu_render_line to gba_prof_ppu, in gba_prof_now() units */
+extern uint32_t (*gba_prof_now)(void);
+extern uint32_t gba_prof_ppu;
 uint32_t gba_host_unix_time(void);
 void gba_host_log(const char *fmt, ...);
 

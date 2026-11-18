@@ -7,46 +7,6 @@
 
 static gba_rt_t *rt;   /* the running instance (the helpers only pass ctx) */
 
-#define HASH(key, mask) ((((key) * 0x9E3779B1u) >> 12) & (mask))   /* = gba_rt_m33.S */
-
-/* ---------------------------------------------------------------- dispatch table */
-static void each_entry(const gba_rec_t *rec, void (*fn)(void *, uint32_t, uint32_t), void *arg) {
-	for (int si = 0; si < rec->nseg; ++si) {
-		const gba_rec_seg_t *s = &rec->seg[si];
-		uint32_t n = (s->hi - s->lo) >> 1;
-		for (uint32_t i = 0; i < n; ++i) {
-			if (!((s->allowed[i >> 3] >> (i & 7)) & 1) || !s->map[i]) continue;
-			uint32_t pc_t = (s->lo + 2 * i) | ((s->thumb[i >> 3] >> (i & 7)) & 1);
-			uint32_t host = gba_rec_lookup(rec, pc_t);   /* 0 for a misaligned ARM pc */
-			if (host) fn(arg, pc_t, host);
-		}
-	}
-}
-
-static void count_fn(void *arg, uint32_t pc_t, uint32_t host) { (void) pc_t; (void) host; ++*(uint32_t *) arg; }
-
-uint32_t gba_rt_dispatch_slots(const gba_rec_t *rec) {
-	uint32_t n = 0, slots = 1024;
-	each_entry(rec, count_fn, &n);
-	while (slots * 3 < n * 4) slots *= 2;   /* at most 75% full (Emerald: 78.6k in 128k slots, 1 MB) */
-	return slots;
-}
-
-typedef struct { uint32_t *t, mask; } fill_t;
-static void fill_fn(void *arg, uint32_t pc_t, uint32_t host) {
-	fill_t *f = arg;
-	uint32_t i = HASH(pc_t, f->mask);
-	while (f->t[2 * i]) i = (i + 1) & f->mask;
-	f->t[2 * i] = pc_t;
-	f->t[2 * i + 1] = host | 1;
-}
-
-void gba_rt_build_dispatch(const gba_rec_t *rec, uint32_t *table, uint32_t slots) {
-	memset(table, 0, (size_t) slots * 8);
-	fill_t f = { table, slots - 1 };
-	each_entry(rec, fill_fn, &f);
-}
-
 /* ---------------------------------------------------------------- state */
 static void ctx_from_g(gba_rec_ctx_t *c, const gba_t *g) {
 	for (int i = 0; i < 8; ++i) c->gr[i] = g->cpu.r[i];
@@ -174,7 +134,7 @@ static void enter_native(gba_t *g, uint32_t pc_t) {
 	c->exit_reason = REC_EX_NONE;
 	gpio_refresh(rt);
 	++rt->st.entries;
-	rt->exec(c, gba_rec_lookup(rt->rec, pc_t) | 1);
+	rt->exec(c, gba_pp_lookup(rt->pp, rt->img, pc_t));
 	g_from_ctx(g, c);
 	uint32_t pc = c->exit_pc & ~1u;
 	int thumb = c->exit_pc & 1;
@@ -183,8 +143,11 @@ static void enter_native(gba_t *g, uint32_t pc_t) {
 	if (c->exit_reason < 5) ++rt->st.exits[c->exit_reason];
 	if (c->exit_reason == REC_EX_INTERP) {
 		g->native_skip_pc = pc;   /* in gba_t so save states stay exact */
-	} else if (c->exit_reason == REC_EX_MISS && gba_rec_lookup(rt->rec, c->exit_pc)) {
-		note_miss(rt, c->exit_pc);   /* a translated target the recipe doesn't allow: a gap */
+	} else if (c->exit_reason == REC_EX_MISS) {
+		/* a refused target inside translated code = a recipe gap (BIOS etc. is expected) */
+		for (uint32_t i = 0; i < rt->pp->nseg; ++i) {
+			if (pc >= rt->pp->seg[i].lo && pc < rt->pp->seg[i].hi) note_miss(rt, c->exit_pc);
+		}
 	}
 }
 
@@ -193,7 +156,7 @@ static int native_ready(gba_t *g, uint32_t pc_t) {
 		g->native_skip_pc = 0;
 		return 0;
 	}
-	return (pc_t & ~1u) != rt->rec->idle_pc && gba_rec_lookup(rt->rec, pc_t) != 0;
+	return (pc_t & ~1u) != rt->pp->idle_pc && gba_pp_lookup(rt->pp, rt->img, pc_t) != 0;
 }
 
 static int32_t rt_run(gba_t *g, int32_t cycles) {
@@ -238,22 +201,28 @@ static void ld_region(gba_rec_ctx_t *c, int r, uint32_t base, uint32_t mask, uin
 	for (int k = 0; k < 16; ++k) region(&c->ld[r * 16 + k], base, mask, split, delta);
 }
 
-void gba_rt_init(gba_rt_t *t, gba_t *g, const gba_rec_t *rec, gba_rec_ctx_t *ctx, uint32_t *disp, uint32_t disp_slots,
-                 const gba_rt_addrs_t *a, gba_rt_exec_fn exec) {
+uint32_t gba_rt_entry(const gba_pp_hdr_t *pp, const uint8_t *img, int idx) {
+	uint32_t off;
+	memcpy(&off, img + pp->blob_off + 4u * (uint32_t) idx, 4);
+	return pp->base + pp->blob_off + off;
+}
+
+void gba_rt_init(gba_rt_t *t, gba_t *g, const uint8_t *img, gba_rec_ctx_t *ctx, const gba_rt_addrs_t *a,
+                 gba_rt_exec_fn exec) {
+	const gba_pp_hdr_t *pp = (const gba_pp_hdr_t *) (const void *) img;
 	memset(t, 0, sizeof(*t));
 	t->g = g;
-	t->rec = rec;
+	t->pp = pp;
+	t->img = img;
 	t->ctx = ctx;
 	t->exec = exec;
-	t->disp = disp;
-	t->disp_n = disp_slots;
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->slow = a->slow;
-	ctx->disp_table = a->disp;
-	ctx->disp_mask = disp_slots - 1;
+	ctx->disp_table = pp->base + pp->disp_off;
+	ctx->disp_mask = pp->disp_slots - 1;
 
-	/* guest RAM and video memory, straight into the gba_t */
-	uint32_t ew = a->g + (uint32_t) offsetof(gba_t, ewram), iw = a->g + (uint32_t) offsetof(gba_t, iwram);
+	/* guest RAM and video memory, straight into the gba_t and EWRAM */
+	uint32_t ew = a->ewram, iw = a->g + (uint32_t) offsetof(gba_t, iwram);
 	uint32_t pal = a->g + (uint32_t) offsetof(gba_t, pal), vram = a->g + (uint32_t) offsetof(gba_t, vram);
 	uint32_t oam = a->g + (uint32_t) offsetof(gba_t, oam);
 	ld_region(ctx, 2, ew, GBA_EWRAM_SIZE - 1, 0, 0);
@@ -283,7 +252,7 @@ void gba_rt_init(gba_rt_t *t, gba_t *g, const gba_rec_t *rec, gba_rec_ctx_t *ctx
 			/* slow */
 		} else if (len == GBA_ROM_CHUNK) {
 			e = (gba_rt_region_t) { at, GBA_ROM_CHUNK - 1, 0, 0 };
-		} else if (len && m->fill[c] == 0 && a->zero && GBA_ROM_CHUNK - len <= a->zero_len) {
+		} else if (len && m->fill[c] == 0 && a->zero && GBA_ROM_CHUNK - len <= pp->zero_len) {
 			e = (gba_rt_region_t) { a->zero - len, GBA_ROM_CHUNK - 1, len, at - (a->zero - len) };
 		}
 		for (int r = 8; r <= 0xC; r += 2) ctx->ld[r * 16 + c] = e;
@@ -298,12 +267,11 @@ void gba_rt_init(gba_rt_t *t, gba_t *g, const gba_rec_t *rec, gba_rec_ctx_t *ctx
 }
 
 void gba_rt_attach(gba_rt_t *t, gba_t *g) {
-	const gba_rec_t *rec = t->rec;
-	g->n_ckpt_seg = rec->nseg;
-	for (int i = 0; i < rec->nseg; ++i) {
-		g->ckpt_seg[i].lo = rec->seg[i].lo;
-		g->ckpt_seg[i].hi = rec->seg[i].hi;
-		g->ckpt_seg[i].bits = rec->seg[i].ckpt;
+	g->n_ckpt_seg = (int) t->pp->nseg;
+	for (uint32_t i = 0; i < t->pp->nseg; ++i) {
+		g->ckpt_seg[i].lo = t->pp->seg[i].lo;
+		g->ckpt_seg[i].hi = t->pp->seg[i].hi;
+		g->ckpt_seg[i].bits = t->img + t->pp->seg[i].ckpt_off;
 	}
 	g->native_ready = native_ready;
 	g->cpu_run = rt_run;

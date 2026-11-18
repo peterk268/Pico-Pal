@@ -1,0 +1,75 @@
+/* Emerald ".pp" image: everything the device runtime needs to run the
+ * recompiled game, in one blob that is written to a flash slot and runs from
+ * there. In-house code (GPLv3). docs/gba-emerald.md section 11.
+ *
+ *   header (GBA_PP_HDR bytes)
+ *   helper blob (gba_rt_m33.S, position independent; the code BLs into it)
+ *   code (gba_rec.c output, linked for base + code_off)
+ *   dispatch hash: slots x {key, host | 1}; key = guest pc | T, key 0 = empty.
+ *     Allowed entries are dispatchable; checkpoint-only entries carry bit 31
+ *     (never matches a guest address) and only serve "is there native code
+ *     here" for the interpreter.
+ *   per segment: the interpreter's checkpoint bitmap (1 bit per halfword)
+ *
+ * The image depends on its run address (base) only through the dispatch
+ * hash's absolute host addresses and the code's link address, so it is
+ * rebuilt when the slot moves, the recipe changes or the helper blob changes
+ * (header fields), never because the firmware around it was rebuilt.
+ * Made by the host tool from the user's own ROM today (gba_host --pp-out);
+ * by the on-device translator later, which must produce the same bytes.
+ */
+#ifndef GBA_PP_H
+#define GBA_PP_H
+
+#include <stdint.h>
+#include "gba_rec.h"
+
+#define GBA_PP_MAGIC   0x4D455050u   /* "PPEM" */
+#define GBA_PP_VERSION 1
+#define GBA_PP_HDR     512u
+#define GBA_PP_CKPT_ONLY 0x80000000u /* dispatch-hash key flag */
+
+typedef struct {
+	uint32_t lo, hi;        /* guest range */
+	uint32_t ckpt_off;      /* bitmap, (hi - lo) / 2 bits */
+} gba_pp_seg_t;
+
+typedef struct {
+	uint32_t magic, version, hdr_size, total_size;
+	uint32_t base;          /* address the image runs at */
+	uint32_t crc;           /* CRC-32 of bytes [hdr_size, total_size) */
+	uint8_t  rom_sha1[20];  /* the ROM the code came from (the recipe's SHA1) */
+	uint32_t recipe_crc;
+	uint32_t blob_crc;      /* the helpers the code calls; must match the firmware's */
+	uint32_t blob_off, blob_len;
+	uint32_t code_off, code_len;
+	uint32_t disp_off, disp_slots;
+	uint32_t idle_pc;
+	uint32_t nseg;
+	gba_pp_seg_t seg[REC_MAX_SEG];
+	uint32_t rom_len[16];   /* the ROM's stored chunks (gba_rom_map_t) */
+	uint8_t  rom_fill[16];
+	uint32_t zero_len;      /* zero block the chunk tails need */
+	uint32_t n_allowed, n_ckpt_only;
+} gba_pp_hdr_t;
+
+uint32_t gba_pp_crc32(uint32_t crc, const void *p, uint32_t len);
+
+/* where the code starts for a given blob size (the translator links the code
+ * at base + this and the helpers at base + GBA_PP_HDR + table offsets) */
+uint32_t gba_pp_code_off(uint32_t blob_len);
+
+/* build an image from a finished translation (rec->host_base must be base +
+ * gba_pp_code_off(blob_len)). Returns a malloc'd image, NULL on failure. */
+uint8_t *gba_pp_build(const gba_rec_t *rec, const uint8_t *blob, uint32_t blob_len, uint32_t base,
+                      const uint8_t rom_sha1[20], uint32_t recipe_crc, const uint32_t rom_len[16],
+                      const uint8_t rom_fill[16], uint32_t zero_len, uint32_t *out_len);
+
+/* the header if img is a complete, intact image (check_crc: also the CRC) */
+const gba_pp_hdr_t *gba_pp_check(const uint8_t *img, uint32_t len, int check_crc);
+
+/* guest pc|T -> host address | 1 from the image's hash (allowed and
+ * checkpoint entries); 0 if none */
+uint32_t gba_pp_lookup(const gba_pp_hdr_t *h, const uint8_t *img, uint32_t pc_t);
+
+#endif

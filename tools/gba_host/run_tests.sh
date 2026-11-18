@@ -4,7 +4,8 @@
 # (tools/gba_recipe/run_gate.sh --no-run makes it) and Homebrew's unicorn.
 #
 #  1. bit-exactness: the recompiled Thumb-2 (Unicorn Cortex-M33; --rec with
-#     hooked helpers, --rt with the device's assembly helpers + C runtime) and
+#     hooked helpers, --pp: the device's .pp image with its assembly helpers +
+#     the C runtime) and
 #     the interpreter in checkpoint mode must print identical state hashes on
 #     the boot script (every frame), the 17.6k-frame new-game script (every 60)
 #     and the battle script (every 30)
@@ -24,13 +25,27 @@ sh "$HERE/build.sh" > /dev/null || { echo "BUILD FAILED"; exit 1; }
 cd "$ROOT"   # scripts write screenshots relative to the repo root
 mkdir -p "$HERE/out"
 
+# the device image (.pp): built twice it must be byte-identical (the future
+# on-device translator is checked against it the same way), then the "pp"
+# runs below execute that saved image with no recipe and no translator
+PP="$HERE/out/emerald.pp"
+"$BIN" "$ROM" "$HERE/boot.script" --rt "$RECIPE" --pp-out "$PP" > /dev/null 2>&1
+"$BIN" "$ROM" "$HERE/boot.script" --rt "$RECIPE" --pp-out "$TMP/again.pp" > /dev/null 2>&1
+if [ -s "$PP" ] && cmp -s "$PP" "$TMP/again.pp"; then
+	echo "PASS image: $(($(wc -c < "$PP") / 1024)) KB .pp, deterministic"
+else
+	echo "FAIL image: .pp missing or not deterministic"; fail=1
+fi
+
 check() { # name script hash_every [extra args]
 	local extra=("${@:4}")   # bash 3.2 + set -u: expand an empty array with ${a[@]+...}
 	"$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.ref"
 	local n mode
 	n=$(wc -l < "$TMP/$1.ref" | tr -d ' ')
-	for mode in rec rt; do
-		"$BIN" "$ROM" "$2" --$mode "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.$mode"
+	for mode in rec pp; do
+		local src="$RECIPE"
+		[ $mode = pp ] && src="$PP"
+		"$BIN" "$ROM" "$2" --$mode "$src" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.$mode"
 		if [ "$n" -gt 0 ] && cmp -s "$TMP/$1.ref" "$TMP/$1.$mode"; then
 			echo "PASS $1 ($mode): $n state hashes identical to the interpreter"
 		else
@@ -50,7 +65,7 @@ else
 fi
 
 # save states: save, play, load, replay must be bit-identical (picture, RAM, sound)
-for mode in "" "--rec $RECIPE" "--rt $RECIPE"; do
+for mode in "" "--rec $RECIPE" "--pp $PP"; do
 	out=$("$BIN" "$ROM" "$HERE/state.script" $mode 2> /dev/null | grep '^statetest')
 	label=${mode%% *}; label=${label#--}; label=${label:-interpreter}
 	if [ -n "$out" ] && ! echo "$out" | grep -q FAIL; then
