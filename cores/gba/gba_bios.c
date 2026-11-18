@@ -246,7 +246,7 @@ static void obj_affine_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t n, uin
 }
 
 static void register_ram_reset(gba_t *g, uint32_t f) {
-	if (f & 0x01) memset(g->ewram, 0, sizeof(g->ewram));
+	if (f & 0x01) memset(g->ewram, 0, GBA_EWRAM_SIZE);
 	if (f & 0x02) memset(g->iwram, 0, sizeof(g->iwram) - 0x200);
 	if (f & 0x04) memset(g->pal, 0, sizeof(g->pal));
 	if (f & 0x08) memset(g->vram, 0, sizeof(g->vram));

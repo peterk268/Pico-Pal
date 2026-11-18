@@ -14,6 +14,7 @@
 #include "../../cores/gba/gba_rec.h"
 #include "../../cores/gba/gba_recipe.h"
 #include "../../cores/gba/gba_rt.h"
+#include "../../cores/gba/gba_pp.h"
 #include "out/gba_rt_blob.h"   /* gba_rt_m33.S assembled by build.sh */
 
 #include <unicorn/unicorn.h>
@@ -21,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HOST_CODE 0x10000000u
+#define HOST_CODE 0x10000000u   /* hook mode only */
 #define HELPERS   0x0FFF0000u   /* hook mode: slots; --rt: the assembly blob */
 #define CTX_ADDR  0x0FFE0000u
 #define HSTACK    0x0FF00000u
@@ -29,7 +30,10 @@
 #define GT_ADDR   0x20000000u   /* the gba_t */
 #define ROMV_ADDR 0x60000000u   /* the ROM's stored chunks, packed (as on the device) */
 #define ZERO_ADDR 0x68000000u   /* zero block for the chunks' zero tails */
-#define DISP_ADDR 0x70000000u   /* dispatch table */
+#define EW_ADDR   0x21000000u   /* EWRAM (outside the gba_t, as on the device) */
+/* the image runs where the device's flash slot is (XIP + 4.75 MB), so a
+ * host-built .pp is byte-identical to what the device would run */
+#define GBA_PP_BASE 0x104C0000u
 
 enum { EX_NONE, EX_CKPT, EX_MISS, EX_INTERP, EX_SWI };
 
@@ -160,11 +164,20 @@ static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 	(void) user;
 	uint32_t off = (uint32_t) (addr - HELPERS);
 	int h = (int) (off / REC_HELPER_STRIDE);
-	uint32_t k = (REC_HELPER_STRIDE - 4 - off % REC_HELPER_STRIDE) / 4;  /* entry k = helper - 4k */
-	if (k) wr(UC_ARM_REG_R9, rd(UC_ARM_REG_R9) - k);  /* cycles folded into this entry */
+	int32_t back = (int32_t) (REC_HELPER_STRIDE - 4 - off % REC_HELPER_STRIDE) / 4;   /* slots below the helper */
+	int32_t k = back <= REC_FOLD_MAX ? back : -(back - 32);   /* = gba_rec_helper_entry */
+	if (k) wr(UC_ARM_REG_R9, rd(UC_ARM_REG_R9) - (uint32_t) k);  /* cycles folded into this entry */
 	uint32_t a = rd(UC_ARM_REG_R12);
-	int io = (a >> 24) == 4;
 	uint32_t site = rd(UC_ARM_REG_LR) & ~1u;  /* inline data after the BL, for those that have it */
+	int based = h >= REC_H_BASED && h < REC_H_BASED + 6 * 9;
+	if (based) { /* BL; .hword offset: address = r<b> + offset, return past it */
+		static const int generic[6] = { REC_H_LD8, REC_H_LD16R, REC_H_LD32R, REC_H_ST8, REC_H_ST16, REC_H_ST32 };
+		int b = (h - REC_H_BASED) % 9;
+		a = rd(b == 8 ? UC_ARM_REG_R8 : low_regs[b]) + mem16(site);
+		h = generic[(h - REC_H_BASED) / 9];
+		wr(UC_ARM_REG_LR, (site + 2) | 1);   /* the slot's bx lr returns past the offset */
+	}
+	int io = (a >> 24) == 4;
 	++st.helper_calls;
 	switch (h) {
 	case REC_H_CHECK: {
@@ -349,17 +362,19 @@ static void attach_segments(gba_t *g) {
 static void print_line(const char *line) { fprintf(stderr, "%s\n", line); }
 
 /* ---------------------------------------------------------------- --rt mode
- * The device runtime itself: gba_rt.c (C) + the gba_rt_m33.S blob. Guest
- * memory, the context and the dispatch table are host memory mapped into
- * Unicorn by pointer, so the C side and the assembly share them as on the
- * device. Only the C call behind ctx->slow is a hook. */
+ * The device runtime itself: gba_rt.c (C) + the gba_rt_m33.S blob, run from a
+ * .pp image (gba_pp.h) mapped at its flash-slot address. Guest memory, the
+ * context and the image are host memory mapped into Unicorn by pointer, so
+ * the C side and the assembly share them as on the device. Only the C call
+ * behind ctx->slow is a hook. */
 static gba_rt_t rt;
 static gba_rec_ctx_t *rt_ctx;
+static uint8_t *rt_img;
 
-static uint32_t blob_entry(int i) {
+static uint32_t blob_off(int i) {   /* entry i of the built-in blob's table */
 	uint32_t v;
 	memcpy(&v, gba_rt_blob_bin + 4 * i, 4);
-	return HELPERS + v;
+	return v;
 }
 
 static uint64_t slow_hist[16][17];   /* [op][region] (region 16 = >= 0x10) */
@@ -367,7 +382,8 @@ static uint32_t io_hist[0x400 / 2][2];   /* I/O accesses by register: [reg][load
 static uint32_t hot_io = 0x10C, hot_site[64], hot_n[64];   /* call sites of one I/O register */
 static int n_hot;
 
-/* guest pc|T of the instruction whose code contains host address h (host tools) */
+/* guest pc|T of the instruction whose code contains host address h (only
+ * when this run translated: not with --pp) */
 static uint32_t guest_of_host(uint32_t h) {
 	uint32_t best = 0, best_pc = 0;
 	for (int si = 0; si < rec.nseg; ++si) {
@@ -401,12 +417,12 @@ static void slow_hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 
 static void uc_exec(gba_rec_ctx_t *c, uint32_t host_pc) {
 	(void) c;
-	uint32_t stop = blob_entry(GBA_RT_STOP);
+	uint32_t stop = gba_rt_entry(rt.pp, rt.img, GBA_RT_STOP);
 	wr(UC_ARM_REG_R0, CTX_ADDR);
 	wr(UC_ARM_REG_R1, host_pc);
 	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
 	wr(UC_ARM_REG_LR, stop | 1);
-	uc_err e = uc_emu_start(uc, blob_entry(GBA_RT_ENTER) | 1, stop, 0, 0);
+	uc_err e = uc_emu_start(uc, gba_rt_entry(rt.pp, rt.img, GBA_RT_ENTER) | 1, stop, 0, 0);
 	if (e != UC_ERR_OK || (rd(UC_ARM_REG_PC) & ~1u) != stop) {
 		fprintf(stderr, "rt: native run failed (host pc %08x, host sp %08x): %s\n", rd(UC_ARM_REG_PC),
 		        rd(UC_ARM_REG_SP), uc_strerror(e));
@@ -432,18 +448,52 @@ static void *map_ptr(uint32_t addr, size_t size, void *p) {
 	return p;
 }
 
-static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
-	if (gba_rt_blob_bin_len > 0x10000) return -1;
-	uc_mem_write(uc, HELPERS, gba_rt_blob_bin, gba_rt_blob_bin_len);
-	rt_ctx = map_ptr(CTX_ADDR, sizeof(gba_rec_ctx_t), NULL);
+static uint8_t *read_all(const char *path, uint32_t *len) {
+	FILE *f = fopen(path, "rb");
+	if (!f) return NULL;
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t *b = malloc((size_t) n + 1);
+	if (!b || fread(b, 1, (size_t) n, f) != (size_t) n) {
+		fclose(f);
+		free(b);
+		return NULL;
+	}
+	fclose(f);
+	*len = (uint32_t) n;
+	return b;
+}
+
+/* img: a checked image (host copy). Maps it at its base and starts gba_rt. */
+static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const uint8_t *img_src, uint32_t img_len) {
+	const gba_pp_hdr_t *pp = gba_pp_check(img_src, img_len, 1);
+	if (!pp) {
+		fprintf(stderr, "rt: not a valid .pp image\n");
+		return -1;
+	}
+	if (pp->blob_crc != gba_pp_crc32(0, gba_rt_blob_bin, gba_rt_blob_bin_len)) {
+		fprintf(stderr, "rt: the image was made for other helpers (gba_rt_m33.S changed): rebuild it\n");
+		return -1;
+	}
 	/* the ROM as the device stores it: each 1 MB chunk without its fill tail,
 	 * packed; the C core reads the same bytes through the same map */
 	static gba_rom_map_t map;
 	uint32_t zero_len = gba_rt_rom_layout(rom, rom_size, map.len, map.fill), packed = 0;
+	if (zero_len != pp->zero_len || memcmp(map.len, pp->rom_len, sizeof(map.len)) ||
+	    memcmp(map.fill, pp->rom_fill, sizeof(map.fill))) {
+		fprintf(stderr, "rt: the image was made for another ROM\n");
+		return -1;
+	}
+	rt_img = map_ptr(pp->base, pp->total_size, NULL);
+	if (!rt_img) return -1;
+	memcpy(rt_img, img_src, pp->total_size);
+	pp = (const gba_pp_hdr_t *) (const void *) rt_img;
+	rt_ctx = map_ptr(CTX_ADDR, sizeof(gba_rec_ctx_t), NULL);
 	for (int c = 0; c < 16; ++c) packed += (map.len[c] + 15) & ~15u;
 	uint8_t *view = map_ptr(ROMV_ADDR, packed ? packed : 1, NULL);
-	gba_rt_addrs_t a = { .g = GT_ADDR, .zero = zero_len ? ZERO_ADDR : 0, .zero_len = zero_len, .disp = DISP_ADDR,
-	                     .slow = blob_entry(GBA_RT_SLOW_TRAP) | 1 };
+	gba_rt_addrs_t a = { .g = GT_ADDR, .ewram = EW_ADDR, .zero = zero_len ? ZERO_ADDR : 0,
+	                     .slow = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP) | 1 };
 	uint32_t at = 0;
 	for (int c = 0; c < 16 && view; ++c) {
 		if (!map.len[c]) continue;
@@ -453,57 +503,72 @@ static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
 		at += (map.len[c] + 15) & ~15u;
 	}
 	gba_set_rom_map(g, &map);
-	uint32_t slots = gba_rt_dispatch_slots(&rec);
-	uint32_t *disp = map_ptr(DISP_ADDR, (size_t) slots * 8, NULL);
 	/* gba_host allocates the gba_t page aligned, rounded up to 16 KB */
-	if (!rt_ctx || !view || !disp || !map_ptr(GT_ADDR, sizeof(gba_t), g)) return -1;
+	if (!rt_ctx || !view || !map_ptr(GT_ADDR, sizeof(gba_t), g) || !map_ptr(EW_ADDR, GBA_EWRAM_SIZE, g->ewram)) return -1;
 	if (zero_len && !map_ptr(ZERO_ADDR, zero_len, NULL)) return -1;
-	gba_rt_build_dispatch(&rec, disp, slots);
+	fprintf(stderr, "rt: image %u KB at %08x: helpers %u B, code %u KB, dispatch %u allowed + %u checkpoint entries "
+	        "in %u slots (%u KB)\n", pp->total_size / 1024, pp->base, pp->blob_len, pp->code_len / 1024, pp->n_allowed,
+	        pp->n_ckpt_only, pp->disp_slots, pp->disp_slots * 8 / 1024);
 	fprintf(stderr, "rt: ROM stored as %u KB in chunks (flat %u KB), zero block %u KB\n", packed / 1024, rom_size / 1024,
 	        zero_len / 1024);
-	uint32_t used = 0;
-	for (uint32_t i = 0; i < slots; ++i) used += disp[2 * i] != 0;
-	fprintf(stderr, "rt: blob %u bytes, dispatch %u entries in %u slots (%u KB)\n", gba_rt_blob_bin_len, used, slots,
-	        slots * 8 / 1024);
-	for (int i = 0; i < rec.nseg; ++i) {
-		uint32_t n = (rec.seg[i].hi - rec.seg[i].lo) >> 1, ck = 0;
-		for (uint32_t k = 0; k < n; ++k) ck += (rec.seg[i].ckpt[k >> 3] >> (k & 7)) & 1;
-		fprintf(stderr, "rt: segment %d %08x-%08x: %u halfwords, %u checkpoint bits set\n", i, rec.seg[i].lo, rec.seg[i].hi, n, ck);
-	}
-	gba_rt_init(&rt, g, &rec, rt_ctx, disp, slots, &a, uc_exec);
+	gba_rt_init(&rt, g, rt_img, rt_ctx, &a, uc_exec);
 	uc_hook hh;
-	uint32_t trap = blob_entry(GBA_RT_SLOW_TRAP);
+	uint32_t trap = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP);
 	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) slow_hook, NULL, trap, trap);
 	return 0;
 }
 
-int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char *recipe_path, int native) {
-	FILE *f = fopen(recipe_path, "rb");
-	if (!f) {
+static int open_unicorn(void) {
+	uc_err e = uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc);
+	if (e) {
+		fprintf(stderr, "uc_open: %s\n", uc_strerror(e));
+		return -1;
+	}
+	uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M33);
+	uc_mem_map(uc, HSTACK, 0x10000, UC_PROT_ALL);
+	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
+	return 0;
+}
+
+int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char *recipe_path, int native,
+                     const char *pp_in, const char *pp_out) {
+	G = g;
+	native_on = native;
+	if (pp_in) { /* run a saved image: no recipe, no translation */
+		uint32_t len;
+		uint8_t *img = read_all(pp_in, &len);
+		if (!img) {
+			fprintf(stderr, "cannot read %s\n", pp_in);
+			return -1;
+		}
+		native_on = 2;
+		int r = open_unicorn() || rt_setup(g, rom, rom_size, img, len);
+		free(img);
+		return r ? -1 : 0;
+	}
+	uint32_t n;
+	uint8_t *blob = read_all(recipe_path, &n);
+	if (!blob) {
 		fprintf(stderr, "cannot open recipe %s\n", recipe_path);
 		return -1;
 	}
-	fseek(f, 0, SEEK_END);
-	long n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	uint8_t *blob = malloc((size_t) n);
-	if (fread(blob, 1, (size_t) n, f) != (size_t) n) {
-		fclose(f);
-		return -1;
-	}
-	fclose(f);
-	if (gba_recipe_parse(&recipe, blob, (uint32_t) n)) {
+	if (gba_recipe_parse(&recipe, blob, n)) {
 		fprintf(stderr, "bad recipe %s\n", recipe_path);
 		return -1;
 	}
+	uint32_t recipe_crc = gba_pp_crc32(0, blob, n);
 	free(blob);
 	memset(&rec, 0, sizeof(rec));
 	rec.rom = rom;
 	rec.rom_size = rom_size;
 	rec.rc = &recipe;
-	rec.host_base = HOST_CODE;
-	for (int h = 0; h < REC_H_COUNT; ++h) {
-		rec.helper[h] = native == 2 ? blob_entry(h) : HELPERS + REC_HELPER_STRIDE * (uint32_t) (h + 1) - 4;
+	if (native == 2) { /* link for the image: helpers in its blob, code after them */
+		uint32_t blob_at = GBA_PP_BASE + GBA_PP_HDR;
+		rec.host_base = GBA_PP_BASE + gba_pp_code_off(gba_rt_blob_bin_len);
+		for (int h = 0; h < REC_H_COUNT; ++h) rec.helper[h] = blob_at + blob_off(h);
+	} else {
+		rec.host_base = HOST_CODE;
+		for (int h = 0; h < REC_H_COUNT; ++h) rec.helper[h] = HELPERS + REC_HELPER_STRIDE * (uint32_t) (h + 1) - 4;
 	}
 	rec.idle_pc = g->idle_pc;
 	if (gba_rec_translate(&rec)) {
@@ -514,9 +579,6 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	        "%u checkpoints, %u interpreter stubs, %u dispatch stubs, %u KB of Thumb-2\n", rec.nseg, rec.n_insn,
 	        rec.n_arm, rec.n_verbatim, rec.n_blocks, rec.n_ckpt, rec.n_interp, rec.n_stub, rec.size / 1024);
 	if (getenv("GBA_REC_SIZES")) gba_rec_size_report(&rec, print_line);
-	G = g;
-	attach_segments(g);
-	native_on = native;
 	const char *tr = getenv("GBA_REC_TRACE");
 	if (tr && sscanf(tr, "%u,%u", &trace_from, &trace_to) == 2) {
 		trace_on = 1;
@@ -525,23 +587,39 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	if (it && sscanf(it, "%llu,%llu", (unsigned long long *) &itrace_from, (unsigned long long *) &itrace_to) == 2) {
 		g->insn_hook = insn_trace;
 	}
+	if (native == 2) {
+		uint32_t len, zl[16];
+		uint8_t fl[16];
+		uint32_t zero_len = gba_rt_rom_layout(rom, rom_size, zl, fl);
+		uint8_t *img = gba_pp_build(&rec, gba_rt_blob_bin, gba_rt_blob_bin_len, GBA_PP_BASE, recipe.sha1, recipe_crc,
+		                            zl, fl, zero_len, &len);
+		if (!img) {
+			fprintf(stderr, "rt: image build failed\n");
+			return -1;
+		}
+		if (pp_out) {
+			FILE *f = fopen(pp_out, "wb");
+			if (!f || fwrite(img, 1, len, f) != len) {
+				fprintf(stderr, "cannot write %s\n", pp_out);
+				return -1;
+			}
+			fclose(f);
+			fprintf(stderr, "rt: wrote %s (%u KB)\n", pp_out, len / 1024);
+		}
+		int r = open_unicorn() || rt_setup(g, rom, rom_size, img, len);
+		free(img);
+		return r ? -1 : 0;
+	}
+	attach_segments(g);
 	if (!native) {
 		if (trace_on) g->native_ready = trace_only_ready;
 		return 0;  /* checkpoint-mode interpreter only: the reference run */
 	}
-	uc_err e = uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc);
-	if (e) {
-		fprintf(stderr, "uc_open: %s\n", uc_strerror(e));
-		return -1;
-	}
-	uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M33);
+	if (open_unicorn()) return -1;
 	uint32_t code_len = (rec.size + 0xFFFF) & ~0xFFFFu;
 	uc_mem_map(uc, HOST_CODE, code_len, UC_PROT_ALL);
 	uc_mem_write(uc, HOST_CODE, rec.code, rec.size);
 	uc_mem_map(uc, HELPERS, 0x10000, UC_PROT_ALL);
-	uc_mem_map(uc, HSTACK, 0x10000, UC_PROT_ALL);
-	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
-	if (native == 2) return rt_setup(g, rom, rom_size);
 	uint16_t slot[2] = { 0x4770, 0xBF00 };  /* bx lr; nop */
 	for (uint32_t o = 0; o < REC_HELPER_STRIDE * REC_H_COUNT; o += 4) uc_mem_write(uc, HELPERS + o, slot, 4);
 	uc_mem_map(uc, CTX_ADDR, 0x10000, UC_PROT_ALL);

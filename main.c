@@ -81,6 +81,7 @@
 #include "imu_dash.h"
 #include "in_game_menu.h"
 #include "gg_bench.h"   /* GG_BENCH: hold SELECT at power-on (settings.h) */
+#include "gba_bench.h"  /* GBA_BENCH: hold LEFT at power-on (settings.h) */
 // After in_game_menu.h (shared menu model + draw_options_list), sd.h (settings
 // dir + bars) and audio.h (the BT connect engine): the Bluetooth device screen.
 #include "bluetooth.h"
@@ -825,6 +826,18 @@ int main(void)
 		bt_app_release_esp();
 #endif
 		gg_bench_run();
+	}
+#endif
+#if GBA_BENCH
+	// Emerald benchmark (gba_bench.h): LEFT held at power-on. Never returns.
+	if (!gpio_read(IOX_B_LEFT)) {
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+		startup_chime_finish();
+#endif
+#if ENABLE_ESP
+		bt_app_release_esp();
+#endif
+		gba_bench_run();
 	}
 #endif
 

@@ -77,6 +77,11 @@ gba_rt_table:
 	.word h_push - gba_rt_table
 	.word h_pop - gba_rt_table
 	.word h_poppc - gba_rt_table
+	.irp k, ld8, ld16r, ld32r, st8, st16, st32
+	.irp b, 0, 1, 2, 3, 4, 5, 6, 7, 8
+	.word h_\k\()_b\b - gba_rt_table
+	.endr
+	.endr
 	.word h_check - gba_rt_table
 	.word h_dispatch - gba_rt_table
 	.word h_exit - gba_rt_table
@@ -85,11 +90,16 @@ gba_rt_table:
 	.word slow_trap - gba_rt_table
 	.word stop_pad - gba_rt_table
 
-/* 31 x "subw r9, r9, #1" before each foldable helper: entry k = helper - 4k */
+/* before each foldable helper: entry k = helper - 4k runs k of the 31
+ * "subw r9, r9, #1"; entries k = -1 / -2 (helper - 132 / - 136) add back */
 .macro LADDER
+	addw	r9, r9, #1            /* helper - 136: k = -2 */
+	addw	r9, r9, #1            /* helper - 132: k = -1 */
+	b.w	9f                    /* helper - 128 */
 	.rept 31
 	subw	r9, r9, #1
 	.endr
+9:
 .endm
 
 /* r12 = guest address -> r1 = host address; clobbers r0, r2, r12.
@@ -131,42 +141,24 @@ gba_rt_table:
 	bl	slow_call
 .endm
 
-/* ------------------------------------------------------------ loads */
-	LADDER
-h_ld8:
-	push	{r0, r1, r2, lr}
-	XLATE	T_LD, 1f
+/* ------------------------------------------------------------ loads and stores
+ * One macro per access kind: r1 = host address in, loads leave r12 = value,
+ * stores write r11. */
+.macro BODY kind
+	.ifc \kind, ld8
 	ldrb.w	r12, [r1]
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_LD8
-	pop	{pc}
-
-	LADDER
-h_ld16r:
-	push	{r0, r1, r2, lr}
-	XLATE	T_LD, 1f
+	.endif
+	.ifc \kind, ld16r
 	bic.w	r2, r1, #1
 	ldrh.w	r12, [r2]
 	and.w	r1, r1, #1
 	lsl.w	r1, r1, #3
 	ror.w	r12, r12, r1          /* odd address: rotated */
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_LD16R
-	pop	{pc}
-
-	LADDER
-h_lds8:
-	push	{r0, r1, r2, lr}
-	XLATE	T_LD, 1f
+	.endif
+	.ifc \kind, lds8
 	ldrsb.w	r12, [r1]
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_LDS8
-	pop	{pc}
-
-	LADDER
-h_lds16:
-	push	{r0, r1, r2, lr}
-	XLATE	T_LD, 1f
+	.endif
+	.ifc \kind, lds16
 	bic.w	r2, r1, #1
 	ldrh.w	r12, [r2]
 	and.w	r1, r1, #1
@@ -174,62 +166,71 @@ h_lds16:
 	add.w	r1, r1, #16
 	lsl.w	r12, r12, #16
 	asr.w	r12, r12, r1          /* odd address: the high byte, sign-extended */
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_LDS16
-	pop	{pc}
-
-	LADDER
-h_ld32r:
-	push	{r0, r1, r2, lr}
-	XLATE	T_LD, 1f
+	.endif
+	.ifc \kind, ld32r
 	bic.w	r2, r1, #3
 	ldr.w	r12, [r2]
 	and.w	r1, r1, #3
 	lsl.w	r1, r1, #3
 	ror.w	r12, r12, r1          /* unaligned: rotated */
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_LD32R
-	pop	{pc}
-
-	LADDER
-h_ld32a:
-	push	{r0, r1, r2, lr}
-	XLATE	T_LD, 1f
+	.endif
+	.ifc \kind, ld32a
 	bic.w	r1, r1, #3
 	ldr.w	r12, [r1]
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_LD32A
-	pop	{pc}
-
-/* ------------------------------------------------------------ stores (r11 = value) */
-	LADDER
-h_st8:
-	push	{r0, r1, r2, lr}
-	XLATE	T_ST8, 1f
+	.endif
+	.ifc \kind, st8
 	strb.w	r11, [r1]
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_ST8
-	pop	{pc}
-
-	LADDER
-h_st16:
-	push	{r0, r1, r2, lr}
-	XLATE	T_ST, 1f
+	.endif
+	.ifc \kind, st16
 	bic.w	r1, r1, #1
 	strh.w	r11, [r1]
-	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_ST16
-	pop	{pc}
-
-	LADDER
-h_st32:
-	push	{r0, r1, r2, lr}
-	XLATE	T_ST, 1f
+	.endif
+	.ifc \kind, st32
 	bic.w	r1, r1, #3
 	str.w	r11, [r1]
+	.endif
+.endm
+
+/* a memory helper: r12 = guest address; or, with base = 0-8, the address is
+ * register r<base> (r8 = guest SP) + the halfword after the BL, and the
+ * helper returns past it */
+.macro MEM name, tab, kind, op, base=-1
+	LADDER
+\name:
+	.if \base >= 0
+	ldrh.w	r12, [lr, #-1]
+	add.w	lr, lr, #2
+	.endif
+	push	{r0, r1, r2, lr}
+	.if \base >= 0
+	add.w	r12, r12, r\base
+	.endif
+	XLATE	\tab, 1f
+	BODY	\kind
 	pop	{r0, r1, r2, pc}
-1:	SLOW	OP_ST32
+1:	SLOW	\op
 	pop	{pc}
+.endm
+
+	MEM	h_ld8, T_LD, ld8, OP_LD8
+	MEM	h_ld16r, T_LD, ld16r, OP_LD16R
+	MEM	h_lds8, T_LD, lds8, OP_LDS8
+	MEM	h_lds16, T_LD, lds16, OP_LDS16
+	MEM	h_ld32r, T_LD, ld32r, OP_LD32R
+	MEM	h_ld32a, T_LD, ld32a, OP_LD32A
+	MEM	h_st8, T_ST8, st8, OP_ST8
+	MEM	h_st16, T_ST, st16, OP_ST16
+	MEM	h_st32, T_ST, st32, OP_ST32
+
+/* base-register forms (REC_H_BASED): BL h_<kind>_b<n>; .hword offset */
+	.irp b, 0, 1, 2, 3, 4, 5, 6, 7, 8
+	MEM	h_ld8_b\b, T_LD, ld8, OP_LD8, \b
+	MEM	h_ld16r_b\b, T_LD, ld16r, OP_LD16R, \b
+	MEM	h_ld32r_b\b, T_LD, ld32r, OP_LD32R, \b
+	MEM	h_st8_b\b, T_ST8, st8, OP_ST8, \b
+	MEM	h_st16_b\b, T_ST, st16, OP_ST16, \b
+	MEM	h_st32_b\b, T_ST, st32, OP_ST32, \b
+	.endr
 
 /* ------------------------------------------------------------ SWI: r12 = number, r11 = next pc | 1 */
 	LADDER
@@ -500,3 +501,7 @@ slow_trap:
 stop_pad:
 	nop
 	nop
+/* end of the blob (the firmware CRCs gba_rt_table .. gba_rt_end against an
+ * image's blob_crc) */
+	.global gba_rt_end
+gba_rt_end:

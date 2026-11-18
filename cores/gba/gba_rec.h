@@ -26,6 +26,8 @@
  *                                   12-15 n = register count), r8 -= 4n
  *   POP *    BL; .hword list        Thumb pop without pc
  *   POPPC *  BL; .hword list        Thumb pop {.., pc}: then dispatches (no return)
+ *   *_B<n> * BL; .hword offset       a load/store at r<n> + offset (n 8 = SP);
+ *                                   loads return r12, stores take r11
  *   CHECK    BL; .word guest PC|T   a checkpoint: leaves native code if r9 <= 0
  *            or an event is pending, else returns past the word
  *   DISPATCH r12 = guest target, bit 0 = Thumb                     (branched to)
@@ -51,16 +53,24 @@
 enum {
 	REC_H_LD8, REC_H_LD16R, REC_H_LDS8, REC_H_LDS16, REC_H_LD32R, REC_H_LD32A,
 	REC_H_ST8, REC_H_ST16, REC_H_ST32,
-	REC_H_SWI, REC_H_CALL, REC_H_PUSH, REC_H_POP, REC_H_POPPC,   /* last foldable */
-	REC_H_CHECK, REC_H_DISPATCH, REC_H_EXIT, REC_H_INTERP,
+	REC_H_SWI, REC_H_CALL, REC_H_PUSH, REC_H_POP, REC_H_POPPC,
+	/* base-register forms: BL; .hword offset, address = r<b> + offset (b 0-7
+	 * = guest r0-r7, 8 = guest SP): REC_H_BASED + kind * 9 + b, kind in
+	 * REC_BK_* order. Last foldable block. */
+	REC_H_BASED,
+	REC_H_CHECK = REC_H_BASED + 6 * 9, REC_H_DISPATCH, REC_H_EXIT, REC_H_INTERP,
 	REC_H_COUNT
 };
-#define REC_H_FOLDABLE  (REC_H_POPPC + 1)  /* helpers with 32 cycle-folding entries */
+enum { REC_BK_LD8, REC_BK_LD16R, REC_BK_LD32R, REC_BK_ST8, REC_BK_ST16, REC_BK_ST32 };
+#define REC_H_FOLDABLE  REC_H_CHECK        /* helpers with cycle-folding entries */
 #define REC_FOLD_MAX    31
-/* Folding entry k of helper h is at helper[h] - 4 * k: each foldable helper is
- * preceded by a ladder of 31 "subw r9, r9, #1", so entering k slots early
- * subtracts exactly k cycles. */
-#define REC_HELPER_STRIDE 128              /* host test layout: bytes per helper */
+#define REC_FOLD_MIN    (-2)
+/* Folding entry k of helper h (gba_rec_helper_entry): each foldable helper is
+ * preceded by a ladder of 31 "subw r9, r9, #1", so entering at helper[h] - 4k
+ * subtracts exactly k cycles. Before the ladder, two "addw r9, r9, #1" and a
+ * B.W to the helper give k = -1 (helper[h] - 132) and k = -2 (helper[h] - 136):
+ * the 2 cycles a not-taken conditional branch hands back. */
+#define REC_HELPER_STRIDE 256              /* host hook layout: bytes per helper (entries to -136) */
 #define REC_CHECK_SIZE  8                  /* BL check + .word: entering past a checkpoint */
 
 /* One region-table entry (used by the device helpers, gba_rt_m33.S): off =
@@ -141,6 +151,8 @@ typedef struct {
 int gba_rec_translate(gba_rec_t *r);                 /* 0 on success */
 /* host address of guest pc|T (bit 0 = Thumb), 0 = not translated in that mode */
 uint32_t gba_rec_lookup(const gba_rec_t *r, uint32_t pc_t);
+/* run address of foldable helper h's entry that first subtracts k cycles */
+uint32_t gba_rec_helper_entry(const gba_rec_t *r, int h, int32_t k);
 int gba_rec_is_allowed(const gba_rec_t *r, uint32_t pc_t);
 void gba_rec_free(gba_rec_t *r);
 /* code size by kind of guest instruction, one line per kind (host tools) */

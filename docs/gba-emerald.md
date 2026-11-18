@@ -142,8 +142,8 @@ Thumb-2, and it uses mostly r0–r7, which leaves host r8–r12 free as scratch.
 | Item | Size |
 |---|---|
 | Flash total | 16 MB |
-| Firmware | ~4.5 MB estimated; **2.69 MB measured** (2026-11-18 `.bin`). The Emerald slot starts at 4 MB |
-| **Free flash** | **~11.5 MB**; **12 MB** from the 4 MB slot start |
+| Firmware | ~4.5 MB (v6 with the BT stack; of it, the embedded ESP32 image `esp-link.bin` is ~1.5 MB). The old 2.69 MB `.bin` predates BT |
+| **Free flash** | **~11.25 MB** with the Emerald slot at 4.75 MB (0x104C0000) |
 | PSRAM free while the game runs | ~7.5 MB |
 | Translated code (estimate from E0: guest Thumb is 1.69 MB; a native M33 compile of the same C is 1.68 MB, before address-translation bloat) | ~3–5 MB |
 | ROM content, trailing 0xFF and two internal 0x00 gaps dropped (E0, measured) | 12.66 MB |
@@ -760,32 +760,121 @@ present.
 - **Interpreter checkpoint bitmap:** segment 0 spans 0x08000000–0x082E952E,
   which is 1.53M halfwords, so **190 KB** of bits.
 
-### Flash and PSRAM budget, recomputed
-| | MB |
+### Flash and PSRAM budget, recomputed (firmware ~4.5 MB with BT)
+| Needs | MB |
 |---|---|
-| Slot (16 MB − 4 MB firmware reserve; firmware is 2.69 MB today) | 12.0 |
-| Translated code | 4.75 |
-| Dispatch hash + checkpoint bitmap | 1.19 |
-| ROM chunks not in PSRAM: PSRAM holds chunks 0–6 (7 MB; EWRAM's 256 KB also moves there), flash holds 7–9, B–E (5.48 MB) + the zero block (0.41 MB) | 5.89 |
-| **Total** | **11.83 of 12.0** |
+| `.pp` image: code 4.39 + helpers 0.02 + dispatch hash 1.0 + checkpoint bitmaps 0.19 | 5.49 |
+| ROM stored in chunks | 12.48 |
+| Zero block for chunk tails | 0.41 |
+| EWRAM + the 128 KB save array (PSRAM, not SRAM) | 0.38 |
+| **Total** | **18.76** |
 
-That is too tight to leave as is. The levers, cheapest first:
-- start the slot at 3.5 MB (+0.5 MB);
-- put the zero block in PSRAM if it has room;
-- literal pools for PC-relative constants (about −200 KB);
-- the `BL helper; .hword opcode` load/store form (about −380 KB, slower).
+| Has | MB |
+|---|---|
+| Flash from the slot at 4.75 MB | 11.25 |
+| PSRAM free during a game (8 MB chip; main pool + the 1.75 MB explicit heap, both usable since chunks are placed one by one) | ~7.5–7.9, **unmeasured** |
+| **Total** | **~18.75–19.15** |
 
-Measure the PSRAM actually free during a game first: the 7.5 MB figure is
-still an estimate.
+**It only just fits, with no firmware growth room.** Levers, biggest first:
+- **Keep the ESP32 image on SD** instead of embedding it in the RP2350
+  firmware. Hash-check it before strap-flashing. That frees ~1.5 MB of flash.
+  It's the user's call: it changes the ESP update path.
+- **The PSRAM figure:** measure it on hardware first (E3 test app).
+- **Literal pools** for PC-relative constants: about −80 KB.
+
+**Code size 4.75 → 4.39 MB (2026-11-18), still bit-exact:**
+- **Thumb conditional branches, 14 → 8 B.** `SUBW (pending + 3)` then
+  `Bcc.W target`: the taken cost is charged first, and the not-taken path owes
+  2 cycles back. Those carry forward as a negative pending into the next flush.
+  - A conditional branch no longer ends a block.
+  - Foldable helpers gained entries k = −1/−2: two `addw r9, #1` + `b.w`
+    before each ladder.
+  - Bcc.W reaches ±1 MB, so it's used only for translated Thumb targets in
+    the same segment; a range overflow fails the translation.
+- **Immediate-offset loads/stores, 10 → 8 B.** `BL h_<kind>_b<n>; .hword
+  offset`, with 6 kinds × base r0–r7/SP = 54 helper variants. The base add
+  moves into the helper, so it's free.
+
+### The `.pp` image (`cores/gba/gba_pp.{h,c}`, 2026-11-18)
+- **Layout:** a 512 B header, the helper blob, the code, the dispatch hash,
+  then the checkpoint bitmaps.
+  - The blob is position independent and sits **inside** the image, with the
+    code BL-ing into it. A firmware rebuild therefore never invalidates a
+    recompile. The header's `blob_crc` must match the firmware's helpers;
+    otherwise rebuild.
+  - The image depends on its run address (`base`, the flash slot) only
+    through the code link address and the hash's absolute host addresses.
+- **The hash also holds 4,923 checkpoint-only entries** (key bit 31, which
+  dispatch never matches). They answer "is there native code here?" for the
+  interpreter, so **the runtime needs only the image**, not the translator's
+  6 MB per-halfword map.
+- **Header fields:** ROM SHA1, recipe CRC, the chunk layout and the zero-block
+  size, plus a CRC-32 of the body.
+- **The host tool makes one from the user's own ROM:**
+  `gba_host ROM SCRIPT --rt RECIPE --pp-out emerald.pp`. It is linked at
+  0x104C0000, so it's byte-identical to what the device would run.
+  - `--pp FILE` runs a saved image with no recipe and no translator.
+  - `run_tests.sh` now checks the image is **deterministic** (built twice,
+    `cmp`), then runs boot, newgame, battle and the state round trips **from
+    the saved image**. ALL PASS.
+
+### The device benchmark (`gba_bench.h`, 2026-11-18)
+This is playbook step 6 ([adding-a-core.md](adding-a-core.md)): `GBA_BENCH`
+in settings.h, **default 0**, with **LEFT held at power-on** as the trigger.
+RIGHT is the GG bench, and UP/DOWN/A/B/START are fast-boot shortcuts.
+
+**How to run it:**
+1. Copy `tools/gba_host/out/emerald.pp` to `GBA/emerald.pp` on the SD card.
+   `run_tests.sh` makes it, or: `gba_host ROM tools/gba_host/boot.script --rt
+   tools/gba_recipe/out/emerald_usa.recipe --pp-out emerald.pp`.
+2. Copy the ROM into `GBA/` too.
+3. Set `GBA_BENCH 1`, build, flash, and hold LEFT while switching on.
+4. Read the USB serial; it reprints every 5 s.
+
+**What it does:**
+- **Writes the image to the flash slot at 0x104C0000.**
+  - Only 64 KB blocks that differ are rewritten, so a second run writes
+    nothing. The CRC is checked afterwards.
+  - It refuses if the image wasn't made for this slot, or if its `blob_crc`
+    doesn't match the firmware's own `gba_rt_table..gba_rt_end`.
+  - It refuses if `__flash_binary_end` reaches the slot.
+  - It refuses if core1 didn't stop. Flash is written only while
+    `shutdown_lcd(false, true)` has reset core1, with interrupts off around
+    each erase/program, from a 64 KB SRAM staging buffer: the source can't be
+    in PSRAM while the QMI is busy.
+- **Loads the ROM chunk by chunk**: PSRAM while `malloc`/`psram_malloc` last,
+  the rest into flash after the image. That tells us what PSRAM really holds.
+- **Puts `gba_t` (227 KB, of which `frame_buf` is 75 KB) in SRAM if it fits**,
+  and EWRAM and the save chip wherever `malloc` puts them. Each is reported.
+- **Runs frames uncapped, with no picture or sound.** The PPU still draws
+  every line into `frame_buf`.
+- **Prints:** frame avg/max in µs out of 16,735; the PPU vs game split (the
+  `gba_prof_now` hook around `gba_ppu_render_line`); native entries and slow
+  calls per frame; and where everything landed.
+- Buttons are mapped, but the run is blind.
+
+**Verified on the PC side:**
+- A normal build is byte-identical in size (2,685,996 B): `--gc-sections`
+  drops the whole GBA core.
+- The bench build links (+58 KB).
+- The firmware's helper blob is **byte-identical** to the host tool's (17,440
+  B), across toolchains 13.3 and 14.2.
+
+**Core changes for the device:**
+- **EWRAM and the save array now live outside `gba_t`**, via
+  `gba_set_memory()`. Save states are now version 2, with both appended.
+- **A portable `timegm`:** newlib has none.
+- **Placement is still TODO:** all of the core runs from flash for now. After
+  the numbers come in, move the PPU/interpreter hot paths and the helper blob
+  to SRAM.
 
 ### Still to do in E3
-1. **`.pp` format.** The code, hash, checkpoint bitmaps, segment table,
-   ROM-chunk layout and the host base address, written by the host tool for
-   the user's own ROM. A loader test in `tools/gba_host` runs the gate from a
-   `.pp` instead of translating.
-2. **Firmware app** (hidden test entry first):
+1. ~~`.pp` format~~: done (above).
+2. **Device benchmark: built, waiting for a hardware run** (`gba_bench.h`, see
+   "The device benchmark" below). The full firmware app comes after it:
    - SHA1 the ROM;
-   - copy the `.pp` into the flash slot;
+   - copy the `.pp` (made by the host tool for now) into the flash slot at
+     0x104C0000;
    - load ROM chunks into PSRAM and flash per the layout;
    - run frames with the PPU on core1;
    - **measure the frame time on hardware** (the user flashes).
@@ -793,7 +882,8 @@ still an estimate.
    guest halfword (6 MB for segment 0) and the code in RAM. On the device:
    - pass 1 lays out sizes and fills a compact map in PSRAM;
    - pass 2 regenerates and streams code to the flash slot.
-   - The gate for it: the bytes must equal the host tool's `.pp`.
+   - The gate for it: the bytes must equal the host tool's `.pp`. The host build
+     is already deterministic.
 4. Device memory plan for `gba_t`: EWRAM in PSRAM; IWRAM, VRAM, palette and
    OAM in SRAM. This makes the region bases per-array rather than one struct;
    the tables already allow it.

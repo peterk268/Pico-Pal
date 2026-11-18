@@ -6,7 +6,9 @@
  *   --ckpt  interpreter in checkpoint mode: the recompiler's timing model
  *   --rec   recompiled Thumb-2 run in Unicorn's Cortex-M33, helpers as hooks
  *   --rt    the same with the device's assembly helpers (gba_rt_m33.S) and
- *           C runtime (gba_rt.c): only the slow path's C call is a hook
+ *           C runtime (gba_rt.c), run from a .pp image (gba_pp.h) at the
+ *           device's flash-slot address: only the slow path's C call is a hook
+ *   --pp-out FILE  (with --rt) save that image; --pp FILE runs a saved one
  *   --hash  print a hash of all guest state every N frames; --ckpt, --rec and
  *           --rt runs of the same script must print identical lines
  *
@@ -89,13 +91,13 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n) {
 
 static uint64_t state_hash(void) {
 	uint64_t h = 0xcbf29ce484222325ull;
-	h = fnv(h, g->ewram, sizeof(g->ewram));
+	h = fnv(h, g->ewram, GBA_EWRAM_SIZE);
 	h = fnv(h, g->iwram, sizeof(g->iwram));
 	h = fnv(h, g->io, sizeof(g->io));
 	h = fnv(h, g->pal, sizeof(g->pal));
 	h = fnv(h, g->vram, sizeof(g->vram));
 	h = fnv(h, g->oam, sizeof(g->oam));
-	h = fnv(h, g->flash, sizeof(g->flash));
+	h = fnv(h, g->flash, GBA_FLASH_SIZE);
 	h = fnv(h, g->cpu.r, 15 * sizeof(uint32_t));  /* r15 is only the interpreter's PC+4/+8 scratch */
 	h = fnv(h, &g->cpu.cpsr, sizeof(g->cpu.cpsr));
 	h = fnv(h, &g->cpu.next_pc, sizeof(g->cpu.next_pc));
@@ -170,7 +172,7 @@ static void run(uint16_t keys, long n) {
 		}
 		if (hash_every && frames % (unsigned long) hash_every == 0) {
 			uint64_t hm = 0xcbf29ce484222325ull;
-			hm = fnv(hm, g->ewram, sizeof(g->ewram));
+			hm = fnv(hm, g->ewram, GBA_EWRAM_SIZE);
 			hm = fnv(hm, g->iwram, sizeof(g->iwram));
 			uint64_t hv = fnv(0xcbf29ce484222325ull, g->vram, sizeof(g->vram));
 			printf("frame %lu hash %016llx  (ram %08x vram %08x cycles %llu)\n", frames,
@@ -218,7 +220,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "usage: %s ROM SCRIPT [--sav FILE] [--log-pc N]\n", argv[0]);
 		return 2;
 	}
-	const char *sav = NULL, *recipe = NULL;
+	const char *sav = NULL, *recipe = NULL, *pp_in = NULL, *pp_out = NULL;
 	int native = 0;
 	for (int i = 3; i < argc; ++i) {
 		if (!strcmp(argv[i], "--sav") && i + 1 < argc) sav = argv[++i];
@@ -227,6 +229,8 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) { recipe = argv[++i]; native = 0; }
 		else if (!strcmp(argv[i], "--rec") && i + 1 < argc) { recipe = argv[++i]; native = 1; }
 		else if (!strcmp(argv[i], "--rt") && i + 1 < argc) { recipe = argv[++i]; native = 2; }
+		else if (!strcmp(argv[i], "--pp") && i + 1 < argc) { pp_in = argv[++i]; native = 2; }
+		else if (!strcmp(argv[i], "--pp-out") && i + 1 < argc) pp_out = argv[++i];
 		else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
 			wav = fopen(argv[++i], "wb");
 			if (!wav) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
@@ -242,13 +246,16 @@ int main(int argc, char **argv) {
 	size_t gsz = (sizeof(*g) + 0x3FFF) & ~(size_t) 0x3FFF;
 	if (posix_memalign((void **) &g, 0x4000, gsz)) return 1;
 	memset(g, 0, gsz);
+	uint8_t *ewram, *flash;   /* page aligned too: --rt maps EWRAM by pointer */
+	if (posix_memalign((void **) &ewram, 0x4000, GBA_EWRAM_SIZE) || !(flash = malloc(GBA_FLASH_SIZE))) return 1;
+	gba_set_memory(g, ewram, flash);
 	gba_reset(g, rom, rom_size);
 	/* WaitForVBlank's poll loop head (ldrh r1, [r2, #0x1c]) in US Emerald.
 	 * Moves into the recipe (IDLE) with E3. GBA_HOST_NO_IDLE=1 disables it. */
 	if (!getenv("GBA_HOST_NO_IDLE")) {
 		g->idle_pc = 0x080008C6;
 	}
-	if (recipe && gba_rec_uc_setup(g, rom, rom_size, recipe, native)) {
+	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;
 	}
 	if (wav) wav_header(wav, wav_rate(), 0);  /* rewritten with the length at the end */
@@ -329,7 +336,7 @@ int main(int argc, char **argv) {
 			/* dump FILE: ewram|iwram|io|pal|vram|oam|r0-r15|cpsr|next_pc (diff two runs) */
 			FILE *df = fopen(a1, "wb");
 			if (df) {
-				fwrite(g->ewram, 1, sizeof(g->ewram), df);
+				fwrite(g->ewram, 1, GBA_EWRAM_SIZE, df);
 				fwrite(g->iwram, 1, sizeof(g->iwram), df);
 				fwrite(g->io, 1, sizeof(g->io), df);
 				fwrite(g->pal, 1, sizeof(g->pal), df);

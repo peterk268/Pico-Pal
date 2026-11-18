@@ -113,6 +113,20 @@ set(RP2350_GBC_APP_SOURCES
     cores/nes/nes_mapper.c
     cores/nes/nes_apu.c
     cores/nes/nes_system.c
+    # GBA = Pokemon Emerald via on-device static recompilation (docs/gba-emerald.md):
+    # all in-house. Only the benchmark (GBA_BENCH, gba_bench.h) uses it so far;
+    # unreferenced otherwise, so --gc-sections drops it from normal builds.
+    cores/gba/gba_cpu.c
+    cores/gba/gba_mem.c
+    cores/gba/gba_io.c
+    cores/gba/gba_bios.c
+    cores/gba/gba_ppu.c
+    cores/gba/gba_cart.c
+    cores/gba/gba_state.c
+    cores/gba/gba_apu.c
+    cores/gba/gba_rt.c
+    cores/gba/gba_pp.c
+    cores/gba/gba_rt_m33.S
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
