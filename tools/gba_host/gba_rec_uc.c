@@ -44,7 +44,6 @@ static void trace_ckpt(const gba_t *g, uint32_t pc_t) {
 static gba_recipe_t recipe;
 static gba_t *G;
 static int native_on;
-static uint32_t skip_native_pc = 0xFFFFFFFFu;
 
 static struct {
 	int reason;
@@ -122,14 +121,96 @@ static void note_miss(uint32_t pc) {
 	}
 }
 
+static uint32_t mem32(uint32_t a) {
+	uint32_t v;
+	uc_mem_read(uc, a, &v, 4);
+	return v;
+}
+static uint16_t mem16(uint32_t a) {
+	uint16_t v;
+	uc_mem_read(uc, a, &v, 2);
+	return v;
+}
+
+/* jump to guest target|T, or leave native code if it isn't an allowed entry */
+static void do_dispatch(uint32_t a) {
+	uint32_t t = a & ~1u;
+	int thumb = a & 1;
+	if (!thumb) t &= ~3u;
+	uint32_t host = gba_rec_is_allowed(&rec, t | (uint32_t) thumb) ? gba_rec_lookup(&rec, t | (uint32_t) thumb) : 0;
+	if (host) {
+		wr(UC_ARM_REG_PC, host | 1);
+		return;
+	}
+	/* a refused target inside translated code = a recipe gap (BIOS etc. is expected) */
+	if (gba_rec_lookup(&rec, t | (uint32_t) thumb)) note_miss(t | (uint32_t) thumb);
+	stop(EX_MISS, t, thumb, read_flags());
+}
+
 static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 	(void) u;
 	(void) size;
 	(void) user;
-	int h = (int) ((addr - HELPERS) / 4);
+	uint32_t off = (uint32_t) (addr - HELPERS);
+	int h = (int) (off / REC_HELPER_STRIDE);
+	uint32_t k = (off % REC_HELPER_STRIDE) / 4;
+	if (k) wr(UC_ARM_REG_R9, rd(UC_ARM_REG_R9) - k);  /* cycles folded into this entry */
 	uint32_t a = rd(UC_ARM_REG_R12);
 	int io = (a >> 24) == 4;
+	uint32_t site = rd(UC_ARM_REG_LR) & ~1u;  /* inline data after the BL, for those that have it */
 	++st.helper_calls;
+	switch (h) {
+	case REC_H_CHECK: {
+		uint32_t pc_t = mem32(site);
+		gba_rec_ctx_t c;
+		ctx_read(&c);
+		if ((int32_t) rd(UC_ARM_REG_R9) <= 0 || c.event) {
+			stop(EX_CKPT, pc_t & ~1u, pc_t & 1, read_flags());
+		} else {
+			wr(UC_ARM_REG_PC, (site + 4) | 1);
+		}
+		return;
+	}
+	case REC_H_CALL: {
+		uint32_t lr = mem32(site);
+		uc_mem_write(uc, CTX_ADDR + REC_CTX_LR, &lr, 4);
+		wr(UC_ARM_REG_PC, (site + 4) | 1);
+		return;
+	}
+	case REC_H_PUSH: case REC_H_POP: case REC_H_POPPC: {
+		uint32_t list = mem16(site);
+		uint32_t n = (uint32_t) __builtin_popcount(list & 0x1FF);
+		uint32_t sp = rd(UC_ARM_REG_R8);
+		G->run_budget = (int32_t) rd(UC_ARM_REG_R9);
+		if (h == REC_H_PUSH) {
+			uint32_t p = sp - 4 * n;
+			wr(UC_ARM_REG_R8, p);
+			for (int reg = 0; reg < 8; ++reg) {
+				if (list & (1u << reg)) { gba_write32(G, p & ~3u, rd(low_regs[reg])); p += 4; }
+			}
+			if (list & 0x100) gba_write32(G, p & ~3u, mem32(CTX_ADDR + REC_CTX_LR));
+			wr(UC_ARM_REG_R9, (uint32_t) G->run_budget);
+			check_event();
+			wr(UC_ARM_REG_PC, (site + 2) | 1);
+			return;
+		}
+		uint32_t p = sp;
+		for (int reg = 0; reg < 8; ++reg) {
+			if (list & (1u << reg)) { wr(low_regs[reg], gba_read32(G, p & ~3u)); p += 4; }
+		}
+		if (h == REC_H_POP) {
+			wr(UC_ARM_REG_R8, p);
+			wr(UC_ARM_REG_PC, (site + 2) | 1);
+			return;
+		}
+		uint32_t target = gba_read32(G, p & ~3u);
+		wr(UC_ARM_REG_R8, p + 4);
+		do_dispatch(target | 1);  /* pop {pc} stays in Thumb on ARMv4T */
+		return;
+	}
+	default:
+		break;
+	}
 	if (h <= REC_H_ST32 && io) {
 		G->run_budget = (int32_t) rd(UC_ARM_REG_R9);
 	}
@@ -160,20 +241,9 @@ static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 		check_event();
 		return;
 	}
-	case REC_H_DISPATCH: {
-		uint32_t t = a & ~1u;
-		int thumb = a & 1;
-		if (!thumb) t &= ~3u;
-		uint32_t host = gba_rec_is_allowed(&rec, t | (uint32_t) thumb) ? gba_rec_lookup(&rec, t | (uint32_t) thumb) : 0;
-		if (host) {
-			wr(UC_ARM_REG_PC, host | 1);
-			return;
-		}
-		/* a refused target inside translated code = a recipe gap (BIOS etc. is expected) */
-		if (gba_rec_lookup(&rec, t | (uint32_t) thumb)) note_miss(t | (uint32_t) thumb);
-		stop(EX_MISS, t, thumb, read_flags());
+	case REC_H_DISPATCH:
+		do_dispatch(a);
 		return;
-	}
 	case REC_H_EXIT:
 		stop(EX_CKPT, a & ~1u, a & 1, rd(UC_ARM_REG_R11) & 0xF0000000u);
 		return;
@@ -208,7 +278,7 @@ static void enter_native(gba_t *g, uint32_t pc_t) {
 		/* leave at the next checkpoint; enter past this one's check code (36 bytes) */
 		uint32_t one = 1;
 		uc_mem_write(uc, CTX_ADDR + REC_CTX_EVENT, &one, 4);
-		if (gba_cpu_is_checkpoint(g, pc, pc_t & 1)) host += 36;
+		if (gba_cpu_is_checkpoint(g, pc, pc_t & 1)) host += REC_CHECK_SIZE;
 	}
 	ex.reason = EX_NONE;
 	++st.entries;
@@ -222,14 +292,14 @@ static void enter_native(gba_t *g, uint32_t pc_t) {
 	g->cpu.cpsr = (g->cpu.cpsr & 0x0FFFFFFFu & ~PSR_T) | (ex.flags & 0xF0000000u) | (ex.thumb ? PSR_T : 0);
 	++st.exits[ex.reason];
 	if (ex.reason == EX_INTERP) {
-		skip_native_pc = ex.pc;
+		g->native_skip_pc = ex.pc;  /* in gba_t so save states stay exact */
 	}
 }
 
 /* pc_t: guest pc with bit 0 = Thumb */
 static int native_ready(gba_t *g, uint32_t pc_t) {
-	if ((pc_t & ~1u) == skip_native_pc) {
-		skip_native_pc = 0xFFFFFFFFu;
+	if (g->native_skip_pc && (pc_t & ~1u) == g->native_skip_pc) {
+		g->native_skip_pc = 0;
 		return 0;
 	}
 	int ok = (pc_t & ~1u) != rec.idle_pc && gba_rec_lookup(&rec, pc_t) != 0;
@@ -269,6 +339,8 @@ static void attach_segments(gba_t *g) {
 	}
 }
 
+static void print_line(const char *line) { fprintf(stderr, "%s\n", line); }
+
 int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char *recipe_path, int native) {
 	FILE *f = fopen(recipe_path, "rb");
 	if (!f) {
@@ -294,7 +366,7 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	rec.rom_size = rom_size;
 	rec.rc = &recipe;
 	rec.host_base = HOST_CODE;
-	for (int h = 0; h < REC_H_COUNT; ++h) rec.helper[h] = HELPERS + 4u * (uint32_t) h;
+	for (int h = 0; h < REC_H_COUNT; ++h) rec.helper[h] = HELPERS + REC_HELPER_STRIDE * (uint32_t) h;
 	rec.idle_pc = g->idle_pc;
 	if (gba_rec_translate(&rec)) {
 		fprintf(stderr, "translation failed\n");
@@ -303,6 +375,7 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	fprintf(stderr, "rec: %d segments, %u instructions (%u ARM, %u Thumb copied verbatim), %u blocks, "
 	        "%u checkpoints, %u interpreter stubs, %u dispatch stubs, %u KB of Thumb-2\n", rec.nseg, rec.n_insn,
 	        rec.n_arm, rec.n_verbatim, rec.n_blocks, rec.n_ckpt, rec.n_interp, rec.n_stub, rec.size / 1024);
+	if (getenv("GBA_REC_SIZES")) gba_rec_size_report(&rec, print_line);
 	G = g;
 	attach_segments(g);
 	native_on = native;
@@ -329,12 +402,12 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	uc_mem_write(uc, HOST_CODE, rec.code, rec.size);
 	uc_mem_map(uc, HELPERS, 0x10000, UC_PROT_ALL);
 	uint16_t slot[2] = { 0x4770, 0xBF00 };  /* bx lr; nop */
-	for (int h = 0; h < REC_H_COUNT; ++h) uc_mem_write(uc, HELPERS + 4u * (uint32_t) h, slot, 4);
+	for (uint32_t o = 0; o < REC_HELPER_STRIDE * REC_H_COUNT; o += 4) uc_mem_write(uc, HELPERS + o, slot, 4);
 	uc_mem_map(uc, CTX_ADDR, 0x10000, UC_PROT_ALL);
 	uc_mem_map(uc, HSTACK, 0x10000, UC_PROT_ALL);
 	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
 	uc_hook hh;
-	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) hook, NULL, HELPERS, HELPERS + 4u * REC_H_COUNT - 1);
+	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) hook, NULL, HELPERS, HELPERS + REC_HELPER_STRIDE * REC_H_COUNT - 1);
 	g->native_ready = native_ready;
 	g->cpu_run = rec_run;
 	return 0;

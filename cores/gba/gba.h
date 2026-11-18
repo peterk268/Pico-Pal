@@ -141,6 +141,39 @@ typedef struct {
 	int8_t   latch[2];            /* current DirectSound output sample */
 } gba_dsound_t;
 
+#define GBA_AUDIO_MAX_SPF 1024        /* output samples per frame, max */
+
+typedef struct {
+	uint8_t  on, dac, duty, vol, env_dir, env_period, env_timer, len_en;
+	uint16_t len, freq;
+	int32_t  timer;                   /* GBA cycles to the next duty/sample/LFSR step */
+	uint8_t  pos;                     /* duty step / wave sample index */
+	/* channel 1 sweep */
+	uint8_t  sw_period, sw_timer, sw_shift, sw_dir, sw_on;
+	uint16_t sw_shadow;
+	/* channel 3 */
+	uint8_t  vol_code, force75, bank_mode, bank_play;
+	/* channel 4 */
+	uint16_t lfsr;
+	uint8_t  width7, div, shift;
+} gba_psg_ch_t;
+
+typedef struct {
+	gba_psg_ch_t ch[4];
+	uint8_t  wave[2][16];             /* two banks of wave RAM */
+	int32_t  seq_timer;               /* cycles to the next 512 Hz frame-sequencer step */
+	uint8_t  seq_step;
+	uint32_t time;                    /* cycles of this frame already rendered */
+	uint64_t frame_start;             /* nominal start of this frame (g->cycles units) */
+	uint32_t spf;                     /* output samples per frame */
+	uint32_t out_pos;                 /* samples written this frame */
+	int64_t  acc[2];                  /* integral of the current sample (level x cycles) */
+	uint32_t acc_t;                   /* cycles integrated into the current sample */
+	int32_t  dc_in[2], dc_out[2];     /* DC blocker state (x16) */
+	uint8_t  synth;                   /* 0: registers still update, output is silence */
+	int16_t  buf[2 * GBA_AUDIO_MAX_SPF];
+} gba_apu_t;
+
 typedef struct {
 	/* Flash 1M (Macronix MX29L010 IDs) command state machine */
 	uint8_t  state, id_mode, bank, erase_armed;
@@ -177,6 +210,7 @@ typedef struct gba {
 	gba_dma_t   dma[4];
 	gba_timer_t timer[4];
 	gba_dsound_t dsound;
+	gba_apu_t   apu;
 	gba_flash_t flash_ctl;
 	gba_rtc_t   rtc;
 
@@ -225,6 +259,7 @@ typedef struct gba {
 	/* native runner: at a checkpoint, return 1 to hand the PC to native code */
 	int (*native_ready)(struct gba *g, uint32_t pc);
 	uint8_t  want_native;
+	uint32_t native_skip_pc;      /* runner: interpret this pc once (after an INTERP stub) */
 	/* CPU engine used by the scheduler; NULL = gba_cpu_run (interpreter) */
 	int32_t (*cpu_run)(struct gba *g, int32_t cycles);
 	/* debugging: called after every interpreted instruction (pc|T, cycles charged) */
@@ -277,6 +312,21 @@ uint8_t gba_flash_read(gba_t *g, uint32_t a);
 void    gba_flash_write(gba_t *g, uint32_t a, uint8_t v);
 int     gba_gpio_read(gba_t *g, uint32_t a, uint16_t *out);  /* 1 if handled */
 int     gba_gpio_write(gba_t *g, uint32_t a, uint16_t v);    /* 1 if handled */
+
+/* sound (gba_apu.c): DirectSound A/B + the four PSG channels, rendered to
+ * apu.spf stereo samples per frame in apu.buf (filled by gba_run_frame) */
+#define GBA_FRAME_CYCLES (GBA_CYCLES_LINE * GBA_LINES)   /* 280896 */
+void gba_apu_reset(gba_t *g, uint32_t samples_per_frame);
+void gba_apu_sync(gba_t *g);                  /* render up to the current CPU time */
+void gba_apu_write(gba_t *g, uint32_t off, uint16_t v);  /* 0x060-0x09F, after sync */
+uint16_t gba_apu_read(gba_t *g, uint32_t off);
+void gba_apu_end_frame(gba_t *g);
+
+/* save states (gba_state.c): taken between frames. A state is this build's
+ * gba_t with a header; a build with a different layout refuses it. */
+size_t gba_state_size(void);
+void gba_state_save(const gba_t *g, uint8_t *buf);
+int  gba_state_load(gba_t *g, const uint8_t *buf, size_t len);  /* 0 = ok */
 
 /* host hooks (provided by the harness / front end) */
 uint32_t gba_host_unix_time(void);

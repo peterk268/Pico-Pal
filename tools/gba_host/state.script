@@ -1,0 +1,10 @@
+# Save-state round trip at a few points (intro, title, Birch, after a flash save).
+hold - 400
+statetest 300
+tap START 4 60
+hold - 240
+tap START 1 120
+statetest 300
+tap A 1 150
+tap A 250 8
+statetest 300
