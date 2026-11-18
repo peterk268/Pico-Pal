@@ -1,6 +1,12 @@
 /* tools/gba_host: run the Emerald GBA runtime (cores/gba) natively, headless.
  *
- * usage: gba_host ROM SCRIPT [--sav FILE] [--log-pc N]
+ * usage: gba_host ROM SCRIPT [--sav FILE] [--log-pc N] [--hash N]
+ *                 [--ckpt RECIPE | --rec RECIPE]
+ *
+ *   --ckpt  interpreter in checkpoint mode: the recompiler's timing model
+ *   --rec   recompiled Thumb-2 run in Unicorn's Cortex-M33 (test-only)
+ *   --hash  print a hash of all guest state every N frames; --ckpt and --rec
+ *           runs of the same script must print identical lines
  *
  * SCRIPT uses the same format as tools/gba_recipe/trace/pp_trace_run (hold /
  * tap / shot), so the same input can be replayed in the mGBA reference and
@@ -12,6 +18,7 @@
  * is set, so runs are reproducible.
  */
 #include "../../cores/gba/gba.h"
+#include "gba_rec_uc.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -64,6 +71,34 @@ static uint16_t parse_keys(const char *s) {
 
 static uint64_t max_frame_instr;
 static unsigned long max_frame_at;
+static int hash_every;
+
+/* FNV-1a over everything the game can observe: the bit-exactness check
+ * between the reference (--ckpt) and the recompiler (--rec). */
+static uint64_t fnv(uint64_t h, const void *p, size_t n) {
+	const uint8_t *b = p;
+	for (size_t i = 0; i < n; ++i) {
+		h ^= b[i];
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+static uint64_t state_hash(void) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	h = fnv(h, g->ewram, sizeof(g->ewram));
+	h = fnv(h, g->iwram, sizeof(g->iwram));
+	h = fnv(h, g->io, sizeof(g->io));
+	h = fnv(h, g->pal, sizeof(g->pal));
+	h = fnv(h, g->vram, sizeof(g->vram));
+	h = fnv(h, g->oam, sizeof(g->oam));
+	h = fnv(h, g->flash, sizeof(g->flash));
+	h = fnv(h, g->cpu.r, 15 * sizeof(uint32_t));  /* r15 is only the interpreter's PC+4/+8 scratch */
+	h = fnv(h, &g->cpu.cpsr, sizeof(g->cpu.cpsr));
+	h = fnv(h, &g->cpu.next_pc, sizeof(g->cpu.next_pc));
+	h = fnv(h, &g->cycles, sizeof(g->cycles));
+	return h;
+}
 
 static void run(uint16_t keys, long n) {
 	g->keys = keys;
@@ -74,6 +109,14 @@ static void run(uint16_t keys, long n) {
 		if (g->instructions - before > max_frame_instr) {
 			max_frame_instr = g->instructions - before;
 			max_frame_at = frames;
+		}
+		if (hash_every && frames % (unsigned long) hash_every == 0) {
+			uint64_t hm = 0xcbf29ce484222325ull;
+			hm = fnv(hm, g->ewram, sizeof(g->ewram));
+			hm = fnv(hm, g->iwram, sizeof(g->iwram));
+			uint64_t hv = fnv(0xcbf29ce484222325ull, g->vram, sizeof(g->vram));
+			printf("frame %lu hash %016llx  (ram %08x vram %08x cycles %llu)\n", frames,
+			       (unsigned long long) state_hash(), (uint32_t) hm, (uint32_t) hv, (unsigned long long) g->cycles);
 		}
 		if (log_pc_every && frames % (unsigned long) log_pc_every == 0) {
 			fprintf(stderr, "frame %lu pc %08x %s cpsr %08x unknown_op %u\n", frames, g->cpu.next_pc,
@@ -117,10 +160,14 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "usage: %s ROM SCRIPT [--sav FILE] [--log-pc N]\n", argv[0]);
 		return 2;
 	}
-	const char *sav = NULL;
+	const char *sav = NULL, *recipe = NULL;
+	int native = 0;
 	for (int i = 3; i < argc; ++i) {
 		if (!strcmp(argv[i], "--sav") && i + 1 < argc) sav = argv[++i];
 		else if (!strcmp(argv[i], "--log-pc") && i + 1 < argc) log_pc_every = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--hash") && i + 1 < argc) hash_every = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) { recipe = argv[++i]; native = 0; }
+		else if (!strcmp(argv[i], "--rec") && i + 1 < argc) { recipe = argv[++i]; native = 1; }
 	}
 	uint32_t rom_size;
 	uint8_t *rom = read_file(argv[1], &rom_size);
@@ -134,6 +181,9 @@ int main(int argc, char **argv) {
 	 * Moves into the recipe (IDLE) with E3. GBA_HOST_NO_IDLE=1 disables it. */
 	if (!getenv("GBA_HOST_NO_IDLE")) {
 		g->idle_pc = 0x080008C6;
+	}
+	if (recipe && gba_rec_uc_setup(g, rom, rom_size, recipe, native)) {
+		return 1;
 	}
 	if (sav) {
 		uint32_t n;
@@ -171,6 +221,21 @@ int main(int argc, char **argv) {
 			}
 		} else if (!strcmp(cmd, "shot") && n >= 2) {
 			shot(a1);
+		} else if (!strcmp(cmd, "dump") && n >= 2) {
+			/* dump FILE: ewram|iwram|io|pal|vram|oam|r0-r15|cpsr|next_pc (diff two runs) */
+			FILE *df = fopen(a1, "wb");
+			if (df) {
+				fwrite(g->ewram, 1, sizeof(g->ewram), df);
+				fwrite(g->iwram, 1, sizeof(g->iwram), df);
+				fwrite(g->io, 1, sizeof(g->io), df);
+				fwrite(g->pal, 1, sizeof(g->pal), df);
+				fwrite(g->vram, 1, sizeof(g->vram), df);
+				fwrite(g->oam, 1, sizeof(g->oam), df);
+				fwrite(g->cpu.r, 4, 16, df);
+				fwrite(&g->cpu.cpsr, 4, 1, df);
+				fwrite(&g->cpu.next_pc, 4, 1, df);
+				fclose(df);
+			}
 		} else if (!strcmp(cmd, "peek") && n >= 2) {
 			/* peek ADDR [BYTES]: hex dump of guest memory (debugging) */
 			uint32_t a = (uint32_t) strtoul(a1, NULL, 16);
@@ -190,6 +255,10 @@ int main(int argc, char **argv) {
 	       frames, g->cpu.next_pc, g->unknown_op, frames ? (double) g->instructions / (double) frames : 0.0,
 	       (unsigned long long) g->idle_skips);
 	printf("busiest frame: %llu guest instructions (frame %lu)\n", (unsigned long long) max_frame_instr, max_frame_at);
+	printf("interpreted per frame: Thumb ROM %.0f, Thumb RAM %.0f, ARM ROM %.0f, ARM RAM/BIOS %.0f\n",
+	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,
+	       (double) g->instr_where[2] / frames, (double) g->instr_where[3] / frames);
+	gba_rec_uc_report();
 	printf("SWIs:");
 	for (int i = 0; i < 64; ++i) {
 		if (g->swi_count[i]) printf(" %02x:%u", i, g->swi_count[i]);

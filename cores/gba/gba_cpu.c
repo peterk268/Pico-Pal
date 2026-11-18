@@ -803,31 +803,57 @@ static int step_thumb(gba_t *g, uint32_t pc) {
 	}
 }
 
+uint32_t gba_ld32_rot(gba_t *g, uint32_t a) { return ld32_rot(g, a); }
+uint32_t gba_ld16_rot(gba_t *g, uint32_t a) { return ld16_rot(g, a); }
+uint32_t gba_ld16_signed(gba_t *g, uint32_t a) { return ld16_signed(g, a); }
+
+int gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb) {
+	(void) thumb;
+	for (int s = 0; s < g->n_ckpt_seg; ++s) {
+		if (pc >= g->ckpt_seg[s].lo && pc < g->ckpt_seg[s].hi) {
+			uint32_t i = (pc - g->ckpt_seg[s].lo) >> 1;
+			return (g->ckpt_seg[s].bits[i >> 3] >> (i & 7)) & 1;
+		}
+	}
+	return 1;  /* untranslated code: every instruction, as the plain interpreter */
+}
+
 int32_t gba_cpu_run(gba_t *g, int32_t cycles) {
 	(void) cycles;
-	while (g->run_budget > 0) {
-		if (CPU.halted) {
-			break;
-		}
-		if (!(CPU.cpsr & PSR_I) && gba_irq_pending(g)) {
-			take_irq(g);
-		}
+	for (;;) {
 		uint32_t pc = CPU.next_pc;
-		if (pc == g->idle_pc && !gba_irq_pending(g)) {
-			/* Idle loop: nothing can change until an IRQ, so halt until one.
-			 * After the wake the loop body must run once to see what the IRQ
-			 * changed, so only every other arrival at the loop head halts. */
-			if (!g->idle_waited) {
-				g->idle_waited = 1;
-				CPU.halted = 1;
-				++g->idle_skips;
+		int thumb = !!(CPU.cpsr & PSR_T);
+		if (!g->n_ckpt_seg || gba_cpu_is_checkpoint(g, pc, thumb)) {
+			if (g->run_budget <= 0 || CPU.halted) {
 				break;
 			}
-			g->idle_waited = 0;
+			if (!(CPU.cpsr & PSR_I) && gba_irq_pending(g)) {
+				take_irq(g);
+				continue;
+			}
+			if (pc == g->idle_pc && !gba_irq_pending(g)) {
+				/* Idle loop: nothing can change until an IRQ, so halt until one.
+				 * After the wake the loop body must run once to see what the IRQ
+				 * changed, so only every other arrival at the loop head halts. */
+				if (!g->idle_waited) {
+					g->idle_waited = 1;
+					CPU.halted = 1;
+					++g->idle_skips;
+					break;
+				}
+				g->idle_waited = 0;
+			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
+				g->want_native = 1;
+				break;
+			}
 		}
-		int c = (CPU.cpsr & PSR_T) ? step_thumb(g, pc) : step_arm(g, pc);
+		int c = thumb ? step_thumb(g, pc) : step_arm(g, pc);
 		g->run_budget -= c;
 		++g->instructions;
+		++g->instr_where[(thumb ? 0 : 2) + ((pc >> 24) == 8 ? 0 : 1)];
+		if (g->insn_hook) {
+			g->insn_hook(g, pc | (thumb ? 1u : 0u), c);
+		}
 	}
 	return g->slice_len - g->run_budget;
 }

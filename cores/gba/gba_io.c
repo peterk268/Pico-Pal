@@ -349,8 +349,14 @@ void gba_io_write8(gba_t *g, uint32_t off, uint8_t v) {
 }
 
 /* ---------------------------------------------------------------- scheduler */
-static void run_cycles(gba_t *g, uint32_t n) {
-	while (n) {
+/* Run the CPU for n cycles. An instruction (or a native block up to its next
+ * checkpoint) can run past the end; that overshoot is carried into the next
+ * call as debt instead of being forgiven, or the CPU would run fast. */
+static void run_cycles(gba_t *g, uint32_t n_in) {
+	int64_t left = (int64_t) n_in - g->cycle_debt;
+	g->cycle_debt = 0;
+	while (left > 0) {
+		uint32_t n = (uint32_t) left;
 		uint32_t slice = n;
 		uint32_t ne = gba_timers_next_event(g);
 		if (ne < slice) {
@@ -363,22 +369,15 @@ static void run_cycles(gba_t *g, uint32_t n) {
 			}
 			g->cycles += slice;
 			gba_timers_advance(g, slice);
-			n -= slice;
+			left -= slice;
 			continue;
 		}
 		g->slice_len = (int32_t) slice;
 		g->run_budget = (int32_t) slice;
 		g->slice_synced = 0;
 		g->dma_stall = 0;
-		int32_t done = gba_cpu_run(g, (int32_t) slice);
-		/* the slice may have been shortened by a timer write */
-		if (done > g->slice_len) {
-			done = g->slice_len;
-		}
-		done += (int32_t) g->dma_stall;
-		if ((uint32_t) done > n) {
-			done = (int32_t) n;
-		}
+		/* may be more than the slice: the overshoot becomes debt below */
+		int32_t done = g->cpu_run ? g->cpu_run(g, (int32_t) slice) : gba_cpu_run(g, (int32_t) slice);
 		if (done < 1) {
 			done = 1;
 		}
@@ -386,10 +385,11 @@ static void run_cycles(gba_t *g, uint32_t n) {
 		g->slice_len = 0;
 		g->run_budget = 0;
 		g->slice_synced = 0;
-		g->cycles += (uint32_t) done;
-		gba_timers_advance(g, unsynced);
-		n -= (uint32_t) done;
+		g->cycles += (uint32_t) done + g->dma_stall;
+		gba_timers_advance(g, unsynced + g->dma_stall);
+		left -= (int64_t) done + g->dma_stall;
 	}
+	g->cycle_debt = (int32_t) -left;
 }
 
 static void set_vcount(gba_t *g, uint16_t line) {
