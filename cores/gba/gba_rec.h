@@ -11,10 +11,20 @@
  * Guest r8-r12 and r14 live in the context.
  *
  * Helpers (host-provided, within BL range of the code; all preserve r0-r10
- * and the flags):
- *   LD*      r12 = guest address           -> r12 = value
- *   ST*      r12 = guest address, r11 = value
- *   SWI      r12 = SWI number, r11 = guest PC after the SWI | 1   (called)
+ * except as stated, and the flags). Helper h lives at helper[h]; the
+ * "foldable" ones (*) have 32 entry points 4 bytes apart, and entry k first
+ * subtracts k cycles from r9: the cycles of the instructions before the call,
+ * folded into the call instead of a separate SUBW (code size).
+ *   LD* *    r12 = guest address           -> r12 = value
+ *   ST* *    r12 = guest address, r11 = value
+ *   SWI *    r12 = SWI number, r11 = guest PC after the SWI | 1
+ *   CALL *   BL; .word guest LR     sets the guest LR, returns past the word
+ *            (a guest BL is: BL call; .word lr; B.W target)
+ *   PUSH *   BL; .hword list        Thumb push (bits 0-7 r0-r7, bit 8 lr), r8 -= 4n
+ *   POP *    BL; .hword list        Thumb pop without pc
+ *   POPPC *  BL; .hword list        Thumb pop {.., pc}: then dispatches (no return)
+ *   CHECK    BL; .word guest PC|T   a checkpoint: leaves native code if r9 <= 0
+ *            or an event is pending, else returns past the word
  *   DISPATCH r12 = guest target, bit 0 = Thumb                     (branched to)
  *   EXIT     r12 = guest PC | T, r11 = guest APSR   budget/event at a checkpoint
  *   INTERP   r12 = guest PC | T     hand this instruction to the interpreter
@@ -38,9 +48,14 @@
 enum {
 	REC_H_LD8, REC_H_LD16R, REC_H_LDS8, REC_H_LDS16, REC_H_LD32R, REC_H_LD32A,
 	REC_H_ST8, REC_H_ST16, REC_H_ST32,
-	REC_H_SWI, REC_H_DISPATCH, REC_H_EXIT, REC_H_INTERP,
+	REC_H_SWI, REC_H_CALL, REC_H_PUSH, REC_H_POP, REC_H_POPPC,   /* last foldable */
+	REC_H_CHECK, REC_H_DISPATCH, REC_H_EXIT, REC_H_INTERP,
 	REC_H_COUNT
 };
+#define REC_H_FOLDABLE  (REC_H_POPPC + 1)  /* helpers with 32 cycle-folding entries */
+#define REC_FOLD_MAX    31
+#define REC_HELPER_STRIDE 128              /* bytes between helpers (32 entries x 4) */
+#define REC_CHECK_SIZE  8                  /* BL check + .word: entering past a checkpoint */
 
 typedef struct {
 	uint32_t r8_12[5];   /* guest r8-r12 */
@@ -91,5 +106,7 @@ int gba_rec_translate(gba_rec_t *r);                 /* 0 on success */
 uint32_t gba_rec_lookup(const gba_rec_t *r, uint32_t pc_t);
 int gba_rec_is_allowed(const gba_rec_t *r, uint32_t pc_t);
 void gba_rec_free(gba_rec_t *r);
+/* code size by kind of guest instruction, one line per kind (host tools) */
+void gba_rec_size_report(const gba_rec_t *r, void (*out)(const char *line));
 
 #endif

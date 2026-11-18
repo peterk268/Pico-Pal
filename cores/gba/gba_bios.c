@@ -121,7 +121,12 @@ static void write_out(gba_t *g, uint32_t dst, const uint8_t *buf, uint32_t n, in
 static uint32_t lz77(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 	uint32_t hdr = gba_read32(g, src & ~3u);
 	uint32_t size = hdr >> 8;
-	if ((hdr & 0xF0) != 0x10 || size == 0 || size > 0x40000) {
+	if (size == 0) {
+		/* a no-op on hardware. Emerald does this on purpose-free paths, e.g. the
+		 * battle intro "decompresses" the uncompressed gTrainerBackPic_Brendan */
+		return 0;
+	}
+	if ((hdr & 0xF0) != 0x10 || size > 0x40000) {
 		gba_host_log("LZ77 bad header %08x at %08x\n", hdr, src);
 		return 0;
 	}

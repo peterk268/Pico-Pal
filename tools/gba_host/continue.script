@@ -1,0 +1,8 @@
+# Load a battery save (gba_host --sav FILE) and CONTINUE into the game.
+hold - 300
+tap START 4 60           # skip the intro
+hold - 240
+tap START 1 120          # title -> CONTINUE / NEW GAME / OPTION
+tap A 1 240              # CONTINUE
+hold - 120
+shot tools/gba_host/out/cont_1.ppm

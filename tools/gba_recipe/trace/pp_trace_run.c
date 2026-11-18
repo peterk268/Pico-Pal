@@ -15,6 +15,7 @@
  *   state FILE                load an mGBA savestate (.ss0-.ss9)
  *   shot FILE                 write the current frame as a binary PPM
  */
+#include <mgba/core/blip_buf.h>
 #include <mgba/core/core.h>
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
@@ -97,11 +98,41 @@ static uint32_t parse_keys(const char* s) {
 	return keys;
 }
 
+/* PP_WAV=FILE: mGBA's audio at the gba_host rate, to compare against ours */
+#define WAV_RATE 44079
+static FILE *wav;
+static uint32_t wav_frames_n;
+
+static void wav_header(uint32_t n) {
+	uint32_t data = n * 4, riff = 36 + data, sixteen = 16, rate = WAV_RATE, br = WAV_RATE * 4;
+	uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+	fseek(wav, 0, SEEK_SET);
+	fwrite("RIFF", 1, 4, wav); fwrite(&riff, 4, 1, wav); fwrite("WAVEfmt ", 1, 8, wav);
+	fwrite(&sixteen, 4, 1, wav); fwrite(&pcm, 2, 1, wav); fwrite(&ch, 2, 1, wav); fwrite(&rate, 4, 1, wav);
+	fwrite(&br, 4, 1, wav); fwrite(&align, 2, 1, wav); fwrite(&bits, 2, 1, wav); fwrite("data", 1, 4, wav);
+	fwrite(&data, 4, 1, wav);
+	fseek(wav, 0, SEEK_END);
+}
+
+static void wav_drain(void) {
+	struct blip_t *l = core->getAudioChannel(core, 0), *r = core->getAudioChannel(core, 1);
+	short buf[2 * 4096];
+	int n;
+	while ((n = blip_samples_avail(l)) > 0) {
+		if (n > 4096) n = 4096;
+		blip_read_samples(l, buf, n, 1);
+		blip_read_samples(r, buf + 1, n, 1);
+		fwrite(buf, 4, (size_t) n, wav);
+		wav_frames_n += (uint32_t) n;
+	}
+}
+
 static void run(uint32_t keys, long n) {
 	core->setKeys(core, keys);
 	for (long i = 0; i < n; ++i) {
 		core->runFrame(core);
 		++frames;
+		if (wav) wav_drain();
 	}
 }
 
@@ -152,6 +183,14 @@ int main(int argc, char** argv) {
 		core->loadSave(core, vf);
 	}
 	core->reset(core);
+	if (getenv("PP_WAV")) {
+		wav = fopen(getenv("PP_WAV"), "wb");
+		if (wav) {
+			wav_header(0);
+			blip_set_rates(core->getAudioChannel(core, 0), core->frequency(core), WAV_RATE);
+			blip_set_rates(core->getAudioChannel(core, 1), core->frequency(core), WAV_RATE);
+		}
+	}
 
 	FILE* script = fopen(argv[2], "r");
 	if (!script) {
@@ -205,6 +244,11 @@ int main(int argc, char** argv) {
 	}
 	fclose(script);
 	printf("ran %lu frames\n", frames);
+	if (wav) {
+		wav_header(wav_frames_n);
+		fclose(wav);
+		printf("wav: %u samples at %d Hz\n", wav_frames_n, WAV_RATE);
+	}
 	core->deinit(core);
 	return 0;
 }

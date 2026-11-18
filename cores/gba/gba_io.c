@@ -43,6 +43,7 @@ static void fifo_push(gba_t *g, int ch, uint16_t v) {
 }
 
 static void fifo_pop(gba_t *g, int ch) {
+	gba_apu_sync(g);  /* samples before this moment still hear the old latch */
 	if (g->dsound.count[ch]) {
 		g->dsound.latch[ch] = g->dsound.fifo[ch][g->dsound.head[ch]];
 		g->dsound.head[ch] = (g->dsound.head[ch] + 1) & 31;
@@ -237,6 +238,9 @@ uint16_t gba_io_read16(gba_t *g, uint32_t off) {
 		return (uint16_t) g->timer[(off - REG_TM0CNT_L) >> 2].counter;
 	case REG_KEYINPUT:
 		return (uint16_t) (~g->keys & 0x3FF);
+	case REG_SOUNDCNT_X:
+	case 0x90: case 0x92: case 0x94: case 0x96: case 0x98: case 0x9A: case 0x9C: case 0x9E:
+		return gba_apu_read(g, off);
 	case REG_DMA0SAD + 10: case REG_DMA0SAD + 22: case REG_DMA0SAD + 34: case REG_DMA0SAD + 46:
 		return g->dma[(off - REG_DMA0SAD) / 12].cnt;
 	default:
@@ -245,6 +249,18 @@ uint16_t gba_io_read16(gba_t *g, uint32_t off) {
 }
 
 void gba_io_write16(gba_t *g, uint32_t off, uint16_t v) {
+	if (off >= 0x60 && off < 0xA0) {
+		/* sound: render up to now with the old settings first */
+		gba_apu_sync(g);
+		if (off == REG_SOUNDCNT_H) {
+			if (v & 0x0800) fifo_reset(g, 0);
+			if (v & 0x8000) fifo_reset(g, 1);
+			v &= 0x770F;
+		}
+		gba_io16_set(g, off, v);
+		gba_apu_write(g, off, v);
+		return;
+	}
 	switch (off) {
 	case REG_DISPSTAT:
 		gba_io16_set(g, off, (uint16_t) ((gba_io16(g, off) & 7) | (v & 0xFF38)));
@@ -265,15 +281,6 @@ void gba_io_write16(gba_t *g, uint32_t off, uint16_t v) {
 		return;
 	case REG_FIFO_B: case REG_FIFO_B + 2:
 		fifo_push(g, 1, v);
-		return;
-	case REG_SOUNDCNT_H:
-		if (v & 0x0800) {
-			fifo_reset(g, 0);
-		}
-		if (v & 0x8000) {
-			fifo_reset(g, 1);
-		}
-		gba_io16_set(g, off, v & 0x770F);
 		return;
 	case REG_DMA0SAD + 10: case REG_DMA0SAD + 22: case REG_DMA0SAD + 34: case REG_DMA0SAD + 46: {
 		int i = (int) ((off - REG_DMA0SAD) / 12);
@@ -424,6 +431,7 @@ void gba_run_frame(gba_t *g) {
 		}
 		run_cycles(g, GBA_CYCLES_HBLANK);
 	}
+	gba_apu_end_frame(g);
 	++g->frame;
 }
 
@@ -437,4 +445,5 @@ void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
 	gba_cpu_reset(g);
 	gba_io16_set(g, REG_KEYINPUT, 0x3FF);
 	g->rtc.status = 0x40;  /* 24-hour mode, no power-loss flag */
+	gba_apu_reset(g, 738); /* the firmware's AUDIO_SAMPLES per frame (~44.08 kHz) */
 }

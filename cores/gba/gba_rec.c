@@ -12,6 +12,7 @@
  * translated gets a stub that goes through the dispatcher (so: interpreter).
  */
 #include "gba_rec.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -189,17 +190,12 @@ static void interp_stub(gba_rec_t *r, uint32_t pc_t) {
 	++r->n_interp;
 }
 
-/* checkpoint: leave if the budget is spent or an event (IRQ, halt) is pending */
+/* checkpoint: BL check; .word pc|T. The helper leaves native code if the
+ * budget is spent or an event (IRQ, halt) is pending, else returns past the
+ * word. REC_CHECK_SIZE bytes (was 36 inline). */
 static void emit_check(gba_rec_t *r, uint32_t pc_t) {
-	e32(r, 0xF3EF, 0x8B00);          /* 0  mrs r11, APSR */
-	e32(r, 0xF1B9, 0x0F00);          /* 4  cmp.w r9, #0 */
-	e16(r, 0xDD04);                  /* 8  ble exit (20) */
-	ldr_ctx(r, 12, REC_CTX_EVENT);   /* 10 ldr.w r12, [r10, #event] */
-	e32(r, 0xF1BC, 0x0F00);          /* 14 cmp.w r12, #0 */
-	e16(r, 0xD005);                  /* 18 beq ok (32) */
-	mov32_fixed(r, 12, pc_t);        /* 20 exit: r12 = guest pc|T */
-	b_helper(r, REC_H_EXIT);         /* 28 */
-	e32(r, 0xF38B, 0x8800);          /* 32 ok: msr APSR_nzcvq, r11 */
+	bl_helper(r, REC_H_CHECK);
+	e32(r, pc_t & 0xFFFF, pc_t >> 16);
 }
 
 /* ---------------------------------------------------------------- cycles */
@@ -207,10 +203,13 @@ static void emit_check(gba_rec_t *r, uint32_t pc_t) {
  * (timers, DISPSTAT) and SWIs see that running budget. Native code keeps r9
  * exact wherever the outside world can look: costs so far are flushed (SUBW,
  * flag-free) right before every helper call, branch and block end. */
+static uint32_t flush_bytes, flush_count;
 static void flush(ctx_t *c) {
 	if (c->pending) {
 		subw(c->r, 9, 9, c->pending);
 		c->pending = 0;
+		flush_bytes += 4;
+		++flush_count;
 	}
 }
 
@@ -233,8 +232,23 @@ static void write_reg(gba_rec_t *r, int gr, int hreg) {
 /* where to compute a result for guest register gr */
 static int dst_reg(int gr, int scratch) { return gr < 8 ? gr : gr == 13 ? 8 : scratch; }
 
-static void ld(int h, int rd) { flush(cur); bl_helper(cur->r, h); mov_reg(cur->r, rd, 12); }
-static void st(int h, int rs) { mov_reg(cur->r, 11, rs); flush(cur); bl_helper(cur->r, h); }
+/* BL to helper h with the pending cycles folded into its entry point (entry k
+ * subtracts k from r9 first), so the helper still sees the exact budget and no
+ * separate SUBW is needed. Larger amounts, or non-foldable helpers: flush. */
+static void call_helper(ctx_t *c, int h) {
+	uint32_t k = c->pending;
+	if (h >= REC_H_FOLDABLE || k > REC_FOLD_MAX) {
+		flush(c);
+		k = 0;
+	}
+	c->pending = 0;
+	uint32_t at = c->r->size;
+	e32(c->r, 0, 0);
+	enc_branch(c->r, at, c->r->helper[h] + 4 * k, 1);
+}
+
+static void ld(int h, int rd) { call_helper(cur, h); mov_reg(cur->r, rd, 12); }
+static void st(int h, int rs) { mov_reg(cur->r, 11, rs); call_helper(cur, h); }
 
 /* ---------------------------------------------------------------- decode */
 enum { K_NORMAL, K_END, K_INTERP };
@@ -480,41 +494,20 @@ static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t 
 			if (hw & 0x80) subw(r, 8, 8, imm); else addw(r, 8, 8, imm);
 			return;
 		}
-		{ /* push / pop */
-			uint32_t list = hw & 0xFF;
-			int extra = (hw & 0x0100) ? 1 : 0;
-			uint32_t n = (uint32_t) __builtin_popcount(list) + (uint32_t) extra, k = 0;
-			if (hw & 0x0800) {
-				for (int reg = 0; reg < 8; ++reg) {
-					if (!(list & (1u << reg))) continue;
-					addw(r, 12, 8, 4 * k++);
-					ld(REC_H_LD32A, reg);
-				}
-				if (extra) {
-					addw(r, 12, 8, 4 * k);
-					flush(c);
-					bl_helper(r, REC_H_LD32A);
-					addw(r, 8, 8, 4 * n);
-					orr1(r, 12);  /* pop {pc} stays in Thumb on ARMv4T */
-					end_charge(c, in);
-					b_helper(r, REC_H_DISPATCH);
-				} else {
-					addw(r, 8, 8, 4 * n);
-				}
+		{ /* push / pop: one helper call, the register list in a halfword after it
+		   * (bits 0-7 = r0-r7, bit 8 = lr for push / pc for pop) */
+			uint32_t list = hw & 0x1FF;
+			if (!(hw & 0x0800)) {
+				call_helper(c, REC_H_PUSH);
+			} else if (hw & 0x0100) {
+				/* pop {.., pc}: the helper dispatches, so the cost goes in first
+				 * (its reads are of the stack, which never observes the budget) */
+				c->pending += (uint32_t) in.cost;
+				call_helper(c, REC_H_POPPC);
 			} else {
-				subw(r, 8, 8, 4 * n);
-				for (int reg = 0; reg < 8; ++reg) {
-					if (!(list & (1u << reg))) continue;
-					addw(r, 12, 8, 4 * k++);
-					st(REC_H_ST32, reg);
-				}
-				if (extra) {
-					addw(r, 12, 8, 4 * k);
-					ldr_ctx(r, 11, REC_CTX_LR);
-					flush(c);
-					bl_helper(r, REC_H_ST32);
-				}
+				call_helper(c, REC_H_POP);
 			}
+			e16(r, list);
 			return;
 		}
 	case 6:
@@ -542,8 +535,7 @@ static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t 
 					addw(r, 12, rb, 4 * k++);
 					if (reg == rb && !first) addw(r, 11, rb, 4 * n);
 					else mov_reg(r, 11, reg);
-					flush(c);
-					bl_helper(r, REC_H_ST32);
+					call_helper(c, REC_H_ST32);
 					first = 0;
 				}
 				addw(r, rb, rb, 4 * n);
@@ -554,8 +546,7 @@ static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t 
 			if (cond == 0xF) { /* SWI: sees the budget before its own cost, like the interpreter */
 				movw(r, 12, hw & 0xFF);
 				mov32_fixed(r, 11, (pc + 2) | 1);
-				flush(c);
-				bl_helper(r, REC_H_SWI);
+				call_helper(c, REC_H_SWI);
 				end_charge(c, in);
 				return;
 			}
@@ -572,11 +563,12 @@ static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t 
 			bw_guest(c, (uint32_t) ((int32_t) (pc + 4) + sx(hw & 0x7FF, 11) * 2) | 1);
 			return;
 		}
-		{ /* BL pair */
+		{ /* BL pair: BL call (sets the guest LR, cycles folded in); .word lr; B.W target */
 			uint32_t target = (uint32_t) ((int32_t) (pc + 4) + (sx(hw & 0x7FF, 11) << 12)) + ((uint32_t) (hw2 & 0x7FF) << 1);
-			mov32(r, 12, (pc + 4) | 1);
-			str_ctx(r, 12, REC_CTX_LR);
-			end_charge(c, in);
+			uint32_t lr = (pc + 4) | 1;
+			c->pending += (uint32_t) in.cost;
+			call_helper(c, REC_H_CALL);
+			e32(r, lr & 0xFFFF, lr >> 16);
 			bw_guest(c, target | 1);
 			return;
 		}
@@ -704,8 +696,7 @@ static void arm_transfer(ctx_t *c, uint32_t pc, uint32_t op, info_t in, int half
 		} else {
 			h = (op & (1u << 22)) ? REC_H_LD8 : REC_H_LD32R;
 		}
-		flush(c);
-		bl_helper(r, h);
+		call_helper(c, h);
 		if (need_wb && rn != rd) {
 			ldr_ctx(r, 11, REC_CTX_SCRATCH2);
 			write_reg(r, rn, 11);
@@ -722,8 +713,7 @@ static void arm_transfer(ctx_t *c, uint32_t pc, uint32_t op, info_t in, int half
 	h = half ? REC_H_ST16 : (op & (1u << 22)) ? REC_H_ST8 : REC_H_ST32;
 	int v = src_reg(r, rd, 11, pc + 12);
 	mov_reg(r, 11, v);
-	flush(c);
-	bl_helper(r, h);
+	call_helper(c, h);
 	if (need_wb) {
 		ldr_ctx(r, 11, REC_CTX_SCRATCH2);
 		write_reg(r, rn, 11);
@@ -745,8 +735,7 @@ static void arm_block(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 		ldr_ctx(r, 12, REC_CTX_SCRATCH);
 		addw(r, 12, 12, 4 * k++);
 		if (l) {
-			flush(c);
-			bl_helper(r, REC_H_LD32A);
+			call_helper(c, REC_H_LD32A);
 			if (reg == 15) str_ctx(r, 12, REC_CTX_SCRATCH2);
 			else write_reg(r, reg, 12);
 		} else {
@@ -757,8 +746,7 @@ static void arm_block(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 				int v = src_reg(r, reg, 11, pc + 12);
 				mov_reg(r, 11, v);
 			}
-			flush(c);
-			bl_helper(r, REC_H_ST32);
+			call_helper(c, REC_H_ST32);
 		}
 		first = 0;
 	}
@@ -801,11 +789,13 @@ static void arm_body(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 		return;
 	default: { /* 5: B / BL */
 		uint32_t target = (uint32_t) ((int32_t) (pc + 8) + (sx(op & 0xFFFFFF, 24) << 2));
-		if (op & 0x01000000) {
-			mov32(r, 12, pc + 4);
-			str_ctx(r, 12, REC_CTX_LR);
+		if (op & 0x01000000) { /* BL call; .word lr; B.W target */
+			c->pending += (uint32_t) in.cost;
+			call_helper(c, REC_H_CALL);
+			e32(r, (pc + 4) & 0xFFFF, (pc + 4) >> 16);
+		} else {
+			end_charge(c, in);
 		}
-		end_charge(c, in);
 		bw_guest(c, target);
 		return;
 	}
@@ -813,7 +803,55 @@ static void arm_body(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 }
 
 /* ---------------------------------------------------------------- per-instruction */
+/* code-size accounting by kind (gba_rec_size_report) */
+enum { SZ_VERBATIM, SZ_HIREG, SZ_LDRPC, SZ_LDST, SZ_SPREL, SZ_ADDR, SZ_PUSH, SZ_POP, SZ_LDMSTM,
+       SZ_BCOND, SZ_SWI, SZ_B, SZ_BL, SZ_ARM, SZ_INTERP, SZ_CHECK, SZ_FLUSH, SZ_STUB, SZ_N };
+static const char *const sz_name[SZ_N] = { "thumb verbatim", "hi-reg/bx", "ldr pc-rel", "load/store",
+	"sp-relative", "add pc/sp", "push", "pop", "ldmia/stmia", "b<cond>", "swi", "b", "bl", "arm",
+	"interp stubs", "checkpoints", "cycle flush (in the above)", "dispatch stubs" };
+static uint32_t sz_bytes[SZ_N], sz_count[SZ_N];
+
+static int thumb_kind(uint16_t hw) {
+	switch (hw >> 13) {
+	case 0: case 1: return SZ_VERBATIM;
+	case 2:
+		if ((hw >> 10) == 0x10) return SZ_VERBATIM;
+		if ((hw >> 10) == 0x11) return SZ_HIREG;
+		if ((hw >> 11) == 9) return SZ_LDRPC;
+		return SZ_LDST;
+	case 3: return SZ_LDST;
+	case 4: return (hw >> 12) == 8 ? SZ_LDST : SZ_SPREL;
+	case 5:
+		if ((hw >> 12) == 10 || (hw >> 8) == 0xB0) return SZ_ADDR;
+		return (hw & 0x0800) ? SZ_POP : SZ_PUSH;
+	case 6: return (hw >> 12) == 12 ? SZ_LDMSTM : (((hw >> 8) & 0xF) == 0xF ? SZ_SWI : SZ_BCOND);
+	default: return ((hw >> 11) & 3) == 0 ? SZ_B : SZ_BL;
+	}
+}
+
+void gba_rec_size_report(const gba_rec_t *r, void (*out)(const char *line)) {
+	char line[160];
+	sz_bytes[SZ_FLUSH] = flush_bytes;
+	sz_count[SZ_FLUSH] = flush_count;
+	for (int k = 0; k < SZ_N; ++k) {
+		if (!sz_count[k]) continue;
+		snprintf(line, sizeof(line), "  %-28s %7u x  %8u bytes  (%5.1f B each, %4.1f%%)", sz_name[k], sz_count[k],
+		         sz_bytes[k], (double) sz_bytes[k] / sz_count[k], 100.0 * sz_bytes[k] / r->size);
+		out(line);
+	}
+}
+
+static void emit_thumb_body_counted(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in);
+
 static void emit_thumb(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in) {
+	uint32_t before = c->r->size;
+	int k = in.kind == K_INTERP ? SZ_INTERP : thumb_kind(hw);
+	emit_thumb_body_counted(c, pc, hw, hw2, in);
+	sz_bytes[k] += c->r->size - before;
+	++sz_count[k];
+}
+
+static void emit_thumb_body_counted(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in) {
 	if (in.kind == K_INTERP) {
 		flush(c);  /* the interpreter charges this instruction itself */
 		interp_stub(c->r, pc | 1);
@@ -955,7 +993,10 @@ static void emit_segment(ctx_t *c, const grange_t *rg, int nrg) {
 					continue;
 				}
 				if (c->flags[i] & F_CKPT) {
+					uint32_t b0 = r->size;
 					emit_check(r, pc_t);
+					sz_bytes[SZ_CHECK] += r->size - b0;
+					++sz_count[SZ_CHECK];
 					++r->n_ckpt;
 				}
 			}
@@ -968,7 +1009,10 @@ static void emit_segment(ctx_t *c, const grange_t *rg, int nrg) {
 				pc += (uint32_t) in.size;
 			} else {
 				uint32_t op = g32(c, pc);
+				uint32_t b0 = r->size;
 				emit_arm(c, pc, op, arm_info(op));
+				sz_bytes[SZ_ARM] += r->size - b0;
+				++sz_count[SZ_ARM];
 				pc += 4;
 			}
 			if (pc >= rg[k].end || (c->flags[IDX(s, pc)] & F_BLOCK)) flush(c);
@@ -1036,6 +1080,8 @@ int gba_rec_translate(gba_rec_t *r) {
 			mov32_fixed(r, 12, t);
 			b_helper(r, REC_H_DISPATCH);
 			++r->n_stub;
+			sz_bytes[SZ_STUB] += 12;
+			++sz_count[SZ_STUB];
 		}
 		enc_branch(r, c.fix[f].at, host, 0);
 	}

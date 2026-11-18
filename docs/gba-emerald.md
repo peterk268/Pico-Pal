@@ -612,5 +612,73 @@ Debug tools:
   8.4k helper calls per frame. At about 20 cycles per helper and a few
   cycles per instruction, that's **roughly 1–1.5 ms per frame on core0 at
   340 MHz**. Measure in E3.
-- **Still to do in E2:** audio (DirectSound + PSG → WAV), save-state
-  round-trip, a battle in a script, then the device helpers in assembly (E3).
+- **E2 is complete** (2026-11-18): battle, code size and states are below.
+  Next is E3: the device helpers in assembly, the recompile-to-flash step and
+  the PSRAM loader.
+
+### Battle (2026-11-18)
+`tools/gba_host/battle.script` continues a real battery save in the repo
+root. It is gitignored; the user supplied one standing in Route 102 grass
+with a Lv50 Salamence. The script paces in the tall grass on the bike until a
+wild encounter, then fights with move 1 until the battle ends. Everything
+renders correctly: the encounter transition, "Wild ODDISH appeared!", the HP
+boxes, the move menu with PP, the attack, and the return to the overworld.
+`run_tests.sh` checks it bit-exact, **158 hashes identical**, when the save is
+present.
+- A pixel comparison against mGBA isn't possible here: wild encounters
+  depend on the RNG, and mGBA's slightly different frame timing gives
+  different ones.
+- **Found on the way:** the battle intro "LZ77-decompresses" the
+  *uncompressed* `gTrainerBackPic_Brendan`, whose header is 0. On hardware a
+  size-0 decompress is a no-op, and our BIOS now treats it as one silently.
+
+### Code size: 7.2 MB → 4.75 MB (2026-11-18), still bit-exact
+| | before | after |
+|---|---|---|
+| checkpoints | 36 B inline check | `BL check; .word pc` = 8 B |
+| push / pop | ~10 B per register | `BL push/pop; .hword list` = 6 B |
+| guest BL | MOVW/MOVT + STR + SUBW + B.W = 20 B | `BL call; .word lr; B.W` = 12 B |
+| cycle flushes | a 4 B SUBW before each helper call | folded into the helper's entry point |
+
+- **How the folding works:** each foldable helper has 32 entry points, and
+  entry *k* subtracts *k* cycles before it starts. The budget a helper sees
+  stays exact, and separate flushes fell from 301k to 99k.
+- `GBA_REC_SIZES=1` prints the breakdown by kind.
+- **What's left is mostly loads/stores** (1.16 MB, 8.9 B each),
+  **b<cond>** (585 KB, 14 B) and **BL** (677 KB).
+- **Further options if flash gets tight:**
+  - literal pools for PC-relative constants (about −200 KB);
+  - a "BL helper; .hword original-opcode" form for loads/stores (about
+    −380 KB, but the helper has to decode, which is slower);
+  - 16-bit branches with two-pass layout.
+- **Flash budget:** 4.75 MB of code + 3.3 MB of ROM overflow = 8.05 MB of
+  about 11.5 MB free.
+- **On the device** the new helpers are cheap: one asm routine per
+  push/pop/call instead of one BL per register.
+
+### Sound and save states (2026-11-18)
+- **`cores/gba/gba_apu.c`** handles DirectSound A/B plus the four PSG
+  channels: square with sweep, square, two-bank wave, noise, and the 512 Hz
+  frame sequencer. It outputs **738 stereo samples per frame**, the firmware's
+  `AUDIO_SAMPLES`, at about 44.08 kHz.
+  - Rendering is driven by time: it syncs to the CPU cycle before every sound
+    register write and every FIFO pop.
+  - Each sample is box-filtered over its own cycle span, then DC-blocked.
+  - `synth = 0` keeps every register write but outputs silence (battery
+    save), as the GG playbook requires.
+  - All its state is in `gba_t`, so the bit-exactness hash and save states
+    cover sound.
+- **Against mGBA's audio** for the same script (`PP_WAV=` on `pp_trace_run`,
+  `tools/gba_host/compare_wav.py`): **envelope correlation 0.982**, with
+  silence in the same seconds and 0 clipped samples. The gain is matched to
+  mGBA's level.
+- **`cores/gba/gba_state.c`** saves the whole `gba_t` behind a size and
+  version header, so a changed layout is refused. Pointers and hooks are kept
+  across a load. The runner's skip-once PC moved into `gba_t`.
+  - `statetest N` saves, plays N frames, loads and replays them. It is
+    **bit-identical at 3 points in both modes**.
+  - The harness has `save FILE` and `load FILE` script commands.
+- **`run_tests.sh`** now also checks the state round trips (interpreter and
+  recompiled) and the sound against mGBA. ALL PASS.
+- **The recipe gate** passes on the user's own mGBA play as well: 11.5% of
+  the code, every indirect jump verified.

@@ -20,6 +20,7 @@
 #include "../../cores/gba/gba.h"
 #include "gba_rec_uc.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,7 +98,61 @@ static uint64_t state_hash(void) {
 	h = fnv(h, &g->cpu.cpsr, sizeof(g->cpu.cpsr));
 	h = fnv(h, &g->cpu.next_pc, sizeof(g->cpu.next_pc));
 	h = fnv(h, &g->cycles, sizeof(g->cycles));
+	h = fnv(h, &g->apu, sizeof(g->apu));  /* sound state + this frame's samples */
 	return h;
+}
+
+/* ---- WAV output + the checks from docs/adding-a-core.md (RMS, peak, clip, DC) */
+static FILE *wav;
+static uint64_t wav_samples;
+static double sec_sq, sec_sum;
+static int32_t sec_peak;
+static uint32_t sec_n, sec_clip, sec_index, silent_secs;
+static double worst_dc;
+static uint64_t total_clip;
+static int32_t total_peak;
+
+static void wav_header(FILE *f, uint32_t rate, uint64_t frames_n) {
+	uint32_t data = (uint32_t) (frames_n * 4), riff = 36 + data;
+	uint16_t fmt[] = { 1, 2 };
+	uint32_t byte_rate = rate * 4;
+	uint16_t align = 4, bits = 16;
+	uint32_t sixteen = 16;
+	fwrite("RIFF", 1, 4, f); fwrite(&riff, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f);
+	fwrite(&sixteen, 4, 1, f); fwrite(fmt, 2, 2, f); fwrite(&rate, 4, 1, f); fwrite(&byte_rate, 4, 1, f);
+	fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f); fwrite("data", 1, 4, f); fwrite(&data, 4, 1, f);
+}
+
+static uint32_t wav_rate(void) {
+	return (uint32_t) ((uint64_t) g->apu.spf * 16777216u / GBA_FRAME_CYCLES);
+}
+
+static void audio_frame(void) {
+	if (!wav) return;
+	fwrite(g->apu.buf, 4, g->apu.spf, wav);
+	wav_samples += g->apu.spf;
+	for (uint32_t i = 0; i < 2 * g->apu.spf; ++i) {
+		int32_t s = g->apu.buf[i];
+		sec_sq += (double) s * s;
+		sec_sum += s;
+		if (s > sec_peak) sec_peak = s;
+		if (-s > sec_peak) sec_peak = -s;
+		if (s >= 32767 || s <= -32768) ++sec_clip;
+		++sec_n;
+	}
+	if (sec_n >= 2 * wav_rate()) {
+		double rms = sqrt(sec_sq / sec_n), dc = sec_sum / sec_n;
+		if (rms < 30) ++silent_secs;
+		if (fabs(dc) > fabs(worst_dc)) worst_dc = dc;
+		if (sec_peak > total_peak) total_peak = sec_peak;
+		total_clip += sec_clip;
+		if (getenv("GBA_HOST_AUDIO_LOG"))
+			printf("audio second %u: rms %.0f peak %d clipped %u dc %.1f\n", sec_index, rms, sec_peak, sec_clip, dc);
+		++sec_index;
+		sec_sq = sec_sum = 0;
+		sec_peak = 0;
+		sec_n = sec_clip = 0;
+	}
 }
 
 static void run(uint16_t keys, long n) {
@@ -106,6 +161,7 @@ static void run(uint16_t keys, long n) {
 		uint64_t before = g->instructions;
 		gba_run_frame(g);
 		++frames;
+		audio_frame();
 		if (g->instructions - before > max_frame_instr) {
 			max_frame_instr = g->instructions - before;
 			max_frame_at = frames;
@@ -168,6 +224,10 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "--hash") && i + 1 < argc) hash_every = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) { recipe = argv[++i]; native = 0; }
 		else if (!strcmp(argv[i], "--rec") && i + 1 < argc) { recipe = argv[++i]; native = 1; }
+		else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
+			wav = fopen(argv[++i], "wb");
+			if (!wav) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
+		}
 	}
 	uint32_t rom_size;
 	uint8_t *rom = read_file(argv[1], &rom_size);
@@ -185,6 +245,7 @@ int main(int argc, char **argv) {
 	if (recipe && gba_rec_uc_setup(g, rom, rom_size, recipe, native)) {
 		return 1;
 	}
+	if (wav) wav_header(wav, wav_rate(), 0);  /* rewritten with the length at the end */
 	if (sav) {
 		uint32_t n;
 		uint8_t *s = read_file(sav, &n);
@@ -221,6 +282,43 @@ int main(int argc, char **argv) {
 			}
 		} else if (!strcmp(cmd, "shot") && n >= 2) {
 			shot(a1);
+		} else if (!strcmp(cmd, "save") && n >= 2) {
+			/* save FILE: our save state (not mGBA's) */
+			size_t sz = gba_state_size();
+			uint8_t *buf = malloc(sz);
+			gba_state_save(g, buf);
+			FILE *sf = fopen(a1, "wb");
+			if (!sf || fwrite(buf, 1, sz, sf) != sz) { fprintf(stderr, "cannot write state %s\n", a1); return 1; }
+			fclose(sf);
+			free(buf);
+			printf("frame %lu: saved state %s\n", frames, a1);
+		} else if (!strcmp(cmd, "load") && n >= 2) {
+			uint32_t sz;
+			uint8_t *buf = read_file(a1, &sz);
+			if (!buf || gba_state_load(g, buf, sz)) { fprintf(stderr, "cannot load state %s\n", a1); return 1; }
+			free(buf);
+			frames = g->frame;
+			printf("frame %lu: loaded state %s\n", frames, a1);
+		} else if (!strcmp(cmd, "statetest") && n >= 2) {
+			/* statetest N: save, play N frames, load, replay: hashes must match */
+			long nf = atol(a1);
+			size_t sz = gba_state_size();
+			uint8_t *buf = malloc(sz);
+			uint64_t *h1 = malloc((size_t) nf * sizeof(uint64_t));
+			gba_state_save(g, buf);
+			unsigned long f0 = frames;
+			for (long i = 0; i < nf; ++i) { run((uint16_t) (i & 0x40 ? GBA_KEY_A : 0), 1); h1[i] = state_hash(); }
+			if (gba_state_load(g, buf, sz)) { fprintf(stderr, "statetest: load refused\n"); return 1; }
+			frames = f0;
+			long bad = -1;
+			for (long i = 0; i < nf; ++i) {
+				run((uint16_t) (i & 0x40 ? GBA_KEY_A : 0), 1);
+				if (bad < 0 && state_hash() != h1[i]) bad = i;
+			}
+			if (bad < 0) printf("statetest %ld frames from frame %lu: PASS (bit-identical replay)\n", nf, f0);
+			else printf("statetest %ld frames from frame %lu: FAIL at replay frame %ld\n", nf, f0, bad);
+			free(buf);
+			free(h1);
 		} else if (!strcmp(cmd, "dump") && n >= 2) {
 			/* dump FILE: ewram|iwram|io|pal|vram|oam|r0-r15|cpsr|next_pc (diff two runs) */
 			FILE *df = fopen(a1, "wb");
@@ -259,6 +357,14 @@ int main(int argc, char **argv) {
 	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,
 	       (double) g->instr_where[2] / frames, (double) g->instr_where[3] / frames);
 	gba_rec_uc_report();
+	if (wav) {
+		fseek(wav, 0, SEEK_SET);
+		wav_header(wav, wav_rate(), wav_samples);
+		fclose(wav);
+		printf("audio: %.1f s at %u Hz, peak %d, %llu clipped samples, worst per-second DC %.1f, %u silent seconds\n",
+		       (double) wav_samples / wav_rate(), wav_rate(), total_peak, (unsigned long long) total_clip,
+		       worst_dc, silent_secs);
+	}
 	printf("SWIs:");
 	for (int i = 0; i < 64; ++i) {
 		if (g->swi_count[i]) printf(" %02x:%u", i, g->swi_count[i]);

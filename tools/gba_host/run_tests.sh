@@ -22,9 +22,10 @@ sh "$HERE/build.sh" > /dev/null || { echo "BUILD FAILED"; exit 1; }
 cd "$ROOT"   # scripts write screenshots relative to the repo root
 mkdir -p "$HERE/out"
 
-check() { # name script hash_every
-	"$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash "$3" 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.ref"
-	"$BIN" "$ROM" "$2" --rec "$RECIPE" --hash "$3" 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.rec"
+check() { # name script hash_every [extra args]
+	local extra=("${@:4}")   # bash 3.2 + set -u: expand an empty array with ${a[@]+...}
+	"$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.ref"
+	"$BIN" "$ROM" "$2" --rec "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.rec"
 	local n
 	n=$(wc -l < "$TMP/$1.ref" | tr -d ' ')
 	if [ "$n" -gt 0 ] && cmp -s "$TMP/$1.ref" "$TMP/$1.rec"; then
@@ -37,6 +38,38 @@ check() { # name script hash_every
 }
 check boot "$HERE/boot.script" 1
 check newgame "$HERE/newgame.script" 60
+SAV="$ROOT/Pokemon - Emerald Version.sav"
+if [ -f "$SAV" ] && [ "$(od -An -tx1 -N1 -j 4084 "$SAV" | tr -d ' ')" != "ff" ]; then
+	check battle "$HERE/battle.script" 30 --sav "$SAV"   # continue a save, grass, wild battle
+else
+	echo "SKIP battle (needs a real save in the repo root: 'Pokemon - Emerald Version.sav')"
+fi
+
+# save states: save, play, load, replay must be bit-identical (picture, RAM, sound)
+for mode in "" "--rec $RECIPE"; do
+	out=$("$BIN" "$ROM" "$HERE/state.script" $mode 2> /dev/null | grep '^statetest')
+	label=${mode:+recompiled}; label=${label:-interpreter}
+	if [ -n "$out" ] && ! echo "$out" | grep -q FAIL; then
+		echo "PASS states ($label): $(echo "$out" | grep -c PASS) round trips bit-identical"
+	else
+		echo "FAIL states ($label):"; echo "$out"; fail=1
+	fi
+done
+
+# sound: no clipping, and the same shape as mGBA's audio over the intro
+if [ -x "$ROOT/tools/gba_recipe/out/pp_trace_run" ]; then
+	"$BIN" "$ROM" "$HERE/title.script" --wav "$TMP/ours.wav" 2> /dev/null | grep '^audio' > "$TMP/audio.txt"
+	PP_WAV="$TMP/ref.wav" "$ROOT/tools/gba_recipe/out/pp_trace_run" "$ROM" "$HERE/title.script" > /dev/null 2>&1
+	c=$(python3 -I "$HERE/compare_wav.py" "$TMP/ours.wav" "$TMP/ref.wav" | head -1 | awk '{print $3}')
+	clip=$(sed -n 's/.* \([0-9]*\) clipped.*/\1/p' "$TMP/audio.txt")
+	if [ "${clip:-1}" = "0" ] && awk "BEGIN{exit !($c >= 0.95)}"; then
+		echo "PASS sound: 0 clipped, envelope correlation with mGBA $c"
+	else
+		echo "FAIL sound: clipped=$clip correlation=$c"; fail=1
+	fi
+else
+	echo "SKIP sound comparison (build tools/gba_recipe/trace first)"
+fi
 
 REF="$ROOT/tools/gba_recipe/out"
 if [ -f "$REF/ng_12.ppm" ]; then
