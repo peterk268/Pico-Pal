@@ -1619,3 +1619,90 @@ CONTINUE script with the user's save):
 - **Cost:** the sound is ~1 frame later relative to the picture.
 - **Gate:** ALL PASS with the new `continue` check (127 state hashes in every
   mode, 1,278 frames pixel-identical). Clicks 1.00x, mGBA correlation 0.986.
+
+## 13. Parked (2026-11-19, after run 12): where it stands, what's next
+
+### Where it stands
+- **It plays on the device** from the user's own ROM: a new game, and CONTINUE
+  from the user's save (loaded read-only).
+- **Picture:** tear-free (two SRAM frame buffers, flipped between pictures).
+  Calm scenes run at 59.7 fps. Heavy scenes skip drawing frames but keep the
+  game at full speed.
+- **Sound:** both speakers and the headphones (user-confirmed, run 11),
+  44,080 Hz on the audio clock. The 60 Hz crackle (a scheduler bug) is fixed,
+  and the gate now checks for it.
+- **Run 12 on hardware (user, 2026-11-19):** the pops are gone (the 33 ms
+  audio queue). CONTINUE drags less with the fast timer reads, but still a
+  bit.
+- **Not committed:** runs 11–12. That's `cores/gba` (`gba.h`, `gba_io.c`,
+  `gba_rt.c`, `gba_rt.h`), `gba_bench.h`, `tools/gba_host` (`run_tests.sh`,
+  `ppu_frames.sha1`, `wav_clicks.py`) and this doc.
+- **Local toggles:** `GBA_BENCH 1` (settings.h) and `BOARD_REV_6 0`
+  (board_rev.h). Set `GBA_BENCH` back to 0 for normal builds.
+
+### Still to fix before going beyond audio and video
+1. **CONTINUE still drags a bit** (run 12 halved it, by ear). Next time, start
+   with a log of the CONTINUE windows:
+   - the first line: slow calls vs fast timer reads per frame;
+   - the us/frame split.
+
+   What could be left:
+   - **The rest of the slow calls there:** SIO registers and VCOUNT polls,
+     ~110k in the host run against 3.5M timer reads.
+   - **The native busy loop itself:** each poll still crosses into C.
+   - **Interpreter time,** as in the boot burst.
+
+   The real fix may be to let the RFU check's timer wait skip ahead in one
+   step (exactly, like the WaitForVBlank idle loop) instead of polling.
+2. **PPU speed (core1).** Heavy scenes take 14–19 ms per drawn frame, plus
+   ~3 ms of scanout. The intro shows ~50 fps and one scene ~35–40 fps.
+   - Target: at most ~13 ms everywhere, so nothing is skipped.
+   - Start from the cost model (`tools/gba_host/ppu_m33`) on the heavy scenes.
+   - The scanout's ~3 ms a frame on core1 is worth a look too.
+3. **core0 spikes.** The audio queue hides frames up to ~33 ms, but the causes
+   are still there:
+   - **VRAM-log overflows** (1,024 entries): up to 179 a window while walking,
+     with core0 waiting up to 6.4 ms a frame. Log DMA runs as ranges to fit
+     more into the same 8 KB.
+   - **Native video-memory access:** while the PPU is deferred, native code
+     reaches all video memory through C, a slow call per access.
+   - **Map loads:** LZ77 HLE plus large DMAs land in one frame.
+4. **SRAM for EWRAM.** Since the second frame buffer, EWRAM has only 5 of 64
+   pages in SRAM. In some scenes native XIP misses tripled (native ~2 → ~4 ms).
+   - Candidates to free SRAM: the deferred PPU's 8 KB log and 17 KB line ring.
+5. **Flash: 8 KB free.** Moving EWRAM to PSRAM pushed ROM chunk 9 into flash,
+   so any new PSRAM use leaves a ROM chunk with nowhere to go. Decide before
+   adding anything:
+   - the ESP32 image in the firmware (~1.5 MB; the user's call),
+   - cold ROM chunks on SD, or
+   - compressed ROM pages.
+6. **Profiler cost.** `GBA_PROFILE` is on in device builds, and each bucket
+   switch reads the XIP counters (~80 cycles). Make it lighter, or off for
+   play.
+7. **Clock drift (minor).** The audio clock vs the panel (0.004%) shows as a
+   skipped frame every few minutes. If it's ever noticeable, lock them exactly
+   with 738/739 samples a frame.
+8. **Flicker when scrolling fast horizontally** (user, 2026-11-19; not looked
+   at yet). Suspects:
+   - **The 4:3 horizontal scale** (`a b c d e f → a a b c d d e f`): two of
+     every six columns are doubled, and as the picture scrolls the doubled
+     columns crawl over it, so it shimmers.
+   - **Judder** from skipped or repeated frames.
+
+   To tell them apart:
+   - Check whether it happens in windows with 0 repeats and 0 skipped frames.
+   - If it does, the scaler is the cause. Try a blended or filtered scale, or
+     keep the doubled columns fixed to the screen.
+
+### After that: beyond audio and video
+- **Saves:** write the flash save back to SD (read-only today), and the cart
+  RTC.
+- **The real app:** GBA as an `emu_core` in the games loop, with the ROM
+  picker, in-game menu, power-off save, resume and battery saver. Bluetooth
+  audio then comes with the loop's `audio_render` hook.
+- **Save states on the device:** the core already has them.
+- **On-device translation:** the first launch builds the `.pp` from the user's
+  ROM. Today it is built on the PC.
+- **Recipe coverage:** the miss log while the user plays through (the user's
+  2026-11-17 decision), fed back to `gen_recipe.py`.
+- **Play Cartridge for a real Emerald cart:** needs v6 hardware.
