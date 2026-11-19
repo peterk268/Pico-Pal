@@ -202,6 +202,26 @@ void GBA_HOT(gba_timers_advance)(gba_t *g, uint32_t cycles) {
 	}
 }
 
+/* A timer's count right now, read without advancing anything (the native
+ * code's fast timer read; budget = its run_budget). Exact: a slice ends at the
+ * next timer event, so no overflow can be due mid-slice and the next sync
+ * lands on the same state. 0 = use the full read: a count-up timer, or an
+ * overflow the full path must process. */
+int GBA_HOT(gba_timer_peek)(const gba_t *g, int i, int32_t budget, uint16_t *out) {
+	const gba_timer_t *t = &g->timer[i];
+	if (!(t->cnt & 0x80)) {
+		*out = (uint16_t) t->counter;
+		return 1;
+	}
+	if (t->cnt & 0x04) return 0;
+	int32_t done = g->slice_len - budget;
+	uint32_t unsynced = done > g->slice_synced ? (uint32_t) (done - g->slice_synced) : 0;
+	uint32_t c = t->counter + (t->accum + unsynced) / timer_prescale[t->cnt & 3];
+	if (c >= 0x10000u) return 0;
+	*out = (uint16_t) c;
+	return 1;
+}
+
 uint32_t GBA_HOT(gba_timers_next_event)(gba_t *g) {
 	uint32_t best = 0xFFFFFFFFu;
 	for (int i = 0; i < 4; ++i) {
@@ -399,8 +419,16 @@ static void GBA_HOT(run_cycles)(gba_t *g, uint32_t n_in) {
 		g->slice_len = 0;
 		g->run_budget = 0;
 		g->slice_synced = 0;
-		g->cycles += (uint32_t) done + g->dma_stall;
-		gba_timers_advance(g, unsynced + g->dma_stall);
+		const uint32_t stall = g->dma_stall;
+		g->cycles += (uint32_t) done + stall;
+		gba_timers_advance(g, unsynced + stall);
+		/* DMA those timers just started (FIFO refills: a slice ends at a timer
+		 * event, so most do) is charged to left below, and must be to g->cycles
+		 * too: the APU cuts its frames by g->cycles, and losing ~20-60 cycles a
+		 * frame slid its frames ~30 lines off the real ones within 10 s -- the
+		 * DirectSound latch froze at each frame's end, then jumped (a 60 Hz
+		 * crackle) */
+		g->cycles += g->dma_stall - stall;
 		left -= (int64_t) done + g->dma_stall;
 	}
 	g->cycle_debt = (int32_t) -left;

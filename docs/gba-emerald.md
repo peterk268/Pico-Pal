@@ -1519,3 +1519,103 @@ picture.**
 - **Still open:** scenes where core0 itself takes more than 16.7 ms (the
   slow-path bursts above) will underrun the sound; frame skip can't help
   there.
+
+**Run 10 on hardware (2026-11-19): sound works.** The user's report: it
+"sounds kind of crumply", and seems to come out of only one speaker.
+
+- **Log:** 44,080 Hz, 59.7 fps on the audio clock, 0 underruns, shortest wait
+  for the DMA 3.6 ms. In a heavy scene, 121 of 299 frames were not drawn and
+  35.3 fps were shown, with the game at full speed.
+- **Report fix:** "PPU per frame" was divided by all frames, skipped ones
+  included. It now reports per drawn frame; that scene was ~18.6 ms, not
+  11.0.
+
+**The crumple: a 60 Hz crackle from a scheduler bug.**
+- **Cause:** `run_cycles()` added the DMA stall to `g->cycles` and then
+  advanced the timers.
+  - A FIFO refill those timers start adds 10 cycles of stall. `left` was
+    charged for it, but `g->cycles` never was.
+  - Slices end at timer events, so this happens a few times a frame:
+    `g->cycles` ran 20–60 cycles a frame short (280,876 instead of 280,896).
+  - The APU cuts its frames by `g->cycles`. By frame 600 its frames sat ~37.8k
+    cycles (~30 lines) off the real ones.
+  - So the last ~100 samples of each frame were rendered ahead of time, with
+    the DirectSound latch frozen. The pops at the next frame's start fell
+    before the APU's frame opened and were clamped away, so the output jumped.
+- **Evidence (host WAV, title script):** the mean step at frame boundaries was
+  1,297 against 123 elsewhere; each frame ended in a ~19-sample frozen tail
+  (p90 74).
+- **The gate missed it.** The mGBA check is an envelope correlation (0.982),
+  which can't see clicks, and the hashes are self-consistent.
+- **Fix:** `g->cycles` also gets the stall from DMA the post-slice timer
+  advance started. The CPU's budget and the timers are unchanged.
+- **After the fix:** boundary step 145.4 vs 145.0 elsewhere, frozen tail
+  median 1. The gate now checks it: `tools/gba_host/wav_clicks.py` (the step
+  across frame boundaries over the step elsewhere) must be at most 1.5. It
+  reads 1.00 now and 10.58 with the bug.
+- **Gate after the fix:** ALL PASS. Every recorded frame is unchanged, and the
+  mGBA envelope correlation rose from 0.982 to 0.986.
+
+**One speaker:** not in the samples.
+- Emerald's SOUND option is MONO in both the new game and the user's save, so
+  both channels are identical: RMS equal and correlation 1.00 over the whole
+  intro and battle scripts.
+- The DAC setup is the GB core's (both class-D channels powered, both speaker
+  drivers unmuted at the same gain).
+- The bench now reads the DAC's routing, mute, volume, class-D power and
+  speaker-driver registers back over I2C and prints them with the load
+  summary. Open question for the user: do GB games and the music player use
+  both speakers?
+
+**Run 11 on hardware (2026-11-19): the sound is good.** Both speakers and the
+headphones work. The DAC readback shows L/R powered, unmuted and at equal
+volume, and it switches to the headphone drivers when the jack is in.
+
+Two problems were left:
+- **Audio "dragging" on CONTINUE:** core0 ran 15–24 ms a frame at
+  6,600–11,400 slow calls a frame, with 39 and 53 underruns per window.
+- **Small pops while running:** single frames of 18–30 ms in calm windows,
+  each 1–2 underruns.
+
+### Run 12: the timer busy loop, and an audio queue
+**What CONTINUE is doing.** A slow-path histogram (scratch build, `--pp`, the
+CONTINUE script with the user's save):
+- **3.53M of 3.64M slow calls are 16-bit reads of TM3CNT_L.** That is
+  AgbRFU_checkID looking for a wireless adapter: it starts Timer 3 and polls
+  `while (*TM3CNT_L < 32)`, many times over, at boot and on CONTINUE.
+- **Each poll took ~340 cycles** on the full path (profiler switches, dispatch,
+  timer sync, event check) for ~8 GBA cycles of loop. The loop ran ~2x slower
+  than real time.
+
+**The fix: `gba_timer_peek()`, a fast read of a timer's count.**
+- It returns `counter + (accum + cycles run so far) / prescale` and advances
+  nothing.
+- **Why it's exact:** a slice ends at the next timer event, so no overflow can
+  be due while the slice has budget, and the next sync lands on the same
+  state.
+- `gba_rt_slow` uses it for TM0-3CNT_L halfword loads, before the profiler.
+  `st.tpeek` counts them, and the report shows "fast timer reads".
+- **The first version was not exact.** It also peeked after the slice's budget
+  ran out: native code can overshoot its slice, and then the slice's event (a
+  sound timer's overflow: FIFO pop, refill DMA and its stall) is due, and the
+  full path processes it at the read.
+  - That version slipped 5 cycles at frame 10 and healed by frame 20, then
+    diverged for good at CONTINUE.
+  - Fix: peek only while `budget > 0`, and still run the event check.
+- **New gate check:** the battle script hashes every 30 frames and wouldn't
+  have seen the slip, so the gate now has `continue` (the user's save, hashes
+  every 10 frames, the recorded pictures in `ppu_frames.sha1`).
+
+**The audio queue (bench), for the pops.**
+- Four half-frame chunks (2 frames, 33 ms). The DMA plays them back to back,
+  restarted from its completion IRQ (DMA_IRQ_3, a shared handler: 0 is
+  scanvideo's, 1 the SD driver's).
+- core0 waits for room for a frame's two chunks, so it still runs on the audio
+  clock, but a slow frame now has 33 ms before the DAC runs dry instead of
+  16.7.
+- **No new memory, all SRAM:** the driver's `dma_buf` (two chunks), the games
+  loop's `stream` (exactly one chunk; idle in the bench), and `gba_stage`
+  (idle once the card is read).
+- **Cost:** the sound is ~1 frame later relative to the picture.
+- **Gate:** ALL PASS with the new `continue` check (127 state hashes in every
+  mode, 1,278 frames pixel-identical). Clicks 1.00x, mGBA correlation 0.986.
