@@ -8,7 +8,7 @@
 static gba_rt_t *rt;   /* the running instance (the helpers only pass ctx) */
 
 /* ---------------------------------------------------------------- state */
-static void ctx_from_g(gba_rec_ctx_t *c, const gba_t *g) {
+static void GBA_HOT(ctx_from_g)(gba_rec_ctx_t *c, const gba_t *g) {
 	for (int i = 0; i < 8; ++i) c->gr[i] = g->cpu.r[i];
 	for (int i = 0; i < 5; ++i) c->r8_12[i] = g->cpu.r[8 + i];
 	c->sp = g->cpu.r[13];
@@ -17,7 +17,7 @@ static void ctx_from_g(gba_rec_ctx_t *c, const gba_t *g) {
 	c->flags = g->cpu.cpsr & 0xF0000000u;
 }
 
-static void g_from_ctx(gba_t *g, const gba_rec_ctx_t *c) {
+static void GBA_HOT(g_from_ctx)(gba_t *g, const gba_rec_ctx_t *c) {
 	for (int i = 0; i < 8; ++i) g->cpu.r[i] = c->gr[i];
 	for (int i = 0; i < 5; ++i) g->cpu.r[8 + i] = c->r8_12[i];
 	g->cpu.r[13] = c->sp;
@@ -27,12 +27,12 @@ static void g_from_ctx(gba_t *g, const gba_rec_ctx_t *c) {
 }
 
 /* leave native code at the next checkpoint if the interpreter has work */
-static void check_event(gba_t *g, gba_rec_ctx_t *c) {
+static void GBA_HOT(check_event)(gba_t *g, gba_rec_ctx_t *c) {
 	if (g->cpu.halted || (!(g->cpu.cpsr & PSR_I) && gba_irq_pending(g))) c->event = 1;
 }
 
 /* the fast path reads the cart GPIO port (RTC) from the ROM view */
-static void gpio_refresh(gba_rt_t *t) {
+static void GBA_HOT(gpio_refresh)(gba_rt_t *t) {
 	if (!t->rom_view) return;
 	for (int i = 0; i < 3; ++i) {
 		uint32_t off = 0xC4 + 2u * (uint32_t) i;
@@ -44,7 +44,15 @@ static void gpio_refresh(gba_rt_t *t) {
 }
 
 /* ---------------------------------------------------------------- slow path */
-uint32_t gba_rt_slow(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_t v) {
+static uint32_t rt_slow(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_t v);
+uint32_t GBA_HOT(gba_rt_slow)(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_t v) {
+	GBA_PROF_BEGIN(GBA_PROF_SLOW);
+	uint32_t r = rt_slow(c, op, a, v);
+	GBA_PROF_END();
+	return r;
+}
+
+static uint32_t GBA_HOT(rt_slow)(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_t v) {
 	gba_t *g = rt->g;
 	int io = (a >> 24) == 4;
 	uint32_t r = 0;
@@ -127,14 +135,19 @@ static void note_miss(gba_rt_t *t, uint32_t pc_t) {
 	}
 }
 
-static void enter_native(gba_t *g, uint32_t pc_t) {
+static void GBA_HOT(enter_native)(gba_t *g, uint32_t pc_t) {
 	gba_rec_ctx_t *c = rt->ctx;
 	ctx_from_g(c, g);
 	c->event = 0;
 	c->exit_reason = REC_EX_NONE;
 	gpio_refresh(rt);
 	++rt->st.entries;
-	rt->exec(c, gba_pp_lookup(rt->pp, rt->img, pc_t));
+	{
+		const uint32_t host = gba_pp_lookup(rt->pp, rt->img, pc_t);
+		GBA_PROF_BEGIN(GBA_PROF_NATIVE);
+		rt->exec(c, host);
+		GBA_PROF_END();
+	}
 	g_from_ctx(g, c);
 	uint32_t pc = c->exit_pc & ~1u;
 	int thumb = c->exit_pc & 1;
@@ -151,7 +164,7 @@ static void enter_native(gba_t *g, uint32_t pc_t) {
 	}
 }
 
-static int native_ready(gba_t *g, uint32_t pc_t) {
+static int GBA_HOT(native_ready)(gba_t *g, uint32_t pc_t) {
 	if (g->native_skip_pc && (pc_t & ~1u) == g->native_skip_pc) {
 		g->native_skip_pc = 0;
 		return 0;
@@ -159,10 +172,14 @@ static int native_ready(gba_t *g, uint32_t pc_t) {
 	return (pc_t & ~1u) != rt->pp->idle_pc && gba_pp_lookup(rt->pp, rt->img, pc_t) != 0;
 }
 
-static int32_t rt_run(gba_t *g, int32_t cycles) {
+static int32_t GBA_HOT(rt_run)(gba_t *g, int32_t cycles) {
 	for (;;) {
 		g->want_native = 0;
-		gba_cpu_run(g, cycles);
+		{
+			GBA_PROF_BEGIN(GBA_PROF_INTERP);
+			gba_cpu_run(g, cycles);
+			GBA_PROF_END();
+		}
 		if (!g->want_native) break;
 		enter_native(g, g->cpu.next_pc | ((g->cpu.cpsr & PSR_T) ? 1u : 0u));
 	}
@@ -170,11 +187,11 @@ static int32_t rt_run(gba_t *g, int32_t cycles) {
 }
 
 /* ---------------------------------------------------------------- setup */
-static void region(gba_rt_region_t *e, uint32_t base, uint32_t mask, uint32_t split, uint32_t delta) {
-	e->base = base;
-	e->mask = mask;
-	e->split = split;
-	e->delta = delta;
+static void region(gba_rt_region_t *e, uint32_t ptab, uint32_t omask, uint32_t shift, uint32_t pmask) {
+	e->ptab = ptab;
+	e->omask = omask;
+	e->sp = shift | pmask << 8;
+	e->spare = 0;
 }
 
 uint32_t gba_rt_rom_layout(const uint8_t *rom, uint32_t size, uint32_t len[16], uint8_t fill[16]) {
@@ -188,17 +205,13 @@ uint32_t gba_rt_rom_layout(const uint8_t *rom, uint32_t size, uint32_t len[16], 
 			fill[c] = 0;   /* past the ROM: open bus, never via the map */
 		} else {
 			while (n && p[n - 1] == fill[c]) --n;
-			if (GBA_ROM_CHUNK - n < 0x10000) n = GBA_ROM_CHUNK;   /* a short run is data: keep it whole */
+			/* whole 64 KB pages (a short run of the fill inside the last one is data) */
+			n = (n + GBA_RT_ROM_PAGE - 1) & ~(GBA_RT_ROM_PAGE - 1);
 		}
 		len[c] = n;
-		if (n && n < GBA_ROM_CHUNK && fill[c] == 0 && GBA_ROM_CHUNK - n > zero) zero = GBA_ROM_CHUNK - n;
+		if (n < GBA_ROM_CHUNK && fill[c] == 0) zero = GBA_RT_ROM_PAGE;
 	}
 	return zero;
-}
-
-/* one 16 MB region in the 1 MB-granular load table */
-static void ld_region(gba_rec_ctx_t *c, int r, uint32_t base, uint32_t mask, uint32_t split, uint32_t delta) {
-	for (int k = 0; k < 16; ++k) region(&c->ld[r * 16 + k], base, mask, split, delta);
 }
 
 uint32_t gba_rt_entry(const gba_pp_hdr_t *pp, const uint8_t *img, int idx) {
@@ -221,44 +234,54 @@ void gba_rt_init(gba_rt_t *t, gba_t *g, const uint8_t *img, gba_rec_ctx_t *ctx, 
 	ctx->disp_table = pp->base + pp->disp_off;
 	ctx->disp_mask = pp->disp_slots - 1;
 
-	/* guest RAM and video memory, straight into the gba_t and EWRAM */
-	uint32_t ew = a->ewram, iw = a->g + (uint32_t) offsetof(gba_t, iwram);
-	uint32_t pal = a->g + (uint32_t) offsetof(gba_t, pal), vram = a->g + (uint32_t) offsetof(gba_t, vram);
-	uint32_t oam = a->g + (uint32_t) offsetof(gba_t, oam);
-	ld_region(ctx, 2, ew, GBA_EWRAM_SIZE - 1, 0, 0);
-	ld_region(ctx, 3, iw, GBA_IWRAM_SIZE - 1, 0, 0);
-	ld_region(ctx, 5, pal, GBA_PAL_SIZE - 1, 0, 0);
-	/* 0x18000-0x1FFFF mirrors 0x10000-0x17FFF: base - 0x8000, +0x8000 below the split */
-	ld_region(ctx, 6, vram - 0x8000, 0x1FFFF, 0x18000, 0x8000);
-	ld_region(ctx, 7, oam, GBA_OAM_SIZE - 1, 0, 0);
-	region(&ctx->st[2], ew, GBA_EWRAM_SIZE - 1, 0, 0);
-	region(&ctx->st[3], iw, GBA_IWRAM_SIZE - 1, 0, 0);
-	region(&ctx->st[5], pal, GBA_PAL_SIZE - 1, 0, 0);
-	region(&ctx->st[6], vram - 0x8000, 0x1FFFF, 0x18000, 0x8000);
-	region(&ctx->st[7], oam, GBA_OAM_SIZE - 1, 0, 0);
-	/* byte stores: video memory has its own rules (gba_write8) */
-	region(&ctx->st8[2], ew, GBA_EWRAM_SIZE - 1, 0, 0);
-	region(&ctx->st8[3], iw, GBA_IWRAM_SIZE - 1, 0, 0);
-	/* ROM loads, per 1 MB chunk, in all three wait-state mirrors (the second
-	 * 16 MB of each is open bus: slow path). A chunk stored whole maps
-	 * straight; one with a zero tail maps its stored part below the split and
-	 * the tail onto the zero block (base = zero - len). Anything else (a 0xFF
-	 * tail, an empty chunk) takes the slow path, which reads g->rom_map. */
+	/* guest RAM and video memory: each region is a page table in the context
+	 * (addresses as the native code sees them) */
+	const uint32_t cx = a->ctx;
+#define PT(f) (cx + (uint32_t) offsetof(gba_rec_ctx_t, f))
+	for (int i = 0; i < GBA_EWRAM_PAGES; ++i) ctx->pt_ewram[i] = a->ewram[i];
+	ctx->pt_iwram = a->g + (uint32_t) offsetof(gba_t, iwram);
+	ctx->pt_pal = a->g + (uint32_t) offsetof(gba_t, pal);
+	ctx->pt_oam = a->g + (uint32_t) offsetof(gba_t, oam);
+	for (uint32_t i = 0; i < 4; ++i)   /* 0x18000-0x1FFFF mirrors 0x10000-0x17FFF */
+		ctx->pt_vram[i] = a->vram + 0x8000u * (i < 3 ? i : 2);
+	gba_rt_region_t *tab[3] = { ctx->ld, ctx->st, ctx->st8 };
+	for (int t3 = 0; t3 < 3; ++t3) {
+		region(&tab[t3][2], PT(pt_ewram), GBA_EWRAM_PAGE - 1, GBA_EWRAM_PAGE_BITS, GBA_EWRAM_PAGES - 1);
+		region(&tab[t3][3], PT(pt_iwram), GBA_IWRAM_SIZE - 1, 15, 0);
+		if (tab[t3] == ctx->st8) continue;   /* byte stores to video memory have their own rules (gba_write8) */
+		region(&tab[t3][5], PT(pt_pal), GBA_PAL_SIZE - 1, 10, 0);
+		region(&tab[t3][6], PT(pt_vram), 0x7FFF, 15, 3);
+		region(&tab[t3][7], PT(pt_oam), GBA_OAM_SIZE - 1, 10, 0);
+	}
+	/* ROM loads, in all three wait-state mirrors (the second 16 MB of each is
+	 * open bus: slow path): 64 KB pages, each one of its chunk's stored pages
+	 * or, past them, the shared page of the chunk's fill. A layout this can't
+	 * express (a stored length that isn't whole pages, a missing chunk or fill
+	 * page, a ROM that isn't 16 MB) leaves every ROM load on the slow path,
+	 * which reads g->rom_map. */
 	const gba_rom_map_t *m = g->rom_map;
-	for (uint32_t c = 0; c < 16; ++c) {
+	int rom_ok = g->rom_size == 16u * GBA_ROM_CHUNK;
+	for (uint32_t c = 0; c < 16 && rom_ok; ++c) {
 		uint32_t len = m->len[c], at = a->rom_chunk[c];
-		gba_rt_region_t e = { 0, 0, 0, 0 };
-		if (!at || (c + 1) * GBA_ROM_CHUNK > g->rom_size) {
-			/* slow */
-		} else if (len == GBA_ROM_CHUNK) {
-			e = (gba_rt_region_t) { at, GBA_ROM_CHUNK - 1, 0, 0 };
-		} else if (len && m->fill[c] == 0 && a->zero && GBA_ROM_CHUNK - len <= pp->zero_len) {
-			e = (gba_rt_region_t) { a->zero - len, GBA_ROM_CHUNK - 1, len, at - (a->zero - len) };
+		if ((len & (GBA_RT_ROM_PAGE - 1)) || (len && !at)) rom_ok = 0;
+		for (uint32_t p = 0; p < GBA_ROM_CHUNK / GBA_RT_ROM_PAGE && rom_ok; ++p) {
+			uint32_t off = p * GBA_RT_ROM_PAGE;
+			uint32_t e = off < len ? at + off : m->fill[c] == 0x00 ? a->zero : m->fill[c] == 0xFF ? a->ff : 0;
+			if (!e) rom_ok = 0;
+			ctx->pt_rom[c * (GBA_ROM_CHUNK / GBA_RT_ROM_PAGE) + p] = e;
 		}
-		for (int r = 8; r <= 0xC; r += 2) ctx->ld[r * 16 + c] = e;
+	}
+	for (int r = 8; rom_ok && r <= 0xC; r += 2)
+		region(&ctx->ld[r], PT(pt_rom), GBA_RT_ROM_PAGE - 1, GBA_RT_ROM_PAGE_BITS, 255);
+#undef PT
+	/* deferred PPU (gba.h): video memory only through gba_mem.c, which knows
+	 * when a write must wait or go to a back copy (Emerald's go through DMA and
+	 * the BIOS anyway) */
+	if (g->ppu_defer) {
+		for (int r = 5; r <= 7; ++r) ctx->ld[r].omask = ctx->st[r].omask = 0;
 	}
 	/* the GPIO bytes (0xC4-0xC9) live in chunk 0, which native loads read */
-	t->rom_view = (ctx->ld[0x80].mask && m->len[0] >= 0xCA) ? (uint8_t *) (uintptr_t) m->ptr[0] : NULL;
+	t->rom_view = (ctx->ld[8].omask && m->len[0] >= 0xCA) ? (uint8_t *) (uintptr_t) m->ptr[0] : NULL;
 	for (int i = 0; t->rom_view && i < 3; ++i) {
 		t->gpio_orig[i] = (uint16_t) (t->rom_view[0xC4 + 2 * i] | (t->rom_view[0xC5 + 2 * i] << 8));
 	}

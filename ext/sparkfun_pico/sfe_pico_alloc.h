@@ -52,6 +52,9 @@ extern "C"
     bool sfe_mem_sram_add_region(void *mem, size_t bytes);
     size_t sfe_mem_psram_size(void);
     size_t sfe_mem_psram_used(void);
+    // LOCAL CHANGE RP2350-GBC: the main PSRAM pool only, never SRAM (free() works
+    // as usual). For data touched rarely that must not take SRAM from hot data.
+    void *sfe_mem_psram_malloc(size_t size);
     // Explicit PSRAM-only allocator (dedicated heap carved off the top of PSRAM).
     void *psram_malloc(size_t size);
     void psram_free(void *ptr);

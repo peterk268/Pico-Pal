@@ -1,0 +1,5 @@
+# per-frame frame_buf hashes (gba_host --ckpt --fbhash), sha1 of the list; run_tests.sh
+
+boot e2b49d9defefee10ff8d2f0d908433bad5253e5a
+newgame b6f7cc3594935f45a04af087f472d82a1fb5a5cb
+battle ac16f82325b175ea4c0ce50fa9777e678c38b07c

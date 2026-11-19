@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static gba_t *g;
 static unsigned long frames;
@@ -77,6 +78,15 @@ static uint16_t parse_keys(const char *s) {
 static uint64_t max_frame_instr;
 static unsigned long max_frame_at;
 static int hash_every;
+static FILE *fbhash;          /* --fbhash FILE: one frame-buffer hash per frame (PPU A/B gate) */
+static int ppu_time;          /* --ppu-time: host time spent in gba_ppu_render_line */
+static int ppu_defer;         /* --ppu-defer: lines drawn later, as by core1 on the device */
+static uint64_t ppu_ns;
+static uint32_t host_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t) ((uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec);
+}
 
 /* FNV-1a over everything the game can observe: the bit-exactness check
  * between the reference (--ckpt) and the recompiler (--rec). */
@@ -89,13 +99,19 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n) {
 	return h;
 }
 
+/* EWRAM in guest order (its pages live scrambled: see main) */
+static uint64_t fnv_ewram(uint64_t h) {
+	for (int i = 0; i < GBA_EWRAM_PAGES; ++i) h = fnv(h, g->ewram[i], GBA_EWRAM_PAGE);
+	return h;
+}
+
 static uint64_t state_hash(void) {
 	uint64_t h = 0xcbf29ce484222325ull;
-	h = fnv(h, g->ewram, GBA_EWRAM_SIZE);
+	h = fnv_ewram(h);
 	h = fnv(h, g->iwram, sizeof(g->iwram));
 	h = fnv(h, g->io, sizeof(g->io));
 	h = fnv(h, g->pal, sizeof(g->pal));
-	h = fnv(h, g->vram, sizeof(g->vram));
+	h = fnv(h, g->vram, GBA_VRAM_SIZE);
 	h = fnv(h, g->oam, sizeof(g->oam));
 	h = fnv(h, g->flash, GBA_FLASH_SIZE);
 	h = fnv(h, g->cpu.r, 15 * sizeof(uint32_t));  /* r15 is only the interpreter's PC+4/+8 scratch */
@@ -164,17 +180,33 @@ static void run(uint16_t keys, long n) {
 	for (long i = 0; i < n; ++i) {
 		uint64_t before = g->instructions;
 		gba_run_frame(g);
+		gba_ppu_sync(g);   /* deferred PPU: the frame drawn before anything looks at it */
 		++frames;
 		audio_frame();
+		ppu_ns += gba_prof_ppu;
+		if (ppu_time > 1) {   /* --ppu-time N: also print each N-frame window */
+			static uint64_t win_ns;
+			win_ns += gba_prof_ppu;
+			if (frames % (unsigned long) ppu_time == 0) {
+				printf("ppu frames %lu-%lu: %.1f us/frame\n", frames - (unsigned long) ppu_time + 1, frames,
+				       (double) win_ns / 1000.0 / ppu_time);
+				win_ns = 0;
+			}
+		}
+		gba_prof_ppu = 0;
+		if (fbhash) {
+			uint64_t hf = fnv(0xcbf29ce484222325ull, g->frame_buf, GBA_W * GBA_H * sizeof(uint16_t));
+			fprintf(fbhash, "%lu %016llx\n", frames, (unsigned long long) hf);
+		}
 		if (g->instructions - before > max_frame_instr) {
 			max_frame_instr = g->instructions - before;
 			max_frame_at = frames;
 		}
 		if (hash_every && frames % (unsigned long) hash_every == 0) {
 			uint64_t hm = 0xcbf29ce484222325ull;
-			hm = fnv(hm, g->ewram, GBA_EWRAM_SIZE);
+			hm = fnv_ewram(hm);
 			hm = fnv(hm, g->iwram, sizeof(g->iwram));
-			uint64_t hv = fnv(0xcbf29ce484222325ull, g->vram, sizeof(g->vram));
+			uint64_t hv = fnv(0xcbf29ce484222325ull, g->vram, GBA_VRAM_SIZE);
 			printf("frame %lu hash %016llx  (ram %08x vram %08x cycles %llu)\n", frames,
 			       (unsigned long long) state_hash(), (uint32_t) hm, (uint32_t) hv, (unsigned long long) g->cycles);
 		}
@@ -231,10 +263,23 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "--rt") && i + 1 < argc) { recipe = argv[++i]; native = 2; }
 		else if (!strcmp(argv[i], "--pp") && i + 1 < argc) { pp_in = argv[++i]; native = 2; }
 		else if (!strcmp(argv[i], "--pp-out") && i + 1 < argc) pp_out = argv[++i];
+		else if (!strcmp(argv[i], "--fbhash") && i + 1 < argc) {
+			fbhash = fopen(argv[++i], "w");
+			if (!fbhash) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
+		}
+		else if (!strcmp(argv[i], "--ppu-time")) {
+			ppu_time = 1;
+			if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') ppu_time = atoi(argv[++i]);
+		}
 		else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
 			wav = fopen(argv[++i], "wb");
 			if (!wav) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
 		}
+		/* deferred PPU (gba.h), as on the device with core1 drawing, but with
+		 * the laziest possible worker: a line is drawn only when core0 has to
+		 * wait for it, or at the end of the frame. Must not change a pixel or
+		 * a state hash. */
+		else if (!strcmp(argv[i], "--ppu-defer")) ppu_defer = 1;
 	}
 	uint32_t rom_size;
 	uint8_t *rom = read_file(argv[1], &rom_size);
@@ -247,8 +292,21 @@ int main(int argc, char **argv) {
 	if (posix_memalign((void **) &g, 0x4000, gsz)) return 1;
 	memset(g, 0, gsz);
 	uint8_t *ewram, *flash;   /* page aligned too: --rt maps EWRAM by pointer */
-	if (posix_memalign((void **) &ewram, 0x4000, GBA_EWRAM_SIZE) || !(flash = malloc(GBA_FLASH_SIZE))) return 1;
-	gba_set_memory(g, ewram, flash);
+	uint16_t *frame = calloc(GBA_W * GBA_H, sizeof(uint16_t));
+	uint8_t *vram, *bios = calloc(1, GBA_BIOS_SIZE);   /* VRAM page aligned: --rt maps it */
+	if (posix_memalign((void **) &ewram, 0x4000, GBA_EWRAM_SIZE) || posix_memalign((void **) &vram, 0x4000, 0x18000) ||
+	    !(flash = malloc(GBA_FLASH_SIZE)) || !frame || !bios) return 1;
+	gba_memory_t mem = { .flash = flash, .vram = vram, .bios = bios, .frame_buf = frame };
+	/* EWRAM pages scrambled inside the block (page i at slot (37 i + 11) mod 64),
+	 * as the device scatters them over SRAM and PSRAM: anything that assumes
+	 * EWRAM is contiguous breaks the bit-exactness checks here, not on the device */
+	for (int i = 0; i < GBA_EWRAM_PAGES; ++i)
+		mem.ewram[i] = ewram + (size_t) ((37 * i + 11) % GBA_EWRAM_PAGES) * GBA_EWRAM_PAGE;
+	gba_set_memory(g, &mem);
+	if (ppu_defer) {
+		g->ppu_defer = calloc(1, sizeof(gba_ppu_defer_t));
+		if (!g->ppu_defer) return 1;
+	}
 	gba_reset(g, rom, rom_size);
 	/* WaitForVBlank's poll loop head (ldrh r1, [r2, #0x1c]) in US Emerald.
 	 * Moves into the recipe (IDLE) with E3. GBA_HOST_NO_IDLE=1 disables it. */
@@ -258,6 +316,7 @@ int main(int argc, char **argv) {
 	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;
 	}
+	if (ppu_time) gba_prof_now = host_ns;
 	if (wav) wav_header(wav, wav_rate(), 0);  /* rewritten with the length at the end */
 	if (sav) {
 		uint32_t n;
@@ -336,11 +395,11 @@ int main(int argc, char **argv) {
 			/* dump FILE: ewram|iwram|io|pal|vram|oam|r0-r15|cpsr|next_pc (diff two runs) */
 			FILE *df = fopen(a1, "wb");
 			if (df) {
-				fwrite(g->ewram, 1, GBA_EWRAM_SIZE, df);
+				for (int i = 0; i < GBA_EWRAM_PAGES; ++i) fwrite(g->ewram[i], 1, GBA_EWRAM_PAGE, df);
 				fwrite(g->iwram, 1, sizeof(g->iwram), df);
 				fwrite(g->io, 1, sizeof(g->io), df);
 				fwrite(g->pal, 1, sizeof(g->pal), df);
-				fwrite(g->vram, 1, sizeof(g->vram), df);
+				fwrite(g->vram, 1, GBA_VRAM_SIZE, df);
 				fwrite(g->oam, 1, sizeof(g->oam), df);
 				fwrite(g->cpu.r, 4, 16, df);
 				fwrite(&g->cpu.cpsr, 4, 1, df);
@@ -370,6 +429,9 @@ int main(int argc, char **argv) {
 	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,
 	       (double) g->instr_where[2] / frames, (double) g->instr_where[3] / frames);
 	gba_rec_uc_report();
+	if (ppu_time && frames)
+		printf("ppu: %.1f us/frame on this host (%lu frames)\n", (double) ppu_ns / 1000.0 / (double) frames, frames);
+	if (fbhash) fclose(fbhash);
 	if (wav) {
 		fseek(wav, 0, SEEK_SET);
 		wav_header(wav, wav_rate(), wav_samples);

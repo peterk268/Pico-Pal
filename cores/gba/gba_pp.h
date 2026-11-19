@@ -25,7 +25,7 @@
 #include "gba_rec.h"
 
 #define GBA_PP_MAGIC   0x4D455050u   /* "PPEM" */
-#define GBA_PP_VERSION 1
+#define GBA_PP_VERSION 2   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page */
 #define GBA_PP_HDR     512u
 #define GBA_PP_CKPT_ONLY 0x80000000u /* dispatch-hash key flag */
 
@@ -47,9 +47,10 @@ typedef struct {
 	uint32_t idle_pc;
 	uint32_t nseg;
 	gba_pp_seg_t seg[REC_MAX_SEG];
-	uint32_t rom_len[16];   /* the ROM's stored chunks (gba_rom_map_t) */
+	uint32_t rom_len[16];   /* the ROM's stored chunks (gba_rom_map_t), whole 64 KB pages */
 	uint8_t  rom_fill[16];
-	uint32_t zero_len;      /* zero block the chunk tails need */
+	uint32_t zero_len;      /* the zero page 0x00 tails read from: 64 KB, or 0 = none
+	                         * (0xFF tails read from a page of 0xFF: gba_rt_rom_needs_fill) */
 	uint32_t n_allowed, n_ckpt_only;
 } gba_pp_hdr_t;
 

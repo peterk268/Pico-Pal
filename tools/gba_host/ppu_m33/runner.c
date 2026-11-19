@@ -1,0 +1,117 @@
+/* Host side of the M33 PPU cost model: loads harness.bin at 0x20000000 into
+ * Unicorn (Cortex-M33), copies each snapshot in, renders one frame and counts
+ * instructions, per function (symbols from `nm -S`). In-house code (GPLv3).
+ * usage: runner harness.bin syms.txt SETUP FRAME FB SNAP... */
+#include <unicorn/unicorn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RAM    0x20000000u
+#define RAMSZ  0x00400000u      /* code + bss + stack */
+#define SNAP   0x30000000u
+#define SNAPSZ 0x00080000u
+#define STOP   0x203FFF00u      /* return address that ends a call (never code) */
+#define FB_PX  (240 * 160)
+
+typedef struct { uint32_t lo, hi; char name[64]; uint64_t n; } sym_t;
+static sym_t syms[512];
+static int nsyms;
+static uint64_t count;
+
+static void on_code(uc_engine *uc, uint64_t addr, uint32_t size, void *u) {
+	(void) uc; (void) size; (void) u;
+	++count;
+	for (int i = 0; i < nsyms; ++i) {
+		if (addr >= syms[i].lo && addr < syms[i].hi) { ++syms[i].n; return; }
+	}
+}
+
+static uint8_t *readf(const char *p, size_t *n) {
+	FILE *f = fopen(p, "rb");
+	if (!f) return NULL;
+	fseek(f, 0, SEEK_END);
+	*n = (size_t) ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t *b = malloc(*n);
+	if (fread(b, 1, *n, f) != *n) { fclose(f); free(b); return NULL; }
+	fclose(f);
+	return b;
+}
+
+static int call(uc_engine *uc, uint32_t fn, uint32_t arg) {
+	uint32_t sp = RAM + RAMSZ - 0x1000, lr = STOP | 1, r0 = arg;
+	uc_reg_write(uc, UC_ARM_REG_SP, &sp);
+	uc_reg_write(uc, UC_ARM_REG_LR, &lr);
+	uc_reg_write(uc, UC_ARM_REG_R0, &r0);
+	uc_err e = uc_emu_start(uc, fn | 1, STOP, 0, 0);
+	if (e) { fprintf(stderr, "emu error %s in call %08x\n", uc_strerror(e), fn); return 1; }
+	return 0;
+}
+
+int main(int argc, char **argv) {
+	if (argc < 7) { fprintf(stderr, "usage: %s harness.bin syms.txt SETUP FRAME FB SNAP...\n", argv[0]); return 2; }
+	size_t n;
+	uint8_t *bin = readf(argv[1], &n);
+	if (!bin) return 1;
+	FILE *sf = fopen(argv[2], "r");
+	char line[256];
+	while (sf && fgets(line, sizeof line, sf) && nsyms < 512) {
+		unsigned lo, sz;
+		char t, name[64];
+		if (sscanf(line, "%x %x %c %63s", &lo, &sz, &t, name) == 4 && (t == 't' || t == 'T') && sz) {
+			syms[nsyms].lo = lo & ~1u;
+			syms[nsyms].hi = (lo & ~1u) + sz;
+			snprintf(syms[nsyms].name, 64, "%s", name);
+			++nsyms;
+		}
+	}
+	if (sf) fclose(sf);
+	uint32_t setup = (uint32_t) strtoul(argv[3], 0, 16), frame = (uint32_t) strtoul(argv[4], 0, 16);
+	uint32_t fbfn = (uint32_t) strtoul(argv[5], 0, 16);
+	uc_engine *uc;
+	if (uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc)) return 1;
+	uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M33);
+	uc_mem_map(uc, RAM, RAMSZ, UC_PROT_ALL);
+	uc_mem_map(uc, SNAP, SNAPSZ, UC_PROT_READ | UC_PROT_WRITE);
+	uc_mem_write(uc, RAM, bin, n);
+	uint64_t total = 0;
+	int frames = 0;
+	for (int i = 6; i < argc; ++i) {
+		size_t sn;
+		uint8_t *snap = readf(argv[i], &sn);
+		if (!snap || sn > SNAPSZ) { fprintf(stderr, "bad snapshot %s\n", argv[i]); return 1; }
+		uc_mem_write(uc, SNAP, snap, sn);
+		free(snap);
+		if (call(uc, setup, SNAP)) return 1;
+		for (int s = 0; s < nsyms; ++s) syms[s].n = 0;
+		count = 0;
+		uc_hook h;
+		uc_hook_add(uc, &h, UC_HOOK_CODE, on_code, NULL, RAM, RAM + RAMSZ - 1);
+		int bad = call(uc, frame, 0);
+		uc_hook_del(uc, h);
+		if (bad) return 1;
+		if (getenv("PPU_M33_FB")) {   /* the picture, RGB555 raw, next to the snapshot */
+			uint32_t fbp;
+			static uint16_t px[FB_PX];
+			call(uc, fbfn, 0);
+			uc_reg_read(uc, UC_ARM_REG_R0, &fbp);
+			uc_mem_read(uc, fbp, px, sizeof px);
+			char out[1024];
+			snprintf(out, sizeof out, "%s.m33.raw", argv[i]);
+			FILE *o = fopen(out, "wb");
+			if (o) { fwrite(px, 1, sizeof px, o); fclose(o); }
+		}
+		printf("%s: %.2f M instructions (%.1f ms at 340 MHz if 1 IPC)\n", argv[i], count / 1e6, count / 340e3);
+		for (int s = 0; s < nsyms; ++s) {
+			if (syms[s].n * 100 >= count)
+				printf("    %-28s %6.2f M  %4.1f%%\n", syms[s].name, syms[s].n / 1e6, 100.0 * syms[s].n / count);
+		}
+		total += count;
+		++frames;
+	}
+	if (frames > 1) printf("average: %.2f M instructions/frame\n", total / 1e6 / frames);
+	uc_close(uc);
+	return 0;
+}

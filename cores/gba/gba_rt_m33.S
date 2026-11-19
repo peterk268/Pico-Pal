@@ -7,12 +7,13 @@
  * scratch words (the generated code keeps those live across calls). Host SP
  * is ours: the generated code never uses it (guest SP lives in r8).
  *
- * Memory: a guest address a selects an entry {base, mask, split, delta} of a
- * table in the context: USAT(a >> 24, 4) for stores (16 regions), USAT(a >>
- * 20, 8) for loads (1 MB granularity, so every ROM chunk can live anywhere).
- * mask 0 = the C slow path (I/O, BIOS, save chip, cart GPIO stores, byte
- * stores to video memory...), else off = a & mask and host = base + off
- * (+ delta when off < split).
+ * Memory: a guest address a selects the entry {ptab, omask, shift | pmask << 8}
+ * of a table in the context by USAT(a >> 24, 4) (16 regions; loads, stores and
+ * byte stores have a table each). omask 0 = the C slow path (I/O, BIOS, save
+ * chip, cart GPIO stores, byte stores to video memory...), else
+ * host = ptab[(a >> shift) & pmask] + (a & omask): EWRAM is 4 KB pages that
+ * can each live anywhere (hot ones in SRAM), ROM 64 KB pages (stored, or one
+ * shared zero / 0xFF page), the VRAM mirror is a repeated page.
  *
  * Position independent (no absolute addresses): the host test tools run this
  * exact blob in Unicorn, the firmware links it. gba_rt_table gives every
@@ -103,24 +104,27 @@ gba_rt_table:
 .endm
 
 /* r12 = guest address -> r1 = host address; clobbers r0, r2, r12.
- * Region with mask 0: branch to \slow (r0-r2 garbage, r12 intact). */
-.macro XLATE tab, slow
-	.if \tab == T_LD
-	usat	r0, #8, r12, asr #20
-	.else
+ * Region with omask 0: branch to \slow (r0-r2 garbage, r12 intact).
+ * \run = 1 (push/pop): r11 = the list halfword (n << 12 | registers) and the
+ * n words from r12 up must lie in one page, else \slow as well. */
+.macro XLATE tab, slow, run=0
 	usat	r0, #4, r12, asr #24
-	.endif
 	add.w	r0, r10, r0, lsl #4
-	ldr.w	r1, [r0, #(\tab + 4)]
+	ldr.w	r1, [r0, #(\tab + 4)]     /* omask: 0 = slow */
 	cbz	r1, \slow
-	and.w	r1, r1, r12
-	ldr.w	r2, [r0, #(\tab + 8)]
-	sub.w	r2, r1, r2
-	asr.w	r2, r2, #31
-	ldr.w	r12, [r0, #(\tab + 12)]
-	and.w	r2, r2, r12
-	ldr.w	r12, [r0, #\tab]
-	add.w	r1, r1, r2
+	.if \run
+	and.w	r2, r12, r1               /* offset of the first word in its page */
+	add.w	r2, r2, r11, lsr #10      /* + 4n (list bits 9-11 are 0) */
+	sub.w	r2, r2, #1                /* last byte */
+	bic.w	r2, r2, r1
+	cbnz	r2, \slow                 /* runs off the end of the page */
+	.endif
+	ldr.w	r2, [r0, #(\tab + 8)]     /* shift | pmask << 8 */
+	and.w	r1, r1, r12               /* offset in the page */
+	lsr.w	r12, r12, r2              /* a >> shift (LSR uses r2's low byte) */
+	and.w	r12, r12, r2, lsr #8      /* page index */
+	ldr.w	r2, [r0, #\tab]           /* page table */
+	ldr.w	r12, [r2, r12, lsl #2]    /* page base */
 	add.w	r1, r1, r12
 .endm
 
@@ -256,7 +260,7 @@ h_push:
 	ldrh.w	r11, [lr, #-1]
 	lsr.w	r12, r11, #12
 	sub.w	r12, r8, r12, lsl #2
-	XLATE	T_ST, 1f
+	XLATE	T_ST, 1f, 1
 	b.n	3f
 1:	ldr.w	r0, [sp, #12]         /* return past the list */
 	add.w	r0, r0, #2
@@ -288,7 +292,7 @@ h_pop:
 	push	{r0, r1, r2, lr}
 	ldrh.w	r11, [lr, #-1]
 	mov	r12, r8
-	XLATE	T_LD, 1f
+	XLATE	T_LD, 1f, 1
 	b.n	3f
 1:	ldr.w	r0, [sp, #12]
 	add.w	r0, r0, #2
@@ -316,7 +320,7 @@ h_poppc:
 	push	{r0, r1, r2, lr}
 	ldrh.w	r11, [lr, #-1]
 	mov	r12, r8
-	XLATE	T_LD, 1f
+	XLATE	T_LD, 1f, 1
 	b.n	3f
 1:	mov	r12, r11
 	SLOW	OP_POPPC              /* r12 = the popped pc */

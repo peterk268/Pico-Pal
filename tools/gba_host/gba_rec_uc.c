@@ -29,8 +29,10 @@
 /* --rt only: host memory mapped by pointer (normal-memory regions of the M33 map) */
 #define GT_ADDR   0x20000000u   /* the gba_t */
 #define ROMV_ADDR 0x60000000u   /* the ROM's stored chunks, packed (as on the device) */
-#define ZERO_ADDR 0x68000000u   /* zero block for the chunks' zero tails */
+#define ZERO_ADDR 0x68000000u   /* the page of 0x00 the chunks' zero tails read */
+#define FF_ADDR   0x68100000u   /* the page of 0xFF the chunks' 0xFF tails read */
 #define EW_ADDR   0x21000000u   /* EWRAM (outside the gba_t, as on the device) */
+#define VR_ADDR   0x22000000u   /* VRAM, likewise */
 /* the image runs where the device's flash slot is (XIP + 4.75 MB), so a
  * host-built .pp is byte-identical to what the device would run */
 #define GBA_PP_BASE 0x104C0000u
@@ -492,8 +494,13 @@ static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const uint8
 	rt_ctx = map_ptr(CTX_ADDR, sizeof(gba_rec_ctx_t), NULL);
 	for (int c = 0; c < 16; ++c) packed += (map.len[c] + 15) & ~15u;
 	uint8_t *view = map_ptr(ROMV_ADDR, packed ? packed : 1, NULL);
-	gba_rt_addrs_t a = { .g = GT_ADDR, .ewram = EW_ADDR, .zero = zero_len ? ZERO_ADDR : 0,
-	                     .slow = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP) | 1 };
+	const int need_ff = gba_rt_rom_needs_fill(map.len, map.fill, 0xFF);
+	gba_rt_addrs_t a = { .ctx = CTX_ADDR, .g = GT_ADDR, .vram = VR_ADDR, .zero = zero_len ? ZERO_ADDR : 0,
+	                     .ff = need_ff ? FF_ADDR : 0, .slow = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP) | 1 };
+	/* EWRAM: one block mapped at EW_ADDR, its pages in whatever order gba_host put them */
+	uint8_t *ew_block = g->ewram[0];
+	for (int i = 1; i < GBA_EWRAM_PAGES; ++i) if (g->ewram[i] < ew_block) ew_block = g->ewram[i];
+	for (int i = 0; i < GBA_EWRAM_PAGES; ++i) a.ewram[i] = EW_ADDR + (uint32_t) (g->ewram[i] - ew_block);
 	uint32_t at = 0;
 	for (int c = 0; c < 16 && view; ++c) {
 		if (!map.len[c]) continue;
@@ -504,13 +511,19 @@ static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const uint8
 	}
 	gba_set_rom_map(g, &map);
 	/* gba_host allocates the gba_t page aligned, rounded up to 16 KB */
-	if (!rt_ctx || !view || !map_ptr(GT_ADDR, sizeof(gba_t), g) || !map_ptr(EW_ADDR, GBA_EWRAM_SIZE, g->ewram)) return -1;
+	if (!rt_ctx || !view || !map_ptr(GT_ADDR, sizeof(gba_t), g) || !map_ptr(EW_ADDR, GBA_EWRAM_SIZE, ew_block) ||
+	    !map_ptr(VR_ADDR, GBA_VRAM_SIZE, g->vram)) return -1;
 	if (zero_len && !map_ptr(ZERO_ADDR, zero_len, NULL)) return -1;
+	if (need_ff) {
+		uint8_t *ff = map_ptr(FF_ADDR, GBA_RT_ROM_PAGE, NULL);
+		if (!ff) return -1;
+		memset(ff, 0xFF, GBA_RT_ROM_PAGE);
+	}
 	fprintf(stderr, "rt: image %u KB at %08x: helpers %u B, code %u KB, dispatch %u allowed + %u checkpoint entries "
 	        "in %u slots (%u KB)\n", pp->total_size / 1024, pp->base, pp->blob_len, pp->code_len / 1024, pp->n_allowed,
 	        pp->n_ckpt_only, pp->disp_slots, pp->disp_slots * 8 / 1024);
-	fprintf(stderr, "rt: ROM stored as %u KB in chunks (flat %u KB), zero block %u KB\n", packed / 1024, rom_size / 1024,
-	        zero_len / 1024);
+	fprintf(stderr, "rt: ROM stored as %u KB in chunks of whole 64 KB pages (flat %u KB), zero page %u KB, "
+	        "0xFF page %u KB\n", packed / 1024, rom_size / 1024, zero_len / 1024, need_ff ? GBA_RT_ROM_PAGE / 1024 : 0);
 	gba_rt_init(&rt, g, rt_img, rt_ctx, &a, uc_exec);
 	uc_hook hh;
 	uint32_t trap = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP);

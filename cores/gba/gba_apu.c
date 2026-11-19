@@ -83,7 +83,7 @@ static void step(gba_t *g, int c) {
 }
 
 /* integral of channel c's level over dt cycles; advances its timer */
-static int64_t integrate(gba_t *g, int c, uint32_t dt) {
+static int64_t GBA_HOT(integrate)(gba_t *g, int c, uint32_t dt) {
 	gba_psg_ch_t *ch = &A.ch[c];
 	if (!ch->on || !ch->dac) return 0;
 	int64_t sum = 0;
@@ -145,9 +145,17 @@ static void seq_step(gba_t *g) {
 }
 
 /* ---------------------------------------------------------------- mixing */
-static void emit(gba_t *g) {
+static void GBA_HOT(emit)(gba_t *g) {
 	for (int side = 0; side < 2; ++side) {
-		int32_t x = A.acc_t ? (int32_t) (A.acc[side] / (int64_t) A.acc_t) : 0;  /* about +-1000 */
+		/* about +-1000. The sum fits 32 bits by far (|acc| < ~2.3M: 4 PSG
+		 * channels at 15 x 32 and 2 FIFOs at 128 x 16, over <= 381 cycles), so
+		 * the M33's divider gives the same quotient as a 64-bit division
+		 * (both truncate toward zero) at a fraction of the cost */
+		int32_t x = 0;
+		if (A.acc_t) {
+			int64_t acc = A.acc[side];
+			x = acc == (int32_t) acc ? (int32_t) acc / (int32_t) A.acc_t : (int32_t) (acc / (int64_t) A.acc_t);
+		}
 		x *= 48;  /* level-matched to mGBA (compare_wav.py) with headroom: intro peaks ~14k */
 		/* DC blocker: y = x - x[-1] + 0.995 * y[-1] */
 		int32_t y = x - A.dc_in[side] + (int32_t) (((int64_t) A.dc_out[side] * 4075) >> 12);
@@ -163,20 +171,24 @@ static void emit(gba_t *g) {
 	++A.out_pos;
 }
 
-static uint32_t sample_end(gba_t *g, uint32_t k) {
-	return (uint32_t) (((uint64_t) (k + 1) * GBA_FRAME_CYCLES) / A.spf);
+/* (k + 1) * 280896 < 2^32 for every k < GBA_AUDIO_MAX_SPF: 32-bit math and
+ * the hardware divider, not a 64-bit library division */
+static inline uint32_t sample_end(gba_t *g, uint32_t k) {
+	return ((k + 1) * (uint32_t) GBA_FRAME_CYCLES) / A.spf;
 }
+_Static_assert((uint64_t) GBA_AUDIO_MAX_SPF * GBA_FRAME_CYCLES < 0x100000000ull, "sample_end overflows 32 bits");
 
 /* render from A.time up to 'target' cycles into the frame */
-static void advance(gba_t *g, uint32_t target) {
+static void GBA_HOT(advance)(gba_t *g, uint32_t target) {
 	uint16_t cnt_l = gba_io16(g, 0x80), cnt_h = gba_io16(g, REG_SOUNDCNT_H);
 	int master = (gba_io16(g, REG_SOUNDCNT_X) >> 7) & 1;
 	static const int ratio_mul[4] = { 1, 2, 4, 4 };
 	int psg_mul[2] = { ((cnt_l & 7) + 1) * ratio_mul[cnt_h & 3], (((cnt_l >> 4) & 7) + 1) * ratio_mul[cnt_h & 3] };
 	int dsa = (cnt_h & 4) ? 16 : 8, dsb = (cnt_h & 8) ? 16 : 8;  /* x4 for the /4 at emit */
 	while (A.time < target && A.out_pos < A.spf) {
+		const uint32_t end = sample_end(g, A.out_pos);   /* out_pos only moves in emit, below */
 		uint32_t s = target - A.time;
-		uint32_t to_b = sample_end(g, A.out_pos) - A.time;
+		uint32_t to_b = end - A.time;
 		if (to_b < s) s = to_b;
 		if ((uint32_t) A.seq_timer < s) s = (uint32_t) A.seq_timer;
 		if (master) {
@@ -200,7 +212,7 @@ static void advance(gba_t *g, uint32_t target) {
 			A.seq_timer = SEQ_PERIOD;
 			seq_step(g);
 		}
-		if (A.time >= sample_end(g, A.out_pos)) {
+		if (A.time >= end) {
 			/* acc holds level x cycles x mul; /4 here brings DS and PSG to ~+-512 each */
 			A.acc[0] /= 4;
 			A.acc[1] /= 4;
@@ -209,19 +221,25 @@ static void advance(gba_t *g, uint32_t target) {
 	}
 }
 
-void gba_apu_sync(gba_t *g) {
+void GBA_HOT(gba_apu_sync)(gba_t *g) {
 	uint64_t t = g->cycles + (uint64_t) (g->slice_len - g->run_budget);
 	uint64_t rel = t > A.frame_start ? t - A.frame_start : 0;
 	if (rel > GBA_FRAME_CYCLES) rel = GBA_FRAME_CYCLES;
-	if (rel > A.time) advance(g, (uint32_t) rel);
+	if (rel > A.time) {
+		GBA_PROF_BEGIN(GBA_PROF_APU);
+		advance(g, (uint32_t) rel);
+		GBA_PROF_END();
+	}
 }
 
-void gba_apu_end_frame(gba_t *g) {
+void GBA_HOT(gba_apu_end_frame)(gba_t *g) {
+	GBA_PROF_BEGIN(GBA_PROF_APU);
 	advance(g, GBA_FRAME_CYCLES);
 	while (A.out_pos < A.spf) emit(g);  /* rounding guard */
 	A.frame_start += GBA_FRAME_CYCLES;
 	A.time = 0;
 	A.out_pos = 0;
+	GBA_PROF_END();
 }
 
 /* ---------------------------------------------------------------- registers */

@@ -25,7 +25,7 @@ static void put32(gba_t *g, uint32_t a, uint32_t v) {
 }
 
 void gba_bios_init(gba_t *g) {
-	memset(g->bios, 0, sizeof(g->bios));
+	memset(g->bios, 0, GBA_BIOS_SIZE);
 	/* 0x18: IRQ vector */
 	put32(g, BIOS_IRQ_VECTOR, 0xEA000042);          /* b 0x128 */
 	/* 0x128: save the scratch registers and call the game's handler */
@@ -246,11 +246,16 @@ static void obj_affine_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t n, uin
 }
 
 static void register_ram_reset(gba_t *g, uint32_t f) {
-	if (f & 0x01) memset(g->ewram, 0, GBA_EWRAM_SIZE);
+	for (int i = 0; (f & 0x01) && i < GBA_EWRAM_PAGES; ++i) memset(g->ewram[i], 0, GBA_EWRAM_PAGE);
 	if (f & 0x02) memset(g->iwram, 0, sizeof(g->iwram) - 0x200);
+	gba_ppu_sync(g);   /* deferred PPU: all drawn and applied, so video memory clears in place */
 	if (f & 0x04) memset(g->pal, 0, sizeof(g->pal));
-	if (f & 0x08) memset(g->vram, 0, sizeof(g->vram));
+	if (f & 0x08) memset(g->vram, 0, GBA_VRAM_SIZE);
 	if (f & 0x10) memset(g->oam, 0, sizeof(g->oam));
+	if (g->ppu_defer && g->ppu_defer->vblank) {   /* ...and the copies core0 sees until the next frame */
+		if (f & 0x04) memset(g->ppu_defer->pal_back, 0, GBA_PAL_SIZE);
+		if (f & 0x10) memset(g->ppu_defer->oam_back, 0, GBA_OAM_SIZE);
+	}
 	if (f & 0x80) {
 		/* display, BG, window, blend and DMA/timer registers */
 		for (uint32_t off = 0; off < 0x60; off += 2) {
@@ -282,7 +287,15 @@ static void soft_reset(gba_t *g) {
 }
 
 /* ---------------------------------------------------------------- dispatch */
+static int bios_swi(gba_t *g, uint32_t num, int thumb);
 int gba_bios_swi(gba_t *g, uint32_t num, int thumb) {
+	GBA_PROF_BEGIN(GBA_PROF_BIOS);
+	int r = bios_swi(g, num, thumb);
+	GBA_PROF_END();
+	return r;
+}
+
+static int bios_swi(gba_t *g, uint32_t num, int thumb) {
 	if (num < 64) {
 		++g->swi_count[num];
 	}

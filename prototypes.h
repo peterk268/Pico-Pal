@@ -102,6 +102,7 @@ size_t sfe_mem_sram_used(void);
 bool   sfe_mem_sram_add_region(void *mem, size_t bytes);
 size_t sfe_mem_psram_size(void);
 size_t sfe_mem_psram_used(void);
+void  *sfe_mem_psram_malloc(size_t size);   // main PSRAM pool only, never SRAM
 void  *psram_malloc(size_t size);
 void   psram_free(void *ptr);
 void  *psram_calloc(size_t num, size_t size);
