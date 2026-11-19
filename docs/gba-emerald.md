@@ -1406,3 +1406,54 @@ with the buttons working.
   - **The VRAM log overflowed up to 188 times in a window**, during map loads;
     each overflow waits for core1.
 
+
+**Run 8 on hardware (2026-11-19): the map tiles are right** (the user
+confirmed). Two things it showed:
+
+- **The hitch every 5 s was the report itself.**
+  - `printf` goes to UART0 as well as USB (`pico_enable_stdio_uart` is on, and
+    the board header's default UART is TX = GPIO0).
+  - GPIO0 becomes the PSRAM chip select right after `stdio_init_all()`, so
+    nothing comes out. The UART still clocks every character at 115200 baud,
+    ~87 µs each.
+  - A ~1.5 KB report blocked core0 for ~130 ms. That is the one "late" frame
+    every calm window had ("1 of 300").
+  - The bench now turns the UART stdio driver off. Firmware-wide, every
+    `printf` pays the same cost (not changed: `CMakeLists.txt` line 239 is the
+    switch).
+- **The scanout's 4–13 ms "per frame" included core1's idle polling.** It now
+  counts only calls that fill lines.
+
+### Run 9: tear-free picture (`gba_bench.h`)
+- **Why it tore:** one frame buffer, written by the PPU while the panel read
+  it. The panel's beam overtook the PPU about a third of the way down every
+  frame's first refresh.
+- **Two frame buffers** (SRAM, 75 KB each). The scanout reads the front one;
+  the PPU draws the next frame into the other.
+  - The PPU starts a frame only when the back buffer is free.
+  - It marks the frame ready after line 159.
+- **When the buffers swap:** a ready frame becomes the front when both hold:
+  - the current one has been in 2 pictures (the panel's 119.46 Hz is exactly
+    2× the GBA's rate);
+  - the scanout is between pictures. The picture covers panel lines 44–256 of
+    351, so this gap is 138 lines (~3.3 ms) of every 8.37 ms refresh.
+
+  Every picture shows one frame. A frame that isn't ready in time is shown a
+  3rd time (a "repeat"), not torn.
+- **No race:** the flip, the scanout fill and the PPU all run on core1, in its
+  loop and the PPU's yields, never in an IRQ.
+- **Pacing:** core0 starts frame n+1 when frame n goes on screen (it waits on
+  the flip count). The PPU then draws n+1 while n shows. This replaces the old
+  "two refreshes per frame" wait.
+- **Memory for the second buffer:**
+  - It comes before EWRAM, so EWRAM keeps only ~5 SRAM pages, down from 22.
+    Those are the hottest: >90% of EWRAM accesses.
+  - The first 2 of those pages sit in the game-only region's tail after VRAM
+    (~9 KB nothing uses in the bench).
+  - If SRAM has no room for the second buffer, the bench runs single-buffered
+    (it tears) and says so.
+- **The report** now prints in core0's slack after a frame, says how long the
+  last one took, and prints the load summary once a minute.
+- **Expect in heavy scenes:** a frame that misses waits for the next gap
+  (avg ~1.5 ms). It then shows for 3 refreshes, instead of tearing at ~45–50
+  fps.
