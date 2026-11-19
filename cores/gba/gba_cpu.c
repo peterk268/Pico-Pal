@@ -150,7 +150,7 @@ static inline uint32_t ld16_signed(gba_t *g, uint32_t a) {
 }
 
 /* ---------------------------------------------------------------- ARM */
-static uint32_t shifter(gba_t *g, uint32_t op, int *carry) {
+static uint32_t GBA_HOT(shifter)(gba_t *g, uint32_t op, int *carry) {
 	int c = !!(CPU.cpsr & PSR_C);
 	if (op & 0x02000000) { /* immediate */
 		uint32_t rot = ((op >> 8) & 0xF) * 2;
@@ -818,7 +818,7 @@ int gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb) {
 	return 1;  /* untranslated code: every instruction, as the plain interpreter */
 }
 
-int32_t gba_cpu_run(gba_t *g, int32_t cycles) {
+int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 	(void) cycles;
 	for (;;) {
 		uint32_t pc = CPU.next_pc;

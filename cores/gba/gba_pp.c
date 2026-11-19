@@ -1,5 +1,6 @@
 /* Emerald ".pp" image. In-house code (GPLv3). See gba_pp.h. */
 #include "gba_pp.h"
+#include "gba.h"   /* GBA_HOT */
 #include <stdlib.h>
 #include <string.h>
 
@@ -127,16 +128,33 @@ const gba_pp_hdr_t *gba_pp_check(const uint8_t *img, uint32_t len, int check_crc
 	return h;
 }
 
-static uint32_t probe(const uint32_t *t, uint32_t mask, uint32_t key) {
+static uint32_t GBA_HOT(probe)(const uint32_t *t, uint32_t mask, uint32_t key) {
 	for (uint32_t i = HASH(key, mask);; i = (i + 1) & mask) {
 		if (t[2 * i] == key) return t[2 * i + 1];
 		if (!t[2 * i]) return 0;
 	}
 }
 
-uint32_t gba_pp_lookup(const gba_pp_hdr_t *h, const uint8_t *img, uint32_t pc_t) {
+/* The hash is 1 MB in flash: a lookup there is a cache miss or two, and the
+ * runtime asks for the same few entry points every frame (IRQ handlers, the
+ * code after an IRQ returns). A small direct-mapped cache of answers, misses
+ * included; transparent, so nothing else changes. */
+#define LK_N 128
+static const uint8_t *lk_img;
+static uint32_t lk_key[LK_N], lk_val[LK_N];
+
+uint32_t GBA_HOT(gba_pp_lookup)(const gba_pp_hdr_t *h, const uint8_t *img, uint32_t pc_t) {
 	if (!(pc_t & 1)) pc_t &= ~3u;
+	if (img != lk_img) {   /* another image: start over (0xFFFFFFFF is never a pc_t) */
+		memset(lk_key, 0xFF, sizeof(lk_key));
+		lk_img = img;
+	}
+	uint32_t k = ((pc_t >> 1) ^ (pc_t >> 8)) & (LK_N - 1);
+	if (lk_key[k] == pc_t) return lk_val[k];
 	const uint32_t *t = (const uint32_t *) (const void *) (img + h->disp_off);
 	uint32_t host = probe(t, h->disp_slots - 1, pc_t);
-	return host ? host : probe(t, h->disp_slots - 1, pc_t | GBA_PP_CKPT_ONLY);
+	if (!host) host = probe(t, h->disp_slots - 1, pc_t | GBA_PP_CKPT_ONLY);
+	lk_key[k] = pc_t;
+	lk_val[k] = host;
+	return host;
 }

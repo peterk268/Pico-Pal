@@ -253,6 +253,17 @@ void *sfe_mem_malloc(size_t size)
     return ptr;
 }
 
+// LOCAL CHANGE RP2350-GBC: the main PSRAM pool only -- never SRAM, never the
+// explicit psram_malloc() heap. For data touched rarely that must not take SRAM
+// from hot data (the Emerald core's cold EWRAM pages, fill pages, save chip).
+// NULL when there is no PSRAM pool. sfe_mem_free() frees it (sfe_owning_heap).
+void *sfe_mem_psram_malloc(size_t size)
+{
+    if (!sfe_pico_alloc_init() || !_mem_psram_heap)
+        return NULL;
+    return tlsf_malloc(_mem_psram_heap, size);
+}
+
 void sfe_mem_free(void *ptr)
 {
     if (!sfe_pico_alloc_init() || !_mem_heap || !ptr)

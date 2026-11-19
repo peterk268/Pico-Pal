@@ -73,13 +73,16 @@ enum { REC_BK_LD8, REC_BK_LD16R, REC_BK_LD32R, REC_BK_ST8, REC_BK_ST16, REC_BK_S
 #define REC_HELPER_STRIDE 256              /* host hook layout: bytes per helper (entries to -136) */
 #define REC_CHECK_SIZE  8                  /* BL check + .word: entering past a checkpoint */
 
-/* One region-table entry (used by the device helpers, gba_rt_m33.S): off =
- * guest address & mask (mask 0 = take the C slow path); host = base + off, or
- * base + delta + off when off < split. Stores index the tables by a >> 24
- * (16 MB regions), loads by a >> 20 (1 MB: each ROM chunk has its own entry).
- * The split covers the VRAM mirror and the stored part of a ROM chunk (the
- * rest of the chunk reads from a shared zero block). */
-typedef struct { uint32_t base, mask, split, delta; } gba_rt_region_t;
+/* One region-table entry (used by the device helpers, gba_rt_m33.S). Every
+ * table is indexed by a >> 24 (16 MB regions). omask 0 = take the C slow
+ * path; else the address picks a page of the region's page table:
+ *   host = ptab[(a >> shift) & pmask] + (a & omask),  sp = shift | pmask << 8
+ * Pages: EWRAM 4 KB (each anywhere: the hot ones in SRAM), ROM 64 KB (stored,
+ * or the one shared all-0x00 / all-0xFF page), VRAM 32 KB (the fourth is the
+ * mirror of the third), IWRAM / palette / OAM a single page. */
+typedef struct { uint32_t ptab, omask, sp, spare; } gba_rt_region_t;
+#define GBA_RT_ROM_PAGE_BITS 16
+#define GBA_RT_ROM_PAGE      (1u << GBA_RT_ROM_PAGE_BITS)
 
 typedef struct {
 	uint32_t r8_12[5];   /* 0   guest r8-r12 */
@@ -102,7 +105,11 @@ typedef struct {
 	uint32_t pad;        /* 108 */
 	gba_rt_region_t st[16];   /* 112 16/32-bit stores, by a >> 24 */
 	gba_rt_region_t st8[16];  /* 368 byte stores, by a >> 24 */
-	gba_rt_region_t ld[256];  /* 624 loads, by a >> 20 (saturated: >= 0x10000000 -> 255) */
+	gba_rt_region_t ld[16];   /* 624 loads, by a >> 24 (saturated: >= 0x10000000 -> 15) */
+	/* the page tables the entries point into: host addresses of each page */
+	uint32_t pt_ewram[64];    /* 880 */
+	uint32_t pt_rom[256];     /* 1136: the 16 MB ROM in 64 KB pages */
+	uint32_t pt_iwram, pt_pal, pt_oam, pt_vram[4];   /* 2160 */
 } gba_rec_ctx_t;
 
 #define REC_CTX_R8       0

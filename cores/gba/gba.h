@@ -16,6 +16,9 @@
 
 /* ---------------------------------------------------------------- sizes */
 #define GBA_EWRAM_SIZE   0x40000
+#define GBA_EWRAM_PAGE_BITS 12           /* EWRAM is 64 pages of 4 KB, each anywhere: */
+#define GBA_EWRAM_PAGE   (1u << GBA_EWRAM_PAGE_BITS)  /* the hot ones in SRAM, the rest in PSRAM */
+#define GBA_EWRAM_PAGES  (GBA_EWRAM_SIZE >> GBA_EWRAM_PAGE_BITS)
 #define GBA_IWRAM_SIZE   0x8000
 #define GBA_IO_SIZE      0x400
 #define GBA_PAL_SIZE     0x400
@@ -204,23 +207,59 @@ typedef struct gba_rom_map {
 } gba_rom_map_t;
 #define GBA_ROM_CHUNK 0x100000u
 
+/* What the PPU reads from the registers to draw one line: captured at the
+ * start of the line's HBlank (gba_ppu_capture_line) */
+#define GBA_PPU_IO_BYTES 0x58         /* DISPCNT..BLDY */
+typedef struct {
+	uint8_t  io[GBA_PPU_IO_BYTES];
+	int32_t  ref_x[2], ref_y[2];      /* BG2/BG3 internal affine reference points */
+	uint32_t y;
+} gba_ppu_line_t;
+
+/* Deferred PPU: another core draws the lines (docs/gba-emerald.md, "PPU on
+ * core1"). core0 captures each visible line and carries on; the worker draws
+ * from the capture and the live video memory. Video memory core0 writes in the
+ * meantime must not show on lines captured before the write:
+ *  - in the visible part of a frame, a write first waits until every line
+ *    captured so far is drawn (Emerald hardly ever does this);
+ *  - from VBlank to the next frame (where Emerald does all its uploads),
+ *    palette and OAM writes go to back copies and VRAM writes to a log; the
+ *    next frame first waits for the worker, then applies them. A VRAM read in
+ *    that time applies the log first. The CPU, DMA and BIOS reach video memory
+ *    only through gba_mem.c here (the native code's fast path skips it).
+ * Exact: pixel- and state-identical to drawing each line at once (run_tests.sh). */
+#define GBA_PPU_LOG_MAX 1024
+typedef struct gba_ppu_defer {
+	gba_ppu_line_t line[GBA_H];       /* capture s lives in line[s % GBA_H] */
+	uint32_t cap_seq;                 /* captures published (core0) */
+	uint32_t done_seq;                /* captures drawn (the worker) */
+	uint8_t  external;                /* 1: another core draws, core0 only waits; 0: core0 draws when it would wait */
+	uint8_t  vblank;                  /* VBlank to the next frame: back copies + log */
+	uint8_t  pal_back[GBA_PAL_SIZE], oam_back[GBA_OAM_SIZE];
+	uint32_t log_n;
+	uint32_t log_a[GBA_PPU_LOG_MAX];  /* VRAM offset, bit 31 = a word (else a halfword) */
+	uint32_t log_v[GBA_PPU_LOG_MAX];
+	uint32_t waits, overflows;        /* times core0 waited for the worker; full logs */
+} gba_ppu_defer_t;
+
 typedef struct gba {
 	gba_cpu_t cpu;
 
-	uint8_t  bios[GBA_BIOS_SIZE];
 	uint8_t  iwram[GBA_IWRAM_SIZE];
 	uint8_t  io[GBA_IO_SIZE];
 	uint8_t  pal[GBA_PAL_SIZE];
-	uint8_t  vram[GBA_VRAM_SIZE];
 	uint8_t  oam[GBA_OAM_SIZE];
 
 	const uint8_t *rom;           /* flat ROM (host tools); reads go through rom_map */
 	uint32_t rom_size;
 	const gba_rom_map_t *rom_map;
-	/* the two big blocks live outside the struct (the device keeps them in
-	 * PSRAM, the rest in SRAM): gba_set_memory() before gba_reset() */
-	uint8_t *ewram;               /* GBA_EWRAM_SIZE */
+	/* the big blocks live outside the struct, so the device can put each
+	 * where it is cheapest (gba_set_memory() before gba_reset()) */
+	uint8_t *ewram[GBA_EWRAM_PAGES]; /* GBA_EWRAM_PAGE each, in guest order (gba_ewram_at) */
 	uint8_t *flash;               /* GBA_FLASH_SIZE, the save chip */
+	uint8_t *vram;                /* GBA_VRAM_SIZE (the PPU reads it per pixel: SRAM) */
+	uint8_t *bios;                /* GBA_BIOS_SIZE (our 6-instruction stub; rarely read) */
+	uint16_t *frame_buf;          /* GBA_W * GBA_H, RGB555: the PPU's output */
 
 	gba_dma_t   dma[4];
 	gba_timer_t timer[4];
@@ -246,7 +285,6 @@ typedef struct gba {
 	int32_t  bg_ref_x[2], bg_ref_y[2];
 
 	/* frame output: RGB555 as the PPU produced it */
-	uint16_t frame_buf[GBA_W * GBA_H];
 
 	/* stats for the harness */
 	uint32_t swi_count[64];
@@ -279,12 +317,76 @@ typedef struct gba {
 	int32_t (*cpu_run)(struct gba *g, int32_t cycles);
 	/* debugging: called after every interpreted instruction (pc|T, cycles charged) */
 	void (*insn_hook)(struct gba *g, uint32_t pc_t, int cost);
+	/* deferred PPU (another core draws the lines); NULL = draw each line at once.
+	 * Set before gba_reset and the runtime's gba_rt_init; kept across reset and
+	 * state loads. */
+	gba_ppu_defer_t *ppu_defer;
 } gba_t;
+
+/* Hot code that must not run from flash on the device: there it competes with
+ * the ROM data (PSRAM) for the 16 KB XIP cache. In SRAM via the SDK's
+ * .time_critical sections (copied in at boot; dropped by --gc-sections from
+ * builds that never reach the GBA core). Usage: void GBA_HOT(name)(args). */
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+#define GBA_HOT(name) __attribute__((section(".time_critical.gba." #name))) name
+#else
+#define GBA_HOT(name) name
+#endif
+
+/* Profiling for the device benchmark: every frame's cycles and XIP-cache
+ * traffic split into exclusive buckets that add up to the whole frame (a
+ * nested part is charged to itself, not to its caller). GBA_PROFILE 0 = no
+ * code at all: the host tools, the test gate and a shipping build. */
+enum { GBA_PROF_SCHED, GBA_PROF_INTERP, GBA_PROF_NATIVE, GBA_PROF_SLOW, GBA_PROF_BIOS,
+       GBA_PROF_DMA, GBA_PROF_APU, GBA_PROF_PPU, GBA_PROF_WAIT, GBA_PROF_N };
+#ifndef GBA_PROFILE
+#if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
+#define GBA_PROFILE 1   /* the device only runs the core in the benchmark so far */
+#else
+#define GBA_PROFILE 0
+#endif
+#endif
+#if GBA_PROFILE
+#include "hardware/regs/addressmap.h"
+#include "hardware/regs/m33.h"
+#include "hardware/regs/xip.h"
+typedef struct { uint32_t cyc, acc, hit, n; } gba_prof_bucket_t;
+extern gba_prof_bucket_t gba_prof[GBA_PROF_N];
+extern uint32_t gba_prof_cur, gba_prof_c0, gba_prof_a0, gba_prof_h0;
+#define GBA_PROF_REG(a) (*(volatile uint32_t *) (uintptr_t) (a))
+/* charge everything since the last switch to the current bucket, then make b current */
+static inline uint32_t gba_prof_switch(uint32_t b) {
+	uint32_t c = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
+	uint32_t a = GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_ACC_OFFSET);
+	uint32_t h = GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_HIT_OFFSET);
+	gba_prof_bucket_t *p = &gba_prof[gba_prof_cur];
+	p->cyc += c - gba_prof_c0;
+	p->acc += a - gba_prof_a0;
+	p->hit += h - gba_prof_h0;
+	gba_prof_c0 = c;
+	gba_prof_a0 = a;
+	gba_prof_h0 = h;
+	uint32_t prev = gba_prof_cur;
+	gba_prof_cur = b;
+	return prev;
+}
+#define GBA_PROF_BEGIN(b) const uint32_t gba_prof_prev_ = gba_prof_switch(b); ++gba_prof[b].n
+#define GBA_PROF_END() ((void) gba_prof_switch(gba_prof_prev_))
+#else
+#define GBA_PROF_BEGIN(b) ((void) 0)
+#define GBA_PROF_END() ((void) 0)
+#endif
 
 /* ---------------------------------------------------------------- API */
 void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size);
 void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map);  /* kept across reset and state loads */
-void gba_set_memory(gba_t *g, uint8_t *ewram, uint8_t *flash);   /* before gba_reset; kept likewise */
+/* the blocks outside gba_t: before gba_reset; kept across reset and state loads */
+typedef struct {
+	uint8_t *ewram[GBA_EWRAM_PAGES];   /* each 4 KB page anywhere (no two the same) */
+	uint8_t *flash, *vram, *bios;
+	uint16_t *frame_buf;
+} gba_memory_t;
+void gba_set_memory(gba_t *g, const gba_memory_t *m);
 void gba_run_frame(gba_t *g);                 /* one full 228-line frame */
 
 /* memory (GBA addresses; the CPU and the recompiled code use these) */
@@ -320,7 +422,16 @@ void gba_bios_init(gba_t *g);
 int  gba_bios_swi(gba_t *g, uint32_t num, int thumb); /* returns extra cycles */
 
 /* PPU (gba_ppu.c) */
-void gba_ppu_render_line(gba_t *g, int y);
+void gba_ppu_render_line(gba_t *g, int y);    /* capture + draw at once */
+void gba_ppu_capture_line(const gba_t *g, gba_ppu_line_t *ln, int y);
+void gba_ppu_draw_line(gba_t *g, const gba_ppu_line_t *ln);
+/* deferred PPU (gba_io.c): the worker's step (draw the next captured line;
+ * 0 = none waiting), and everything drawn + applied (frame boundary, states) */
+int  gba_ppu_defer_step(gba_t *g);
+void gba_ppu_sync(gba_t *g);
+/* video memory as core0 must see it now (gba_mem.c, deferred PPU) */
+uint8_t *gba_video_read_ptr(gba_t *g, uint32_t region, uint32_t off);
+void gba_video_write(gba_t *g, uint32_t region, uint32_t off, uint32_t v, int size);
 void gba_ppu_vblank_latch(gba_t *g);
 void gba_ppu_affine_line_step(gba_t *g);
 
@@ -342,7 +453,7 @@ void gba_apu_end_frame(gba_t *g);
 /* save states (gba_state.c): taken between frames. A state is this build's
  * gba_t with a header; a build with a different layout refuses it. */
 size_t gba_state_size(void);
-void gba_state_save(const gba_t *g, uint8_t *buf);
+void gba_state_save(gba_t *g, uint8_t *buf);   /* syncs a deferred PPU first */
 int  gba_state_load(gba_t *g, const uint8_t *buf, size_t len);  /* 0 = ok */
 
 /* host hooks (provided by the harness / front end) */
@@ -352,6 +463,12 @@ extern uint32_t (*gba_prof_now)(void);
 extern uint32_t gba_prof_ppu;
 uint32_t gba_host_unix_time(void);
 void gba_host_log(const char *fmt, ...);
+
+/* the host byte for EWRAM guest address/offset a (mirrors every 256 KB). An
+ * aligned halfword or word never straddles a page. */
+static inline uint8_t *gba_ewram_at(const gba_t *g, uint32_t a) {
+	return g->ewram[(a >> GBA_EWRAM_PAGE_BITS) & (GBA_EWRAM_PAGES - 1)] + (a & (GBA_EWRAM_PAGE - 1));
+}
 
 static inline uint16_t gba_io16(const gba_t *g, uint32_t off) {
 	return (uint16_t) (g->io[off] | (g->io[off + 1] << 8));

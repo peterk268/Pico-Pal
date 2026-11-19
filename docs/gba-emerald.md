@@ -1,8 +1,8 @@
-# Pokémon Emerald on the Pico Pal: parked plan
+# Pokémon Emerald on the Pico Pal
 
 Written 2026-11-11. Active 2026-11-17 to 2026-11-18 (chosen over SNES).
-**PARKED 2026-11-18 by the user** (see "Parked" right below). Companion doc:
-`docs/gba-dumping.md` (cartridge side, phases P0–P3).
+Parked 2026-11-18, **un-parked 2026-11-19**: start at §12, the current state.
+Companion doc: `docs/gba-dumping.md` (cartridge side, phases P0–P3).
 
 ---
 
@@ -1162,4 +1162,171 @@ One frame has 16.7 ms. In order:
 4. Device memory plan for `gba_t`: EWRAM in PSRAM; IWRAM, VRAM, palette and
    OAM in SRAM. This makes the region bases per-array rather than one struct;
    the tables already allow it.
+
+---
+
+## 12. Un-parked (2026-11-19): SRAM, the profiler, the PPU on core1
+
+**Why it was restarted.** A re-check of the numbers showed that 60 fps
+doesn't depend on the ROM layout:
+- core1 is mostly idle during a game. The scanline feed costs ~1k of the
+  ~8.1k cycles between lines (`gpu.h`, `render_scanline_idx`), and scanvideo
+  keeps 8 scanline buffers, so core1 can be away for ~7 lines (~57k cycles).
+  A heavy GBA line costs ~34k.
+- Run 3 was ~30 fps (PPU 21–27 ms + game ~10 ms), drawing serially on core0.
+  The pass-2 PPU models at ~9–11 ms; on core1, a frame costs max(game, PPU).
+- The panel's 119.455 Hz is exactly 2× the GBA's 59.7275 Hz (the same as for
+  GB), so frames can lock to the display later.
+
+### The host memory profile (scratch tool, 2026-11-19)
+New game + the battle, 22.3k frames, plain interpreter. A counting shim around
+the six `gba_read*` / `gba_write*` functions (CPU, DMA and BIOS all go through
+them), with opcode fetches counted apart.
+
+| Data accesses per frame | |
+|---|---|
+| IWRAM | ~5,500 (47%) |
+| EWRAM | ~2,500 (22%) |
+| ROM | ~2,000 (17%) |
+| Palette / I/O / VRAM / OAM | ~510 / 400–950 / 400 / 256 |
+
+- **EWRAM is concentrated:**
+  - 90% of accesses fall in 4 pages (16 KB): `gSprites`, the palette buffers,
+    one `gHeap` page.
+  - 99% fall in 25 pages (100 KB) and 99.9% in 44 pages (176 KB).
+  - 10 pages were never touched.
+
+  So EWRAM in PSRAM costs at most ~1 ms a frame even if every access missed.
+  That can't be run 3's 10 ms game side: the suspect is instruction fetch.
+- **Executed code:**
+  - 42.4k guest instructions a frame.
+  - **51% is the m4a mixer**, the code the game copies into IWRAM
+    (`SoundMainRAM_Buffer`). **25% is one ROM page, 0x08006000**
+    (`SortSprites` and the text glyph routines).
+  - 75% of the ROM code executed lies in 8 pages.
+  - About 20 KB of translated code would cover ~3/4 of all execution, plus an
+    SRAM copy of the helper blob (~17 KB), since flash code can't BL to SRAM.
+- **ROM:** a session reads ~2.3 MB of distinct ROM pages (575 × 4 KB).
+- **ROM compressibility:** 12.66 MB as independent 4 KB deflate pages is
+  7.1 MB, or ~6 MB without the instruction bytes the translator replaced.
+  That's an option for "ROM only in PSRAM", which needs a page cache sized for
+  ~2.3 MB of working set. It's parked: it doesn't help fps.
+
+### EWRAM paging and the page-table XLATE
+- **`gba_t.ewram` is 64 page pointers** (4 KB pages, `gba_ewram_at()`). The C
+  side, states (guest order, version 4), BIOS RegisterRamReset and the host
+  hashes and dumps all go through it.
+- **The helpers' region entry is now `{ptab, omask, shift | pmask << 8}`:**
+  host = `ptab[(a >> shift) & pmask] + (a & omask)`.
+  - Every table, loads included, is indexed by `a >> 24`. `ctx` shrank from
+    4.7 KB to 2.2 KB, and holds the page tables (`pt_ewram[64]`,
+    `pt_rom[256]`, IWRAM/palette/OAM/VRAM).
+  - XLATE is still 11 instructions and 4 loads (`LSR` by register uses only
+    the low byte, so shift and pmask share a word).
+  - The VRAM mirror is a repeated 32 KB page.
+  - Push/pop check that their n words stay in one page, else the slow path.
+    This also fixes stack runs past the end of IWRAM.
+- **ROM pages are 64 KB.** A chunk's stored length is rounded up to whole
+  pages, and a tail reads from one shared all-0x00 or all-0xFF 64 KB page.
+  - The 413 KB zero block is gone, and chunks E/F no longer take the slow
+    path.
+  - `.pp` is version 2.
+- **The host scrambles EWRAM's pages** inside the block (page i at slot
+  (37i + 11) mod 64). Any code that assumes contiguous EWRAM fails the gate on
+  the PC, not on the device.
+- **The bench places pages hottest first** (`gba_ewram_hot[]`, from the
+  profile) into SRAM while SRAM keeps `GBA_SRAM_RESERVE` (12 KB) free; the
+  rest go to PSRAM.
+  - `sfe_mem_psram_malloc()` is a LOCAL CHANGE to the allocator: main PSRAM
+    pool only, never SRAM. It's used for cold EWRAM pages, the fill pages, the
+    save chip and the BIOS stub.
+
+### The per-part profiler (`GBA_PROFILE`, on in device builds)
+- Exclusive buckets add up to the frame: sched, interp, native, slow, bios,
+  dma, apu, ppu, wait.
+- Each bucket carries DWT cycles and XIP-cache accesses/hits
+  (`XIP_CTR_ACC`/`XIP_CTR_HIT`).
+- `GBA_PROF_BEGIN/END` compile to nothing on the host, so the gate is
+  unaffected.
+- The bench prints, every 5 s, `us/frame` and `XIP misses/frame` per bucket,
+  plus how often each bucket was entered.
+
+### PPU on core1 (the deferred PPU, `gba_ppu_defer_t` in `gba.h`)
+- **Capture.** core0 captures each visible line at its HBlank: DISPCNT..BLDY
+  plus the two affine reference points, 108 B, into a 160-line ring. The
+  worker draws from the capture and the live video memory. `gba_ppu.c` reads
+  registers only through the capture (`lio16`, `ppl`), so
+  `gba_ppu_render_line` = capture + draw.
+- **Exactness: video memory core0 writes while lines are pending.**
+  - **Visible part of the frame:** the write first waits for the worker to
+    catch up.
+  - **VBlank to the next frame:** palette/OAM writes go to back copies and
+    VRAM writes to a 1024-entry log. The next frame's line 0 waits for the
+    worker, then applies them.
+  - **Reads:** a VRAM read in that window applies the log first. Palette/OAM
+    reads come from the back copies.
+  - **Native code:** in deferred mode the region tables send video memory to
+    the C path (Emerald's video memory traffic is DMA/BIOS anyway).
+  - **States, RegisterRamReset:** sync first.
+- **Result:** a frame costs max(game, PPU), because Emerald does all its
+  uploads at VBlank.
+- **Gate:** `--ppu-defer` in gba_host uses the *laziest* worker (lines drawn
+  only when core0 must wait, or at frame end). `run_tests.sh` checks
+  `ckpt-defer` and `pp-defer` state hashes against the interpreter, the
+  deferred pictures against the at-once pictures, and a state round trip with
+  `--pp --ppu-defer`.
+- **Bench:** core1 runs `gba_core1_worker` (SRAM). Windows alternate: core0
+  for windows 1–3 (the first is the boot burst), then core1, core0, core1...
+  The core1 windows also print core1's drawing time per frame, core0's waits,
+  and log overflows.
+- **Not yet:** the display path (240×160 → 320×213 scaled, one SRAM frame
+  buffer, vsync-locked), the sound output, the real app.
+
+### Run 5 on hardware (2026-11-19): the PPU on core1 works, ~90 fps uncapped
+Run 4 was skipped; run 5 includes it. Blind, uncapped, new-game boot through
+the intro and title. 28 of 64 EWRAM pages in SRAM; SRAM 11 KB largest hole.
+
+| Window | PPU on | Frame avg | Notes |
+|---|---|---|---|
+| 1 | core0 | 24.4 ms | boot burst: interp 11.2 ms, 1,820 slow calls a frame (AgbRFU) |
+| 2, 3 | core0 | 25.9, 26.1 ms | PPU 15.0–15.6 ms (intro), game ~10.7 ms |
+| 5, 7 | core0 | 20.2 ms | PPU ~10 ms, game ~10 ms |
+| 9 | core0 | 15.9 ms | PPU 5.2 ms |
+| **4, 6, 8** | **core1** | **11.5, 10.9, 10.7 ms** | **86–93 fps**; core1 drew 11.5 / 10.2 / 8.0 ms |
+
+- **A frame is now max(game, PPU).** In window 4 core1 was the bottleneck:
+  core0 waited ~1.5 ms a frame. The VRAM log never overflowed.
+- **Where core0's ~10.5 ms went (steady state):**
+
+  | Part | Time | XIP misses a frame |
+  |---|---|---|
+  | APU | **4.2 ms** | ~2.9k |
+  | native | 2.5–3.2 ms | 5–7.5k |
+  | sched | ~1.5 ms | 2.4–3.4k |
+  | interp | ~1.0 ms | ~3k |
+  | DMA | 0.3 ms | |
+  | BIOS, slow | ~0.1 ms each | |
+
+  Hit rate 98–99% of 1.4–1.8M XIP accesses a frame.
+- **The XIP counters saturate at 0xFFFFFFFF** after ~30 s, so windows 7–9's
+  miss numbers are garbage. The bench now clears them every frame.
+- **The APU's cost was arithmetic:** four 64-bit library divisions per output
+  sample (two for `sample_end`, two in `emit`), ~4k a frame.
+
+### Run 6 (after run 5)
+- **APU:** the same values in 32 bits on the hardware divider
+  (`sample_end` < 2^32; `emit`'s sum < 2.3M), and `GBA_HOT`.
+- **`GBA_HOT` (SRAM)** on the scheduler and timers (`gba_run_frame`,
+  `run_cycles`, `timer_tick`, `fifo_pop`, DMA), the memory map, the
+  interpreter (`gba_cpu_run`, 7.6 KB), the runtime glue (`rt_run`,
+  `enter_native`, `native_ready`, `gba_rt_slow`) and the deferred-PPU paths.
+  ~22 KB, so the bench keeps ~6 fewer EWRAM pages in SRAM.
+- **`gba_pp_lookup`:** a 128-entry SRAM cache of answers in front of the 1 MB
+  flash hash.
+- **Next after run 6:**
+  - translated hot code in SRAM: the m4a mixer segment (51% of guest
+    instructions) plus `SortSprites`' page, with an SRAM copy of the helper
+    blob;
+  - core1's `memset`/`memcpy` still come from flash;
+  - then the real app (display path, sound out).
 

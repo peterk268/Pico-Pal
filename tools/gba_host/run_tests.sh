@@ -9,6 +9,8 @@
 #     the interpreter in checkpoint mode must print identical state hashes on
 #     the boot script (every frame), the 17.6k-frame new-game script (every 60)
 #     and the battle script (every 30)
+#     ...and every frame's picture must match tools/gba_host/ppu_frames.sha1
+#     (the PPU's recorded output; the state hashes don't cover frame_buf)
 #  2. reference: the plain interpreter must stay pixel-identical to mGBA at the
 #     frames that matched when E2 started (needs tools/gba_recipe/out/ng_*.ppm
 #     from tools/gba_recipe/run_gate.sh; skipped if missing)
@@ -39,13 +41,32 @@ fi
 
 check() { # name script hash_every [extra args]
 	local extra=("${@:4}")   # bash 3.2 + set -u: expand an empty array with ${a[@]+...}
-	"$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.ref"
+	"$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash "$3" --fbhash "$TMP/$1.fb" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.ref"
+	# the picture: the state hashes above never see frame_buf, so every
+	# frame's hash is checked against the PPU's recorded output (a PPU change
+	# that is MEANT to change pixels updates ppu_frames.sha1 deliberately)
+	local want got
+	want=$(awk -v n="$1" '$1 == n { print $2 }' "$HERE/ppu_frames.sha1")
+	got=$(shasum < "$TMP/$1.fb" | cut -c1-40)
+	if [ -n "$want" ] && [ "$want" = "$got" ]; then
+		echo "PASS $1 (ppu): $(wc -l < "$TMP/$1.fb" | tr -d ' ') frames pixel-identical to the recorded PPU output"
+	else
+		echo "FAIL $1 (ppu): frame hashes $got, expected ${want:-<none>} (ppu_frames.sha1)"; fail=1
+	fi
 	local n mode
 	n=$(wc -l < "$TMP/$1.ref" | tr -d ' ')
-	for mode in rec pp; do
-		local src="$RECIPE"
-		[ $mode = pp ] && src="$PP"
-		"$BIN" "$ROM" "$2" --$mode "$src" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.$mode"
+	# rec / pp: the recompiled code (hooked helpers / the device image). The
+	# -defer modes draw through the deferred PPU (core1 on the device) with the
+	# laziest worker: lines drawn only when core0 must wait, or at frame end.
+	for mode in rec pp ckpt-defer pp-defer; do
+		local args=()
+		case $mode in
+		rec) args=(--rec "$RECIPE") ;;
+		pp) args=(--pp "$PP") ;;
+		ckpt-defer) args=(--ckpt "$RECIPE" --ppu-defer --fbhash "$TMP/$1.dfb") ;;
+		pp-defer) args=(--pp "$PP" --ppu-defer) ;;
+		esac
+		"$BIN" "$ROM" "$2" "${args[@]}" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.$mode"
 		if [ "$n" -gt 0 ] && cmp -s "$TMP/$1.ref" "$TMP/$1.$mode"; then
 			echo "PASS $1 ($mode): $n state hashes identical to the interpreter"
 		else
@@ -54,6 +75,11 @@ check() { # name script hash_every [extra args]
 			fail=1
 		fi
 	done
+	if [ -s "$TMP/$1.dfb" ] && cmp -s "$TMP/$1.fb" "$TMP/$1.dfb"; then
+		echo "PASS $1 (ppu-defer): $(wc -l < "$TMP/$1.dfb" | tr -d ' ') frames pixel-identical with the lines drawn later"
+	else
+		echo "FAIL $1 (ppu-defer): the deferred PPU's pictures differ"; fail=1
+	fi
 }
 check boot "$HERE/boot.script" 1
 check newgame "$HERE/newgame.script" 60
@@ -65,9 +91,10 @@ else
 fi
 
 # save states: save, play, load, replay must be bit-identical (picture, RAM, sound)
-for mode in "" "--rec $RECIPE" "--pp $PP"; do
+for mode in "" "--rec $RECIPE" "--pp $PP" "--pp $PP --ppu-defer"; do
 	out=$("$BIN" "$ROM" "$HERE/state.script" $mode 2> /dev/null | grep '^statetest')
 	label=${mode%% *}; label=${label#--}; label=${label:-interpreter}
+	case "$mode" in *--ppu-defer*) label="$label+ppu-defer" ;; esac
 	if [ -n "$out" ] && ! echo "$out" | grep -q FAIL; then
 		echo "PASS states ($label): $(echo "$out" | grep -c PASS) round trips bit-identical"
 	else

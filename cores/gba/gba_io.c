@@ -42,7 +42,7 @@ static void fifo_push(gba_t *g, int ch, uint16_t v) {
 	}
 }
 
-static void fifo_pop(gba_t *g, int ch) {
+static void GBA_HOT(fifo_pop)(gba_t *g, int ch) {
 	gba_apu_sync(g);  /* samples before this moment still hear the old latch */
 	if (g->dsound.count[ch]) {
 		g->dsound.latch[ch] = g->dsound.fifo[ch][g->dsound.head[ch]];
@@ -62,7 +62,14 @@ static void fifo_pop(gba_t *g, int ch) {
 }
 
 /* ---------------------------------------------------------------- DMA */
-static void dma_run(gba_t *g, int i) {
+static void dma_body(gba_t *g, int i);
+static void GBA_HOT(dma_run)(gba_t *g, int i) {
+	GBA_PROF_BEGIN(GBA_PROF_DMA);
+	dma_body(g, i);
+	GBA_PROF_END();
+}
+
+static void GBA_HOT(dma_body)(gba_t *g, int i) {
 	gba_dma_t *d = &g->dma[i];
 	uint16_t cnt = d->cnt;
 	int timing = (cnt >> 12) & 3;
@@ -150,7 +157,7 @@ static void dma_control_write(gba_t *g, int i, uint16_t v) {
 /* ---------------------------------------------------------------- timers */
 static void timer_overflow(gba_t *g, int i);
 
-static void timer_tick(gba_t *g, int i, uint32_t ticks) {
+static void GBA_HOT(timer_tick)(gba_t *g, int i, uint32_t ticks) {
 	gba_timer_t *t = &g->timer[i];
 	t->counter += ticks;
 	while (t->counter >= 0x10000u) {
@@ -180,7 +187,7 @@ static void timer_overflow(gba_t *g, int i) {
 	}
 }
 
-void gba_timers_advance(gba_t *g, uint32_t cycles) {
+void GBA_HOT(gba_timers_advance)(gba_t *g, uint32_t cycles) {
 	for (int i = 0; i < 4; ++i) {
 		gba_timer_t *t = &g->timer[i];
 		if ((t->cnt & 0x80) && !(t->cnt & 0x04)) {
@@ -195,7 +202,7 @@ void gba_timers_advance(gba_t *g, uint32_t cycles) {
 	}
 }
 
-uint32_t gba_timers_next_event(gba_t *g) {
+uint32_t GBA_HOT(gba_timers_next_event)(gba_t *g) {
 	uint32_t best = 0xFFFFFFFFu;
 	for (int i = 0; i < 4; ++i) {
 		gba_timer_t *t = &g->timer[i];
@@ -359,7 +366,7 @@ void gba_io_write8(gba_t *g, uint32_t off, uint8_t v) {
 /* Run the CPU for n cycles. An instruction (or a native block up to its next
  * checkpoint) can run past the end; that overshoot is carried into the next
  * call as debt instead of being forgiven, or the CPU would run fast. */
-static void run_cycles(gba_t *g, uint32_t n_in) {
+static void GBA_HOT(run_cycles)(gba_t *g, uint32_t n_in) {
 	int64_t left = (int64_t) n_in - g->cycle_debt;
 	g->cycle_debt = 0;
 	while (left > 0) {
@@ -399,6 +406,90 @@ static void run_cycles(gba_t *g, uint32_t n_in) {
 	g->cycle_debt = (int32_t) -left;
 }
 
+/* ---------------------------------------------------------------- deferred PPU (gba.h) */
+/* the worker: draw the next captured line (on the device: core1, from SRAM) */
+int GBA_HOT(gba_ppu_defer_step)(gba_t *g) {
+	gba_ppu_defer_t *d = __atomic_load_n(&g->ppu_defer, __ATOMIC_ACQUIRE);
+	if (!d) return 0;   /* drawing at once right now (only switched with nothing pending) */
+	uint32_t done = d->done_seq;
+	if (done == __atomic_load_n(&d->cap_seq, __ATOMIC_ACQUIRE)) return 0;
+	gba_ppu_draw_line(g, &d->line[done % GBA_H]);
+	__atomic_store_n(&d->done_seq, done + 1, __ATOMIC_RELEASE);
+	return 1;
+}
+
+/* until every captured line is drawn */
+static void GBA_HOT(ppu_drain)(gba_t *g) {
+	gba_ppu_defer_t *d = g->ppu_defer;
+	if (__atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE) == d->cap_seq) return;
+	++d->waits;
+	GBA_PROF_BEGIN(GBA_PROF_WAIT);
+	if (d->external) {
+		while (__atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE) != d->cap_seq) {
+		}
+	} else {
+		while (gba_ppu_defer_step(g)) {
+		}
+	}
+	GBA_PROF_END();
+}
+
+void GBA_HOT(gba_ppu_sync)(gba_t *g) {
+	gba_ppu_defer_t *d = g->ppu_defer;
+	if (!d) return;
+	ppu_drain(g);
+	if (d->vblank) {   /* the back copies are current from VBlank on */
+		memcpy(g->pal, d->pal_back, GBA_PAL_SIZE);
+		memcpy(g->oam, d->oam_back, GBA_OAM_SIZE);
+	}
+	for (uint32_t i = 0; i < d->log_n; ++i) {
+		uint32_t a = d->log_a[i], off = a & 0x1FFFF;
+		if (a >> 31) {
+			memcpy(g->vram + off, &d->log_v[i], 4);
+		} else {
+			uint16_t h = (uint16_t) d->log_v[i];
+			memcpy(g->vram + off, &h, 2);
+		}
+	}
+	d->log_n = 0;
+}
+
+uint8_t *GBA_HOT(gba_video_read_ptr)(gba_t *g, uint32_t region, uint32_t off) {
+	gba_ppu_defer_t *d = g->ppu_defer;
+	if (region == 5) return (d->vblank ? d->pal_back : g->pal) + off;
+	if (region == 7) return (d->vblank ? d->oam_back : g->oam) + off;
+	if (d->log_n) gba_ppu_sync(g);   /* VRAM: the log first */
+	return g->vram + off;
+}
+
+/* size 2 or 4, off aligned to it (the 8-bit write rules are applied before) */
+void GBA_HOT(gba_video_write)(gba_t *g, uint32_t region, uint32_t off, uint32_t v, int size) {
+	gba_ppu_defer_t *d = g->ppu_defer;
+	uint8_t *p;
+	if (!d->vblank) {
+		ppu_drain(g);   /* mid-frame: the lines captured so far must not see it */
+		p = (region == 5 ? g->pal : region == 7 ? g->oam : g->vram) + off;
+	} else if (region != 6) {
+		p = (region == 5 ? d->pal_back : d->oam_back) + off;
+	} else if (!d->log_n && __atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE) == d->cap_seq) {
+		p = g->vram + off;   /* the worker is done with the frame: straight in */
+	} else if (d->log_n < GBA_PPU_LOG_MAX) {
+		d->log_a[d->log_n] = off | (size == 4 ? 0x80000000u : 0);
+		d->log_v[d->log_n++] = v;
+		return;
+	} else {
+		++d->overflows;
+		gba_ppu_sync(g);
+		p = g->vram + off;
+	}
+	if (size == 4) {
+		memcpy(p, &v, 4);
+	} else {
+		uint16_t h = (uint16_t) v;
+		memcpy(p, &h, 2);
+	}
+}
+
 static void set_vcount(gba_t *g, uint16_t line) {
 	g->vcount = line;
 	uint16_t ds = gba_io16(g, REG_DISPSTAT);
@@ -407,20 +498,39 @@ static void set_vcount(gba_t *g, uint16_t line) {
 	}
 }
 
-void gba_run_frame(gba_t *g) {
+void GBA_HOT(gba_run_frame)(gba_t *g) {
 	for (int line = 0; line < GBA_LINES; ++line) {
 		g->line_start = g->cycles;
 		set_vcount(g, (uint16_t) line);
+		if (line == 0 && g->ppu_defer) {
+			/* the new frame's lines see everything written since VBlank */
+			gba_ppu_sync(g);
+			g->ppu_defer->vblank = 0;
+		}
 		if (line == 160) {
+			if (g->ppu_defer) {
+				/* to the next frame: palette/OAM writes to back copies, VRAM to the log */
+				gba_ppu_defer_t *d = g->ppu_defer;
+				memcpy(d->pal_back, g->pal, GBA_PAL_SIZE);
+				memcpy(d->oam_back, g->oam, GBA_OAM_SIZE);
+				d->vblank = 1;
+			}
 			if (gba_io16(g, REG_DISPSTAT) & 0x08) {
 				gba_irq_raise(g, IRQ_VBLANK);
 			}
 			gba_dma_trigger(g, 1);
+			GBA_PROF_BEGIN(GBA_PROF_PPU);
 			gba_ppu_vblank_latch(g);
+			GBA_PROF_END();
 		}
 		run_cycles(g, GBA_CYCLES_HDRAW);
 		if (line < 160) {
-			if (gba_prof_now) { /* device benchmark: time spent drawing */
+			GBA_PROF_BEGIN(GBA_PROF_PPU);
+			if (g->ppu_defer) {   /* another core draws it: capture + publish */
+				gba_ppu_defer_t *d = g->ppu_defer;
+				gba_ppu_capture_line(g, &d->line[d->cap_seq % GBA_H], line);
+				__atomic_store_n(&d->cap_seq, d->cap_seq + 1, __ATOMIC_RELEASE);
+			} else if (gba_prof_now) { /* device benchmark: time spent drawing */
 				uint32_t t0 = gba_prof_now();
 				gba_ppu_render_line(g, line);
 				gba_prof_ppu += gba_prof_now() - t0;
@@ -428,6 +538,7 @@ void gba_run_frame(gba_t *g) {
 				gba_ppu_render_line(g, line);
 			}
 			gba_ppu_affine_line_step(g);
+			GBA_PROF_END();
 		}
 		if (gba_io16(g, REG_DISPSTAT) & 0x10) {
 			gba_irq_raise(g, IRQ_HBLANK);
@@ -443,13 +554,20 @@ void gba_run_frame(gba_t *g) {
 
 uint32_t (*gba_prof_now)(void);
 uint32_t gba_prof_ppu;
+#if GBA_PROFILE
+gba_prof_bucket_t gba_prof[GBA_PROF_N];
+uint32_t gba_prof_cur, gba_prof_c0, gba_prof_a0, gba_prof_h0;
+#endif
 
 static gba_rom_map_t flat_map;     /* gba_reset's map of a flat ROM */
 static const gba_rom_map_t *custom_map;
 
-void gba_set_memory(gba_t *g, uint8_t *ewram, uint8_t *flash) {
-	g->ewram = ewram;
-	g->flash = flash;
+void gba_set_memory(gba_t *g, const gba_memory_t *m) {
+	memcpy(g->ewram, m->ewram, sizeof(g->ewram));
+	g->flash = m->flash;
+	g->vram = m->vram;
+	g->bios = m->bios;
+	g->frame_buf = m->frame_buf;
 }
 
 void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map) {
@@ -458,9 +576,17 @@ void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map) {
 }
 
 void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
+	gba_ppu_defer_t *pd = g->ppu_defer;
 	memset(g, 0, offsetof(gba_t, rom));
 	memset(&g->dma, 0, sizeof(*g) - offsetof(gba_t, dma));
-	memset(g->ewram, 0, GBA_EWRAM_SIZE);
+	g->ppu_defer = pd;
+	if (pd) {   /* nothing captured, nothing deferred */
+		pd->cap_seq = pd->done_seq = 0;
+		pd->vblank = 0;
+		pd->log_n = 0;
+	}
+	for (int i = 0; i < GBA_EWRAM_PAGES; ++i) memset(g->ewram[i], 0, GBA_EWRAM_PAGE);
+	memset(g->vram, 0, GBA_VRAM_SIZE);
 	memset(g->flash, 0xFF, GBA_FLASH_SIZE);
 	g->rom = rom;
 	g->rom_size = rom_size;

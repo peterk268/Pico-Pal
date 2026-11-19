@@ -20,13 +20,22 @@ typedef void (*gba_rt_exec_fn)(gba_rec_ctx_t *ctx, uint32_t host_pc);
 
 /* addresses as the native code sees them (identity on the device) */
 typedef struct {
-	uint32_t g;              /* the gba_t (IWRAM, video memory) */
-	uint32_t ewram;          /* g->ewram */
-	uint32_t rom_chunk[16];  /* each ROM chunk's stored bytes (g->rom_map order); 0 = slow path.
+	uint32_t ctx;            /* the context itself (its page tables) */
+	uint32_t g;              /* the gba_t (IWRAM, palette, OAM) */
+	uint32_t ewram[GBA_EWRAM_PAGES];  /* each EWRAM page (g->ewram order) */
+	uint32_t vram;           /* g->vram */
+	uint32_t rom_chunk[16];  /* each ROM chunk's stored bytes (g->rom_map order; a multiple of 64 KB).
 	                          * Chunk 0 must be writable: the cart GPIO port reads from it */
-	uint32_t zero;           /* zero block (pp->zero_len bytes): chunk tails that read as 0; 0 = slow path */
+	uint32_t zero, ff;       /* one 64 KB page of 0x00 / of 0xFF for chunk tails of that fill; 0 = none */
 	uint32_t slow;           /* ctx->slow */
 } gba_rt_addrs_t;
+/* a chunk tail with this fill needs a.zero / a.ff (gba_rt_rom_layout's output) */
+static inline int gba_rt_rom_needs_fill(const uint32_t len[16], const uint8_t fill[16], uint8_t f) {
+	for (int c = 0; c < 16; ++c) {
+		if (len[c] < GBA_ROM_CHUNK && fill[c] == f) return 1;
+	}
+	return 0;
+}
 
 typedef struct {
 	gba_t *g;
@@ -44,7 +53,8 @@ typedef struct {
 } gba_rt_t;
 
 /* stored length of each 1 MB ROM chunk (its tail of one repeated byte, the
- * fill, dropped) and the zero block size the stored layout needs */
+ * fill, dropped, rounded up to whole 64 KB pages) and the size of the zero page
+ * that tails of 0x00 read from (64 KB, or 0 when no chunk needs it) */
 uint32_t gba_rt_rom_layout(const uint8_t *rom, uint32_t size, uint32_t len[16], uint8_t fill[16]);
 
 /* run address of a gba_rt_table entry (GBA_RT_* or REC_H_*) in the image */
