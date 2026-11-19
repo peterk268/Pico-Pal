@@ -20,6 +20,10 @@ static inline uint16_t lio16(uint32_t off) {
 	return (uint16_t) (ppl->io[off] | (ppl->io[off + 1] << 8));
 }
 
+/* gba.h: lets the drawing core feed the display between the parts of a line */
+void (*gba_ppu_yield)(void);
+#define PPU_YIELD() do { if (gba_ppu_yield) gba_ppu_yield(); } while (0)
+
 static uint32_t bg_line[4][GBA_W];       /* only the mosaic and bitmap BG paths */
 static uint16_t obj_line[GBA_W];
 static uint8_t  obj_prio[GBA_W];
@@ -321,6 +325,7 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 		}
 	}
 	for (int k = 0; k < obj_ncand; ++k) {
+		if ((k & 7) == 7) PPU_YIELD();
 		int i = obj_cand[k];
 		const uint8_t *o = oam + i * 8;
 		uint16_t a0, a1, a2;
@@ -600,6 +605,7 @@ static inline __attribute__((always_inline)) void paint_prio(gba_t *g, int y, in
 		} else {
 			paint_line(b, top, lp, TWO, WIN);
 		}
+		PPU_YIELD();
 	}
 }
 
@@ -683,6 +689,7 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 			how[i] = 3;
 		}
 	}
+	PPU_YIELD();
 
 	/* sprites: clear only the columns the last line's sprites touched */
 	if (obj_lo < obj_hi) {
@@ -696,6 +703,7 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 	obj_hi = 0;
 	if (dc & 0x1000) {
 		render_objs(g, y);
+		PPU_YIELD();
 	}
 	/* a window mask that's the same across the line is applied here, once:
 	 * a BG it hides is dropped, the rest paint with no per-pixel test */

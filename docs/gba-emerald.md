@@ -1323,10 +1323,48 @@ the intro and title. 28 of 64 EWRAM pages in SRAM; SRAM 11 KB largest hole.
   ~22 KB, so the bench keeps ~6 fewer EWRAM pages in SRAM.
 - **`gba_pp_lookup`:** a 128-entry SRAM cache of answers in front of the 1 MB
   flash hash.
-- **Next after run 6:**
-  - translated hot code in SRAM: the m4a mixer segment (51% of guest
-    instructions) plus `SortSprites`' page, with an SRAM copy of the helper
-    blob;
-  - core1's `memset`/`memcpy` still come from flash;
-  - then the real app (display path, sound out).
+- **Checked:** the 32-bit APU is value-identical to the 64-bit one. A host
+  build with the committed `gba_apu.c` and the new one give identical new-game
+  state hashes (586, including the APU) and a byte-identical 4.9 MB title WAV.
+
+**Run 6 on hardware (2026-11-19):** the game side is down ~40%; core1's PPU
+now sets the frame.
+
+| | Run 5 | Run 6 |
+|---|---|---|
+| APU | 4.2 ms | 2.2–3.1 ms (compute; misses ~0) |
+| native | 2.5–3.2 ms | 1.8–2.4 ms |
+| sched | 1.5 ms | 0.84 ms |
+| interp | 1.0 ms | 0.34 ms |
+| **game total (core0)** | **~10.5 ms** | **~5.6–7.1 ms** |
+| XIP misses a frame | ~15–20k | ~3–4k, nearly all native |
+
+- **core1's drawing by scene:** 5.0 / 9.8–10.8 / 13.2 ms, and **17.5 ms** on
+  the scene the blind run ends in. That's almost certainly the title (the
+  model's heaviest snapshot, 4.4M instructions), so the title runs **57 fps**
+  with the PPU on core1.
+- **Gameplay is unmeasured on HW** (model: overworld ~8 ms, battle ~10 ms):
+  the bench is blind.
+- **SRAM:** 23/64 EWRAM pages; 10 KB largest hole. The VRAM log overflowed 3
+  times in one window, on a scene change: handled, it syncs.
+- **A periodic `malloc(16384)`** somewhere in the firmware now fails, SRAM and
+  PSRAM both being full. Unidentified (not the GBA code); find it before the
+  real app.
+
+### Run 7: the picture (`GBA_BENCH_DISPLAY` 1, default)
+- **Panel:** the panel comes back on (`start_lcd(false, false)`), and core1
+  runs `gba_core1_display`. It fills every free scanline buffer, then draws
+  one GBA line. The PPU yields back to the scanout between its parts
+  (`gba_ppu_yield`: after each BG layer, every 8 sprites, between phases).
+- **Picture:** 240×160 BGR555 → RGB565 two pixels a word, 4:3 to 320×213
+  (`a b c d e f → a a b c d d e f`, line `oy*3/4`). It's centred in the
+  288-line game window (`g_top_padding`).
+- **Pacing:** frames are paced to two panel refreshes (59.73 fps, the
+  panel's exact 2×); a late frame re-syncs.
+- **Bench:** the PPU is always on core1 here (no alternation). The bench
+  prints core1's PPU and scanout time per frame and the late frames.
+- **Save:** `GBA/*.sav` (128 KB) is loaded read-only into the flash chip, so
+  Continue works. Nothing is written back.
+- **Not yet:** sound out, tear-free ordering (the PPU writes the one frame
+  buffer the scanout reads), writing saves back, the real app.
 
