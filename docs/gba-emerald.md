@@ -1347,9 +1347,9 @@ now sets the frame.
   the bench is blind.
 - **SRAM:** 23/64 EWRAM pages; 10 KB largest hole. The VRAM log overflowed 3
   times in one window, on a scene change: handled, it syncs.
-- **A periodic `malloc(16384)`** somewhere in the firmware now fails, SRAM and
-  PSRAM both being full. Unidentified (not the GBA code); find it before the
-  real app.
+- **A periodic `malloc(16384)`** fails, SRAM and PSRAM both being full. It
+  turned out to be the GBA code after all: the BIOS LZ77 decompressor (see
+  run 7).
 
 ### Run 7: the picture (`GBA_BENCH_DISPLAY` 1, default)
 - **Panel:** the panel comes back on (`start_lcd(false, false)`), and core1
@@ -1367,4 +1367,42 @@ now sets the frame.
   Continue works. Nothing is written back.
 - **Not yet:** sound out, tear-free ordering (the PPU writes the one frame
   buffer the scanout reads), writing saves back, the real app.
+
+**Run 7 on hardware (2026-11-19): it plays.** The intro, Birch's speech, the
+starter bag and the first battle (Torchic vs Zigzagoon) all drew correctly
+with the buttons working.
+
+- **Garbled map tiles (fixed for run 8).**
+  - **Symptom:** the truck's black border and Littleroot's grass and trees
+    showed as a repeating mosaic, while the houses were right.
+  - **Cause:** the BIOS HLE's `lz77()` / `rl()` `malloc`ed the whole output,
+    unchecked. During a game the SRAM's largest hole is ~10 KB and PSRAM is
+    full, so the 16 KB primary tilesets got NULL. The decompressor then
+    "wrote" into the boot ROM at address 0 (ignored) and copied the boot ROM's
+    first 16 KB into the game's heap as the tiles.
+  - **The log's three failed sizes are exactly these tilesets:** 16384 =
+    `gTilesetTiles_General` (outdoors, the truck border), 16064 =
+    `gTilesetTiles_InsideBuilding`, 15360 = `gTilesetTiles_BrendansMaysHouse`.
+    The secondary tilesets that drew right (Petalburg 5 KB, the truck 2 KB) fit
+    the hole.
+  - **The host never saw it:** `malloc` always succeeds there, and every
+    PC frame of the truck and Littleroot was correct.
+  - **Fix:** the decompressors stream through a static 4 KB window (LZ77 looks
+    back at most 4 KB) and allocate nothing. Guest writes are the same, in the
+    same order (16-bit pairs, then the odd byte). `run_tests.sh` ALL PASS with
+    hashes unchanged, and the `.pp` is unchanged.
+  - **Rule:** nothing in `cores/gba` may allocate while a game runs.
+- **Timing (picture on, 5 s windows):**
+
+  | Scene | core0 game | core1 PPU + scanout | Frames late |
+  |---|---|---|---|
+  | Light | 5.1 ms | 10.4 + 4.6 ms | 1 of 300 |
+  | Typical | 7–11 ms | ~10 + ~5 ms | 4–17 of ~295 |
+  | Heavy | 11–14.5 ms | 10.1–14.6 + 4.2–5.2 ms | 31–73 of 241–285 |
+
+  - **The bottleneck is core1.** core0's "game" time includes up to 8.4 ms a
+    frame waiting for it.
+  - **The scanout costs core1 ~4–5 ms a frame (~30%).**
+  - **The VRAM log overflowed up to 188 times in a window**, during map loads;
+    each overflow waits for core1.
 
