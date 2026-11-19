@@ -503,13 +503,20 @@ void GBA_HOT(gba_run_frame)(gba_t *g) {
 		g->line_start = g->cycles;
 		set_vcount(g, (uint16_t) line);
 		if (line == 0 && g->ppu_defer) {
-			/* the new frame's lines see everything written since VBlank */
-			gba_ppu_sync(g);
-			g->ppu_defer->vblank = 0;
+			gba_ppu_defer_t *d = g->ppu_defer;
+			d->skipping = d->skip_frame && d->vblank;   /* gba.h, "Frame skip" */
+			if (d->skipping) {
+				++d->skipped;
+			} else {
+				/* the new frame's lines see everything written since VBlank */
+				gba_ppu_sync(g);
+				d->vblank = 0;
+			}
 		}
 		if (line == 160) {
-			if (g->ppu_defer) {
-				/* to the next frame: palette/OAM writes to back copies, VRAM to the log */
+			if (g->ppu_defer && !g->ppu_defer->skipping) {
+				/* to the next frame: palette/OAM writes to back copies, VRAM to the log
+				 * (a skipped frame is in VBlank mode already: its back copies are current) */
 				gba_ppu_defer_t *d = g->ppu_defer;
 				memcpy(d->pal_back, g->pal, GBA_PAL_SIZE);
 				memcpy(d->oam_back, g->oam, GBA_OAM_SIZE);
@@ -526,10 +533,12 @@ void GBA_HOT(gba_run_frame)(gba_t *g) {
 		run_cycles(g, GBA_CYCLES_HDRAW);
 		if (line < 160) {
 			GBA_PROF_BEGIN(GBA_PROF_PPU);
-			if (g->ppu_defer) {   /* another core draws it: capture + publish */
+			if (g->ppu_defer) {   /* another core draws it: capture + publish (not when skipped) */
 				gba_ppu_defer_t *d = g->ppu_defer;
-				gba_ppu_capture_line(g, &d->line[d->cap_seq % GBA_H], line);
-				__atomic_store_n(&d->cap_seq, d->cap_seq + 1, __ATOMIC_RELEASE);
+				if (!d->skipping) {
+					gba_ppu_capture_line(g, &d->line[d->cap_seq % GBA_H], line);
+					__atomic_store_n(&d->cap_seq, d->cap_seq + 1, __ATOMIC_RELEASE);
+				}
 			} else if (gba_prof_now) { /* device benchmark: time spent drawing */
 				uint32_t t0 = gba_prof_now();
 				gba_ppu_render_line(g, line);

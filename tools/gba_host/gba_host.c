@@ -81,6 +81,12 @@ static int hash_every;
 static FILE *fbhash;          /* --fbhash FILE: one frame-buffer hash per frame (PPU A/B gate) */
 static int ppu_time;          /* --ppu-time: host time spent in gba_ppu_render_line */
 static int ppu_defer;         /* --ppu-defer: lines drawn later, as by core1 on the device */
+/* --ppu-skip (with --ppu-defer): every second frame isn't drawn (gba.h, "Frame
+ * skip"), and the last drawn frame's lines stay pending through it -- the
+ * worker behind, as on the device -- unless a state hash is due. Each drawn
+ * frame's picture is hashed once its lines are in. */
+static int ppu_skip;
+static unsigned long fb_pending;   /* --ppu-skip: a drawn frame not hashed yet */
 static uint64_t ppu_ns;
 static uint32_t host_ns(void) {
 	struct timespec ts;
@@ -175,13 +181,32 @@ static void audio_frame(void) {
 	}
 }
 
+static void fb_line(unsigned long n) {
+	uint64_t hf = fnv(0xcbf29ce484222325ull, g->frame_buf, GBA_W * GBA_H * sizeof(uint16_t));
+	fprintf(fbhash, "%lu %016llx\n", n, (unsigned long long) hf);
+}
+
+/* --ppu-skip: draw what's pending and hash the drawn frame that was waiting */
+static void fb_flush(void) {
+	gba_ppu_sync(g);
+	if (fbhash && fb_pending) fb_line(fb_pending);
+	fb_pending = 0;
+}
+
 static void run(uint16_t keys, long n) {
 	g->keys = keys;
 	for (long i = 0; i < n; ++i) {
 		uint64_t before = g->instructions;
+		const int skip = ppu_skip && (frames & 1);
+		if (ppu_skip) g->ppu_defer->skip_frame = (uint8_t) skip;
 		gba_run_frame(g);
-		gba_ppu_sync(g);   /* deferred PPU: the frame drawn before anything looks at it */
 		++frames;
+		const int hash_now = hash_every && frames % (unsigned long) hash_every == 0;
+		if (!ppu_skip) {
+			gba_ppu_sync(g);   /* deferred PPU: the frame drawn before anything looks at it */
+		} else if (skip || hash_now) {
+			fb_flush();
+		}
 		audio_frame();
 		ppu_ns += gba_prof_ppu;
 		if (ppu_time > 1) {   /* --ppu-time N: also print each N-frame window */
@@ -194,15 +219,19 @@ static void run(uint16_t keys, long n) {
 			}
 		}
 		gba_prof_ppu = 0;
-		if (fbhash) {
-			uint64_t hf = fnv(0xcbf29ce484222325ull, g->frame_buf, GBA_W * GBA_H * sizeof(uint16_t));
-			fprintf(fbhash, "%lu %016llx\n", frames, (unsigned long long) hf);
+		if (fbhash && !ppu_skip) fb_line(frames);
+		if (ppu_skip && !skip) {   /* drawn: hashed now if its lines are in, else when they are */
+			if (hash_now) {
+				if (fbhash) fb_line(frames);
+			} else {
+				fb_pending = frames;
+			}
 		}
 		if (g->instructions - before > max_frame_instr) {
 			max_frame_instr = g->instructions - before;
 			max_frame_at = frames;
 		}
-		if (hash_every && frames % (unsigned long) hash_every == 0) {
+		if (hash_now) {
 			uint64_t hm = 0xcbf29ce484222325ull;
 			hm = fnv_ewram(hm);
 			hm = fnv(hm, g->iwram, sizeof(g->iwram));
@@ -280,6 +309,7 @@ int main(int argc, char **argv) {
 		 * wait for it, or at the end of the frame. Must not change a pixel or
 		 * a state hash. */
 		else if (!strcmp(argv[i], "--ppu-defer")) ppu_defer = 1;
+		else if (!strcmp(argv[i], "--ppu-skip")) ppu_skip = 1;
 	}
 	uint32_t rom_size;
 	uint8_t *rom = read_file(argv[1], &rom_size);
@@ -303,6 +333,10 @@ int main(int argc, char **argv) {
 	for (int i = 0; i < GBA_EWRAM_PAGES; ++i)
 		mem.ewram[i] = ewram + (size_t) ((37 * i + 11) % GBA_EWRAM_PAGES) * GBA_EWRAM_PAGE;
 	gba_set_memory(g, &mem);
+	if (ppu_skip && !ppu_defer) {
+		fprintf(stderr, "--ppu-skip needs --ppu-defer\n");
+		return 2;
+	}
 	if (ppu_defer) {
 		g->ppu_defer = calloc(1, sizeof(gba_ppu_defer_t));
 		if (!g->ppu_defer) return 1;
@@ -431,6 +465,7 @@ int main(int argc, char **argv) {
 	gba_rec_uc_report();
 	if (ppu_time && frames)
 		printf("ppu: %.1f us/frame on this host (%lu frames)\n", (double) ppu_ns / 1000.0 / (double) frames, frames);
+	if (ppu_skip) fb_flush();   /* the last drawn frame's picture */
 	if (fbhash) fclose(fbhash);
 	if (wav) {
 		fseek(wav, 0, SEEK_SET);
