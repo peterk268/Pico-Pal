@@ -58,13 +58,16 @@ check() { # name script hash_every [extra args]
 	# rec / pp: the recompiled code (hooked helpers / the device image). The
 	# -defer modes draw through the deferred PPU (core1 on the device) with the
 	# laziest worker: lines drawn only when core0 must wait, or at frame end.
-	for mode in rec pp ckpt-defer pp-defer; do
+	# skip-defer: every second frame not drawn (frame skip), the worker still on
+	# the frame before it.
+	for mode in rec pp ckpt-defer pp-defer skip-defer; do
 		local args=()
 		case $mode in
 		rec) args=(--rec "$RECIPE") ;;
 		pp) args=(--pp "$PP") ;;
 		ckpt-defer) args=(--ckpt "$RECIPE" --ppu-defer --fbhash "$TMP/$1.dfb") ;;
 		pp-defer) args=(--pp "$PP" --ppu-defer) ;;
+		skip-defer) args=(--ckpt "$RECIPE" --ppu-defer --ppu-skip --fbhash "$TMP/$1.sfb") ;;
 		esac
 		"$BIN" "$ROM" "$2" "${args[@]}" --hash "$3" ${extra[@]+"${extra[@]}"} 2> /dev/null | grep '^frame .* hash' > "$TMP/$1.$mode"
 		if [ "$n" -gt 0 ] && cmp -s "$TMP/$1.ref" "$TMP/$1.$mode"; then
@@ -79,6 +82,15 @@ check() { # name script hash_every [extra args]
 		echo "PASS $1 (ppu-defer): $(wc -l < "$TMP/$1.dfb" | tr -d ' ') frames pixel-identical with the lines drawn later"
 	else
 		echo "FAIL $1 (ppu-defer): the deferred PPU's pictures differ"; fail=1
+	fi
+	# frame skip: every frame it drew is the same picture as drawing them all
+	local drawn odd
+	drawn=$(wc -l < "$TMP/$1.sfb" | tr -d ' ')
+	odd=$(sort "$TMP/$1.sfb" | comm -23 - <(sort "$TMP/$1.fb") | wc -l | tr -d ' ')
+	if [ "$drawn" -gt 0 ] && [ "$odd" -eq 0 ] && [ $((drawn * 2)) -ge "$(wc -l < "$TMP/$1.fb" | tr -d ' ')" ]; then
+		echo "PASS $1 (ppu-skip): $drawn drawn frames of $(wc -l < "$TMP/$1.fb" | tr -d ' ') pixel-identical to drawing every frame"
+	else
+		echo "FAIL $1 (ppu-skip): $odd of $drawn drawn frames differ"; fail=1
 	fi
 }
 check boot "$HERE/boot.script" 1

@@ -155,8 +155,9 @@ static void __no_inline_not_in_flash_func(gba_core1_worker)(void)
 // is between pictures -- above or below the picture: 138 of the 351 panel
 // lines, ~3.3 ms of every 8.37 ms refresh -- so no picture is ever part old,
 // part new. A frame that isn't ready in time is shown a third time (a repeat)
-// instead of tearing. core0 starts frame n+1 when frame n goes on screen, so
-// the PPU draws it during frame n's two refreshes. All of this runs on core1
+// instead of tearing. core0 runs on the audio clock ("the sound", below); a
+// finished frame waits for its turn on screen, and a frame core1 is too far
+// behind to start in time isn't drawn (frame skip). All of this runs on core1
 // (the scanout is filled from core1's loop and the PPU's yields, never from an
 // IRQ), so a flip can't race the PPU.
 #ifndef GBA_BENCH_DISPLAY
@@ -286,6 +287,59 @@ static void __no_inline_not_in_flash_func(gba_core1_display)(void)
 			if (!gba_in_pic && gba_passes >= 2) gba_flip();
 		}
 	}
+}
+
+// ---------------------------------------------------------------- the sound
+// The games loop's audio path (main.c: render a frame, i2s_dma_write), so the
+// emulation runs on the audio clock: each frame's 738 stereo samples go to the
+// DAC, and core0 blocks until the previous frame's buffer has played. The
+// samples are widened straight into the driver's dma_buf -- what
+// i2s_dma_write does, without the ~6 KB staging buffer SRAM can't spare.
+//
+// The rate: 738 samples a frame at 44.1 kHz is 59.754 fps, 0.043% faster than
+// the panel's 59.728 (one frame every ~39 s to drop). 44,080 Hz is the closest
+// the PIO dividers get to 738 x the panel rate (44,081 Hz, 0.004% off; the
+// pitch change is inaudible). What drift is left, and any scene core1 can't
+// draw in time, is taken up by frame skip (GBA_SKIP_BACKLOG).
+#define GBA_AUDIO_HZ     44080u
+#define GBA_SKIP_BACKLOG 40u      // lines core1 may still owe when a frame starts, else that frame isn't drawn
+
+static bool gba_audio_ok;          // dma_buf is a game-sized buffer for 738 stereo frames
+static uint32_t gba_audio_late;    // buffers the DMA had already finished when core0 came (a gap: underrun)
+static uint32_t gba_audio_slack_min = UINT32_MAX;   // shortest wait for the DMA this window (us)
+
+static void gba_audio_start(const gba_t *g)
+{
+	gba_audio_ok = i2s_config.dma_buf != NULL &&
+	               i2s_config.dma_trans_count == g->apu.spf * I2S_DMA_WORDS_PER_FRAME;
+	if (gba_audio_ok) i2s_set_sample_freq(&i2s_config, GBA_AUDIO_HZ, false);
+}
+
+// One frame of sound: the APU's samples are (right, left) pairs (SOUNDCNT bit
+// order), the DAC takes (left, right).
+static void gba_audio_out(const gba_t *g, bool first)
+{
+	if (!gba_audio_ok) return;
+	const uint ch = i2s_config.dma_channel;
+	if (!first && !dma_channel_is_busy(ch)) gba_audio_late++;
+	const uint32_t t0 = time_us_32();
+	dma_channel_wait_for_finish_blocking(ch);
+	const uint32_t slack = time_us_32() - t0;
+	if (!first && slack < gba_audio_slack_min) gba_audio_slack_min = slack;
+	const int16_t *s = g->apu.buf;
+	const uint32_t n = g->apu.spf;
+#if I2S_DMA_WORDS_PER_FRAME == 2
+	int32_t *d = (int32_t *)i2s_config.dma_buf;   // 32-bit I2S: one word per channel
+	for (uint32_t i = 0; i < n; i++) {
+		d[2 * i] = (int32_t)s[2 * i + 1] << 16;
+		d[2 * i + 1] = (int32_t)s[2 * i] << 16;
+	}
+#else
+	uint32_t *d = (uint32_t *)i2s_config.dma_buf;  // 16-bit I2S: left in the low half
+	for (uint32_t i = 0; i < n; i++)
+		d[i] = (uint16_t)s[2 * i + 1] | ((uint32_t)(uint16_t)s[2 * i] << 16);
+#endif
+	dma_channel_transfer_from_buffer_now(ch, i2s_config.dma_buf, i2s_config.dma_trans_count);
 }
 #endif
 
@@ -678,9 +732,12 @@ static void gba_bench_run(void)
 	uint32_t reports = 0, print_us = 0;      // print_us: how long the last report took to print
 #if GBA_BENCH_DISPLAY
 	// The picture: the panel back on with core1 as ours -- it feeds the panel
-	// and draws the lines -- so the PPU stays on core1. Buttons play the game.
-	uint32_t ran = 0, flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0;
+	// and draws the lines -- so the PPU stays on core1. Buttons play the game,
+	// and the sound is on.
+	uint32_t flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0, skipped0 = 0, late0 = 0;
+	bool first_audio = true;
 	if (g) {
+		gba_audio_start(g);
 		gba_bench_set_defer(g, true);
 		gba_ppu_yield = gba_scanout_service;
 		start_lcd(false, false);                 // panel up + timing on; core1 is launched here instead
@@ -710,12 +767,6 @@ static void gba_bench_run(void)
 			sleep_ms(50);
 			continue;
 		}
-#if GBA_BENCH_DISPLAY
-		// Paced by the display: frame n+1 starts once frame n is on screen, and
-		// core1 draws it while frame n shows (59.73 fps when it keeps up).
-		while ((int32_t)(__atomic_load_n(&gba_flips, __ATOMIC_ACQUIRE) - ran) < 0) tight_loop_contents();
-#endif
-
 		// Buttons: D-pad and A/B/START on the IOX (re-read on nINT), SELECT direct.
 		if (!gpio_read(GPIO_IOX_nINT)) {
 			read_io_expander_states(0);
@@ -730,6 +781,13 @@ static void gba_bench_run(void)
 		}
 		g->keys = (uint16_t)(keys | (!gpio_read(GPIO_B_SELECT) ? GBA_KEY_SELECT : 0));
 
+#if GBA_BENCH_DISPLAY
+		// frame skip: core1 still owes too much of the last frame for this one
+		// to be drawn in time without making core0 (and so the sound) wait
+		gba_bench_defer->skip_frame =
+		    __atomic_load_n(&gba_bench_defer->cap_seq, __ATOMIC_RELAXED) -
+		    __atomic_load_n(&gba_bench_defer->done_seq, __ATOMIC_ACQUIRE) > GBA_SKIP_BACKLOG;
+#endif
 		gba_prof_ppu = 0;
 #if GBA_PROFILE
 		gba_bench_prof_rebase();
@@ -745,7 +803,10 @@ static void gba_bench_run(void)
 		if (dt > max) max = dt;
 		frames++;
 #if GBA_BENCH_DISPLAY
-		ran++;
+		// the sound: blocks until the last frame's buffer has played (the pace)
+		gba_audio_out(g, first_audio);
+		first_audio = false;
+		read_volume(&i2s_config);   // the wheel, mute and the headphone jack, as in the games loop
 #endif
 
 		// The report, every 5 s, in the slack before the next frame (in display
@@ -774,14 +835,26 @@ static void gba_bench_run(void)
 			const uint64_t busy = (uint64_t)ppu_cyc + s_in + s_out, all = (uint64_t)win_us * mhz;
 			const uint32_t fps10 = (uint32_t)((uint64_t)shown * 10000000u / win_us);
 			printf("[GBA bench] display: %lu frames shown in %lu ms = %lu.%lu fps, %lu repeats (a frame shown a 3rd time: "
-			       "late) | core1: PPU %lu us + scanout %lu us per frame, idle %lu%% | core0 waited for core1 %lu times, "
-			       "VRAM log full %lu times | last report printed in %lu us\n",
+			       "late), %lu of %lu frames not drawn (frame skip) | core1: PPU %lu us + scanout %lu us per frame, idle %lu%% | "
+			       "core0 waited for core1 %lu times, VRAM log full %lu times | last report printed in %lu us\n",
 			       (unsigned long)shown, (unsigned long)(win_us / 1000), (unsigned long)(fps10 / 10),
 			       (unsigned long)(fps10 % 10), (unsigned long)(gba_repeats - repeats0),
+			       (unsigned long)(gba_bench_defer->skipped - skipped0), (unsigned long)frames,
 			       (unsigned long)(ppu_cyc / mhz / frames), (unsigned long)((s_in + s_out) / mhz / frames),
 			       (unsigned long)(busy < all ? 100u - (uint32_t)(busy * 100u / all) : 0u),
 			       (unsigned long)(gba_bench_defer->waits - waits0), (unsigned long)(gba_bench_defer->overflows - over0),
 			       (unsigned long)print_us);
+			if (gba_audio_ok)
+				printf("[GBA bench] sound: %lu Hz, %lu frames run in %lu ms = %lu.%lu fps (the audio clock), %lu underruns "
+				       "(core0 late: a gap), shortest wait for the DMA %lu us\n",
+				       (unsigned long)i2s_config.sample_freq, (unsigned long)frames, (unsigned long)(win_us / 1000),
+				       (unsigned long)((uint64_t)frames * 10000000u / win_us / 10),
+				       (unsigned long)((uint64_t)frames * 10000000u / win_us % 10),
+				       (unsigned long)(gba_audio_late - late0),
+				       (unsigned long)(gba_audio_slack_min == UINT32_MAX ? 0 : gba_audio_slack_min));
+			else
+				printf("[GBA bench] sound: off (dma_buf is %lu words, not %lu)\n", (unsigned long)i2s_config.dma_trans_count,
+				       (unsigned long)(g->apu.spf * I2S_DMA_WORDS_PER_FRAME));
 #else
 			printf("[GBA bench] core1 drew %lu us/frame | core0 waited for it %lu times/frame, VRAM log full %lu times | "
 			       "last report printed in %lu us\n",
@@ -806,6 +879,9 @@ static void gba_bench_run(void)
 		repeats0 = gba_repeats;
 		scan_in0 = gba_scan_cyc_in;
 		scan_out0 = gba_scan_cyc_out;
+		skipped0 = gba_bench_defer->skipped;
+		late0 = gba_audio_late;
+		gba_audio_slack_min = UINT32_MAX;
 #endif
 		frames = sum = max = ppu = 0;
 		entries0 = gba_bench_rt.st.entries;

@@ -229,12 +229,22 @@ typedef struct {
  *    only through gba_mem.c here (the native code's fast path skips it).
  * Exact: pixel- and state-identical to drawing each line at once (run_tests.sh). */
 #define GBA_PPU_LOG_MAX 1024
+/* Frame skip: skip_frame set before gba_run_frame (only honoured right after
+ * a VBlank, when the back copies are live) runs that frame without capturing
+ * any line -- it isn't drawn. It stays in VBlank mode throughout (palette/OAM
+ * writes to the back copies, VRAM writes to the log), so the lines of the last
+ * drawn frame the worker is still on never see it, and core0 doesn't wait for
+ * them. The next drawn frame's line 0 syncs as usual. The machine is
+ * unaffected: only pixels are dropped (run_tests.sh, skip-defer). */
 typedef struct gba_ppu_defer {
 	gba_ppu_line_t line[GBA_H];       /* capture s lives in line[s % GBA_H] */
 	uint32_t cap_seq;                 /* captures published (core0) */
 	uint32_t done_seq;                /* captures drawn (the worker) */
 	uint8_t  external;                /* 1: another core draws, core0 only waits; 0: core0 draws when it would wait */
 	uint8_t  vblank;                  /* VBlank to the next frame: back copies + log */
+	uint8_t  skip_frame;              /* caller: don't draw the next frame */
+	uint8_t  skipping;                /* the frame running isn't drawn */
+	uint32_t skipped;                 /* frames not drawn */
 	uint8_t  pal_back[GBA_PAL_SIZE], oam_back[GBA_OAM_SIZE];
 	uint32_t log_n;
 	uint32_t log_a[GBA_PPU_LOG_MAX];  /* VRAM offset, bit 31 = a word (else a halfword) */

@@ -1457,3 +1457,65 @@ confirmed). Two things it showed:
 - **Expect in heavy scenes:** a frame that misses waits for the next gap
   (avg ~1.5 ms). It then shows for 3 refreshes, instead of tearing at ~45–50
   fps.
+
+**Run 9 on hardware (2026-11-19): tear-free, the user is happy with the
+picture.**
+
+| Scene | Shown | Repeats per 5 s | core1 (PPU + scanout) |
+|---|---|---|---|
+| Calm (most windows) | 59.7 fps | 0 | 4.5–10.9 + ~3.0 ms, idle 18–55% |
+| Intro | 49.8 fps | ~100 | 14.7–14.9 + 3.5 ms |
+| One heavy scene | 39.8 fps | 200 (every frame 3x) | 18.8 + 4.5 ms |
+
+- **The report now prints in ~1.1 ms**, not ~130 ms. It came over USB with the
+  UART driver off. The user still wants the UART kept firmware-wide; it is off
+  only inside the bench.
+- **Two core0-bound windows: 5,728 and 15,232 slow-path calls a frame** (avg
+  14.4 / 29.4 ms, 2.97M XIP accesses a frame). Runs 7 and 8 had one too. It is
+  a burst of native code going through `gba_rt_slow` and is unidentified:
+  - a busy-wait on an I/O register (like AgbRFU's Timer 3 loop at boot), or
+  - CPU access to video memory, which goes through C while the PPU is deferred.
+
+  Log the slow path's addresses to tell which.
+- **EWRAM's cost in PSRAM:** with 5 SRAM pages, native XIP misses rose to
+  8–11k a frame in the later scene (native 3.5–4.5 ms, was ~2).
+- **VRAM-log overflows:** 27–179 a window there (core0 waited up to 6.4 ms a
+  frame).
+- **Flash is nearly full:** the 76 KB of EWRAM pages pushed into PSRAM moved
+  ROM chunk 9 to flash. That load rewrote 208 sectors (18.8 s), and flash now
+  has 8 KB free. Any more PSRAM use and a ROM chunk has nowhere to go.
+
+### Run 10: sound and frame skip
+- **The games loop's audio path** (main.c): each frame's 738 stereo samples go
+  to the I2S DMA, and core0 blocks until the previous buffer has played. The
+  emulation now runs on the audio clock instead of on display flips.
+  - The samples are widened straight into the driver's `dma_buf` (no 6 KB
+    staging buffer).
+  - The APU's pairs are (right, left) in SOUNDCNT bit order, swapped for the
+    DAC.
+  - `read_volume()` runs every frame (the wheel, mute, the jack).
+- **The rate:** 738 samples at 44.1 kHz is 59.754 fps, 0.043% faster than the
+  panel's 59.728. That would mean a frame to drop every ~39 s. The bench asks
+  for 44,080 Hz instead: the closest the PIO dividers get, 44,081 Hz, 0.004%
+  off. The pitch change is inaudible.
+- **Frame skip** (core, `gba_ppu_defer_t.skip_frame`): a frame run with it set
+  captures no lines.
+  - It stays in VBlank mode throughout (back copies + log), so the worker,
+    still on the last drawn frame, never sees it, and core0 doesn't wait.
+  - The next drawn frame's line 0 syncs as usual.
+  - Gate: `run_tests.sh` `skip-defer` skips every second frame with the
+    worker left behind across it. State hashes match the interpreter, and
+    every drawn frame matches the recorded pictures.
+- **The bench's policy:** skip when core1 still owes more than 40 lines of the
+  last frame as a frame starts. Heavy scenes then keep full game speed and
+  clean sound and drop pictures. The leftover clock drift becomes one skipped
+  frame every few minutes.
+- **The display is unchanged:** a finished frame waits for its turn on screen
+  (2 pictures, between pictures), and late = repeat.
+- **The report adds a `sound:` line:** the rate, frames run per second (the
+  audio clock), underruns (the DMA had run dry when core0 came: a gap), and
+  the shortest wait for the DMA (core0's slack). The `display:` line adds
+  frames not drawn.
+- **Still open:** scenes where core0 itself takes more than 16.7 ms (the
+  slow-path bursts above) will underrun the sound; frame skip can't help
+  there.
