@@ -98,23 +98,53 @@ static uint32_t arctan2(int32_t x, int32_t y) {
 	return (uint32_t) (0xC000 - arctan((x << 14) / y));
 }
 
-/* write a decompressed byte buffer: 16-bit units (VRAM-safe) when possible */
-static void write_out(gba_t *g, uint32_t dst, const uint8_t *buf, uint32_t n, int vram16) {
-	uint32_t i = 0;
-	if (!(dst & 1)) {
-		for (; i + 1 < n; i += 2) {
-			gba_write16(g, dst + i, (uint16_t) (buf[i] | (buf[i + 1] << 8)));
-		}
+/* The decompressors stream their output: nothing is allocated. They used to
+ * malloc the whole output (up to 256 KB), unchecked; on the device the heap
+ * is full during a game, the 16 KB map tilesets got NULL, and the boot ROM's
+ * bytes were drawn as the grass (docs/gba-emerald.md, run 7). LZ77 looks back
+ * at most 4 KB, so a 4 KB window of the output is all it keeps.
+ * The guest sees the same writes in the same order as the buffered version:
+ * 16-bit units when dst is even (VRAM-safe), the odd last byte -- or every
+ * byte when dst is odd -- on its own (halfword read-modify-write for VRAM). */
+#define BIOS_WIN 0x1000u
+static uint8_t bios_win[BIOS_WIN];
+
+typedef struct {
+	gba_t   *g;
+	uint32_t dst, n;   /* n = bytes written to the guest so far */
+	int      vram16;
+	int      pend;     /* dst even: a low byte waiting for its high byte */
+	uint8_t  lo;
+} bios_out_t;
+
+static void out_one(bios_out_t *w, uint8_t b) {
+	uint32_t a = w->dst + w->n++;
+	if (w->vram16) {
+		uint32_t h = a & ~1u;
+		uint16_t old = gba_read16(w->g, h);
+		gba_write16(w->g, h, a & 1 ? (uint16_t) ((old & 0x00FF) | (b << 8)) : (uint16_t) ((old & 0xFF00) | b));
+	} else {
+		gba_write8(w->g, a, b);
 	}
-	for (; i < n; ++i) {
-		if (vram16) {
-			uint32_t a = (dst + i) & ~1u;
-			uint16_t old = gba_read16(g, a);
-			uint16_t v = (dst + i) & 1 ? (uint16_t) ((old & 0x00FF) | (buf[i] << 8)) : (uint16_t) ((old & 0xFF00) | buf[i]);
-			gba_write16(g, a, v);
-		} else {
-			gba_write8(g, dst + i, buf[i]);
-		}
+}
+
+static void out_byte(bios_out_t *w, uint8_t b) {
+	if (w->dst & 1) {
+		out_one(w, b);
+	} else if (!w->pend) {
+		w->lo = b;
+		w->pend = 1;
+	} else {
+		gba_write16(w->g, w->dst + w->n, (uint16_t) (w->lo | (b << 8)));
+		w->n += 2;
+		w->pend = 0;
+	}
+}
+
+static void out_end(bios_out_t *w) {
+	if (w->pend) {
+		w->pend = 0;
+		out_one(w, w->lo);
 	}
 }
 
@@ -130,7 +160,7 @@ static uint32_t lz77(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 		gba_host_log("LZ77 bad header %08x at %08x\n", hdr, src);
 		return 0;
 	}
-	uint8_t *out = malloc(size);
+	bios_out_t w = { g, dst, 0, vram16, 0, 0 };
 	uint32_t s = src + 4, o = 0;
 	while (o < size) {
 		uint8_t flags = gba_read8(g, s++);
@@ -138,17 +168,21 @@ static uint32_t lz77(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 			if (flags & 0x80) {
 				uint8_t b0 = gba_read8(g, s++), b1 = gba_read8(g, s++);
 				uint32_t len = (uint32_t) (b0 >> 4) + 3;
-				uint32_t disp = (((uint32_t) (b0 & 0xF) << 8) | b1) + 1;
+				uint32_t disp = (((uint32_t) (b0 & 0xF) << 8) | b1) + 1;   /* 1..4096 */
 				for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
-					out[o] = o >= disp ? out[o - disp] : 0;
+					/* read before the write: at disp 4096 they share a slot */
+					uint8_t v = o >= disp ? bios_win[(o - disp) & (BIOS_WIN - 1)] : 0;
+					bios_win[o & (BIOS_WIN - 1)] = v;
+					out_byte(&w, v);
 				}
 			} else {
-				out[o++] = gba_read8(g, s++);
+				uint8_t v = gba_read8(g, s++);
+				bios_win[o++ & (BIOS_WIN - 1)] = v;
+				out_byte(&w, v);
 			}
 		}
 	}
-	write_out(g, dst, out, size, vram16);
-	free(out);
+	out_end(&w);
 	return size;
 }
 
@@ -159,25 +193,24 @@ static uint32_t rl(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 		gba_host_log("RL bad header %08x at %08x\n", hdr, src);
 		return 0;
 	}
-	uint8_t *out = malloc(size);
+	bios_out_t w = { g, dst, 0, vram16, 0, 0 };
 	uint32_t s = src + 4, o = 0;
 	while (o < size) {
 		uint8_t f = gba_read8(g, s++);
 		if (f & 0x80) {
 			uint32_t len = (uint32_t) (f & 0x7F) + 3;
 			uint8_t v = gba_read8(g, s++);
-			for (uint32_t k = 0; k < len && o < size; ++k) {
-				out[o++] = v;
+			for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
+				out_byte(&w, v);
 			}
 		} else {
 			uint32_t len = (uint32_t) (f & 0x7F) + 1;
-			for (uint32_t k = 0; k < len && o < size; ++k) {
-				out[o++] = gba_read8(g, s++);
+			for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
+				out_byte(&w, gba_read8(g, s++));
 			}
 		}
 	}
-	write_out(g, dst, out, size, vram16);
-	free(out);
+	out_end(&w);
 	return size;
 }
 
