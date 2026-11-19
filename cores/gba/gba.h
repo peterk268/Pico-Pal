@@ -429,6 +429,10 @@ void gba_ppu_draw_line(gba_t *g, const gba_ppu_line_t *ln);
  * 0 = none waiting), and everything drawn + applied (frame boundary, states) */
 int  gba_ppu_defer_step(gba_t *g);
 void gba_ppu_sync(gba_t *g);
+/* called between the parts of drawing a line (each a few thousand cycles):
+ * the core that draws also feeds the display, which can't wait a whole line.
+ * NULL = nothing to do (the host, and core0 drawing). */
+extern void (*gba_ppu_yield)(void);
 /* video memory as core0 must see it now (gba_mem.c, deferred PPU) */
 uint8_t *gba_video_read_ptr(gba_t *g, uint32_t region, uint32_t off);
 void gba_video_write(gba_t *g, uint32_t region, uint32_t off, uint32_t v, int size);
