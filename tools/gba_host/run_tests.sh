@@ -98,8 +98,12 @@ check newgame "$HERE/newgame.script" 60
 SAV="$ROOT/Pokemon - Emerald Version.sav"
 if [ -f "$SAV" ] && [ "$(od -An -tx1 -N1 -j 4084 "$SAV" | tr -d ' ')" != "ff" ]; then
 	check battle "$HERE/battle.script" 30 --sav "$SAV"   # continue a save, grass, wild battle
+	# CONTINUE, hashed every 10 frames: AgbRFU's Timer 3 busy loop (boot and
+	# CONTINUE) runs on the native code's fast timer read (gba_timer_peek); a
+	# version that slipped 5 cycles at frame 10 healed by 20, so 30 can't see it
+	check continue "$HERE/continue.script" 10 --sav "$SAV"
 else
-	echo "SKIP battle (needs a real save in the repo root: 'Pokemon - Emerald Version.sav')"
+	echo "SKIP battle, continue (need a real save in the repo root: 'Pokemon - Emerald Version.sav')"
 fi
 
 # save states: save, play, load, replay must be bit-identical (picture, RAM, sound)
@@ -114,9 +118,16 @@ for mode in "" "--rec $RECIPE" "--pp $PP" "--pp $PP --ppu-defer"; do
 	fi
 done
 
-# sound: no clipping, and the same shape as mGBA's audio over the intro
+# sound: no clicks at frame boundaries (wav_clicks.py: ~1.0 clean, the run-10
+# crackle read ~10), no clipping, and the same shape as mGBA's audio over the intro
+"$BIN" "$ROM" "$HERE/title.script" --wav "$TMP/ours.wav" 2> /dev/null | grep '^audio' > "$TMP/audio.txt"
+clicks=$(python3 -I "$HERE/wav_clicks.py" "$TMP/ours.wav")
+if awk "BEGIN{exit !(${clicks:-99} <= 1.5)}"; then
+	echo "PASS clicks: steps across frame boundaries ${clicks}x the rest"
+else
+	echo "FAIL clicks: steps across frame boundaries ${clicks:-?}x the rest (a 60 Hz crackle: are the APU's frames off the real ones?)"; fail=1
+fi
 if [ -x "$ROOT/tools/gba_recipe/out/pp_trace_run" ]; then
-	"$BIN" "$ROM" "$HERE/title.script" --wav "$TMP/ours.wav" 2> /dev/null | grep '^audio' > "$TMP/audio.txt"
 	PP_WAV="$TMP/ref.wav" "$ROOT/tools/gba_recipe/out/pp_trace_run" "$ROM" "$HERE/title.script" > /dev/null 2>&1
 	c=$(python3 -I "$HERE/compare_wav.py" "$TMP/ours.wav" "$TMP/ref.wav" | head -1 | awk '{print $3}')
 	clip=$(sed -n 's/.* \([0-9]*\) clipped.*/\1/p' "$TMP/audio.txt")

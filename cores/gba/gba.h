@@ -416,6 +416,7 @@ int  gba_irq_pending(gba_t *g);               /* IME && (IE & IF) */
 void gba_dma_trigger(gba_t *g, int timing);   /* 1 = VBlank, 2 = HBlank, 3 = special */
 void gba_timers_advance(gba_t *g, uint32_t cycles);
 uint32_t gba_timers_next_event(gba_t *g);     /* cycles until the next overflow (or ~0) */
+int gba_timer_peek(const gba_t *g, int i, int32_t budget, uint16_t *out);   /* 1: *out = count now, nothing advanced */
 
 /* CPU (gba_cpu.c) */
 void gba_cpu_reset(gba_t *g);

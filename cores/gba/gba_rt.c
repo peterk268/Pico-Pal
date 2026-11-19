@@ -46,6 +46,21 @@ static void GBA_HOT(gpio_refresh)(gba_rt_t *t) {
 /* ---------------------------------------------------------------- slow path */
 static uint32_t rt_slow(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_t v);
 uint32_t GBA_HOT(gba_rt_slow)(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_t v) {
+	/* A timer's count (TM0-3CNT_L). AgbRFU polls Timer 3 in a busy loop -- 3.5M
+	 * reads while it looks for a wireless adapter at boot and on CONTINUE,
+	 * ~11k a frame -- and the full path (sync, event check, profiling) made the
+	 * loop run ~2x slower than real time: the sound starved. Exact, nothing
+	 * advanced (gba_timer_peek) -- only while the slice has budget left: past
+	 * its end the slice's event (often a sound timer's overflow: FIFO pop,
+	 * refill DMA) is due, and the full path processes it right here. */
+	if (op == REC_OP_LD16R && (a & 0xFFFFFFF3u) == 0x04000100u && c->budget > 0) {
+		uint16_t t;
+		if (gba_timer_peek(rt->g, (int) ((a >> 2) & 3u), c->budget, &t)) {
+			++rt->st.tpeek;
+			check_event(rt->g, c);
+			return t;
+		}
+	}
 	GBA_PROF_BEGIN(GBA_PROF_SLOW);
 	uint32_t r = rt_slow(c, op, a, v);
 	GBA_PROF_END();
