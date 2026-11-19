@@ -43,6 +43,9 @@ void gba_host_log(const char *fmt, ...)
 #include "cores/gba/gba_rt.h"
 #include "cores/gba/gba_pp.h"
 #include "hardware/flash.h"
+#if LIB_PICO_STDIO_UART
+#include "pico/stdio_uart.h"   // stdio_uart: switched off in gba_bench_run
+#endif
 
 #define GBA_SLOT_OFF  0x4C0000u                 // = the image's base - XIP_BASE (gba_rec_uc.c GBA_PP_BASE)
 #define GBA_FLASH_END (16u << 20)
@@ -142,30 +145,76 @@ static void __no_inline_not_in_flash_func(gba_core1_worker)(void)
 
 // ---------------------------------------------------------------- the picture
 // GBA_BENCH_DISPLAY 1: core1 feeds the panel AND draws the lines (the PPU
-// stays on core1), frames are paced to two panel refreshes (59.73 fps), and
-// the buttons play the game. 240x160 (GBA BGR555) scaled 4:3 to 320x213,
-// centred in the 288-line game window the other systems use.
+// stays on core1), and the buttons play the game. 240x160 (GBA BGR555) scaled
+// 4:3 to 320x213, centred in the 288-line game window the other systems use.
+//
+// Tear-free: two frame buffers. The scanout reads the front one; the PPU draws
+// the next frame into the other, and starts a frame only once that one is
+// free. A finished frame becomes the front when the current one has been shown
+// twice (the panel's 119.46 Hz is exactly 2x the GBA's 59.73) AND the scanout
+// is between pictures -- above or below the picture: 138 of the 351 panel
+// lines, ~3.3 ms of every 8.37 ms refresh -- so no picture is ever part old,
+// part new. A frame that isn't ready in time is shown a third time (a repeat)
+// instead of tearing. core0 starts frame n+1 when frame n goes on screen, so
+// the PPU draws it during frame n's two refreshes. All of this runs on core1
+// (the scanout is filled from core1's loop and the PPU's yields, never from an
+// IRQ), so a flip can't race the PPU.
 #ifndef GBA_BENCH_DISPLAY
 #define GBA_BENCH_DISPLAY 1
 #endif
 #if GBA_BENCH_DISPLAY
 #define GBA_OUT_H   213                                // 160 * 4 / 3
-static volatile uint32_t gba_refreshes;               // panel refreshes begun (core1)
+static uint16_t *gba_fb[2];                           // the frames ([0] == [1]: SRAM had room for one, it tears)
+static uint8_t gba_front;                             // the one the scanout reads
+static bool gba_back_ready;                           // the other holds a finished frame, not yet shown
+static uint8_t gba_passes = 2;                        // pictures the front has been in (2: the first frame shows at once)
+static bool gba_in_pic;                               // the scanout is inside the picture: no flip now
+static uint16_t gba_prev_line;
+static volatile uint32_t gba_flips;                   // frames put on screen (core0 paces on this)
+static volatile uint32_t gba_repeats;                 // pictures that showed a frame a 3rd+ time (it was late)
 static volatile uint32_t gba_scan_cyc_in, gba_scan_cyc_out;   // scanout cycles inside / outside drawing a line
 static bool gba_in_draw;
+
+static void __no_inline_not_in_flash_func(gba_flip)(void)
+{
+	gba_front ^= 1;
+	gba_back_ready = false;
+	gba_passes = 0;
+	__atomic_store_n(&gba_flips, gba_flips + 1, __ATOMIC_RELEASE);
+}
+
+// The scanout is about to draw the picture's first line...
+static void __no_inline_not_in_flash_func(gba_pic_begin)(void)
+{
+	gba_in_pic = true;
+	if (gba_passes < 2) return;
+	if (gba_back_ready) gba_flip();
+	else gba_repeats++;
+}
+
+// ...and is past its last one.
+static void __no_inline_not_in_flash_func(gba_pic_end)(void)
+{
+	gba_in_pic = false;
+	if (gba_passes < 255) gba_passes++;
+	if (gba_back_ready && gba_passes >= 2) gba_flip();
+}
 
 static void __no_inline_not_in_flash_func(gba_fill_scanline)(struct scanvideo_scanline_buffer *b)
 {
 	const uint32_t line = scanvideo_scanline_number(b->scanline_id);
-	if (line == 0) gba_refreshes++;
+	if (line < gba_prev_line && gba_in_pic) gba_pic_end();   // a new refresh, the picture's end skipped (late lines)
+	gba_prev_line = (uint16_t)line;
 	uint32_t *d = (uint32_t *)raw_scanline_prepare(b, VGA_MODE.width);   // 320 pixels
 	const int32_t oy = (int32_t)line - (int32_t)(g_top_padding + 1) - (FB_WIN_H - GBA_OUT_H) / 2;
 	if (oy < 0 || oy >= GBA_OUT_H) {
+		if (oy >= GBA_OUT_H && gba_in_pic) gba_pic_end();
 		for (int i = 0; i < 160; i++) d[i] = 0;
 	} else {
+		if (!gba_in_pic) gba_pic_begin();
 		// GBA line oy * 3/4; per 6 source pixels (3 words, 2 a word) 8 out:
 		// a b c d e f -> a a b c d d e f. BGR555 -> RGB565 two at a time.
-		const uint32_t *s = (const uint32_t *)(gba_core1_g->frame_buf + (((uint32_t)oy * 3u) >> 2) * GBA_W);
+		const uint32_t *s = (const uint32_t *)(gba_fb[gba_front] + (((uint32_t)oy * 3u) >> 2) * GBA_W);
 #define GBA_565x2(w) ((((w) & 0x001F001Fu) << 11) | (((w) & 0x03E003E0u) << 1) | (((w) & 0x7C007C00u) >> 10))
 		for (int i = 0; i < GBA_W / 2; i += 3) {
 			const uint32_t w0 = GBA_565x2(s[i]), w1 = GBA_565x2(s[i + 1]), w2 = GBA_565x2(s[i + 2]);
@@ -181,17 +230,19 @@ static void __no_inline_not_in_flash_func(gba_fill_scanline)(struct scanvideo_sc
 }
 
 // Fill every scanline buffer that is free: before each GBA line and between
-// its parts (gba_ppu_yield), so the panel never waits on the PPU.
+// its parts (gba_ppu_yield), so the panel never waits on the PPU. Only calls
+// that filled a line count as scanout time (idle polling doesn't).
 static void __no_inline_not_in_flash_func(gba_scanout_service)(void)
 {
-	struct scanvideo_scanline_buffer *b;
+	struct scanvideo_scanline_buffer *b = scanvideo_begin_scanline_generation(false);
+	if (!b) return;
 #if GBA_PROFILE
 	const uint32_t t0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
 #endif
-	while ((b = scanvideo_begin_scanline_generation(false)) != NULL) {
+	do {
 		gba_fill_scanline(b);
 		scanvideo_end_scanline_generation(b);
-	}
+	} while ((b = scanvideo_begin_scanline_generation(false)) != NULL);
 #if GBA_PROFILE
 	const uint32_t dt = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t0;
 	if (gba_in_draw) gba_scan_cyc_in += dt;
@@ -202,6 +253,7 @@ static void __no_inline_not_in_flash_func(gba_scanout_service)(void)
 static void __no_inline_not_in_flash_func(gba_core1_display)(void)
 {
 	gba_t *g = gba_core1_g;
+	gba_ppu_defer_t *d = gba_bench_defer;
 	// the scanvideo feed IRQ on this core, as main_core1 does
 	scanvideo_feed_irq_enable(true);
 	scanvideo_timing_enable(true);
@@ -211,15 +263,28 @@ static void __no_inline_not_in_flash_func(gba_core1_display)(void)
 #endif
 	for (;;) {
 		gba_scanout_service();
+		// the next captured line (only this core advances done_seq); a new
+		// frame only into a free buffer
+		const uint32_t done = d->done_seq;
+		if (done == __atomic_load_n(&d->cap_seq, __ATOMIC_ACQUIRE)) continue;
+		const uint32_t y = d->line[done % GBA_H].y;
+		if (y == 0) {
+			if (gba_back_ready) continue;   // the last frame is still waiting for its turn on screen
+			g->frame_buf = gba_fb[gba_front ^ 1];
+		}
 #if GBA_PROFILE
 		const uint32_t t0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
 		gba_in_draw = true;
-		const int drew = gba_ppu_defer_step(g);
+		gba_ppu_defer_step(g);
 		gba_in_draw = false;
-		if (drew) gba_core1_cyc += GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t0;
+		gba_core1_cyc += GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t0;
 #else
 		gba_ppu_defer_step(g);
 #endif
+		if (y == GBA_H - 1) {   // the frame is done: on screen now if the scanout is between pictures
+			gba_back_ready = true;
+			if (!gba_in_pic && gba_passes >= 2) gba_flip();
+		}
 	}
 }
 #endif
@@ -340,15 +405,38 @@ static gba_t *gba_bench_load(void)
 	uint16_t *frame = malloc(GBA_W * GBA_H * sizeof(uint16_t));
 	gba_bench_defer = calloc(1, sizeof(gba_ppu_defer_t));   // core1's line captures + core0's back copies / log
 	if (gba_bench_defer) gba_bench_defer->external = 1;
+#if GBA_BENCH_DISPLAY
+	// The second frame (tear-free picture) before EWRAM: it must be SRAM (the
+	// scanout reads a frame ~2.7 times over), and EWRAM barely notices the
+	// pages it costs (90% of EWRAM accesses are in its 4 hottest pages). No
+	// room in SRAM: one frame, and the picture tears.
+	uint16_t *frame2 = malloc(GBA_W * GBA_H * sizeof(uint16_t));
+	if (frame2 && !gba_in_sram(frame2)) {
+		free(frame2);
+		frame2 = NULL;
+	}
+	if (frame) memset(frame, 0, GBA_W * GBA_H * sizeof(uint16_t));    // black until the first frame
+	if (frame2) memset(frame2, 0, GBA_W * GBA_H * sizeof(uint16_t));
+	gba_fb[0] = frame;
+	gba_fb[1] = frame2 ? frame2 : frame;
+#endif
 	gba_memory_t mem;
 	memset(&mem, 0, sizeof mem);
 	uint64_t seen = 0;
 	bool ew_ok = true;
+	// the game-only region's tail after VRAM (~9 KB of SRAM nothing else uses
+	// while no GB game runs) takes the hottest pages first
+	uint8_t *ew_tail = (uint8_t *)(((uintptr_t)__game_ram_start__ + GBA_VRAM_SIZE + 31u) & ~(uintptr_t)31u);
 	for (int k = 0; k < GBA_EWRAM_PAGES; k++) {
 		const int i = gba_ewram_hot[k];
 		seen |= 1ull << i;
 		uint8_t *p = NULL;
-		if (sfe_mem_sram_size() - sfe_mem_sram_used() >= GBA_EWRAM_PAGE + GBA_SRAM_RESERVE) p = malloc(GBA_EWRAM_PAGE);
+		if (ew_tail + GBA_EWRAM_PAGE <= (uint8_t *)__game_ram_end__) {
+			p = ew_tail;
+			ew_tail += GBA_EWRAM_PAGE;
+		} else if (sfe_mem_sram_size() - sfe_mem_sram_used() >= GBA_EWRAM_PAGE + GBA_SRAM_RESERVE) {
+			p = malloc(GBA_EWRAM_PAGE);
+		}
 		if (p && gba_in_sram(p)) gba_ew_sram++;
 		if (!p) p = gba_psram_alloc(GBA_EWRAM_PAGE);
 		if (!p) ew_ok = false;
@@ -501,10 +589,15 @@ static gba_t *gba_bench_load(void)
 	GBA_INFO("SRAM after the machine: %lu KB used of %lu, largest free block %lu KB\n",
 	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
 	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024));
+#if GBA_BENCH_DISPLAY
+	const char *frames_note = gba_fb[1] != gba_fb[0] ? "2 frames (tear-free)" : "1 frame (no SRAM for a 2nd: it tears)";
+#else
+	const char *frames_note = "1 frame";
+#endif
 	snprintf(gba_bench_msg, sizeof gba_bench_msg,
-	         "%s | gba_t %s (%u B), ctx %s, EWRAM %d/64 pages SRAM (hottest first), frame %s | ROM %d chunks PSRAM (%lu KB) + %d flash (%lu KB)",
+	         "%s | gba_t %s (%u B), ctx %s, EWRAM %d/64 pages SRAM (hottest first), %s %s | ROM %d chunks PSRAM (%lu KB) + %d flash (%lu KB)",
 	         rom_name, gba_in_sram(g) ? "SRAM" : "PSRAM", (unsigned)sizeof(gba_t), gba_in_sram(ctx) ? "SRAM" : "PSRAM",
-	         gba_ew_sram, gba_in_sram(g->frame_buf) ? "SRAM" : "PSRAM",
+	         gba_ew_sram, frames_note, gba_in_sram(g->frame_buf) ? "SRAM" : "PSRAM",
 	         n_psram, (unsigned long)kb_psram, n_flash, (unsigned long)kb_flash);
 
 out:
@@ -561,6 +654,12 @@ static void gba_bench_prof_rebase(void)
 
 static void gba_bench_run(void)
 {
+#if LIB_PICO_STDIO_UART
+	// printf also goes to UART0, whose TX pin (GPIO0) becomes the PSRAM chip
+	// select at boot: nothing comes out, yet every character still blocks ~87 us
+	// at 115200 baud -- ~130 ms per 5 s report, a visible freeze. USB only here.
+	stdio_set_driver_enabled(&stdio_uart, false);
+#endif
 	gba_t *g = gba_bench_load();
 	__atomic_store_n(&emu_active, false, __ATOMIC_RELEASE);
 	gba_prof_now = gba_bench_us;
@@ -576,11 +675,11 @@ static void gba_bench_run(void)
 	uint64_t entries0 = 0, slow0 = 0;
 	uint16_t keys = 0;
 	uint32_t window = 0, waits0 = 0, over0 = 0, core1_0 = 0;
+	uint32_t reports = 0, print_us = 0;      // print_us: how long the last report took to print
 #if GBA_BENCH_DISPLAY
 	// The picture: the panel back on with core1 as ours -- it feeds the panel
-	// and draws the lines -- so the PPU stays on core1 and frames are paced
-	// to two panel refreshes. Buttons play the game.
-	uint32_t refresh0 = 0, late = 0, scan_in0 = 0, scan_out0 = 0;
+	// and draws the lines -- so the PPU stays on core1. Buttons play the game.
+	uint32_t ran = 0, flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0;
 	if (g) {
 		gba_bench_set_defer(g, true);
 		gba_ppu_yield = gba_scanout_service;
@@ -591,7 +690,6 @@ static void gba_bench_run(void)
 		lcd_set_pwm_direct(lcd_led_duty_cycle);  // backlight at the user's level
 		core1_needs_launch = false;
 		multicore_launch_core1(gba_core1_display);
-		refresh0 = gba_refreshes;
 	}
 #else
 	if (g) multicore_launch_core1(gba_core1_worker);   // idles while the PPU draws on core0
@@ -603,71 +701,20 @@ static void gba_bench_run(void)
 			sleep_ms(100);
 			watchdog_reboot(0, 0, 0);
 		}
-		const uint32_t now = time_us_32();
-		if (now - window_start >= 5000000u) {
-			if (gba_bench_info[0]) printf("[GBA bench] %s", gba_bench_info);
-			if (!g || !frames) {
-				printf("[GBA bench] %s\n", gba_bench_msg);
-			} else {
-				const uint32_t avg = sum / frames;
-				const bool on1 = g->ppu_defer != NULL;
-				printf("[GBA bench] === PPU on %s === frame avg %lu us max %lu us of 16735 (%lu%%) -> ~%lu fps uncapped | "
-				       "PPU %lu us, game %lu us | per frame: %lu native entries, %lu slow calls | %s\n",
-				       on1 ? "core1" : "core0", (unsigned long)avg, (unsigned long)max, (unsigned long)(avg * 100u / 16735u),
-				       (unsigned long)(avg ? 1000000u / avg : 0), (unsigned long)(ppu / frames),
-				       (unsigned long)((sum - ppu) / frames),
-				       (unsigned long)((gba_bench_rt.st.entries - entries0) / frames),
-				       (unsigned long)((gba_bench_rt.st.slow - slow0) / frames), gba_bench_msg);
-				if (on1) {
-					const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
-#if GBA_BENCH_DISPLAY
-					const uint32_t s_in = gba_scan_cyc_in - scan_in0, s_out = gba_scan_cyc_out - scan_out0;
-					printf("[GBA bench] core1: PPU %lu us + scanout %lu us per frame (of 16735) | frames late %lu of %lu | "
-					       "core0 waited for core1 %lu times/frame, VRAM log full %lu times\n",
-					       (unsigned long)((gba_core1_cyc - core1_0 - s_in) / mhz / frames),
-					       (unsigned long)((s_in + s_out) / mhz / frames), (unsigned long)late, (unsigned long)frames,
-					       (unsigned long)((gba_bench_defer->waits - waits0) / frames),
-					       (unsigned long)(gba_bench_defer->overflows - over0));
-#else
-					printf("[GBA bench] core1 drew %lu us/frame | core0 waited for it %lu times/frame, VRAM log full %lu times\n",
-					       (unsigned long)((gba_core1_cyc - core1_0) / mhz / frames),
-					       (unsigned long)((gba_bench_defer->waits - waits0) / frames),
-					       (unsigned long)(gba_bench_defer->overflows - over0));
-#endif
-				}
-#if GBA_PROFILE
-				if (have_cyccnt) gba_bench_print_split(frames, avg);
-				else printf("[GBA bench] no DWT cycle counter on this core: per-part split unavailable\n");
-#endif
-			}
-#if !GBA_BENCH_DISPLAY
-			// alternate the PPU's core every window (core0 first: the boot burst)
-			if (g) {
-				gba_bench_set_defer(g, (++window & 1) != 0 && window > 1);
-#if GBA_PROFILE
-				memset(gba_prof, 0, sizeof gba_prof);   // the switch's own work stays out of the next window
-#endif
-			}
-#else
-			(void)window;
-			late = 0;
-			scan_in0 = gba_scan_cyc_in;
-			scan_out0 = gba_scan_cyc_out;
-#endif
-			frames = sum = max = ppu = 0;
-			entries0 = gba_bench_rt.st.entries;
-			slow0 = gba_bench_rt.st.slow;
-			if (gba_bench_defer) {
-				waits0 = gba_bench_defer->waits;
-				over0 = gba_bench_defer->overflows;
-			}
-			core1_0 = gba_core1_cyc;
-			window_start = time_us_32();
-		}
 		if (!g) {
+			if (time_us_32() - window_start >= 5000000u) {
+				if (gba_bench_info[0]) printf("[GBA bench] %s", gba_bench_info);
+				printf("[GBA bench] %s\n", gba_bench_msg);
+				window_start = time_us_32();
+			}
 			sleep_ms(50);
 			continue;
 		}
+#if GBA_BENCH_DISPLAY
+		// Paced by the display: frame n+1 starts once frame n is on screen, and
+		// core1 draws it while frame n shows (59.73 fps when it keeps up).
+		while ((int32_t)(__atomic_load_n(&gba_flips, __ATOMIC_ACQUIRE) - ran) < 0) tight_loop_contents();
+#endif
 
 		// Buttons: D-pad and A/B/START on the IOX (re-read on nINT), SELECT direct.
 		if (!gpio_read(GPIO_IOX_nINT)) {
@@ -698,13 +745,76 @@ static void gba_bench_run(void)
 		if (dt > max) max = dt;
 		frames++;
 #if GBA_BENCH_DISPLAY
-		// 59.73 fps: the panel runs at exactly twice the GBA's rate, so a frame
-		// is two refreshes. Late = more than two had already gone by; then
-		// re-sync instead of rushing to catch up.
-		if ((uint32_t)(gba_refreshes - refresh0) > 2) late++;
-		while ((uint32_t)(gba_refreshes - refresh0) < 2) tight_loop_contents();
-		refresh0 = gba_refreshes;
+		ran++;
 #endif
+
+		// The report, every 5 s, in the slack before the next frame (in display
+		// mode core0 would only wait for the flip there). The long load summary
+		// only every 12th report (once a minute).
+		const uint32_t win_us = time_us_32() - window_start;
+		if (win_us < 5000000u) continue;
+		const uint32_t p0 = time_us_32();
+		if (gba_bench_info[0] && reports % 12 == 0) printf("[GBA bench] %s", gba_bench_info);
+		reports++;
+		const uint32_t avg = sum / frames;
+		const bool on1 = g->ppu_defer != NULL;
+		printf("[GBA bench] === PPU on %s === frame avg %lu us max %lu us of 16735 (%lu%%) -> ~%lu fps uncapped | "
+		       "PPU %lu us, game %lu us | per frame: %lu native entries, %lu slow calls | %s\n",
+		       on1 ? "core1" : "core0", (unsigned long)avg, (unsigned long)max, (unsigned long)(avg * 100u / 16735u),
+		       (unsigned long)(avg ? 1000000u / avg : 0), (unsigned long)(ppu / frames),
+		       (unsigned long)((sum - ppu) / frames),
+		       (unsigned long)((gba_bench_rt.st.entries - entries0) / frames),
+		       (unsigned long)((gba_bench_rt.st.slow - slow0) / frames), gba_bench_msg);
+		if (on1) {
+			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
+#if GBA_BENCH_DISPLAY
+			const uint32_t s_in = gba_scan_cyc_in - scan_in0, s_out = gba_scan_cyc_out - scan_out0;
+			const uint32_t ppu_cyc = gba_core1_cyc - core1_0 - s_in;
+			const uint32_t shown = gba_flips - flips0;
+			const uint64_t busy = (uint64_t)ppu_cyc + s_in + s_out, all = (uint64_t)win_us * mhz;
+			const uint32_t fps10 = (uint32_t)((uint64_t)shown * 10000000u / win_us);
+			printf("[GBA bench] display: %lu frames shown in %lu ms = %lu.%lu fps, %lu repeats (a frame shown a 3rd time: "
+			       "late) | core1: PPU %lu us + scanout %lu us per frame, idle %lu%% | core0 waited for core1 %lu times, "
+			       "VRAM log full %lu times | last report printed in %lu us\n",
+			       (unsigned long)shown, (unsigned long)(win_us / 1000), (unsigned long)(fps10 / 10),
+			       (unsigned long)(fps10 % 10), (unsigned long)(gba_repeats - repeats0),
+			       (unsigned long)(ppu_cyc / mhz / frames), (unsigned long)((s_in + s_out) / mhz / frames),
+			       (unsigned long)(busy < all ? 100u - (uint32_t)(busy * 100u / all) : 0u),
+			       (unsigned long)(gba_bench_defer->waits - waits0), (unsigned long)(gba_bench_defer->overflows - over0),
+			       (unsigned long)print_us);
+#else
+			printf("[GBA bench] core1 drew %lu us/frame | core0 waited for it %lu times/frame, VRAM log full %lu times | "
+			       "last report printed in %lu us\n",
+			       (unsigned long)((gba_core1_cyc - core1_0) / mhz / frames),
+			       (unsigned long)((gba_bench_defer->waits - waits0) / frames),
+			       (unsigned long)(gba_bench_defer->overflows - over0), (unsigned long)print_us);
+#endif
+		}
+#if GBA_PROFILE
+		if (have_cyccnt) gba_bench_print_split(frames, avg);
+		else printf("[GBA bench] no DWT cycle counter on this core: per-part split unavailable\n");
+#endif
+#if !GBA_BENCH_DISPLAY
+		// alternate the PPU's core every window (core0 first: the boot burst)
+		gba_bench_set_defer(g, (++window & 1) != 0 && window > 1);
+#if GBA_PROFILE
+		memset(gba_prof, 0, sizeof gba_prof);   // the switch's own work stays out of the next window
+#endif
+#else
+		(void)window;
+		flips0 = gba_flips;
+		repeats0 = gba_repeats;
+		scan_in0 = gba_scan_cyc_in;
+		scan_out0 = gba_scan_cyc_out;
+#endif
+		frames = sum = max = ppu = 0;
+		entries0 = gba_bench_rt.st.entries;
+		slow0 = gba_bench_rt.st.slow;
+		waits0 = gba_bench_defer->waits;
+		over0 = gba_bench_defer->overflows;
+		core1_0 = gba_core1_cyc;
+		print_us = time_us_32() - p0;
+		window_start = time_us_32();
 	}
 }
 
