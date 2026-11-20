@@ -3761,59 +3761,60 @@ void esp_link_port_enter_bootloader(void)
 
 /* Flash a single region. Assumes esp_loader_connect() already succeeded and
  * does NOT connect or reset - the caller sequences those so several regions can
- * share one strap-entered download session (needed for a full install). */
-static esp_loader_error_t esp_link_flash_region(const uint8_t *img, uint32_t len,
-                                                uint32_t offset)
+ * share one strap-entered download session (needed for a full install).
+ *
+ * The image comes zlib-compressed (tools/embed_esp_images.py) and goes up that
+ * way: the ROM inflates it as it writes (FLASH_DEFL_*, as esptool does). raw_len
+ * and raw_md5 are the uncompressed image's: the ESP's flash must hash to that. */
+static esp_loader_error_t esp_link_flash_region(const uint8_t *z, uint32_t z_len, uint32_t raw_len,
+                                                const uint8_t raw_md5[16], uint32_t offset)
 {
-    static uint8_t blk[1024];
-    const uint32_t total = (len + 3u) & ~3u;   /* esp_loader needs 4-byte align */
+    const uint32_t blk = 1024;   /* the ROM loader's FLASH_WRITE_SIZE */
 
-    esp_loader_error_t err = esp_loader_flash_start(offset, total, sizeof(blk));
+    esp_loader_error_t err = esp_loader_flash_defl_start(offset, raw_len, z_len, blk);
     if (err != ESP_LOADER_SUCCESS) {
-        printf("[esp_link] flash_start @0x%lx failed (%d)\n",
+        printf("[esp_link] flash_defl_start @0x%lx failed (%d)\n",
                (unsigned long)offset, err);
         return err;
     }
 
     uint32_t pos = 0;
-    while (pos < total) {
-        uint32_t chunk = total - pos;
-        if (chunk > sizeof(blk)) chunk = sizeof(blk);
-
-        uint32_t from_img = (pos < len) ? (len - pos) : 0;
-        if (from_img > chunk) from_img = chunk;
-
-        if (from_img) memcpy(blk, img + pos, from_img);
-        if (from_img < chunk) memset(blk + from_img, 0xFF, chunk - from_img);
-
-        err = esp_loader_flash_write(blk, chunk);
+    while (pos < z_len) {
+        uint32_t chunk = z_len - pos;
+        if (chunk > blk) chunk = blk;
+        /* straight from flash: the loader only reads the payload (checksum +
+         * SLIP), and a compressed block is sent unpadded */
+        err = esp_loader_flash_defl_write(z + pos, chunk);
         if (err != ESP_LOADER_SUCCESS) {
-            printf("[esp_link] flash_write @%lu failed (%d)\n",
+            printf("[esp_link] flash_defl_write @%lu failed (%d)\n",
                    (unsigned long)pos, err);
             return err;
         }
         watchdog_update();
         pos += chunk;
         if ((pos & 0x3FFFu) == 0) {
-            printf("[esp_link] flashed %lu/%lu bytes\n",
-                   (unsigned long)pos, (unsigned long)total);
+            printf("[esp_link] flashed %lu/%lu bytes (compressed; %lu uncompressed)\n",
+                   (unsigned long)pos, (unsigned long)z_len, (unsigned long)raw_len);
         }
     }
 
 #if MD5_ENABLED
-    err = esp_loader_flash_verify();
+    err = esp_loader_flash_verify_md5(offset, raw_len, raw_md5);
     if (err != ESP_LOADER_SUCCESS) {
         printf("[esp_link] MD5 verify failed (%d)\n", err);
         return err;
     }
     printf("[esp_link] MD5 verify OK\n");
+#else
+    (void)raw_md5;
 #endif
     return ESP_LOADER_SUCCESS;
 }
 
-esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32_t offset)
+esp_loader_error_t esp_link_flash_image(const uint8_t *z, uint32_t z_len, uint32_t raw_len,
+                                        const uint8_t raw_md5[16], uint32_t offset)
 {
-    if (img == NULL || len == 0) {
+    if (z == NULL || z_len == 0 || raw_len == 0) {
         return ESP_LOADER_ERROR_INVALID_PARAM;
     }
 
@@ -3857,7 +3858,7 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
     }
 #endif
 
-    err = esp_link_flash_region(img, len, offset);
+    err = esp_link_flash_region(z, z_len, raw_len, raw_md5, offset);
 
 #if ESP_LINK_FLASH_BAUD != ESP_LINK_BAUD_HINT
     /* Restore the runtime-link baud regardless of outcome. Post-flash we only
@@ -3941,20 +3942,20 @@ static esp_loader_error_t esp_link_first_install(void)
            (int)esp_loader_get_target());
 
     const struct {
-        const uint8_t *img; uint32_t len; uint32_t off; const char *name;
+        const uint8_t *img; uint32_t len; uint32_t raw_len; const uint8_t *raw_md5; uint32_t off; const char *name;
     } regs[] = {
-        { esp_link_bootloader_bin, esp_link_bootloader_bin_size,
-          ESP_LINK_BOOTLOADER_FLASH_OFFSET, "bootloader"      },
-        { esp_link_parttable_bin,  esp_link_parttable_bin_size,
-          ESP_LINK_PARTTABLE_FLASH_OFFSET,  "partition-table" },
-        { esp_link_testapp_bin,    esp_link_testapp_bin_size,
-          ESP_LINK_TESTAPP_FLASH_OFFSET,    "app"             },
+        { esp_link_bootloader_bin, esp_link_bootloader_bin_size, esp_link_bootloader_bin_raw_size,
+          esp_link_bootloader_bin_raw_md5, ESP_LINK_BOOTLOADER_FLASH_OFFSET, "bootloader"      },
+        { esp_link_parttable_bin,  esp_link_parttable_bin_size,  esp_link_parttable_bin_raw_size,
+          esp_link_parttable_bin_raw_md5,  ESP_LINK_PARTTABLE_FLASH_OFFSET,  "partition-table" },
+        { esp_link_testapp_bin,    esp_link_testapp_bin_size,    esp_link_testapp_bin_raw_size,
+          esp_link_testapp_bin_raw_md5,    ESP_LINK_TESTAPP_FLASH_OFFSET,    "app"             },
     };
     for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
-        printf("[esp_link] flashing %s (%lu bytes) @ 0x%lx ...\n",
-               regs[i].name, (unsigned long)regs[i].len,
+        printf("[esp_link] flashing %s (%lu bytes, %lu compressed) @ 0x%lx ...\n",
+               regs[i].name, (unsigned long)regs[i].raw_len, (unsigned long)regs[i].len,
                (unsigned long)regs[i].off);
-        err = esp_link_flash_region(regs[i].img, regs[i].len, regs[i].off);
+        err = esp_link_flash_region(regs[i].img, regs[i].len, regs[i].raw_len, regs[i].raw_md5, regs[i].off);
         if (err != ESP_LOADER_SUCCESS) {
             return err;
         }
@@ -4159,13 +4160,16 @@ void esp_link_bringup_test(void)
         return;
     }
 
-    printf("[esp_link] flashing image (%lu bytes) to offset 0x%lx ...\n",
+    printf("[esp_link] flashing image (%lu bytes, %lu compressed) to offset 0x%lx ...\n",
+           (unsigned long)esp_link_testapp_bin_raw_size,
            (unsigned long)esp_link_testapp_bin_size,
            (unsigned long)ESP_LINK_TESTAPP_FLASH_OFFSET);
 
     esp_link_ui(ESP_LINK_UI_BEGIN);
     esp_loader_error_t err = esp_link_flash_image(esp_link_testapp_bin,
                                                   esp_link_testapp_bin_size,
+                                                  esp_link_testapp_bin_raw_size,
+                                                  esp_link_testapp_bin_raw_md5,
                                                   ESP_LINK_TESTAPP_FLASH_OFFSET);
     if (err != ESP_LOADER_SUCCESS) {
         printf("[esp_link] reflash FAILED (%d) - flashing did not complete\n", err);

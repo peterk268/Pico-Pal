@@ -254,6 +254,12 @@ esp_loader_error_t loader_flash_data_cmd(const uint8_t *data, uint32_t size);
 
 esp_loader_error_t loader_flash_end_cmd(bool stay_in_loader);
 
+/* LOCAL CHANGE RP2350-GBC: compressed (zlib) uploads, FLASH_DEFL_BEGIN/DATA/END.
+ * Same packets as FLASH_BEGIN/DATA/END; the target inflates as it writes. */
+esp_loader_error_t loader_flash_defl_begin_cmd(uint32_t offset, uint32_t write_size, uint32_t block_size, uint32_t blocks_to_write, bool encryption);
+
+esp_loader_error_t loader_flash_defl_data_cmd(const uint8_t *data, uint32_t size);
+
 esp_loader_error_t loader_flash_read_rom_cmd(uint32_t address, uint8_t *data);
 
 esp_loader_error_t loader_flash_read_stub_cmd(uint32_t address, uint32_t size, uint32_t size_per_packet);

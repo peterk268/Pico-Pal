@@ -392,6 +392,60 @@ esp_loader_error_t esp_loader_flash_finish(bool reboot)
 }
 
 
+/* LOCAL CHANGE RP2350-GBC: compressed uploads (esp_loader.h). Mirrors
+ * esp_loader_flash_start / esptool's flash_defl_begin for the ROM loader: the
+ * ROM erases the whole (block-rounded) uncompressed size in BEGIN, then
+ * inflates and writes each DATA block before it ACKs. */
+#define DEFL_BLOCK_TIMEOUT 3000   /* ms per block; esptool's DEFAULT_TIMEOUT */
+
+esp_loader_error_t esp_loader_flash_defl_start(uint32_t offset, uint32_t raw_size, uint32_t zlib_size,
+                                               uint32_t block_size)
+{
+    if (offset % 4 != 0 || raw_size % 4 != 0 || zlib_size == 0 || block_size == 0) {
+        return ESP_LOADER_ERROR_INVALID_PARAM;
+    }
+
+    if (s_target_flash_size == 0) {
+        if (esp_loader_flash_detect_size(&s_target_flash_size) == ESP_LOADER_SUCCESS) {
+            if (raw_size + offset > s_target_flash_size) {
+                return ESP_LOADER_ERROR_IMAGE_SIZE;
+            }
+
+            loader_port_start_timer(DEFAULT_TIMEOUT);
+            RETURN_ON_ERROR(loader_spi_parameters(s_target_flash_size));
+        } else {
+            loader_port_debug_print("Flash size detection failed, falling back to default");
+        }
+    }
+
+    bool encryption_in_cmd = encryption_in_begin_flash_cmd(s_target) && !esp_stub_get_running();
+    const uint32_t blocks_to_write = (zlib_size + block_size - 1) / block_size;
+    const uint32_t write_size = esp_stub_get_running()
+                                ? raw_size   /* the stub erases as it goes, wants the byte count */
+                                : ((raw_size + block_size - 1) / block_size) * block_size;
+
+    const uint32_t erase_region_timeout_per_mb = 10000;
+    loader_port_start_timer(timeout_per_mb(write_size, erase_region_timeout_per_mb));
+    return loader_flash_defl_begin_cmd(offset, write_size, block_size, blocks_to_write, encryption_in_cmd);
+}
+
+
+esp_loader_error_t esp_loader_flash_defl_write(const void *payload, uint32_t size)
+{
+    unsigned int attempt = 0;
+    esp_loader_error_t result = ESP_LOADER_ERROR_FAIL;
+    do {
+        loader_port_start_timer(DEFL_BLOCK_TIMEOUT);
+        result = loader_flash_defl_data_cmd((const uint8_t *)payload, size);
+        attempt++;
+        /* no answer = maybe consumed: re-sending could feed the inflater twice */
+    } while (result != ESP_LOADER_SUCCESS && result != ESP_LOADER_ERROR_TIMEOUT &&
+             attempt < SERIAL_FLASHER_WRITE_BLOCK_RETRIES);
+
+    return result;
+}
+
+
 esp_loader_error_t esp_loader_change_transmission_rate_stub(const uint32_t old_transmission_rate,
         const uint32_t new_transmission_rate)
 {
@@ -731,6 +785,38 @@ esp_loader_error_t esp_loader_flash_verify(void)
         loader_port_debug_print((char *)calculated_md5);
         loader_port_debug_print("\n");
 
+        return ESP_LOADER_ERROR_INVALID_MD5;
+    }
+
+    return ESP_LOADER_SUCCESS;
+}
+
+/* LOCAL CHANGE RP2350-GBC: verify against a known MD5 (compressed uploads). */
+esp_loader_error_t esp_loader_flash_verify_md5(uint32_t address, uint32_t size, const uint8_t expected_md5[16])
+{
+    if (s_target == ESP8266_CHIP && !esp_stub_get_running()) {
+        return ESP_LOADER_ERROR_UNSUPPORTED_FUNC;
+    }
+
+    uint8_t received_md5[MAX(MD5_SIZE_ROM, MD5_SIZE_STUB) + 1] = {0};
+    uint8_t expected_hex[MD5_SIZE_ROM + 1] = {0};
+
+    loader_port_start_timer(timeout_per_mb(size, MD5_TIMEOUT_PER_MB));
+    RETURN_ON_ERROR( loader_md5_cmd(address, size, received_md5) );
+
+    bool md5_match;
+    if (esp_stub_get_running()) {
+        md5_match = memcmp(expected_md5, received_md5, MD5_SIZE_STUB) == 0;
+    } else {
+        hexify(expected_md5, expected_hex);
+        md5_match = memcmp(expected_hex, received_md5, MD5_SIZE_ROM) == 0;
+    }
+
+    if (!md5_match) {
+        loader_port_debug_print("Error: MD5 checksum does not match:\n");
+        loader_port_debug_print("Target:\n");
+        loader_port_debug_print((char *)received_md5);
+        loader_port_debug_print("\n");
         return ESP_LOADER_ERROR_INVALID_MD5;
     }
 

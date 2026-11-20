@@ -57,12 +57,16 @@ SECTIONS
         . = ALIGN(4096);
         __flash_assets_start = .;
         *lv_font_*.c.o(.rodata.glyph_* .rodata.cmaps .rodata.unicode_list_* .rodata.kern_*)
-        *(.rodata.cart_name_blob .rodata.cart_name_index .rodata.cart_code_index .rodata.cart_title_list)
-        *(.rodata.vinyl_disc_* .rodata.cd_disc_* .rodata.cassette_cog_* .rodata.cassette_shell_img*)
-        *(.rodata.launcher_*_png)
-        *(.rodata.startup_chime_pcm)
-        *(.rodata.alarm_chime_mp3)
-        *(.rodata.esp_link_*_bin)
+        /* SORT_BY_NAME: these come out of LTO's ltrans partitions, whose order
+         * can shift when the code changes; sorted, the addresses don't. Every
+         * name also matches its .lto_priv.N form: LTO gives a static that
+         * partitions share that suffix, and which ones do can change too. */
+        *(SORT_BY_NAME(.rodata.cart_name_blob) SORT_BY_NAME(.rodata.cart_name_blob.lto_priv.*) SORT_BY_NAME(.rodata.cart_name_crc) SORT_BY_NAME(.rodata.cart_name_crc.lto_priv.*) SORT_BY_NAME(.rodata.cart_name_off) SORT_BY_NAME(.rodata.cart_name_off.lto_priv.*) SORT_BY_NAME(.rodata.cart_name_bpe) SORT_BY_NAME(.rodata.cart_name_bpe.lto_priv.*) SORT_BY_NAME(.rodata.cart_code_index) SORT_BY_NAME(.rodata.cart_code_index.lto_priv.*) SORT_BY_NAME(.rodata.cart_title_list) SORT_BY_NAME(.rodata.cart_title_list.lto_priv.*))
+        *(SORT_BY_NAME(.rodata.vinyl_disc_*) SORT_BY_NAME(.rodata.vinyl_disc_*.lto_priv.*) SORT_BY_NAME(.rodata.cd_disc_*) SORT_BY_NAME(.rodata.cd_disc_*.lto_priv.*) SORT_BY_NAME(.rodata.cassette_cog_*) SORT_BY_NAME(.rodata.cassette_cog_*.lto_priv.*) SORT_BY_NAME(.rodata.cassette_shell_img*) SORT_BY_NAME(.rodata.cassette_shell_img*.lto_priv.*))
+        *(SORT_BY_NAME(.rodata.launcher_*_png) SORT_BY_NAME(.rodata.launcher_*_png.lto_priv.*))
+        *(.rodata.startup_chime_pcm .rodata.startup_chime_pcm.lto_priv.*)
+        *(.rodata.alarm_chime_mp3 .rodata.alarm_chime_mp3.lto_priv.*)
+        *(SORT_BY_NAME(.rodata.esp_link_*_bin) SORT_BY_NAME(.rodata.esp_link_*_bin.lto_priv.*))
         . = ALIGN(4096);
         __flash_assets_end = .;
     } > FLASH

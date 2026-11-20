@@ -225,6 +225,23 @@ esp_loader_error_t esp_loader_flash_write(void *payload, uint32_t size);
   */
 esp_loader_error_t esp_loader_flash_finish(bool reboot);
 
+/* LOCAL CHANGE RP2350-GBC: compressed uploads (what esptool does by default).
+ * The data is one zlib stream (zlib.compress, header included) of an image
+ * whose uncompressed size is raw_size (4-byte aligned); the target inflates it
+ * while writing. Send it in pieces of at most block_size bytes through
+ * esp_loader_flash_defl_write, the last one shorter (no padding). A piece is
+ * re-sent only when the target REJECTED it, never after a timeout: the target
+ * may have consumed it, and the inflater can't take the same bytes twice. Check
+ * the result with esp_loader_flash_verify_md5 (the MD5 of the UNCOMPRESSED
+ * image): esp_loader_flash_verify can't, it hashes what was sent. */
+esp_loader_error_t esp_loader_flash_defl_start(uint32_t offset, uint32_t raw_size, uint32_t zlib_size,
+                                               uint32_t block_size);
+esp_loader_error_t esp_loader_flash_defl_write(const void *payload, uint32_t size);
+#if MD5_ENABLED
+/* Target's MD5 of [address, address + size) against a known one (raw, 16 bytes). */
+esp_loader_error_t esp_loader_flash_verify_md5(uint32_t address, uint32_t size, const uint8_t expected_md5[16]);
+#endif
+
 /**
   * @brief Detects the size of the flash chip used by target
   *
