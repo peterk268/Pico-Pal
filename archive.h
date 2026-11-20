@@ -111,10 +111,21 @@ static int               s_arc_pending  = 0;     // entries with want != archive
 
 static inline const char *arc_name(const arc_entry_t *e) { return s_arc_pool + e->name; }
 
+// Where the list lives. Settings > Archive leaves it on plain malloc (SRAM
+// first). The alarm sound picker (alarm_sounds.h) sets this for its scan: it
+// plays audio while the list is up, and the decoder has to get SRAM -- core0
+// decoding out of PSRAM with the display live draws white lines. A 20k-track
+// list is ~1.2 MB, which fits the explicit PSRAM heap the music playlist uses
+// (the music app isn't running in the alarm). Set it only while no list exists:
+// arc_free() releases to whichever heap the flag names.
+static bool s_arc_in_psram = false;
+static void *arc_mem_alloc(size_t n) { return s_arc_in_psram ? psram_malloc(n) : malloc(n); }
+static void  arc_mem_free(void *p)   { if (!p) return; if (s_arc_in_psram) psram_free(p); else free(p); }
+
 static void arc_free(void) {
-    free(s_arc_ent);  s_arc_ent  = NULL;
-    free(s_arc_pool); s_arc_pool = NULL;
-    free(s_arc_view); s_arc_view = NULL;
+    arc_mem_free(s_arc_ent);  s_arc_ent  = NULL;
+    arc_mem_free(s_arc_pool); s_arc_pool = NULL;
+    arc_mem_free(s_arc_view); s_arc_view = NULL;
     s_arc_n = s_arc_view_n = s_arc_pending = 0;
     s_arc_pool_len = s_arc_pool_cap = 0;
 }
@@ -126,8 +137,15 @@ static uint32_t arc_pool_add(const char *s) {
     if (s_arc_pool_len + len > s_arc_pool_cap) {
         uint32_t cap = s_arc_pool_cap ? s_arc_pool_cap : ARC_POOL_START;
         while (s_arc_pool_len + len > cap) cap *= 2;
-        char *p = (char *)realloc(s_arc_pool, cap);
-        if (!p) return UINT32_MAX;
+        char *p;
+        if (s_arc_in_psram) {   // the explicit PSRAM heap has no realloc
+            p = (char *)psram_malloc(cap);
+            if (!p) return UINT32_MAX;
+            if (s_arc_pool) { memcpy(p, s_arc_pool, s_arc_pool_len); psram_free(s_arc_pool); }
+        } else {
+            p = (char *)realloc(s_arc_pool, cap);
+            if (!p) return UINT32_MAX;
+        }
         s_arc_pool = p; s_arc_pool_cap = cap;
     }
     uint32_t off = s_arc_pool_len;
@@ -155,8 +173,8 @@ static void arc_join(char *out, size_t out_sz, const char *dir, const char *name
 static bool arc_scan(const arc_kind_t *k) {
     arc_free();
     s_arc_kind = k;
-    s_arc_ent  = (arc_entry_t *)malloc(ARC_MAX_FILES * sizeof(arc_entry_t));
-    s_arc_view = (uint16_t *)malloc(ARC_MAX_FILES * sizeof(uint16_t));
+    s_arc_ent  = (arc_entry_t *)arc_mem_alloc(ARC_MAX_FILES * sizeof(arc_entry_t));
+    s_arc_view = (uint16_t *)arc_mem_alloc(ARC_MAX_FILES * sizeof(uint16_t));
     if (!s_arc_ent || !s_arc_view) { arc_free(); return false; }
 
     hold_power();

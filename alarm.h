@@ -51,35 +51,39 @@
 #define ALARM_AUDIO_DIR      "/alarm"
 #define ALARM_AUDIO_FILE     "/alarm/dawn.mp3"
 #define ALARM_README_PATH    "/alarm/README.txt"
+#define ALARM_CHIME_PATH     "/alarm/Chime.mp3"
+#define ALARM_CHIME_TMP_PATH "/alarm/Chime.tmp"
+
+#include "alarm_chime.h"   /* built-in wake chime (MP3 bytes), copied to ALARM_CHIME_PATH */
 
 // Dropped into /alarm (at card format + lazily when the folder has no sounds)
 // so users discover where the alarm's audio files go without needing screen
 // space to explain it. CRLF for Windows Notepad. Mirrors the on-device help
 // overlay (SELECT on the alarm screen).
 static const char ALARM_README_TEXT[] =
-    "PICO-PAL SUNRISE ALARM - SOUND FILES\r\n"
-    "====================================\r\n"
+    "PICO-PAL SUNRISE ALARM - SOUNDS\r\n"
+    "===============================\r\n"
     "\r\n"
-    "Drop your own audio into this /alarm folder.\r\n"
+    "Pick sounds on the alarm screen: highlight Sound\r\n"
+    "(wake) or Sleep Sound and press A. The list shows\r\n"
+    "the built-in sleep noises, every file in this\r\n"
+    "/alarm folder, and your music library.\r\n"
     "Supported formats: .mp3, .wav, .flac\r\n"
     "\r\n"
     "1) WAKE SOUND - the BACKSTOP for when the light\r\n"
-    "   alone did not wake you:\r\n"
-    "       /alarm/dawn.mp3\r\n"
-    "   If dawn.mp3 is missing, the FIRST audio file\r\n"
-    "   found in this folder is used instead.\r\n"
-    "   The Sound setting on the alarm screen picks\r\n"
-    "   when, or whether, it plays:\r\n"
+    "   alone did not wake you. Chime.mp3 is the\r\n"
+    "   built-in one. The Sound setting picks when,\r\n"
+    "   or whether, it plays:\r\n"
     "     Off     - light only, no sound ever\r\n"
     "     At wake - silent until your alarm time,\r\n"
     "               then fades in  (default)\r\n"
     "     Early   - fades in before your alarm time\r\n"
     "   Any button stops the sound; the light stays.\r\n"
     "\r\n"
-    "2) SLEEP SOUND - optional white noise that plays\r\n"
-    "   as you fall asleep, for the minutes set on the\r\n"
-    "   alarm screen:\r\n"
-    "       /alarm/whitenoise.mp3   (or .wav / .flac)\r\n"
+    "2) SLEEP SOUND - plays as you fall asleep, for\r\n"
+    "   the minutes set on the alarm screen. Ocean\r\n"
+    "   waves, pink and brown noise are built in;\r\n"
+    "   any file works too.\r\n"
     "\r\n"
     "Tip: gentle, seamless-looping tracks work best.\r\n"
     "Point the screen at your pillow, ~30cm away -\r\n"
@@ -310,11 +314,67 @@ static volatile bool g_alarm_tick = false;
 static volatile bool g_alarm_sw_off = false;   // set by the switch-off IRQ during sleep
 static alarm_brightness_preset_t g_alarm_brightness_preset = ALARM_BRIGHTNESS_PRESET_MEDIUM;
 
-// Sound-file presence, scanned once at alarm-screen entry (alarm_prepare_sd).
-// Drive the inline "(no file)" status + the SELECT help overlay so the user
-// knows whether their /alarm audio was actually found.
-static bool g_alarm_has_sunrise = false;   // dawn.mp3 (or any audio in /alarm)
-static bool g_alarm_has_sleep   = false;   // whitenoise.{mp3,wav,flac}
+// ── Sound choice ─────────────────────────────────────────────────
+// What the Sound / Sleep Sound pickers chose (alarm_sounds.h: A on either row).
+// Its own file rather than more alarm.bin fields: alarm.bin's size IS its
+// version check, and these paths are long. Every place a sound is about to
+// PLAY (sleep sound, sunrise) reads it straight off the card, so the
+// crash-resume path -- which never runs the alarm screen -- plays the same
+// choice. A missing or foreign file means "auto" for both, which is exactly
+// how the alarm behaved before the pickers existed:
+//   wake  auto = /alarm/dawn.mp3, else the first audio file in /alarm
+//   sleep auto = /alarm/whitenoise.{mp3,wav,flac}, else the default noise
+// A chosen file that has since gone falls back to auto rather than silence.
+#define ALARM_SND_FILE_PATH  SETTINGS_DIR "/alarm_snd.bin"
+#define ALARM_SND_MAGIC      0xA15D0001u
+#define ALARM_SND_PATH_MAX   272   // "/alarm/" or "music/" + a 255-char LFN + NUL
+// The built-in chime has been put on this card once. After that a deleted
+// Chime.mp3 stays deleted.
+#define ALARM_SND_F_CHIME_SEEDED  0x01u
+
+typedef enum {
+    ALARM_SLEEP_AUTO = 0,
+    ALARM_SLEEP_FILE,              // alarm_snd_t.sleep
+    ALARM_SLEEP_OCEAN,             // built-in noises from here on (alarm_noise_fill)
+    ALARM_SLEEP_PINK,
+    ALARM_SLEEP_BROWN,
+    ALARM_SLEEP_SRC_COUNT
+} alarm_sleep_src_t;
+// White noise was built and dropped (Peter, 2026-11-20: "sounds really bad").
+#define ALARM_SLEEP_FIRST_NOISE  ALARM_SLEEP_OCEAN
+#define ALARM_NOISE_COUNT        (ALARM_SLEEP_SRC_COUNT - ALARM_SLEEP_FIRST_NOISE)
+// Auto with no whitenoise.* on the card (Peter's pick, 2026-11-20).
+#define ALARM_NOISE_DEFAULT      (ALARM_SLEEP_OCEAN - ALARM_SLEEP_FIRST_NOISE)
+// Picker rows, in alarm_sleep_src_t order from ALARM_SLEEP_FIRST_NOISE.
+static const char *const ALARM_NOISE_NAMES[ALARM_NOISE_COUNT] = {
+    "Ocean waves", "Pink noise", "Brown noise",
+};
+
+typedef struct {
+    uint32_t magic;
+    uint8_t  sleep_src;                   // alarm_sleep_src_t
+    uint8_t  flags;                       // ALARM_SND_F_*
+    uint8_t  reserved[2];
+    char     wake[ALARM_SND_PATH_MAX];    // "" = auto
+    char     sleep[ALARM_SND_PATH_MAX];   // used when sleep_src == ALARM_SLEEP_FILE
+} alarm_snd_t;
+
+// The alarm screen's working copy: the saved choice plus what it resolves to
+// on this card. Heap, built by alarm_prepare_sd(); the pickers edit it.
+typedef struct {
+    alarm_snd_t cfg;
+    char        wake_res[ALARM_SND_PATH_MAX];    // "" = nothing to play
+    char        sleep_res[ALARM_SND_PATH_MAX];   // file, when sleep_noise < 0
+    int8_t      sleep_noise;                     // built-in noise index, or -1 = file
+} alarm_snd_state_t;
+
+static alarm_snd_state_t *g_alarm_snd = NULL;
+static bool g_alarm_snd_dirty = false;   // a picker changed cfg; B/START save it
+
+// Drive the red values + the SELECT help overlay so a sound that won't play is
+// caught before bed, not at dawn.
+static bool g_alarm_has_sunrise = false;   // the wake sound resolves to a file
+static bool g_alarm_has_sleep   = true;    // false = the CHOSEN sleep file is gone
 
 // ── Settings persistence ─────────────────────────────────────────
 
@@ -380,49 +440,180 @@ static void alarm_write_readme_mounted(void) {
     free(f);
 }
 
-// One-shot SD pass at alarm-screen entry: detect the sunrise + sleep sound
-// files (for the inline status + help overlay) and, if the folder has no
-// sounds at all yet, drop the README so an empty /alarm gets explained. Never
-// re-creates the README once the user has added audio (don't fight a delete).
+// A regular file at `path`? Card must be mounted.
+static bool alarm_file_exists(const char *path) {
+    FILINFO *fno = (FILINFO *)calloc(1, sizeof(FILINFO));
+    bool ok = fno && f_stat(path, fno) == FR_OK && !(fno->fattrib & AM_DIR);
+    free(fno);
+    return ok;
+}
+
+// Copy the built-in chime to /alarm/Chime.mp3 unless it's already there. Card
+// must be mounted and the CALLER holds power (the format path already does).
+// Written under a temporary name and renamed at the end, so a cut-off write
+// can never leave a truncated .mp3 for the alarm to find; the .tmp name isn't
+// an audio extension, so a stray one is invisible to every scanner. Staged
+// through SRAM in 4 KB pieces rather than handing FatFs the flash address:
+// a whole-sector write goes from the caller's buffer straight to the SD
+// driver's DMA.
+static bool alarm_write_chime_mounted(void) {
+    f_mkdir(ALARM_AUDIO_DIR);   // FR_EXIST is fine
+    if (alarm_file_exists(ALARM_CHIME_PATH)) return true;
+
+    enum { STAGE = 4096 };
+    FIL     *f     = (FIL *)calloc(1, sizeof(FIL));
+    uint8_t *stage = (uint8_t *)malloc(STAGE);
+    bool ok = false;
+    if (f && stage && f_open(f, ALARM_CHIME_TMP_PATH, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
+        ok = true;
+        for (uint32_t off = 0; ok && off < ALARM_CHIME_MP3_LEN; off += STAGE) {
+            UINT n = (ALARM_CHIME_MP3_LEN - off < STAGE) ? (UINT)(ALARM_CHIME_MP3_LEN - off) : STAGE;
+            UINT bw = 0;
+            memcpy(stage, alarm_chime_mp3 + off, n);
+            watchdog_update();
+            ok = (f_write(f, stage, n, &bw) == FR_OK) && bw == n;
+        }
+        ok = (f_close(f) == FR_OK) && ok;
+        if (ok) ok = (f_rename(ALARM_CHIME_TMP_PATH, ALARM_CHIME_PATH) == FR_OK);
+        if (!ok) f_unlink(ALARM_CHIME_TMP_PATH);
+        printf("Alarm: built-in chime %s\n", ok ? "written" : "write FAILED");
+    }
+    free(stage);
+    free(f);
+    return ok;
+}
+
+static void alarm_snd_defaults(alarm_snd_t *s) {
+    memset(s, 0, sizeof(*s));
+    s->magic = ALARM_SND_MAGIC;
+}
+
+// The saved choice, or all-auto when there is none. Card must be mounted.
+static void alarm_snd_read_mounted(alarm_snd_t *s) {
+    alarm_snd_defaults(s);
+    FIL *f = (FIL *)calloc(1, sizeof(FIL));
+    if (!f) return;
+    if (f_open(f, ALARM_SND_FILE_PATH, FA_READ) == FR_OK) {
+        UINT br = 0;
+        FRESULT fr = f_read(f, s, sizeof(*s), &br);
+        f_close(f);
+        if (fr != FR_OK || br != sizeof(*s) || s->magic != ALARM_SND_MAGIC)
+            alarm_snd_defaults(s);
+    }
+    free(f);
+    s->wake[ALARM_SND_PATH_MAX - 1]  = '\0';
+    s->sleep[ALARM_SND_PATH_MAX - 1] = '\0';
+    if (s->sleep_src >= ALARM_SLEEP_SRC_COUNT) s->sleep_src = ALARM_SLEEP_AUTO;
+}
+
+// Card must be mounted, /settings may not exist yet.
+static bool alarm_snd_write_mounted(const alarm_snd_t *s) {
+    f_mkdir(SETTINGS_DIR);
+    FIL *f = (FIL *)calloc(1, sizeof(FIL));
+    if (!f) return false;
+    bool ok = false;
+    if (f_open(f, ALARM_SND_FILE_PATH, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
+        UINT bw = 0;
+        ok = (f_write(f, s, sizeof(*s), &bw) == FR_OK) && bw == sizeof(*s);
+        ok = (f_close(f) == FR_OK) && ok;
+    }
+    free(f);
+    return ok;
+}
+
+// The file the wake sound will play, into `out`. False = nothing to play.
+static bool alarm_resolve_wake_mounted(const alarm_snd_t *s, char *out, size_t len) {
+    if (s && s->wake[0] && alarm_file_exists(s->wake)) {
+        snprintf(out, len, "%s", s->wake);
+        return true;
+    }
+    return alarm_find_audio_file(out, len);
+}
+
+// What the sleep sound will play: a built-in noise index (>= 0), or -1 with
+// the file in `out`. Never "nothing" -- the noise is always there.
+static int alarm_resolve_sleep_mounted(const alarm_snd_t *s, char *out, size_t len) {
+    uint8_t src = s ? s->sleep_src : (uint8_t)ALARM_SLEEP_AUTO;
+    if (src >= ALARM_SLEEP_FIRST_NOISE) return (int)src - ALARM_SLEEP_FIRST_NOISE;
+    if (src == ALARM_SLEEP_FILE && s->sleep[0] && alarm_file_exists(s->sleep)) {
+        snprintf(out, len, "%s", s->sleep);
+        return -1;
+    }
+    // Auto, or a chosen file that has gone: the old fixed name, then the noise.
+    static const char *const cands[] = {
+        "/alarm/whitenoise.mp3", "/alarm/whitenoise.wav", "/alarm/whitenoise.flac",
+    };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (alarm_file_exists(cands[i])) {
+            snprintf(out, len, "%s", cands[i]);
+            return -1;
+        }
+    }
+    return ALARM_NOISE_DEFAULT;
+}
+
+// Re-derive what the working choice plays (card mounted) and the status flags.
+static void alarm_snd_resolve_state(alarm_snd_state_t *st) {
+    if (!alarm_resolve_wake_mounted(&st->cfg, st->wake_res, sizeof(st->wake_res)))
+        st->wake_res[0] = '\0';
+    st->sleep_noise = (int8_t)alarm_resolve_sleep_mounted(&st->cfg, st->sleep_res,
+                                                          sizeof(st->sleep_res));
+    g_alarm_has_sunrise = (st->wake_res[0] != '\0');
+    g_alarm_has_sleep   = !(st->cfg.sleep_src == ALARM_SLEEP_FILE &&
+                            strcmp(st->sleep_res, st->cfg.sleep) != 0);
+}
+
+// Display names for the help overlay / picker title.
+static const char *alarm_snd_wake_name(void) {
+    if (!g_alarm_snd || !g_alarm_snd->wake_res[0]) return "none";
+    return basename_from_path(g_alarm_snd->wake_res);
+}
+static const char *alarm_snd_sleep_name(void) {
+    if (!g_alarm_snd) return ALARM_NOISE_NAMES[ALARM_NOISE_DEFAULT];
+    if (g_alarm_snd->sleep_noise >= 0) return ALARM_NOISE_NAMES[g_alarm_snd->sleep_noise];
+    return basename_from_path(g_alarm_snd->sleep_res);
+}
+
+// The Sound / Sleep Sound picker. Defined in alarm_sounds.h, which comes after
+// archive.h in main.c because the picker's file list IS the Archive scan.
+static bool alarm_pick_sound(bool sleep);
+
+// One-shot SD pass at alarm-screen entry: load the sound choice and resolve it
+// (red values + help overlay), and stock the card:
+//   - the built-in chime goes into /alarm ONCE per card, whatever else is in
+//     there (ALARM_SND_F_CHIME_SEEDED in alarm_snd.bin), so a card that already
+//     had the user's own sounds still gets it, and a deleted one stays deleted;
+//   - the README only into an /alarm with no sounds at all, as before.
 static void alarm_prepare_sd(void) {
     g_alarm_has_sunrise = false;
-    g_alarm_has_sleep   = false;
+    g_alarm_has_sleep   = true;
+    if (!g_alarm_snd) g_alarm_snd = (alarm_snd_state_t *)calloc(1, sizeof(alarm_snd_state_t));
+    if (!g_alarm_snd) return;
+    alarm_snd_defaults(&g_alarm_snd->cfg);
+    g_alarm_snd->sleep_noise = ALARM_NOISE_DEFAULT;
 
     FATFS *fs = (FATFS *)calloc(1, sizeof(FATFS));
     sd_card_t *pSD = sd_get_by_num(0);
     if (!fs || !pSD) { if (fs) free(fs); return; }
     if (f_mount(fs, pSD->pcName, 1) != FR_OK) { free(fs); return; }
 
-    // Sunrise: dawn.mp3, else first audio file in /alarm.
-    {
-        char path[64];
-        g_alarm_has_sunrise = alarm_find_audio_file(path, sizeof(path));
-    }
+    alarm_snd_read_mounted(&g_alarm_snd->cfg);
 
-    // Sleep sound: whitenoise.{mp3,wav,flac}, same priority as playback.
-    {
-        FIL *f = (FIL *)calloc(1, sizeof(FIL));
-        if (f) {
-            static const char *cands[] = {
-                "/alarm/whitenoise.mp3",
-                "/alarm/whitenoise.wav",
-                "/alarm/whitenoise.flac",
-            };
-            for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
-                if (f_open(f, cands[i], FA_READ) == FR_OK) {
-                    f_close(f);
-                    g_alarm_has_sleep = true;
-                    break;
-                }
-            }
-            free(f);
+    // wake_res doubles as scratch: any audio in /alarm at all?
+    bool no_sounds = !alarm_find_audio_file(g_alarm_snd->wake_res, sizeof(g_alarm_snd->wake_res));
+    bool seed      = !(g_alarm_snd->cfg.flags & ALARM_SND_F_CHIME_SEEDED);
+    if (no_sounds || seed) {
+        hold_power();
+        if (no_sounds) alarm_write_readme_mounted();
+        if (seed && alarm_write_chime_mounted()) {
+            // Written to the card now, not with the next save: B without
+            // changes doesn't save, and the flag is what stops a re-seed.
+            g_alarm_snd->cfg.flags |= ALARM_SND_F_CHIME_SEEDED;
+            alarm_snd_write_mounted(&g_alarm_snd->cfg);
         }
+        release_power();
     }
-
-    // Only seed the README into a folder the user hasn't set up yet.
-    if (!g_alarm_has_sunrise && !g_alarm_has_sleep) {
-        alarm_write_readme_mounted();
-    }
+    alarm_snd_resolve_state(g_alarm_snd);
 
     f_mount(NULL, pSD->pcName, 0);
     free(fs);
@@ -455,6 +646,12 @@ static bool alarm_save(const alarm_settings_t *s) {
     fr = f_write(f, s, sizeof(*s), &bw);
     f_close(f);
     ok = (fr == FR_OK && bw == sizeof(*s));
+
+    // The pickers' choice rides along on the same mount, only when changed.
+    if (g_alarm_snd && g_alarm_snd_dirty &&
+        alarm_snd_write_mounted(&g_alarm_snd->cfg)) {
+        g_alarm_snd_dirty = false;
+    }
 
 done:
     if (mounted) f_mount(NULL, pSD->pcName, 0);
@@ -596,8 +793,9 @@ static void alarm_row_color(lv_obj_t *a, lv_obj_t *b, uint32_t hex) {
     lv_obj_set_style_text_color(b, c, 0);
 }
 
-// Value text for the Sleep Sound row. A missing whitenoise.* is flagged by
-// turning the value RED rather than appending "(no file)": the suffix no longer
+// Value text for the Sleep Sound row. A chosen sleep file that has gone from
+// the card (it falls back to auto, so it isn't silent) is flagged by turning
+// the value RED rather than appending "(no file)": the suffix no longer
 // fits the row now that the name lives in its own left-hand column. The SELECT
 // overlay names the missing file; this is just the pointer to it.
 static void alarm_set_sleep_value(lv_obj_t *val, uint8_t minutes) {
@@ -605,8 +803,8 @@ static void alarm_set_sleep_value(lv_obj_t *val, uint8_t minutes) {
     else              lv_label_set_text_fmt(val, "%u min", minutes);
 }
 
-// Same treatment for the wake sound: picking "At wake" with no dawn.mp3 on the
-// card is exactly the mistake worth catching before you go to sleep.
+// Same treatment for the wake sound: "At wake" with nothing on the card to
+// play is exactly the mistake worth catching before you go to sleep.
 static bool alarm_sound_row_missing(void) {
     return (g_alarm_sound_mode != ALARM_SOUND_OFF) && !g_alarm_has_sunrise;
 }
@@ -1327,6 +1525,44 @@ done:
     return found;
 }
 
+// ── PCM ping-pong feed ────────────────────────────────────────────
+// Every alarm audio loop (sunrise, sleep sound, picker preview) used to feed
+// with i2s_dma_write(), which copies the whole 48 KB buffer into dma_buf AFTER
+// the previous transfer drains. At 32-bit that copy sits right at the I2S
+// FIFO's ~90 us of slack, so it could open a gap every buffer -- choppy audio
+// that the same file never has on a PC. The music app solved this long ago
+// with a zero-copy double buffer (i2s_dma_write_direct*: the DMA reads the PCM
+// buffer itself); this is the same, with the driver's own SRAM dma_buf as the
+// SECOND buffer, so it costs no extra RAM:
+//
+//   out = alarm_pp_buf(own, flip);   decode into out   alarm_pp_feed(out, &flip);
+//
+// alarm_pp_feed() waits for the playing buffer to end, then starts `out`
+// straight away (a couple of register writes). The next decode then lands in
+// the OTHER buffer while `out` plays. Falls back to the copy path if dma_buf
+// isn't the PCM size (it always is here: every alarm entry resizes it).
+static inline bool alarm_pp_ok(void) {
+#if USE_I2S_32BIT
+    return i2s_config.dma_buf &&
+           i2s_config.dma_trans_count == PCM_FRAME_COUNT * I2S_DMA_WORDS_PER_FRAME;
+#else
+    return false;   // 16-bit: the copy is ~18 us and was always fine
+#endif
+}
+static inline i2s_sample_t *alarm_pp_buf(i2s_sample_t *own, bool flip) {
+    return (flip && alarm_pp_ok()) ? (i2s_sample_t *)i2s_config.dma_buf : own;
+}
+static inline void alarm_pp_feed(const i2s_sample_t *buf, bool *flip) {
+#if USE_I2S_32BIT
+    if (alarm_pp_ok()) {
+        i2s_dma_write_direct(&i2s_config, buf);
+        *flip = !*flip;
+        return;
+    }
+#endif
+    i2s_dma_write(&i2s_config, buf);
+}
+
 // ── Sunrise Sequence ─────────────────────────────────────────────
 
 static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
@@ -1403,10 +1639,11 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     bool is_wav = false;
     bool is_flac = false;
     i2s_sample_t *pcm_buf = NULL;
-    enum { ALARM_AUDIO_PATH_MAX = 64 };
+    enum { ALARM_AUDIO_PATH_MAX = ALARM_SND_PATH_MAX };   // a music-library path fits
     char *audio_path = (char *)calloc(ALARM_AUDIO_PATH_MAX, sizeof(char));
     bool audio_available = false;
     uint8_t audio_retry = 0;   // consecutive zero-frame reads (reset on healthy decode)
+    bool pp_flip = false;      // alarm_pp_*: which buffer the next decode goes to
     // Hold power and arm the watchdog across the ENTIRE sunrise. Holding power
     // means a switch-off now runs through firmware in every phase (not just during
     // audio) so it can disarm + tear down gracefully; the watchdog means a crash/
@@ -1652,7 +1889,13 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 }
                 // Try to open audio file once
                 if (!audio_open && f_mount(fs_audio, pSD->pcName, 1) == FR_OK) {
-                    if (alarm_find_audio_file(audio_path, ALARM_AUDIO_PATH_MAX)) {
+                    // The picker's choice, read off the card here (not from the
+                    // alarm screen) so a crash-resumed sunrise plays it too.
+                    alarm_snd_t *snd = (alarm_snd_t *)malloc(sizeof(alarm_snd_t));
+                    if (snd) alarm_snd_read_mounted(snd);
+                    bool wake_found = alarm_resolve_wake_mounted(snd, audio_path, ALARM_AUDIO_PATH_MAX);
+                    free(snd);
+                    if (wake_found) {
                         is_wav = has_wav_extension(audio_path);
                         is_flac = has_flac_extension(audio_path);
                         stream = (mp3_stream_t *)malloc(sizeof(mp3_stream_t));
@@ -1752,7 +1995,9 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                     set_volume(vol, vol);
                 }
 
-                // Decode and play one buffer (~139ms at 44.1kHz)
+                // Decode and play one buffer (~139ms at 44.1kHz), into whichever
+                // ping-pong buffer isn't playing (alarm_pp_*: zero-copy feed).
+                i2s_sample_t *pcm_out = alarm_pp_buf(pcm_buf, pp_flip);
                 uint64_t frames;
                 if (!is_wav && !is_flac && !mp3_dec_inited) {
                     // A previous restart attempt tore the decoder down — don't
@@ -1762,19 +2007,19 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 } else {
 #if USE_I2S_32BIT
                     if (is_wav) {
-                        frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
+                        frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_out);
                     } else if (is_flac) {
-                        frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
+                        frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_out);
                     } else {
-                        frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
+                        frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_out);
                     }
 #else
                     if (is_wav) {
-                        frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
+                        frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_out);
                     } else if (is_flac) {
-                        frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
+                        frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_out);
                     } else {
-                        frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
+                        frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_out);
                     }
 #endif
                 }
@@ -1855,9 +2100,9 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
                 }
                 audio_retry = 0;   // healthy decode → reset the retry budget
                 uint8_t ch = is_wav ? (uint8_t)wav_dec->channels : (is_flac ? (uint8_t)flac_dec->channels : (uint8_t)mp3_dec->channels);
-                mp3_pcm_mono_to_stereo(pcm_buf, frames, ch);   // buffer is stereo from here on
-                mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, 2);
-                i2s_dma_write(&i2s_config, pcm_buf);
+                mp3_pcm_mono_to_stereo(pcm_out, frames, ch);   // buffer is stereo from here on
+                mp3_zero_pcm_tail(pcm_out, frames, PCM_FRAME_COUNT, 2);
+                alarm_pp_feed(pcm_out, &pp_flip);
                 // DMA write blocks ~139ms — that's our update rate during audio phase
                 continue;  // skip the sleep_ms below when audio is running
             }
@@ -1942,11 +2187,269 @@ static void alarm_sunrise_run(uint8_t alarm_h, uint8_t alarm_m) {
     watchdog_reboot(0, 0, 0);
 }
 
-// ── Sleep Sound (White Noise) ─────────────────────────────────────
-// Plays /alarm/whitenoise.{mp3,wav,flac} for `duration_min` minutes
-// with volume driven live by the analog volume knob. Returns early
-// on START press. LEDs are expected to be off before entry; this
-// function does not touch them. Returns immediately if no file found.
+// ── Built-in sleep noise ──────────────────────────────────────────
+// Generated, not played from a file: zero flash, no SD reads all night, and no
+// loop seam (a file loop re-inits the MP3 decoder at every wrap, which leaves a
+// small gap -- the one thing a noise bed must not have). Each channel runs its
+// own generator, so stereo is decorrelated and sounds wide on headphones.
+//
+//   ocean  brown body crossfading to pink "spray" under a slow swell: each
+//          wave gets a random 7-12 s period and 0.6-1.0 height, rising over
+//          the first 40% and receding over the rest  (the default)
+//   pink   Paul Kellet's refined filter on white noise (-3 dB/octave)
+//   brown  leaky integrator (-6 dB/octave)
+// (Plain white noise was dropped: too harsh.)
+//
+// All three go through a 120 Hz high-pass: below that the small speaker only
+// spends excursion and headroom. Gains put every type at -18 dBFS RMS (ocean
+// -2 dB lower: its crests are tall), so the volume knob means the same thing
+// whichever is picked. The gains and the biquad come out of
+// assets/alarm_sound/make_alarm_sounds.py, which runs the same recurrences and
+// renders noise_*.wav previews -- change one side, re-run, keep them in step.
+#define ALARM_NOISE_RATE        44100u
+#define ALARM_NOISE_GAIN_PINK   0.135392f
+#define ALARM_NOISE_GAIN_BROWN  0.068390f
+#define ALARM_NOISE_GAIN_OCEAN  1.525540f   // 1.920515 measured, -2 dB
+#define ALARM_NOISE_BROWN_LEAK  0.9985f
+#define ALARM_NOISE_HP_B0       0.987983304f   // 2nd-order Butterworth HP, 120 Hz @ 44.1 kHz
+#define ALARM_NOISE_HP_B1      (-1.975966608f)
+#define ALARM_NOISE_HP_B2       0.987983304f
+#define ALARM_NOISE_HP_A1      (-1.975822202f)
+#define ALARM_NOISE_HP_A2       0.976111014f
+
+typedef struct {
+    float pk[7];        // Kellet pink filter state
+    float brown;
+    float hz1, hz2;     // high-pass, transposed direct form II
+} alarm_noise_ch_t;
+
+typedef struct {
+    int              type;          // index into ALARM_NOISE_NAMES
+    uint32_t         rng;
+    alarm_noise_ch_t ch[2];
+    uint32_t         wave_len, wave_pos;   // ocean swell
+    float            wave_h;
+} alarm_noise_t;
+
+static inline float alarm_noise_rand01(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *s = x;
+    return (float)(x >> 8) * (1.0f / 16777216.0f);
+}
+
+static void alarm_noise_new_wave(alarm_noise_t *n) {
+    float period = 7.0f + 5.0f * alarm_noise_rand01(&n->rng);
+    n->wave_len = (uint32_t)(period * (float)ALARM_NOISE_RATE);
+    n->wave_pos = 0;
+    n->wave_h   = 0.6f + 0.4f * alarm_noise_rand01(&n->rng);
+}
+
+static void alarm_noise_init(alarm_noise_t *n, int type) {
+    memset(n, 0, sizeof(*n));
+    n->type = (type >= 0 && type < ALARM_NOISE_COUNT) ? type : ALARM_NOISE_DEFAULT;
+    n->rng  = (uint32_t)time_us_64() | 1u;   // any non-zero seed
+    alarm_noise_new_wave(n);
+}
+
+static inline float alarm_noise_pink(alarm_noise_ch_t *c, float w) {
+    float *b = c->pk;
+    b[0] = 0.99886f * b[0] + w * 0.0555179f;
+    b[1] = 0.99332f * b[1] + w * 0.0750759f;
+    b[2] = 0.96900f * b[2] + w * 0.1538520f;
+    b[3] = 0.86650f * b[3] + w * 0.3104856f;
+    b[4] = 0.55000f * b[4] + w * 0.5329522f;
+    b[5] = -0.7616f * b[5] - w * 0.0168980f;
+    float p = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362f;
+    b[6] = w * 0.115926f;
+    return p;
+}
+
+// Fill `frames` interleaved stereo frames. Returns frames (always all of them).
+static uint32_t alarm_noise_fill(alarm_noise_t *n, i2s_sample_t *out, uint32_t frames) {
+#if USE_I2S_32BIT
+    const float full = 2147483647.0f;
+#else
+    const float full = 32767.0f;
+#endif
+    const int kind = n->type + ALARM_SLEEP_FIRST_NOISE;
+    for (uint32_t f = 0; f < frames; f++) {
+        float env = 1.0f, k = 0.0f;
+        if (kind == ALARM_SLEEP_OCEAN) {
+            float ph = (float)n->wave_pos / (float)n->wave_len;
+            float sw = (ph < 0.4f) ? 0.5f - 0.5f * cosf(3.14159265f * ph / 0.4f)
+                                   : 0.5f + 0.5f * cosf(3.14159265f * (ph - 0.4f) / 0.6f);
+            k   = sw * n->wave_h;
+            env = 0.22f + 0.78f * k * k;
+            if (++n->wave_pos >= n->wave_len) alarm_noise_new_wave(n);
+        }
+        for (int c = 0; c < 2; c++) {
+            alarm_noise_ch_t *ch = &n->ch[c];
+            float w = alarm_noise_rand01(&n->rng) + alarm_noise_rand01(&n->rng) - 1.0f;
+            float y;
+            switch (kind) {
+                case ALARM_SLEEP_BROWN:
+                    ch->brown = ALARM_NOISE_BROWN_LEAK * ch->brown + w;
+                    y = ch->brown * ALARM_NOISE_GAIN_BROWN;
+                    break;
+                case ALARM_SLEEP_OCEAN: {
+                    float p = alarm_noise_pink(ch, w) * ALARM_NOISE_GAIN_PINK;
+                    ch->brown = ALARM_NOISE_BROWN_LEAK * ch->brown + w;
+                    float b = ch->brown * ALARM_NOISE_GAIN_BROWN;
+                    y = (p * k + b * (1.0f - k)) * env * ALARM_NOISE_GAIN_OCEAN;
+                    break;
+                }
+                default:   // pink
+                    y = alarm_noise_pink(ch, w) * ALARM_NOISE_GAIN_PINK;
+                    break;
+            }
+            float o = ALARM_NOISE_HP_B0 * y + ch->hz1;
+            ch->hz1 = ALARM_NOISE_HP_B1 * y - ALARM_NOISE_HP_A1 * o + ch->hz2;
+            ch->hz2 = ALARM_NOISE_HP_B2 * y - ALARM_NOISE_HP_A2 * o;
+            if (o >  0.9999f) o =  0.9999f;
+            if (o < -0.9999f) o = -0.9999f;
+            out[2u * f + (uint32_t)c] = (i2s_sample_t)(o * full);
+        }
+    }
+    return frames;
+}
+
+// ── Alarm audio source ────────────────────────────────────────────
+// One decoder front end for everything that plays a CHOSEN sound loop: the
+// sleep sound and the picker's preview (alarm_sounds.h). A built-in noise or
+// an .mp3/.wav/.flac on a MOUNTED card. The sunrise keeps its own inline copy
+// (with its SD-remount recovery) -- it's the HW-validated wake path.
+typedef enum {
+    ALARM_SRC_NONE = 0, ALARM_SRC_NOISE, ALARM_SRC_MP3, ALARM_SRC_WAV, ALARM_SRC_FLAC
+} alarm_src_kind_t;
+
+typedef struct {
+    alarm_src_kind_t kind;
+    mp3_stream_t    *stream;      // the open file (all three file kinds)
+    drmp3           *mp3;
+    bool             mp3_inited;
+    drwav           *wav;
+    drflac          *flac;
+    alarm_noise_t   *noise;
+    uint32_t         rate;        // sample rate to set on the I2S
+    uint8_t          ch;          // source channels (1 or 2)
+} alarm_src_t;
+
+static void alarm_src_close(alarm_src_t *s) {
+    if (s->mp3_inited) drmp3_uninit(s->mp3);
+    free(s->mp3);
+    if (s->wav) { drwav_uninit(s->wav); free(s->wav); }
+    if (s->flac) drflac_close(s->flac);
+    if (s->stream) { f_close(&s->stream->file); free(s->stream); }
+    free(s->noise);
+    memset(s, 0, sizeof(*s));
+}
+
+static bool alarm_src_open_noise(alarm_src_t *s, int type) {
+    memset(s, 0, sizeof(*s));
+    s->noise = (alarm_noise_t *)malloc(sizeof(alarm_noise_t));
+    if (!s->noise) return false;
+    alarm_noise_init(s->noise, type);
+    s->kind = ALARM_SRC_NOISE;
+    s->rate = ALARM_NOISE_RATE;
+    s->ch   = 2;
+    return true;
+}
+
+// Card must be mounted. >2 channels is refused: it would overrun the stereo
+// PCM buffer during the decode itself.
+static bool alarm_src_open_file(alarm_src_t *s, const char *path) {
+    memset(s, 0, sizeof(*s));
+    s->stream = (mp3_stream_t *)calloc(1, sizeof(mp3_stream_t));
+    if (!s->stream || f_open(&s->stream->file, path, FA_READ) != FR_OK) {
+        free(s->stream);
+        s->stream = NULL;
+        return false;
+    }
+    if (has_wav_extension(path)) {
+        s->wav = (drwav *)calloc(1, sizeof(drwav));
+        if (s->wav && drwav_init(s->wav, wav_fatfs_read, wav_fatfs_seek,
+                                 wav_fatfs_tell, &s->stream->file, NULL)) {
+            s->kind = ALARM_SRC_WAV; s->rate = s->wav->sampleRate; s->ch = (uint8_t)s->wav->channels;
+        } else {
+            free(s->wav); s->wav = NULL;   // init failed: nothing to uninit
+        }
+    } else if (has_flac_extension(path)) {
+        s->flac = drflac_open(flac_fatfs_read, flac_fatfs_seek, flac_fatfs_tell,
+                              &s->stream->file, NULL);
+        if (s->flac) { s->kind = ALARM_SRC_FLAC; s->rate = s->flac->sampleRate; s->ch = (uint8_t)s->flac->channels; }
+    } else {
+        // dr_mp3 streams straight from SD (no ring buffer).
+        s->mp3 = (drmp3 *)calloc(1, sizeof(drmp3));
+        if (s->mp3 && drmp3_init(s->mp3, mp3_fatfs_read, NULL, NULL, NULL,
+                                 s->stream, &s_drmp3_alloc)) {
+            s->mp3_inited = true;
+            s->kind = ALARM_SRC_MP3; s->rate = s->mp3->sampleRate; s->ch = (uint8_t)s->mp3->channels;
+        }
+    }
+    if (s->kind == ALARM_SRC_NONE || s->ch == 0 || s->ch > 2) {
+        alarm_src_close(s);
+        return false;
+    }
+    return true;
+}
+
+// Decode up to `frames` frames into `pcm` as interleaved STEREO, zero-padding
+// a short read. Returns the frames decoded: 0 = end of file or a read error.
+static uint32_t alarm_src_read(alarm_src_t *s, i2s_sample_t *pcm, uint32_t frames) {
+    uint64_t n = 0;
+    switch (s->kind) {
+        case ALARM_SRC_NOISE: return alarm_noise_fill(s->noise, pcm, frames);
+#if USE_I2S_32BIT
+        case ALARM_SRC_WAV:  n = drwav_read_pcm_frames_s32(s->wav, frames, (drwav_int32 *)pcm); break;
+        case ALARM_SRC_FLAC: n = drflac_read_pcm_frames_s32(s->flac, frames, (drflac_int32 *)pcm); break;
+        case ALARM_SRC_MP3:  n = s->mp3_inited ? mp3_read_pcm_frames_s32(s->mp3, frames, (int32_t *)pcm) : 0; break;
+#else
+        case ALARM_SRC_WAV:  n = drwav_read_pcm_frames_s16(s->wav, frames, pcm); break;
+        case ALARM_SRC_FLAC: n = drflac_read_pcm_frames_s16(s->flac, frames, (drflac_int16 *)pcm); break;
+        case ALARM_SRC_MP3:  n = s->mp3_inited ? drmp3_read_pcm_frames_s16(s->mp3, frames, pcm) : 0; break;
+#endif
+        default: return 0;
+    }
+    if (n == 0) return 0;
+    mp3_pcm_mono_to_stereo(pcm, n, s->ch);   // buffer is stereo from here on
+    mp3_zero_pcm_tail(pcm, n, frames, 2);
+    return (uint32_t)n;
+}
+
+// Back to the top for the next loop. MP3 has no seek callback (streams
+// straight from SD), so it rewinds the file and re-inits the decoder; a failed
+// re-init leaves mp3_inited false and alarm_src_read() returning 0, which the
+// caller's retry budget handles.
+static bool alarm_src_rewind(alarm_src_t *s) {
+    switch (s->kind) {
+        case ALARM_SRC_NOISE: return true;
+        case ALARM_SRC_WAV:   return drwav_seek_to_pcm_frame(s->wav, 0);
+        case ALARM_SRC_FLAC:  return drflac_seek_to_pcm_frame(s->flac, 0);
+        case ALARM_SRC_MP3: {
+            FRESULT fr = f_lseek(&s->stream->file, 0);
+            if (fr != FR_OK) {
+                printf("Alarm audio: f_lseek failed (%d)\n", (int)fr);
+                return false;
+            }
+            s->stream->eof = false;
+            if (s->mp3_inited) { drmp3_uninit(s->mp3); s->mp3_inited = false; }
+            memset(s->mp3, 0, sizeof(*s->mp3));
+            s->mp3_inited = drmp3_init(s->mp3, mp3_fatfs_read, NULL, NULL, NULL,
+                                       s->stream, &s_drmp3_alloc);
+            if (!s->mp3_inited) printf("Alarm audio: MP3 re-init failed\n");
+            return s->mp3_inited;
+        }
+        default: return false;
+    }
+}
+
+// ── Sleep Sound ───────────────────────────────────────────────────
+// Plays the chosen sleep sound (a built-in noise or a file, see
+// alarm_resolve_sleep_mounted) for `duration_min` minutes with volume
+// driven live by the analog volume knob. Returns early on START press.
+// LEDs are expected to be off before entry; this function does not touch
+// them. A file that won't open falls back to the default noise.
 
 static void alarm_play_sleep_sound(uint8_t duration_min) {
     if (duration_min == 0) return;
@@ -1970,74 +2473,39 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     // The playback loop pets every ~139ms (i2s_dma_write cadence).
     watchdog_enable(ALARM_WDT_TIMEOUT_MS, true);
 
-    // Probe candidate paths in priority order
-    static const char *candidates[] = {
-        "/alarm/whitenoise.mp3",
-        "/alarm/whitenoise.wav",
-        "/alarm/whitenoise.flac",
-    };
-    const char *audio_path = NULL;
-    bool is_wav = false, is_flac = false;
-    mp3_stream_t *stream = (mp3_stream_t *)calloc(1, sizeof(mp3_stream_t));
-    if (!stream) goto unmount_and_return;
-
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (f_open(&stream->file, candidates[i], FA_READ) == FR_OK) {
-            audio_path = candidates[i];
-            is_wav  = has_wav_extension(audio_path);
-            is_flac = has_flac_extension(audio_path);
-            break;
-        }
+    // What to play: the picker's choice off the card, resolved the same way
+    // the alarm screen shows it -- a built-in noise, or a file.
+    char *audio_path = (char *)malloc(ALARM_SND_PATH_MAX);
+    int noise_type = ALARM_NOISE_DEFAULT;
+    if (audio_path) {
+        alarm_snd_t *snd = (alarm_snd_t *)malloc(sizeof(alarm_snd_t));
+        if (snd) alarm_snd_read_mounted(snd);
+        noise_type = alarm_resolve_sleep_mounted(snd, audio_path, ALARM_SND_PATH_MAX);
+        free(snd);
     }
-    if (!audio_path) {
-        printf("Sleep sound: no /alarm/whitenoise.* file found\n");
-        free(stream);
-        goto unmount_and_return;
-    }
-    printf("Sleep sound: opening %s for %u min\n", audio_path, duration_min);
-
-    // Init decoder
-    drmp3  *mp3_dec  = NULL;
-    drwav  *wav_dec  = NULL;
-    drflac *flac_dec = NULL;
-    bool mp3_dec_inited = false;
+    // A file that won't open (gone between resolve and open) falls back to the
+    // built-in noise: the sleep sound is never silent.
+    alarm_src_t src;
     i2s_sample_t *pcm_buf = NULL;
     bool ok = false;
-
-    if (is_wav) {
-        wav_dec = (drwav *)calloc(1, sizeof(drwav));
-        if (wav_dec && drwav_init(wav_dec, wav_fatfs_read, wav_fatfs_seek,
-                                  wav_fatfs_tell, &stream->file, NULL)) {
-            pcm_buf = (wav_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
-                      ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
-            if (pcm_buf) {
-                i2s_set_sample_freq(&i2s_config, wav_dec->sampleRate, false);
-                ok = true;
-            }
+    if (noise_type < 0) {
+        if (alarm_src_open_file(&src, audio_path)) {
+            printf("Sleep sound: opening %s for %u min\n", audio_path, duration_min);
+        } else {
+            printf("Sleep sound: can't play %s, using built-in noise\n", audio_path);
+            noise_type = ALARM_NOISE_DEFAULT;
         }
-    } else if (is_flac) {
-        flac_dec = drflac_open(flac_fatfs_read, flac_fatfs_seek,
-                               flac_fatfs_tell, &stream->file, NULL);
-        if (flac_dec) {
-            pcm_buf = (flac_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
-                      ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
-            if (pcm_buf) {
-                i2s_set_sample_freq(&i2s_config, flac_dec->sampleRate, false);
-                ok = true;
-            }
-        }
-    } else {
-        // dr_mp3 streams straight from SD (no ring buffer).
-        mp3_dec = (drmp3 *)calloc(1, sizeof(drmp3));
-        if (mp3_dec && drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
-                                   stream, &s_drmp3_alloc)) {
-            mp3_dec_inited = true;
-            pcm_buf = (mp3_dec->channels <= 2)   // 3+ ch would overrun the stereo buffer
-                      ? (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t)) : NULL;
-            if (pcm_buf) {
-                i2s_set_sample_freq(&i2s_config, mp3_dec->sampleRate, false);
-                ok = true;
-            }
+    }
+    if (noise_type >= 0) {
+        if (!alarm_src_open_noise(&src, noise_type)) memset(&src, 0, sizeof(src));
+        printf("Sleep sound: %s for %u min\n", ALARM_NOISE_NAMES[noise_type], duration_min);
+    }
+    // pcm_buf AFTER the decoder: allocation order decides what lands in SRAM.
+    if (src.kind != ALARM_SRC_NONE) {
+        pcm_buf = (i2s_sample_t *)ALARM_PCM_ALLOC(PCM_FRAME_COUNT * 2 * sizeof(i2s_sample_t));
+        if (pcm_buf) {
+            i2s_set_sample_freq(&i2s_config, src.rate, false);
+            ok = true;
         }
     }
 
@@ -2088,6 +2556,7 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
     bool btn_start  = gpio_read(IOX_B_START);
     bool prev_start = btn_start;
     uint8_t audio_retry = 0;   // consecutive zero-frame reads (reset on healthy decode)
+    bool pp_flip = false;      // alarm_pp_*: which buffer the next decode goes to
 
     while (true) {
         watchdog_update();
@@ -2131,31 +2600,9 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
             read_volume();
         }
 
-        // Decode one PCM_FRAME_COUNT chunk
-        uint64_t frames;
-        if (!is_wav && !is_flac && !mp3_dec_inited) {
-            // A previous restart attempt tore the decoder down — don't decode
-            // with a dead decoder; route back through the restart path below.
-            frames = 0;
-        } else {
-#if USE_I2S_32BIT
-            if (is_wav) {
-                frames = (uint64_t)drwav_read_pcm_frames_s32(wav_dec, PCM_FRAME_COUNT, (drwav_int32 *)pcm_buf);
-            } else if (is_flac) {
-                frames = (uint64_t)drflac_read_pcm_frames_s32(flac_dec, PCM_FRAME_COUNT, (drflac_int32 *)pcm_buf);
-            } else {
-                frames = (uint64_t)mp3_read_pcm_frames_s32(mp3_dec, PCM_FRAME_COUNT, (int32_t *)pcm_buf);
-            }
-#else
-            if (is_wav) {
-                frames = (uint64_t)drwav_read_pcm_frames_s16(wav_dec, PCM_FRAME_COUNT, pcm_buf);
-            } else if (is_flac) {
-                frames = (uint64_t)drflac_read_pcm_frames_s16(flac_dec, PCM_FRAME_COUNT, (drflac_int16 *)pcm_buf);
-            } else {
-                frames = (uint64_t)drmp3_read_pcm_frames_s16(mp3_dec, PCM_FRAME_COUNT, pcm_buf);
-            }
-#endif
-        }
+        // Decode one PCM_FRAME_COUNT chunk into whichever buffer isn't playing
+        i2s_sample_t *out = alarm_pp_buf(pcm_buf, pp_flip);
+        uint32_t frames = alarm_src_read(&src, out, PCM_FRAME_COUNT);
         if (frames == 0) {
             // With direct blocking SD reads a 0-frame decode means true EOF (or
             // an SD read error) — restart the file, tolerating transient card
@@ -2171,40 +2618,11 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
                        audio_retry, ALARM_AUDIO_MAX_RETRIES);
                 sleep_ms(ALARM_AUDIO_RETRY_BACKOFF_MS);
             }
-            if (is_wav) {
-                drwav_seek_to_pcm_frame(wav_dec, 0);
-                continue;
-            } else if (is_flac) {
-                drflac_seek_to_pcm_frame(flac_dec, 0);
-                continue;
-            }
-            FRESULT fr_seek = f_lseek(&stream->file, 0);
-            if (fr_seek != FR_OK) {
-                printf("Sleep sound: f_lseek failed (%d)\n", (int)fr_seek);
-                continue;   // retried (or eventually abandoned) above
-            }
-            stream->eof = false;
-            if (mp3_dec_inited) {
-                drmp3_uninit(mp3_dec);
-                mp3_dec_inited = false;
-            }
-            memset(mp3_dec, 0, sizeof(*mp3_dec));
-            if (!drmp3_init(mp3_dec, mp3_fatfs_read, NULL, NULL, NULL,
-                            stream, &s_drmp3_alloc)) {
-                printf("Sleep sound: MP3 re-init failed\n");
-                continue;   // decoder down; guard above routes back here
-            }
-            mp3_dec_inited = true;
+            alarm_src_rewind(&src);   // a failure is retried (or abandoned) above
             continue;
         }
         audio_retry = 0;   // healthy decode → reset the retry budget
-
-        uint8_t ch = is_wav  ? (uint8_t)wav_dec->channels
-                   : (is_flac ? (uint8_t)flac_dec->channels
-                              : (uint8_t)mp3_dec->channels);
-        mp3_pcm_mono_to_stereo(pcm_buf, frames, ch);   // buffer is stereo from here on
-        mp3_zero_pcm_tail(pcm_buf, frames, PCM_FRAME_COUNT, 2);
-        i2s_dma_write(&i2s_config, pcm_buf);  // blocks ~139 ms — paces the loop
+        alarm_pp_feed(out, &pp_flip);  // waits out the playing buffer — paces the loop
     }
 
     // Fade audio to silent before leaving so we don't pop into shutdown
@@ -2213,18 +2631,11 @@ static void alarm_play_sleep_sound(uint8_t duration_min) {
 
 cleanup:
     if (pcm_buf) ALARM_PCM_FREE(pcm_buf);
-    if (mp3_dec_inited) drmp3_uninit(mp3_dec);
-    if (mp3_dec)  free(mp3_dec);
-    if (wav_dec)  { drwav_uninit(wav_dec); free(wav_dec); }
-    if (flac_dec) drflac_close(flac_dec);
-    if (stream) {
-        f_close(&stream->file);
-        free(stream);
-    }
+    alarm_src_close(&src);
 
-unmount_and_return:
     f_mount(NULL, pSD->pcName, 0);
     free(fs);
+    free(audio_path);
 
     // If the switch is off now (flipped during playback, or played through
     // with an RTC wake), Vcc has been held up by us — finish the shutdown here
@@ -2338,10 +2749,21 @@ static void alarm_preview_sunrise(void) {
 }
 
 // ── Help Overlay ──────────────────────────────────────────────────
-// SELECT from the alarm screen shows this read-only sound-file reference
-// with live Loaded/Missing status (the main screen has no room for it).
+// SELECT from the alarm screen shows this read-only sound reference with
+// what each sound resolves to on this card (the main screen has no room).
 // Rebuilds the whole screen; SELECT or B returns. The caller must rebuild
 // the main UI afterwards (alarm_create_ui) — the labels here replace it.
+static void alarm_help_name(char *out, size_t len, const char *name) {
+    size_t n = strlen(name);
+    if (n < len) {
+        memcpy(out, name, n + 1);
+    } else {
+        memcpy(out, name, len - 4);
+        memcpy(out + len - 4, "...", 4);
+    }
+    for (char *c = out; *c; c++) if (*c == '#') *c = ' ';
+}
+
 static void alarm_show_help_overlay(void) {
     lv_obj_t *scr = lv_scr_act();
     lv_obj_clean(scr);
@@ -2352,21 +2774,26 @@ static void alarm_show_help_overlay(void) {
     lv_label_set_recolor(lbl, true);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(lbl, DISP_HOR_RES - 8);
+    // Names go inside recolor runs, so a '#' in a filename would end the run
+    // early; it is swapped for a space. Long names are cut to keep one line.
+    char wake_nm[28], sleep_nm[28];
+    alarm_help_name(wake_nm, sizeof(wake_nm), alarm_snd_wake_name());
+    alarm_help_name(sleep_nm, sizeof(sleep_nm), alarm_snd_sleep_name());
     lv_label_set_text_fmt(lbl,
-        "#FFB020 SOUND FILES#\n"
-        "Put audio in /alarm\n"
-        "\n"
-        "Wake: dawn.mp3\n"
-        "  %s\n"
-        "Sleep: whitenoise\n"
-        "  %s\n"
-        "Types: mp3 wav flac\n"
+        "#FFB020 SOUNDS#\n"
+        "A on Sound/Sleep Sound:\n"
+        "  choose a sound\n"
+        "Wake:\n"
+        "  %s%s#\n"
+        "Sleep:\n"
+        "  %s%s#\n"
+        "Own files: /alarm, music\n"
         "\n"
         "A on Sunrise/Brightness:\n"
         "  previews the sunrise\n"
         "SELECT/B: Back",
-        g_alarm_has_sunrise ? "#40C040 Loaded#" : "#E85050 Missing#",
-        g_alarm_has_sleep   ? "#40C040 Loaded#" : "#E85050 Missing#");
+        g_alarm_has_sunrise ? "#40C040 " : "#E85050 ", wake_nm,
+        g_alarm_has_sleep   ? "#40C040 " : "#E85050 ", sleep_nm);
     lv_obj_set_style_text_color(lbl, lv_color_hex(ALARM_COLOR_AMBER), 0);
     lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 6, 6);
 
@@ -2522,9 +2949,15 @@ void run_alarm_clock(void) {
         bool want_preview = !want_help && !cur.editing && !btn_a && prev_a &&
                             (cur.field == ALARM_FIELD_WINDOW ||
                              cur.field == ALARM_FIELD_BRIGHTNESS);
-        if (want_help || want_preview) {
+        // A on Sound / Sleep Sound: the sound picker (alarm_sounds.h).
+        bool want_pick    = !want_help && !cur.editing && !btn_a && prev_a &&
+                            (cur.field == ALARM_FIELD_SOUND ||
+                             cur.field == ALARM_FIELD_SLEEP_SOUND);
+        if (want_help || want_preview || want_pick) {
             if (want_help) {
                 alarm_show_help_overlay();
+            } else if (want_pick) {
+                alarm_pick_sound(cur.field == ALARM_FIELD_SLEEP_SOUND);
             } else {
                 alarm_preview_sunrise();
                 // Back to the user's levels; on the Brightness row the live
@@ -2556,7 +2989,8 @@ void run_alarm_clock(void) {
         // Edge: only act on the falling edge (just pressed). In the list, U/D
         // moves and L/R edits, like every other menu. In the drum picker, L/R
         // picks the column and U/D spins it (Up = bigger number). A opens the
-        // picker (except on Sunrise/Brightness, where it previews the dawn);
+        // picker (except on Sunrise/Brightness, where it previews the dawn,
+        // and on Sound/Sleep Sound, where it opens the sound picker);
         // A/B, or Right past AM/PM, close it. L/R on the Time row also opens
         // it — "sideways into the time" is exactly what the hand expects there.
         // B in the list goes back to the home screen.
@@ -2592,7 +3026,8 @@ void run_alarm_clock(void) {
             alarm.brightness_preset = (uint8_t)g_alarm_brightness_preset;
             alarm.window_idx        = alarm_window_min_to_idx(g_alarm_window_min);
             alarm.sound_mode        = (uint8_t)g_alarm_sound_mode;
-            if (memcmp(&alarm, &alarm_at_entry, sizeof(alarm)) != 0) alarm_save(&alarm);
+            if (memcmp(&alarm, &alarm_at_entry, sizeof(alarm)) != 0 || g_alarm_snd_dirty)
+                alarm_save(&alarm);
             watchdog_update();
             sleep_ms(20);
             watchdog_reboot(0, 0, 0);

@@ -110,6 +110,7 @@ static bool sd_format_fat32(void) {
         f_mkdir(MUSIC_DIR);        // music files ("music")
         f_mkdir(ALARM_AUDIO_DIR);  // alarm / sleep sounds ("/alarm")
         alarm_write_readme_mounted();  // drop /alarm/README.txt (where sounds go)
+        alarm_write_chime_mounted();   // and the built-in wake chime, /alarm/Chime.mp3
         f_mkdir(SETTINGS_DIR);     // system.bin / alarm.bin ("/settings")
         f_unmount(pSD->pcName);
     }
