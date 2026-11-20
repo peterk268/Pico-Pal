@@ -89,8 +89,11 @@ bool esp_link_request_download(void);
 
 /* Full reflash: connect (triggers download entry) -> erase -> write ->
  * MD5 verify -> reset to run. `offset` must match the ESP partition table.
+ * The image is a zlib stream (z, z_len) the ESP ROM inflates as it writes;
+ * raw_len / raw_md5 describe the uncompressed image (tools/embed_esp_images.py).
  * Returns ESP_LOADER_SUCCESS on success. */
-esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32_t offset);
+esp_loader_error_t esp_link_flash_image(const uint8_t *z, uint32_t z_len, uint32_t raw_len,
+                                        const uint8_t raw_md5[16], uint32_t offset);
 
 /* Guarded end-to-end bring-up test (see ESP_LINK_BRINGUP_TEST in settings.h). */
 void esp_link_bringup_test(void);

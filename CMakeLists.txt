@@ -159,7 +159,6 @@ add_subdirectory(ext/esp-serial-flasher)
 # dependencies makes ninja re-run cmake whenever one of them changes.
 set(ESP_IMG_DIR ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build)
 set(ESP_TESTAPP_HDR ${CMAKE_BINARY_DIR}/esp_link_testapp_image.h)
-file(WRITE ${ESP_TESTAPP_HDR} "#include <stdint.h>\n")
 # name / path pairs, flashed at their standard single-app offsets.
 set(_esp_imgs
     "esp_link_bootloader=${ESP_IMG_DIR}/bootloader/bootloader.bin"
@@ -167,27 +166,41 @@ set(_esp_imgs
     "esp_link_testapp=${ESP_IMG_DIR}/esp-link.bin")
 foreach(_pair IN LISTS _esp_imgs)
     string(REPLACE "=" ";" _kv ${_pair})
-    list(GET _kv 0 _name)
     list(GET _kv 1 _file)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_file})
-    if(EXISTS ${_file})
-        file(READ ${_file} _hex HEX)
-        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _arr ${_hex})
-        file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  ${_name}_bin[] = {${_arr}};\n")
-        file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t ${_name}_bin_size = sizeof(${_name}_bin);\n")
-        # MD5 of the .bin as built, so esp_link.c can check the bytes really in
-        # RP2350 flash before it ever sends them to the ESP (esp_link_images_intact)
-        file(MD5 ${_file} _md5)
-        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _md5arr ${_md5})
-        file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  ${_name}_bin_md5[16] = {${_md5arr}};\n")
-        message(STATUS "esp_link: embedded ${_file}")
-    else()
-        file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  ${_name}_bin[1] = {0};\n")
-        file(APPEND ${ESP_TESTAPP_HDR} "const uint32_t ${_name}_bin_size = 0;\n")
-        file(APPEND ${ESP_TESTAPP_HDR} "const uint8_t  ${_name}_bin_md5[16] = {0};\n")
-        message(STATUS "esp_link: MISSING ${_file} (0-size stub; build esp32/esp-link)")
-    endif()
 endforeach()
+# Embedded COMPRESSED (zlib): the ESP32 ROM inflates them as it writes
+# (FLASH_DEFL_*, esp_link_flash_region), which saves ~530 KB of RP2350 flash on
+# the app and sends a third less over the UART. The script also stamps the MD5s
+# esp_link.c checks (tools/embed_esp_images.py has the list). CMake can't
+# deflate; Python is needed by ESP-IDF anyway.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tools/embed_esp_images.py)
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/embed_esp_images.py ${ESP_TESTAPP_HDR} ${_esp_imgs}
+    OUTPUT_VARIABLE _esp_embed_out
+    RESULT_VARIABLE _esp_embed_rc)
+if(NOT _esp_embed_rc EQUAL 0)
+    message(FATAL_ERROR "tools/embed_esp_images.py failed (${_esp_embed_rc})")
+endif()
+message(STATUS "${_esp_embed_out}")
+
+# Cart name database: inc/cart_name_db.h (tools/gen_cart_name_db.py) stays the
+# source of truth; the firmware compiles a packed copy made here -- names
+# byte-pair encoded, 16-bit offsets, ~104 KB less flash. The packer decodes
+# every name back and fails the configure on any difference.
+set(CART_DB_PACKED_HDR ${CMAKE_BINARY_DIR}/cart_name_db_packed.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_LIST_DIR}/inc/cart_name_db.h ${CMAKE_CURRENT_LIST_DIR}/tools/pack_cart_name_db.py)
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/pack_cart_name_db.py
+            ${CMAKE_CURRENT_LIST_DIR}/inc/cart_name_db.h ${CART_DB_PACKED_HDR}
+    OUTPUT_VARIABLE _cart_db_out
+    RESULT_VARIABLE _cart_db_rc)
+if(NOT _cart_db_rc EQUAL 0)
+    message(FATAL_ERROR "tools/pack_cart_name_db.py failed (${_cart_db_rc})")
+endif()
+message(STATUS "${_cart_db_out}")
 
 # What VERSION the embedded app actually is, so the version gate can compare
 # against the image in its hand instead of against ESP_LINK_FW_EXPECTED_MINOR
@@ -340,8 +353,15 @@ if(ENABLE_APP_LTO)
     set_source_files_properties(${RP2350_GBC_APP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "$<$<CONFIG:Release>:-flto>"
     )
+    # -ffunction-sections -fdata-sections HERE too: LTO's final codegen (the
+    # ltrans objects) takes its options from the link line, and without these it
+    # emits one plain .rodata/.text per partition. Then linker_custom.ld's
+    # .flash_assets patterns (.rodata.<exact array name>) match nothing, every
+    # big asset lands after the code and moves whenever the code changes, and
+    # `picotool load -u` rewrites ~3 MB on every flash. --gc-sections also gets
+    # per-function granularity back.
     target_link_options(RP2350_GBC PRIVATE
-        $<$<CONFIG:Release>:-flto>
+        $<$<CONFIG:Release>:-flto -ffunction-sections -fdata-sections>
     )
 endif()
 

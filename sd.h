@@ -852,17 +852,25 @@ static void sram_autosave_tick(struct gb_s *gb, bool allowed) {
  * been read. The compensation is that a match also proves the dump is
  * byte-identical to the canonical release.
  */
-#include "cart_name_db.h"
+#include "cart_name_db_packed.h"   /* build dir: inc/cart_name_db.h packed (tools/pack_cart_name_db.py) */
 
 /* Binary search the generated table. NULL = nothing matched, which is the
  * normal answer for homebrew, a bad dump, or a repro cart -- the caller keeps
- * the header-derived name and says nothing alarming. */
+ * the header-derived name and says nothing alarming.
+ * The names are stored compressed, so a match is decoded into one static
+ * buffer: valid until the next call. Callers that look the same CRC up again
+ * while holding a result (cart_rename_to_canonical) just get the same bytes
+ * written over themselves. */
 static const char *cart_name_lookup(uint32_t crc) {
+    static char name[CART_NAME_MAX + 1];
     uint32_t lo = 0, hi = CART_NAME_DB_COUNT;
     while (lo < hi) {
         const uint32_t mid = lo + (hi - lo) / 2u;
-        const uint32_t c = cart_name_index[mid].crc;
-        if (c == crc) return cart_name_blob + cart_name_index[mid].off;
+        const uint32_t c = cart_name_crc[mid];
+        if (c == crc) {
+            cart_name_decode(cart_name_off[mid], name, sizeof name);
+            return name;
+        }
         if (c < crc)  lo = mid + 1u;
         else          hi = mid;
     }

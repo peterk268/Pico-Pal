@@ -492,7 +492,7 @@ static bool cart_code_lookup(const esp_link_cart_info_t *info, char *out, size_t
         int d = memcmp(e->code, info->code, 4);
         if (d == 0) d = (int)e->rom_size_code - (int)info->rom_size_code;
         if (d == 0) {
-            snprintf(out, n, "%s", cart_name_blob + e->off);
+            cart_name_decode(e->off, out, n);
             return true;
         }
         if (d < 0) lo = mid + 1u;
@@ -508,7 +508,7 @@ static bool cart_code_lookup(const esp_link_cart_info_t *info, char *out, size_t
 // (cart_abbrev_of). Only the strongest tier anything reached is looked at, and
 // it has to hold exactly one title.
 static bool cart_title_lookup(const esp_link_cart_info_t *info, char *out, size_t n) {
-    char h[40], q[160];
+    char h[40], q[160], nm[CART_NAME_MAX + 1];   // nm: a title's name, decoded
     uint8_t hs[16], qs[32];
     int hn = 0, qn = 0;
     const uint8_t tl = info->title_len < 16 ? info->title_len : 16;
@@ -526,7 +526,8 @@ static bool cart_title_lookup(const esp_link_cart_info_t *info, char *out, size_
     for (uint32_t i = 0; i < CART_TITLE_DB_COUNT; i++) {
         const cart_title_entry_t *e = &cart_title_list[i];
         if (!(e->size_mask & size_bit) || !(e->region & region)) continue;
-        const size_t ql = cart_squash(cart_name_blob + e->off, e->len, q, sizeof(q),
+        cart_name_decode(e->off, nm, sizeof(nm));
+        const size_t ql = cart_squash(nm, e->len, q, sizeof(q),
                                       qs, 32, &qn);
         int tier = 0, score = 0;
         if (ql >= hl && memcmp(q, h, hl) == 0) {
@@ -550,7 +551,8 @@ static bool cart_title_lookup(const esp_link_cart_info_t *info, char *out, size_
         }
     }
     if (!pick || hits != 1) return false;
-    snprintf(out, n, "%.*s", (int)pick->len, cart_name_blob + pick->off);
+    cart_name_decode(pick->off, nm, sizeof(nm));
+    snprintf(out, n, "%.*s", (int)pick->len, nm);
     return true;
 }
 

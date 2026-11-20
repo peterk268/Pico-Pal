@@ -129,6 +129,66 @@ esp_loader_error_t loader_flash_end_cmd(bool stay_in_loader)
 }
 
 
+/* LOCAL CHANGE RP2350-GBC: compressed uploads. FLASH_DEFL_BEGIN takes the
+ * UNCOMPRESSED size to write (the ROM erases that up front) and the number of
+ * COMPRESSED blocks; FLASH_DEFL_DATA carries one compressed block, unpadded.
+ * Ending uses FLASH_DEFL_END, which this port never sends (see esp_link.c: the
+ * ROM's stay-in-loader end is skipped and the ESP is strap-reset instead). */
+esp_loader_error_t loader_flash_defl_begin_cmd(uint32_t offset,
+        uint32_t write_size,
+        uint32_t block_size,
+        uint32_t blocks_to_write,
+        bool encryption)
+{
+    flash_begin_command_t cmd = {
+        .common = {
+            .direction = WRITE_DIRECTION,
+            .command = FLASH_DEFL_BEGIN,
+            .size = CMD_SIZE(cmd) - (encryption ? 0 : sizeof(uint32_t)),
+            .checksum = 0
+        },
+        .erase_size = write_size,
+        .packet_count = blocks_to_write,
+        .packet_size = block_size,
+        .offset = offset,
+        .encrypted = 0
+    };
+
+    s_sequence_number = 0;
+
+    const send_cmd_config cmd_config = {
+        .cmd = &cmd,
+        .cmd_size = sizeof(cmd) - (encryption ? 0 : sizeof(uint32_t)),
+    };
+
+    return send_cmd(&cmd_config);
+}
+
+
+esp_loader_error_t loader_flash_defl_data_cmd(const uint8_t *data, uint32_t size)
+{
+    data_command_t data_cmd = {
+        .common = {
+            .direction = WRITE_DIRECTION,
+            .command = FLASH_DEFL_DATA,
+            .size = CMD_SIZE(data_cmd) + size,
+            .checksum = compute_checksum(data, size)
+        },
+        .data_size = size,
+        .sequence_number = s_sequence_number++,
+    };
+
+    const send_cmd_config cmd_config = {
+        .cmd = &data_cmd,
+        .cmd_size = sizeof(data_cmd),
+        .data = data,
+        .data_size = size,
+    };
+
+    return send_cmd(&cmd_config);
+}
+
+
 esp_loader_error_t loader_flash_read_rom_cmd(const uint32_t address, uint8_t *data)
 {
     const flash_read_rom_cmd flash_read_cmd = {

@@ -52,6 +52,13 @@ Serial DATs, same libretro mirror:
   https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/serial/Nintendo%20-%20Game%20Boy.dat
   https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/serial/Nintendo%20-%20Game%20Boy%20Color.dat
 Without --serial the output is the CRC32 table alone, byte-for-byte as before.
+
+PACKING
+-------
+The firmware does NOT compile this header directly: at configure time CMake
+runs tools/pack_cart_name_db.py on it, which byte-pair encodes the names and
+shrinks the offsets (~104 KB less flash) and checks every name decodes back.
+Keep this script's output format as it is -- the packer parses it.
 """
 import re, sys, collections
 
