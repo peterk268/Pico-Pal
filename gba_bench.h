@@ -15,7 +15,9 @@
 // First run: writes the image into the flash slot at 4.75 MB, 4 KB sector by
 // sector (about a minute; sectors that already match are skipped), loads the ROM's 1 MB chunks into PSRAM until PSRAM
 // is full and the rest into flash after the image (only sectors that differ
-// are rewritten). Then it runs the game with no picture and no sound (the PPU
+// are rewritten), and last a cache tag in flash's last sector. Later runs check
+// the image and the tagged chunks in place (CRC, under a second) and read only
+// the PSRAM chunks off the card (gba_cache_tag_t). Then it runs the game with no picture and no sound (the PPU
 // still draws every line into its own buffer, so its cost counts) as fast as
 // it can, and prints every 5 s (USB serial reconnects after boot):
 //   frame avg / max in us against the 16 735 a frame has, and the share of it
@@ -50,6 +52,49 @@ void gba_host_log(const char *fmt, ...)
 #define GBA_SLOT_OFF  0x4C0000u                 // = the image's base - XIP_BASE (gba_rec_uc.c GBA_PP_BASE)
 #define GBA_FLASH_END (16u << 20)
 #define GBA_BLK       0x1000u                   // flash sector (4 KB): erased + programmed at once
+#define GBA_TAG_OFF   (GBA_FLASH_END - GBA_BLK) // the flash cache tag: the last sector; ROM chunks stop before it
+
+// Flash cache tag. The image and the ROM chunks that didn't fit in PSRAM stay
+// in flash between boots; without this, every boot re-read all of them from
+// the SD card (~11 MB) only to find each sector already matched. Written LAST,
+// after every chunk it names is in flash, and erased before the full path
+// rewrites anything, so a load cut short never leaves a tag that lies. Even
+// so each chunk it names is CRC-checked in place before use (fast, from flash).
+// Valid only for the exact image (its CRC + size) and the exact ROM file
+// (name, size, FAT date + time) it was made with.
+#define GBA_TAG_MAGIC   0x47415443u   // "CTAG"
+#define GBA_TAG_VERSION 1u
+typedef struct {
+	uint32_t magic, version;
+	uint32_t pp_crc, pp_size;     // the image in the slot the chunks sit behind
+	uint32_t rom_size;
+	uint16_t rom_date, rom_time;  // FILINFO fdate / ftime
+	char rom_name[64];
+	uint32_t off[16];             // flash offset of ROM chunk c; 0 = not in flash
+	uint32_t len[16];
+	uint32_t crc[16];             // CRC-32 of the len bytes at off
+	uint32_t flash_end;           // first free offset after the chunks
+	uint32_t self_crc;            // CRC-32 of everything above
+} gba_cache_tag_t;
+_Static_assert(sizeof(gba_cache_tag_t) <= GBA_BLK, "tag must fit a sector");
+
+// CRC-32 (same as gba_pp_crc32, so it can check the image's crc), a table
+// per byte instead of bit by bit: the bitwise one takes ~0.6 s for the image.
+static uint32_t gba_crc_tab[256];
+static uint32_t gba_bench_crc32(uint32_t crc, const void *p, uint32_t len)
+{
+	if (!gba_crc_tab[1]) {
+		for (uint32_t i = 0; i < 256; i++) {
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+			gba_crc_tab[i] = c;
+		}
+	}
+	const uint8_t *b = p;
+	crc = ~crc;
+	while (len--) crc = (crc >> 8) ^ gba_crc_tab[(crc ^ *b++) & 0xFF];
+	return ~crc;
+}
 
 // The flash staging buffer must be SRAM (flash is programmed while the QMI,
 // which PSRAM also sits behind, is busy) and the boot heap can't be trusted
@@ -499,7 +544,7 @@ static gba_t *gba_bench_load(void)
 		const uint32_t blob_crc = gba_pp_crc32(0, gba_rt_table, (uint32_t)(gba_rt_end - (const uint8_t *)gba_rt_table));
 		if (f_read(&fil, &h, sizeof h, &br) != FR_OK || br != sizeof h || h.magic != GBA_PP_MAGIC ||
 		    h.version != GBA_PP_VERSION || h.base != XIP_BASE + GBA_SLOT_OFF || h.total_size != f_size(&fil) ||
-		    GBA_SLOT_OFF + h.total_size > GBA_FLASH_END) {
+		    GBA_SLOT_OFF + h.total_size > GBA_TAG_OFF) {
 			snprintf(gba_bench_msg, sizeof gba_bench_msg, "GBA/emerald.pp is not an image for this slot");
 			f_close(&fil);
 			goto out;
@@ -510,15 +555,25 @@ static gba_t *gba_bench_load(void)
 			goto out;
 		}
 		const uint32_t t0 = time_us_32();
-		img_blocks = gba_flash_from_file(&fil, 0, GBA_SLOT_OFF, h.total_size, stage);
+		// Already in the slot? The same header (it carries the CRC of the
+		// rest) and the slot's bytes match that CRC: then nothing is read off
+		// the card. Else the old path: read it all, rewrite what differs.
+		const bool cached = memcmp(slot, &h, sizeof h) == 0 && gba_pp_check(slot, h.total_size, 0) &&
+		                    gba_bench_crc32(0, slot + GBA_PP_HDR, h.total_size - GBA_PP_HDR) == h.crc;
+		if (!cached) img_blocks = gba_flash_from_file(&fil, 0, GBA_SLOT_OFF, h.total_size, stage);
 		f_close(&fil);
-		pp = gba_pp_check(slot, h.total_size, 1);
-		if (img_blocks < 0 || !pp) {
+		pp = img_blocks < 0 ? NULL : gba_pp_check(slot, h.total_size, 0);
+		if (pp && !cached && gba_bench_crc32(0, slot + GBA_PP_HDR, h.total_size - GBA_PP_HDR) != pp->crc) pp = NULL;
+		if (!pp) {
 			snprintf(gba_bench_msg, sizeof gba_bench_msg, "writing the image failed (%s)", img_blocks < 0 ? "SD read" : "CRC");
 			goto out;
 		}
-		GBA_INFO("image: %u KB, %d of %u sectors rewritten in %lu ms\n", (unsigned)(h.total_size / 1024),
-		       img_blocks, (unsigned)((h.total_size + GBA_BLK - 1) / GBA_BLK), (unsigned long)((time_us_32() - t0) / 1000));
+		if (cached)
+			GBA_INFO("image: %u KB, cached in flash (CRC checked, no SD read) in %lu ms\n", (unsigned)(h.total_size / 1024),
+			         (unsigned long)((time_us_32() - t0) / 1000));
+		else
+			GBA_INFO("image: %u KB, %d of %u sectors rewritten in %lu ms\n", (unsigned)(h.total_size / 1024),
+			         img_blocks, (unsigned)((h.total_size + GBA_BLK - 1) / GBA_BLK), (unsigned long)((time_us_32() - t0) / 1000));
 	}
 
 	// 2. the machine, hottest first so it gets the SRAM: gba_t (IWRAM = the
@@ -604,6 +659,42 @@ static gba_t *gba_bench_load(void)
 		}
 		uint32_t flash_at = (GBA_SLOT_OFF + pp->total_size + GBA_BLK - 1) & ~(GBA_BLK - 1);
 		const uint32_t t0 = time_us_32();
+		// The flash cache tag (gba_cache_tag_t): if it was made for this image
+		// and this ROM file and every chunk it names still checks out in
+		// flash, those chunks are used where they are, unread. Else it is
+		// erased before anything is written, and the full path runs.
+		const gba_cache_tag_t *old = (const gba_cache_tag_t *)(XIP_BASE + GBA_TAG_OFF);
+		bool cached = old->magic == GBA_TAG_MAGIC && old->version == GBA_TAG_VERSION &&
+		              old->self_crc == gba_bench_crc32(0, old, offsetof(gba_cache_tag_t, self_crc)) &&
+		              old->pp_crc == pp->crc && old->pp_size == pp->total_size && old->rom_size == fno.fsize &&
+		              old->rom_date == fno.fdate && old->rom_time == fno.ftime &&
+		              strncmp(old->rom_name, rom_name, sizeof old->rom_name) == 0 && old->flash_end >= flash_at &&
+		              old->flash_end <= GBA_TAG_OFF;
+		int n_cached = 0;
+		for (uint32_t c = 0; cached && c < 16; c++) {
+			if (!old->off[c]) continue;
+			if (c == 0 || old->len[c] != pp->rom_len[c] || old->off[c] < flash_at ||
+			    old->off[c] + old->len[c] > old->flash_end ||
+			    gba_bench_crc32(0, (const void *)(XIP_BASE + old->off[c]), old->len[c]) != old->crc[c])
+				cached = false;
+			n_cached++;
+		}
+		gba_cache_tag_t tag;
+		memset(&tag, 0, sizeof tag);
+		if (cached) {
+			memcpy(tag.off, old->off, sizeof tag.off);
+			memcpy(tag.len, old->len, sizeof tag.len);
+			memcpy(tag.crc, old->crc, sizeof tag.crc);
+			flash_at = old->flash_end;
+		} else {
+			n_cached = 0;
+			if (old->magic != 0xFFFFFFFFu) {   // not already erased
+				uint32_t ints = save_and_disable_interrupts();
+				flash_range_erase(GBA_TAG_OFF, GBA_BLK);
+				restore_interrupts(ints);
+			}
+		}
+		const uint32_t t_check = time_us_32() - t0;
 		// placement order: chunk 0 first (it must be in PSRAM: writable), then
 		// the rest largest first, each into the main PSRAM pool, else the
 		// explicit heap, else flash -- so the smaller chunks fill the gaps
@@ -621,6 +712,13 @@ static gba_t *gba_bench_load(void)
 		}
 		for (int k = 0; k < n_order; k++) {
 			const uint32_t c = order[k], len = map.len[c];
+			if (tag.off[c]) {   // in the flash cache, checked above
+				map.ptr[c] = (const uint8_t *)(XIP_BASE + tag.off[c]);
+				where[c] = 'C';
+				n_flash++;
+				kb_flash += len / 1024;
+				continue;
+			}
 			uint8_t *p = malloc(len);
 			where[c] = 'P';
 			if (!p) { p = psram_malloc(len); where[c] = 'X'; }
@@ -638,31 +736,50 @@ static gba_t *gba_bench_load(void)
 				kb_psram += len / 1024;
 			} else {
 				uint32_t span = (len + GBA_BLK - 1) & ~(GBA_BLK - 1);
-				int w = c == 0 || flash_at + span > GBA_FLASH_END ? -1
+				int w = c == 0 || flash_at + span > GBA_TAG_OFF ? -1
 				      : gba_flash_from_file(&fil, c * GBA_ROM_CHUNK, flash_at, len, stage);
 				if (w < 0) {   // chunk 0 must be writable (the cart GPIO bytes live in it)
 					snprintf(gba_bench_msg, sizeof gba_bench_msg, "no room for ROM chunk %lu (%lu KB; flash free %lu KB; chunks 0-F: %s)",
-					         (unsigned long)c, (unsigned long)(len / 1024), (unsigned long)((GBA_FLASH_END - flash_at) / 1024), where);
+					         (unsigned long)c, (unsigned long)(len / 1024), (unsigned long)((GBA_TAG_OFF - flash_at) / 1024), where);
 					f_close(&fil);
 					g = NULL;
 					goto out;
 				}
 				rom_blocks += w;
 				map.ptr[c] = (const uint8_t *)(XIP_BASE + flash_at);
+				tag.off[c] = flash_at;
+				tag.len[c] = len;
+				tag.crc[c] = gba_bench_crc32(0, map.ptr[c], len);   // from flash: also checks the write
 				flash_at += span;
 				n_flash++;
 				kb_flash += len / 1024;
 			}
 		}
 		f_close(&fil);
-		GBA_INFO("ROM %s: %d chunks (%lu KB) in PSRAM, %d (%lu KB) in flash (%d sectors rewritten), %lu ms\n"
-		         "chunks 0-F: %s (P PSRAM, X explicit heap, F flash) | PSRAM after: %lu of %lu KB, explicit %lu of %lu KB, "
-		         "flash free %lu KB\n",
-		         rom_name, n_psram, (unsigned long)kb_psram, n_flash, (unsigned long)kb_flash, rom_blocks,
+		// every chunk is in place: now the tag (skipped if it already says this)
+		tag.magic = GBA_TAG_MAGIC;
+		tag.version = GBA_TAG_VERSION;
+		tag.pp_crc = pp->crc;
+		tag.pp_size = pp->total_size;
+		tag.rom_size = fno.fsize;
+		tag.rom_date = fno.fdate;
+		tag.rom_time = fno.ftime;
+		snprintf(tag.rom_name, sizeof tag.rom_name, "%s", rom_name);
+		tag.flash_end = flash_at;
+		tag.self_crc = gba_bench_crc32(0, &tag, offsetof(gba_cache_tag_t, self_crc));
+		memset(stage, 0xFF, GBA_BLK);
+		memcpy(stage, &tag, sizeof tag);
+		const bool tag_written = gba_flash_block(GBA_TAG_OFF, stage, GBA_BLK);
+		GBA_INFO("ROM %s: %d chunks (%lu KB) in PSRAM, %d (%lu KB) in flash (%d from the flash cache, checked in %lu ms; "
+		         "%d sectors rewritten; tag %s), %lu ms\n"
+		         "chunks 0-F: %s (P PSRAM, X explicit heap, F flash written, C flash cache) | PSRAM after: %lu of %lu KB, "
+		         "explicit %lu of %lu KB, flash free %lu KB\n",
+		         rom_name, n_psram, (unsigned long)kb_psram, n_flash, (unsigned long)kb_flash, n_cached,
+		         (unsigned long)(t_check / 1000), rom_blocks, tag_written ? "written" : "unchanged",
 		         (unsigned long)((time_us_32() - t0) / 1000), where,
 		         (unsigned long)(sfe_mem_psram_used() / 1024), (unsigned long)(sfe_mem_psram_size() / 1024),
 		         (unsigned long)(psram_explicit_used() / 1024), (unsigned long)(psram_explicit_size() / 1024),
-		         (unsigned long)((GBA_FLASH_END - flash_at) / 1024));
+		         (unsigned long)((GBA_TAG_OFF - flash_at) / 1024));
 	}
 
 	// 4. reset and hook up the runtime
