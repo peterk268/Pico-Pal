@@ -1085,7 +1085,8 @@ restart_rom:
 	{
 		imu_set_accel(IMU_ODR_104_HZ, IMU_ACCEL_SCALE_4G);
 		gb_init_mbc7_accel(&gb, &mbc7_get_accel);
-		printf("MBC7 accelerometer enabled\n");
+		printf("MBC7 accelerometer enabled: %s (%s)\n", imu_accel_part_name(),
+		       imu_accel_part_measured() ? "measured" : "board flag");
 	}
 	else
 	{

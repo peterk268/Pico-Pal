@@ -8,6 +8,7 @@
  */
 
 #include <math.h>
+#include "board_rev.h"   /* BOARD_IMU_16G */
 
 #ifndef IMU_I2C_ADDRESS
 #define IMU_I2C_ADDRESS 0x6B
@@ -143,11 +144,17 @@
 #define IMU_D6D_IA                (1u << 6)  // orientation change detected
 
 /* ---------- Simple scale enums ---------- */
+/* Accel ranges are LOGICAL, not FS_XL register codes: the same code means a
+ * different range on the LSM6DSO32 and the LSM6DSO (see "Which accelerometer
+ * is fitted" below). imu_accel_fs_bits() turns one into the code for the part
+ * on this board. A range the part lacks is clamped to its nearest one. */
 typedef enum {
-    IMU_ACCEL_SCALE_4G  = 0b00,  // FS_XL = ±4 g
-    IMU_ACCEL_SCALE_8G  = 0b10,  // ±8 g
-    IMU_ACCEL_SCALE_16G = 0b11,  // ±16 g
-    IMU_ACCEL_SCALE_32G = 0b01   // ±32 g (LSM6DSO32-only)
+    IMU_ACCEL_SCALE_2G = 0,      // ±2 g  (LSM6DSO only; ±4 g on a DSO32)
+    IMU_ACCEL_SCALE_4G,          // ±4 g  -- what every feature here uses
+    IMU_ACCEL_SCALE_8G,          // ±8 g
+    IMU_ACCEL_SCALE_16G,         // ±16 g
+    IMU_ACCEL_SCALE_32G,         // ±32 g (LSM6DSO32 only; ±16 g on a DSO)
+    IMU_ACCEL_SCALE_COUNT
 } imu_accel_scale_t;
 
 typedef enum {
@@ -216,6 +223,174 @@ static inline int imu_read_regs(uint8_t reg, uint8_t *buf, size_t len) {
 }
 
 /* ============================================================
+ * Which accelerometer is fitted: LSM6DSO32 (±32 g) or LSM6DSO (±16 g)
+ *
+ * Both answer WHO_AM_I 0x6C and share the register map (so does the LSM6DSOX,
+ * which behaves as the DSO here), so the ID can't tell them apart. FS_XL can:
+ * every code is exactly TWICE the range on the DSO32.
+ *
+ *     FS_XL    00     01     10     11
+ *     DSO32   ±4 g  ±32 g  ±8 g  ±16 g
+ *     DSO     ±2 g  ±16 g  ±4 g  ±8 g
+ *
+ * So gravity gives it away. With FS_XL = 00, a device at rest reads 1 g as
+ * ~8197 counts on a DSO32 and ~16393 on a DSO.
+ *
+ * WHEN: never at boot. Only MBC7 tilt and the G-meter use readings in real g.
+ * Pocket, tilt D-pad and camera compare axes against each other, twist is the
+ * gyro, and the pedometer runs inside the chip, so they all work on either
+ * part. Those two are also the only imu_init() callers, so imu_init() runs the
+ * probe the first time one of them opens. The ~40 ms hides inside the ROM load
+ * or app open, and the verdict then holds until power-off. Until then
+ * BOARD_IMU_16G picks the code (on a mis-flagged DSO board the boot pedometer
+ * runs at ±2 g, which is ST's own reference setting for that chip).
+ *
+ * HOW: 416 Hz, FS_XL = 00, 2 settling samples thrown away, then 16 samples
+ * (~40 ms). It only decides when the device is still: every sample's |a|
+ * inside 0.80-1.25 g for exactly ONE of the two parts, and the spread between
+ * samples under 8%. The bands can't overlap (1.25 g on one part is 0.625 g on
+ * the other). A moving device gets no verdict, so a jolt can't pick the wrong
+ * part. BOARD_IMU_16G stands in and the next imu_init() tries again.
+ *
+ * Every caller asks for a LOGICAL range (IMU_ACCEL_SCALE_4G) and gets the code
+ * for the part that is fitted, so ±4 g = ~8192 counts/g on either chip and
+ * nothing downstream changes: MBC7 tilt, G-meter, tilt D-pad, camera, pocket
+ * and the pedometer all keep their tuning.
+ * ============================================================ */
+#define IMU_PART_LSM6DSO32        0   /* ±4/8/16/32 g */
+#define IMU_PART_LSM6DSO          1   /* ±2/4/8/16 g (and LSM6DSOX) */
+
+/* 1 = measure gravity to pick the part (~40 ms, once per power-on, at the first
+ * MBC7 launch / G-meter open; nothing at boot); 0 = trust BOARD_IMU_16G. */
+#ifndef IMU_PART_AUTODETECT
+#define IMU_PART_AUTODETECT       1
+#endif
+/* Serial debug: one line per probe with the mean |a|, spread and the verdict. */
+#ifndef IMU_PART_DEBUG
+#define IMU_PART_DEBUG            0
+#endif
+
+#define IMU_PART_PROBE_DISCARD    2         /* settling samples after the ODR/FS write */
+#define IMU_PART_PROBE_SAMPLES    16        /* ~38 ms at 416 Hz */
+#define IMU_PART_PROBE_TIMEOUT_US 100000ULL
+#define IMU_PART_1G_FS00_DSO32    8197.0f   /* 1 g at FS_XL=00 = 1 / 0.122 mg */
+#define IMU_PART_G_MIN            0.80f     /* still-device band, in g */
+#define IMU_PART_G_MAX            1.25f
+#define IMU_PART_STILL_SPREAD     0.08f     /* (max-min)/mean over the window */
+
+/* FS_XL code for each logical range, per part. A range the part lacks maps to
+ * its nearest one (±2 g on a DSO32 -> ±4 g, ±32 g on a DSO -> ±16 g). */
+static const uint8_t s_imu_fs_code[2][IMU_ACCEL_SCALE_COUNT] = {
+    /*                          2g    4g    8g    16g   32g */
+    [IMU_PART_LSM6DSO32] = { 0b00, 0b00, 0b10, 0b11, 0b01 },
+    [IMU_PART_LSM6DSO]   = { 0b00, 0b10, 0b11, 0b01, 0b01 },
+};
+/* ...and back: FS_XL code -> logical range. */
+static const uint8_t s_imu_fs_range[2][4] = {
+    [IMU_PART_LSM6DSO32] = { IMU_ACCEL_SCALE_4G, IMU_ACCEL_SCALE_32G,
+                             IMU_ACCEL_SCALE_8G, IMU_ACCEL_SCALE_16G },
+    [IMU_PART_LSM6DSO]   = { IMU_ACCEL_SCALE_2G, IMU_ACCEL_SCALE_16G,
+                             IMU_ACCEL_SCALE_4G, IMU_ACCEL_SCALE_8G },
+};
+
+static int8_t s_imu_part = -1;   /* -1 = no verdict yet */
+
+/* The part this board was built with, used until (or instead of) a verdict. */
+static inline int imu_accel_part_fallback(void) {
+    return BOARD_IMU_16G ? IMU_PART_LSM6DSO : IMU_PART_LSM6DSO32;
+}
+
+/* The part in use right now. Never touches the IMU: safe on hot paths. */
+static inline int imu_accel_part_current(void) {
+    return s_imu_part >= 0 ? s_imu_part : imu_accel_part_fallback();
+}
+
+static inline const char *imu_accel_part_name(void) {
+    return imu_accel_part_current() == IMU_PART_LSM6DSO ? "LSM6DSO +/-16g" : "LSM6DSO32 +/-32g";
+}
+
+/* True once gravity has decided the part (false = still on BOARD_IMU_16G). */
+static inline bool imu_accel_part_measured(void) {
+    return IMU_PART_AUTODETECT && s_imu_part >= 0;
+}
+
+/* One probe. Returns the part, or -1 when the device was moving / no data.
+ * Leaves CTRL1_XL as it found it, except that a running accel's FS code is
+ * re-encoded for the part just found, so its logical range is unchanged. */
+static inline int imu_accel_part_probe(void) {
+    uint8_t old_xl = 0, c3 = 0;
+    if (imu_read_reg(IMU_REG_CTRL1_XL, &old_xl) < 0) return -1;
+    if (imu_read_reg(IMU_REG_CTRL3_C, &c3) < 0) return -1;
+    imu_write_reg(IMU_REG_CTRL3_C, (uint8_t)(c3 | 0b01000100));    // BDU + auto-inc
+    imu_write_reg(IMU_REG_CTRL1_XL, (uint8_t)(IMU_ODR_416_HZ << 4)); // FS_XL=00, LPF2 off
+
+    float mn = 1e9f, mx = 0.0f, sum = 0.0f;
+    int seen = 0, got = 0;
+    uint64_t deadline = time_us_64() + IMU_PART_PROBE_TIMEOUT_US;
+    while (got < IMU_PART_PROBE_SAMPLES && time_us_64() < deadline) {
+        uint8_t st = 0;
+        if (imu_read_reg(IMU_REG_STATUS_REG, &st) < 0) break;
+        if (!(st & 0x01)) { busy_wait_us(300); continue; }        // XLDA: no new sample
+        uint8_t b[6];
+        if (imu_read_regs(IMU_REG_OUTX_L_A, b, 6) < 0) break;
+        if (++seen <= IMU_PART_PROBE_DISCARD) continue;
+        float x = (float)(int16_t)((b[1] << 8) | b[0]);
+        float y = (float)(int16_t)((b[3] << 8) | b[2]);
+        float z = (float)(int16_t)((b[5] << 8) | b[4]);
+        float m = sqrtf(x * x + y * y + z * z) / IMU_PART_1G_FS00_DSO32;  // in DSO32 g
+        if (m < mn) mn = m;
+        if (m > mx) mx = m;
+        sum += m;
+        got++;
+    }
+
+    int part = -1;
+    float mean = got ? sum / (float)got : 0.0f;
+    bool still = got == IMU_PART_PROBE_SAMPLES && (mx - mn) <= IMU_PART_STILL_SPREAD * mean;
+    if (still) {
+        // A DSO reads every g twice as big at the same code, so halve for it.
+        if (mn >= IMU_PART_G_MIN && mx <= IMU_PART_G_MAX)
+            part = IMU_PART_LSM6DSO32;
+        else if (mn >= 2.0f * IMU_PART_G_MIN && mx <= 2.0f * IMU_PART_G_MAX)
+            part = IMU_PART_LSM6DSO;
+    }
+
+    uint8_t restore = old_xl;
+    if (part >= 0 && (old_xl >> 4) != 0) {
+        // The accel was running with a code chosen for the fallback part.
+        uint8_t range = s_imu_fs_range[imu_accel_part_fallback()][(old_xl >> 2) & 3];
+        restore = (uint8_t)((old_xl & ~0x0C) | (s_imu_fs_code[part][range] << 2));
+    }
+    imu_write_reg(IMU_REG_CTRL1_XL, restore);
+
+#if IMU_PART_DEBUG
+    printf("[IMU] part probe: %d samples, |a| %.3f..%.3f (mean %.3f) DSO32-g, %s -> %s\n",
+           got, (double)(got ? mn : 0.0f), (double)mx, (double)mean,
+           still ? "still" : "moving",
+           part == IMU_PART_LSM6DSO ? "LSM6DSO +/-16g" :
+           part == IMU_PART_LSM6DSO32 ? "LSM6DSO32 +/-32g" : "no verdict");
+#endif
+    return part;
+}
+
+/* Measure the part if there's no verdict yet (~40 ms of I2C). Only imu_init()
+ * calls this, i.e. MBC7 launch / G-meter open. */
+static inline void imu_accel_part_detect(void) {
+#if IMU_PART_AUTODETECT
+    if (s_imu_part >= 0) return;
+    int p = imu_accel_part_probe();
+    if (p >= 0) s_imu_part = (int8_t)p;
+#endif
+}
+
+/* FS_XL code (2 bits, before the << 2) for a logical range on this board.
+ * Never touches the IMU. */
+static inline uint8_t imu_accel_fs_bits(imu_accel_scale_t scale) {
+    if ((unsigned)scale >= IMU_ACCEL_SCALE_COUNT) scale = IMU_ACCEL_SCALE_4G;
+    return s_imu_fs_code[imu_accel_part_current()][scale];
+}
+
+/* ============================================================
  * Core setup / basic config
  * ============================================================ */
 
@@ -238,8 +413,8 @@ static inline void imu_basic_config(void) {
     // bit3 SIM=0, bit2 IF_INC=1, bit1 I2C_DISABLE=0, bit0 SW_RESET=0
     imu_write_reg(IMU_REG_CTRL3_C, 0b01000100);
 
-    // accel: ODR=104 Hz, FS=±4g (2 bits), LPF2 disabled
-    uint8_t ctrl1_xl = (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2);
+    // accel: ODR=104 Hz, FS=±4g (code depends on the part), LPF2 disabled
+    uint8_t ctrl1_xl = (IMU_ODR_104_HZ << 4) | (imu_accel_fs_bits(IMU_ACCEL_SCALE_4G) << 2);
     imu_write_reg(IMU_REG_CTRL1_XL, ctrl1_xl);
 
     // gyro: ODR=104 Hz, FS=±2000 dps
@@ -265,6 +440,7 @@ static inline bool imu_init(void) {
     if (!imu_check_whoami()) {
         return false;
     }
+    imu_accel_part_detect();   // before the range is written: MBC7/G-meter need real g
     imu_basic_config();
     return true;
 }
@@ -275,10 +451,11 @@ static inline bool imu_init(void) {
 
 /* Set accelerometer ODR and scale (FS_XL). */
 static inline void imu_set_accel(imu_odr_t odr, imu_accel_scale_t scale) {
+    uint8_t fs = imu_accel_fs_bits(scale);
     uint8_t v = 0;
     imu_read_reg(IMU_REG_CTRL1_XL, &v);
-    v &= 0b00001110;                 // keep LPF2 bit + reserved
-    v |= ((uint8_t)odr << 4) | ((uint8_t)scale << 2);
+    v &= 0b00000010;                 // keep LPF2 only; ODR + FS are replaced
+    v |= ((uint8_t)odr << 4) | (uint8_t)(fs << 2);
     imu_write_reg(IMU_REG_CTRL1_XL, v);
 }
 
@@ -291,11 +468,17 @@ static inline void imu_set_gyro(imu_odr_t odr, imu_gyro_scale_t scale) {
     imu_write_reg(IMU_REG_CTRL2_G, v);
 }
 
-/* Get accel LSB → m/s² scale for given FS */
+/* Get accel LSB → m/s² scale for given FS. A range's sensitivity is the same
+ * on both parts (±4 g = 0.122 mg/LSB on DSO and DSO32); only the clamp for a
+ * range the part lacks differs. Never touches the IMU. */
 static inline float imu_accel_lsb_to_ms2(imu_accel_scale_t scale) {
+    int part = imu_accel_part_current();
+    if (part == IMU_PART_LSM6DSO32 && scale == IMU_ACCEL_SCALE_2G)  scale = IMU_ACCEL_SCALE_4G;
+    if (part == IMU_PART_LSM6DSO   && scale == IMU_ACCEL_SCALE_32G) scale = IMU_ACCEL_SCALE_16G;
     // Datasheet sensitivity in mg/LSB, then * 9.80665 / 1000
     switch (scale) {
-        case IMU_ACCEL_SCALE_4G:  return 0.00980665f * 0.122f;  // 122 mg/LSB
+        case IMU_ACCEL_SCALE_2G:  return 0.00980665f * 0.061f;  // 0.061 mg/LSB
+        case IMU_ACCEL_SCALE_4G:  return 0.00980665f * 0.122f;
         case IMU_ACCEL_SCALE_8G:  return 0.00980665f * 0.244f;
         case IMU_ACCEL_SCALE_16G: return 0.00980665f * 0.488f;
         case IMU_ACCEL_SCALE_32G: return 0.00980665f * 0.976f;
@@ -729,7 +912,7 @@ static inline bool imu_pocket_ensure_ready(void) {
     imu_write_reg(IMU_REG_CTRL3_C, 0b01000100);
     { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
       if ((xl >> 4) == 0)
-          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (imu_accel_fs_bits(IMU_ACCEL_SCALE_4G) << 2)); }
 
     // 6D orientation angle threshold; D4D_EN=0 -> full 6D (all six faces).
     // TAP_THS_6D bits[6:5] are the 6D angle; bits[4:0] are the Z-axis hardware
@@ -969,7 +1152,7 @@ static inline bool imu_cam_ensure_ready(void) {
     imu_write_reg(IMU_REG_CTRL3_C, (uint8_t)(v | 0b01000100));   // BDU + auto-inc
     { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
       if ((xl >> 4) == 0)
-          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_ODR_104_HZ << 4) | (imu_accel_fs_bits(IMU_ACCEL_SCALE_4G) << 2)); }
     s_imu_cam_ready = true;
     return true;
 }
@@ -1320,11 +1503,13 @@ static inline bool imu_pedo_ensure_ready(void) {
       imu_write_reg(IMU_REG_CTRL3_C, (uint8_t)(c3 | 0b01000100)); }
 
     // Accel: match the ST pedometer reference (26 Hz) if it's currently off.
-    // Never DOWNGRADE a running game's accel (MBC7 owns it at 104 Hz). FS stays
-    // ±4g — the DSO32 minimum (the reference's ±2g doesn't exist on DSO32).
+    // Never DOWNGRADE a running game's accel (MBC7 owns it at 104 Hz). FS is ±4g
+    // on either part: the DSO32 minimum (no ±2g there), and kept on a plain DSO
+    // too so the debounce tuned on the DSO32 carries over unchanged. At boot the
+    // part comes from BOARD_IMU_16G: the gravity probe waits for imu_init().
     { uint8_t xl = 0; imu_read_reg(IMU_REG_CTRL1_XL, &xl);
       if ((xl >> 4) == 0)
-          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_PEDO_ACCEL_ODR << 4) | (IMU_ACCEL_SCALE_4G << 2)); }
+          imu_write_reg(IMU_REG_CTRL1_XL, (IMU_PEDO_ACCEL_ODR << 4) | (imu_accel_fs_bits(IMU_ACCEL_SCALE_4G) << 2)); }
 
     imu_emb_bank(true);
     // Advanced pedometer = pedo_en + pedo_adv_en both set.
@@ -1358,16 +1543,15 @@ static inline bool imu_pedo_ensure_ready(void) {
     imu_read_reg(IMU_REG_CTRL1_XL, &xl);
     imu_read_reg(IMU_REG_CTRL3_C, &c3);
     imu_read_reg(IMU_REG_FUNC_CFG_ACCESS, &fca);   // should read back 0x00 (user bank)
-    // Read the accel to identify the chip's full scale. Hold the device STILL &
-    // FLAT: the magnitude ~= 1 g, and LSB/g tells us the FS -> which chip:
-    //   |mag| ~16384 -> +/-2g (plain LSM6DSO, we're already most-sensitive)
-    //   |mag|  ~8192 -> +/-4g (LSM6DSO32 minimum, +/-2g impossible)
+    // Accel is at ±4g on either part, so held still |a| should be ~8192 (mag2
+    // ~6.7e7). ~16384 or ~4096 means the part verdict is wrong.
     int16_t ax = 0, ay = 0, az = 0;
     imu_read_accel_raw(&ax, &ay, &az);
     long mag = (long)(( (long)ax*ax + (long)ay*ay + (long)az*az ));
     printf("[PEDO] enabled: EMB_FUNC_EN_A=0x%02X (want PEDO_EN bit3=0x08) EMB_FUNC_EN_B=0x%02X (want ADV bit4=0x10) "
-           "CTRL1_XL=0x%02X CTRL3_C=0x%02X FUNC_CFG=0x%02X debounce=%d | accel raw x=%d y=%d z=%d mag2=%ld\n",
-           ra, rb, xl, c3, fca, (int)IMU_PEDO_DEBOUNCE, ax, ay, az, mag);
+           "CTRL1_XL=0x%02X CTRL3_C=0x%02X FUNC_CFG=0x%02X debounce=%d | accel raw x=%d y=%d z=%d mag2=%ld | %s (%s)\n",
+           ra, rb, xl, c3, fca, (int)IMU_PEDO_DEBOUNCE, ax, ay, az, mag,
+           imu_accel_part_name(), imu_accel_part_measured() ? "measured" : "board flag");
 #endif
 
     s_imu_pedo_ready = true;

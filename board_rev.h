@@ -257,6 +257,20 @@
 #define BOARD_DPI_ALT_SYNC_ORDER 0
 #endif
 
+/* 1 = the accelerometer fitted is the +/-16 g LSM6DSO (or LSM6DSOX).
+ * 0 = the +/-32 g LSM6DSO32, which every board so far carries.
+ * Both answer WHO_AM_I 0x6C and share one register map, but each FS_XL code
+ * is TWICE the range on the DSO32. With the wrong part every reading in g
+ * comes out at half or double size: MBC7 tilt and the G-meter. Pocket, tilt
+ * D-pad, camera and twist only use ratios or the gyro, so they work either way.
+ * imu.h also measures gravity to pick the part (IMU_PART_AUTODETECT, on): once
+ * per power-on, ~40 ms at the first MBC7 launch or G-meter open, never at boot.
+ * This flag is what everything runs on until then, and the answer whenever the
+ * device was moving too much to tell (or with IMU_PART_AUTODETECT 0). */
+#ifndef BOARD_IMU_16G
+#define BOARD_IMU_16G 0
+#endif
+
 /* pico-extras' scanvideo.c is its own translation unit and never includes this
  * file directly; it sees this through pico/config.h, which CMakeLists.txt makes
  * include board_rev.h (PICO_CONFIG_HEADER_FILES). That is what keeps the PIO
