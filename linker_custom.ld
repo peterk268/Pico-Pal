@@ -61,6 +61,7 @@ SECTIONS
         *(.rodata.vinyl_disc_* .rodata.cd_disc_* .rodata.cassette_cog_* .rodata.cassette_shell_img*)
         *(.rodata.launcher_*_png)
         *(.rodata.startup_chime_pcm)
+        *(.rodata.alarm_chime_mp3)
         *(.rodata.esp_link_*_bin)
         . = ALIGN(4096);
         __flash_assets_end = .;

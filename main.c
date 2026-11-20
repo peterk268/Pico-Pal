@@ -93,6 +93,7 @@
 // After settings_app.h (run_prefs_submenu + the forward declaration it calls):
 // Settings > Archive.
 #include "archive.h"
+#include "alarm_sounds.h"   /* alarm Sound / Sleep Sound picker; needs archive.h's arc_scan */
 // After sd.h (PNG decoder, bars, launcher enum) + in_game_menu.h (pressed_edge):
 // the home-screen Photo Viewer app.
 #include "photo_viewer.h"
