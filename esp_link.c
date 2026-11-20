@@ -3880,6 +3880,41 @@ esp_loader_error_t esp_link_flash_image(const uint8_t *img, uint32_t len, uint32
 /* --------------------------------------------------------- bring-up test */
 
 #if ESP_LINK_BRINGUP_TEST
+#include "ext/esp-serial-flasher/private_include/md5_hash.h"   /* MD5Init/Update/Final (MD5_ENABLED) */
+
+/* Are the embedded images in RP2350 flash still byte-for-byte what CMake
+ * embedded? Checked before the ESP is put into download mode, every time.
+ * Today nothing else writes those sectors, but the plan is to let other data
+ * (Emerald's ROM chunks) reuse the app image's flash once the ESP runs that
+ * version -- and a single failed GET_INFO already counts as "needs update", so
+ * without this a link glitch would flash whatever is there now and brick the
+ * ESP app. On a mismatch the ESP is left exactly as it is. ~1.5 MB of MD5:
+ * tens of ms, only on an install/update. */
+static bool esp_link_images_intact(void)
+{
+    const struct { const uint8_t *img; uint32_t len; const uint8_t *md5; const char *name; } imgs[] = {
+        { esp_link_bootloader_bin, esp_link_bootloader_bin_size, esp_link_bootloader_bin_md5, "bootloader"      },
+        { esp_link_parttable_bin,  esp_link_parttable_bin_size,  esp_link_parttable_bin_md5,  "partition-table" },
+        { esp_link_testapp_bin,    esp_link_testapp_bin_size,    esp_link_testapp_bin_md5,    "app"             },
+    };
+    for (size_t i = 0; i < sizeof(imgs) / sizeof(imgs[0]); ++i) {
+        if (imgs[i].len == 0) continue;   /* not embedded: the callers check the sizes they need */
+        struct MD5Context ctx;
+        uint8_t digest[16];
+        MD5Init(&ctx);
+        MD5Update(&ctx, imgs[i].img, imgs[i].len);
+        MD5Final(digest, &ctx);
+        if (memcmp(digest, imgs[i].md5, sizeof digest) != 0) {
+            printf("[esp_link] *** EMBEDDED %s IMAGE IS NOT INTACT - NOT FLASHING ***\n"
+                   "  its bytes in RP2350 flash no longer match the MD5 stamped at build\n"
+                   "  time. The ESP is left as it is; reflash the RP2350 firmware to\n"
+                   "  restore the image.\n", imgs[i].name);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Full first-install for a blank ESP: bootloader + partition-table + app in one
  * strap-entered download session, then reset to run. Needs all three embedded
  * images (CMake). App-only would not boot on a truly blank chip. */
@@ -3890,6 +3925,9 @@ static esp_loader_error_t esp_link_first_install(void)
         esp_link_testapp_bin_size    == 0) {
         printf("[esp_link] first-install needs all 3 images embedded (bootloader/\n"
                "  parttable/app) - build esp32/esp-link then re-run cmake.\n");
+        return ESP_LOADER_ERROR_INVALID_PARAM;
+    }
+    if (!esp_link_images_intact()) {
         return ESP_LOADER_ERROR_INVALID_PARAM;
     }
 
@@ -4111,6 +4149,14 @@ void esp_link_bringup_test(void)
                    ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
         }
         (void)img_ver;
+    }
+
+    /* Before the strap: never send the ESP an image that isn't what CMake
+     * embedded (esp_link_images_intact). */
+    if (!esp_link_images_intact()) {
+        printf("[esp_link] continuing with the ESP as-is (running %u.%u).\n", pre_major, pre_minor);
+        printf("===== ESP-LINK BRING-UP TEST DONE =====\n\n");
+        return;
     }
 
     printf("[esp_link] flashing image (%lu bytes) to offset 0x%lx ...\n",
