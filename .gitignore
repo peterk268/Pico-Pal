@@ -34,3 +34,6 @@ __pycache__
 
 # GG / SMS test files (tools/gg_host/run_tests.sh; fetched, not ours)
 /GG/tests/
+
+# Campaign video sources + renders (large media, not for git)
+campaign_video/
