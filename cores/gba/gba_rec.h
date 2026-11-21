@@ -144,6 +144,7 @@ typedef struct {
 	uint32_t host_base;              /* address code[0] runs at */
 	uint32_t helper[REC_H_COUNT];    /* run addresses of the helpers */
 	uint32_t idle_pc;                /* handed to the interpreter (idle-loop halt) */
+	uint32_t twait_pc;               /* handed to the interpreter (timer wait, gba.h) */
 
 	/* outputs */
 	uint8_t *code;

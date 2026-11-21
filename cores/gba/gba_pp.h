@@ -25,7 +25,8 @@
 #include "gba_rec.h"
 
 #define GBA_PP_MAGIC   0x4D455050u   /* "PPEM" */
-#define GBA_PP_VERSION 2   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page */
+#define GBA_PP_VERSION 3   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
+                            * 3: twait_pc (the timer wait, gba.h) */
 #define GBA_PP_HDR     512u
 #define GBA_PP_CKPT_ONLY 0x80000000u /* dispatch-hash key flag */
 
@@ -45,6 +46,7 @@ typedef struct {
 	uint32_t code_off, code_len;
 	uint32_t disp_off, disp_slots;
 	uint32_t idle_pc;
+	uint32_t twait_pc;      /* the timer wait's head (gba.h): an interpreter stub, 0 = none */
 	uint32_t nseg;
 	gba_pp_seg_t seg[REC_MAX_SEG];
 	uint32_t rom_len[16];   /* the ROM's stored chunks (gba_rom_map_t), whole 64 KB pages */

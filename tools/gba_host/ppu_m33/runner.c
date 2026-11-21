@@ -19,13 +19,32 @@ typedef struct { uint32_t lo, hi; char name[64]; uint64_t n; } sym_t;
 static sym_t syms[512];
 static int nsyms;
 static uint64_t count;
+/* PPU_M33_HOT=function: also count each instruction of that function, and
+ * print the busiest ones (addresses to look up in the disassembly) */
+static uint32_t hot_lo, hot_hi;
+static uint64_t *hot_n;
 
 static void on_code(uc_engine *uc, uint64_t addr, uint32_t size, void *u) {
 	(void) uc; (void) size; (void) u;
 	++count;
+	if (hot_n && addr >= hot_lo && addr < hot_hi) ++hot_n[(addr - hot_lo) / 2];
 	for (int i = 0; i < nsyms; ++i) {
 		if (addr >= syms[i].lo && addr < syms[i].hi) { ++syms[i].n; return; }
 	}
+}
+
+static void hot_report(void) {
+	if (!hot_n) return;
+	const uint32_t n = (hot_hi - hot_lo) / 2;
+	printf("    busiest instructions of %s (address: count):\n", getenv("PPU_M33_HOT"));
+	for (int k = 0; k < 40; ++k) {
+		uint32_t best = 0;
+		for (uint32_t i = 1; i < n; ++i) if (hot_n[i] > hot_n[best]) best = i;
+		if (!hot_n[best]) break;
+		printf("      %08x: %llu\n", hot_lo + 2 * best, (unsigned long long) hot_n[best]);
+		hot_n[best] = 0;
+	}
+	memset(hot_n, 0, n * sizeof(uint64_t));
 }
 
 static uint8_t *readf(const char *p, size_t *n) {
@@ -68,6 +87,14 @@ int main(int argc, char **argv) {
 		}
 	}
 	if (sf) fclose(sf);
+	const char *hot = getenv("PPU_M33_HOT");
+	for (int i = 0; hot && i < nsyms; ++i) {
+		if (!strcmp(syms[i].name, hot)) {
+			hot_lo = syms[i].lo;
+			hot_hi = syms[i].hi;
+			hot_n = calloc((hot_hi - hot_lo) / 2 + 1, sizeof(uint64_t));
+		}
+	}
 	uint32_t setup = (uint32_t) strtoul(argv[3], 0, 16), frame = (uint32_t) strtoul(argv[4], 0, 16);
 	uint32_t fbfn = (uint32_t) strtoul(argv[5], 0, 16);
 	uc_engine *uc;
@@ -114,6 +141,7 @@ int main(int argc, char **argv) {
 			if (syms[s].n * 100 >= count)
 				printf("    %-28s %6.2f M  %4.1f%%\n", syms[s].name, syms[s].n / 1e6, 100.0 * syms[s].n / count);
 		}
+		hot_report();
 		total += count;
 		++frames;
 	}

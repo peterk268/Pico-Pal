@@ -309,6 +309,17 @@ typedef struct gba {
 	uint32_t idle_pc;
 	uint8_t  idle_waited;         /* halted at idle_pc; next arrival runs the loop once */
 
+	/* Timer wait (gba_cpu.c, twait): a busy-wait polling a timer's count,
+	 * `ldrh r0, [r4]; cmp r0, #imm; bls <itself>` (Emerald's AgbRFU_checkID
+	 * looking for a wireless adapter, ~2 ms a lap of 32 ticks, at boot and on
+	 * CONTINUE). At its head the interpreter charges every lap that would read
+	 * the same count in one go: exact. 0 = off. The .pp image carries it. */
+	uint32_t twait_pc;
+	uint64_t twait_t;             /* when the last lap started (absolute cycles) */
+	uint64_t twait_slice;         /* g->cycles then: the slice it started in */
+	uint32_t twait_v;             /* the count that lap read */
+	uint64_t twait_skipped;       /* laps charged without running them (stats) */
+
 	/* Checkpoint mode (the recompiler's timing model, docs/gba-emerald.md
 	 * section 9). Translated code only stops, takes IRQs and halts at
 	 * checkpoints: function entries, loop heads, recipe entries. With

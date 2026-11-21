@@ -324,7 +324,7 @@ static int native_ready(gba_t *g, uint32_t pc_t) {
 		g->native_skip_pc = 0;
 		return 0;
 	}
-	int ok = (pc_t & ~1u) != rec.idle_pc && gba_rec_lookup(&rec, pc_t) != 0;
+	int ok = (pc_t & ~1u) != rec.idle_pc && (pc_t & ~1u) != rec.twait_pc && gba_rec_lookup(&rec, pc_t) != 0;
 	if (ok && tracing(g)) trace_ckpt(g, pc_t);
 	return ok;
 }
@@ -338,7 +338,8 @@ static void insn_trace(gba_t *g, uint32_t pc_t, int cost) {
 
 /* reference run with tracing: log the same checkpoints, never go native */
 static int trace_only_ready(gba_t *g, uint32_t pc_t) {
-	if (tracing(g) && (pc_t & ~1u) != rec.idle_pc && gba_rec_lookup(&rec, pc_t)) trace_ckpt(g, pc_t);
+	if (tracing(g) && (pc_t & ~1u) != rec.idle_pc && (pc_t & ~1u) != rec.twait_pc && gba_rec_lookup(&rec, pc_t))
+		trace_ckpt(g, pc_t);
 	return 0;
 }
 
@@ -584,6 +585,7 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 		for (int h = 0; h < REC_H_COUNT; ++h) rec.helper[h] = HELPERS + REC_HELPER_STRIDE * (uint32_t) (h + 1) - 4;
 	}
 	rec.idle_pc = g->idle_pc;
+	rec.twait_pc = g->twait_pc;
 	if (gba_rec_translate(&rec)) {
 		fprintf(stderr, "translation failed\n");
 		return -1;

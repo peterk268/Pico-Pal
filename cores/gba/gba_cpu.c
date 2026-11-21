@@ -818,6 +818,65 @@ int gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb) {
 	return 1;  /* untranslated code: every instruction, as the plain interpreter */
 }
 
+/* ---------------------------------------------------------------- timer wait */
+/* gba.h, twait_pc: Emerald's AgbRFU_checkID polls `while (TMxCNT_L < 32);`
+ * as three instructions that branch back to themselves (r4 = &TMxCNT_L, prescaler
+ * 1024), ~2 ms a lap of 32 ticks, again and again at boot and on CONTINUE;
+ * polled lap by lap it ran slower than real time and the sound starved.
+ *
+ * A lap reads the count at its start (the LDRH reads before its cycles are
+ * charged) and changes nothing but r0 and the flags, which every lap rewrites
+ * the same way for the same count. So once a lap has read count v and looped,
+ * every lap that starts before the count's next tick reads v and loops too:
+ * charging them in one go is exactly what running them would do. Safe because
+ *  - the laps skipped fit in the slice with budget to spare: the slice ends at
+ *    the next timer event, so nothing in them overflows or raises an IRQ, and
+ *    every budget check they'd have made passes;
+ *  - no IRQ is pending (one would be taken at the loop head, a checkpoint);
+ *  - a lap's cycles are measured, not assumed, between two arrivals in the
+ *    same slice (same count): nothing but the lap's three instructions runs
+ *    there. Across a slice boundary the scheduler may have charged more (a
+ *    sound FIFO refill DMA stalls the bus ~20 cycles), and a lap measured
+ *    across one charged laps at the wrong cost. Anything else -- the first
+ *    lap, a new slice, a return from an IRQ handler -- just records. */
+static const uint32_t twait_prescale[4] = { 1, 64, 256, 1024 };
+static void GBA_HOT(twait)(gba_t *g) {
+	if (gba_read16(g, g->twait_pc) != 0x8820 || gba_read16(g, g->twait_pc + 2) != 0x281F ||
+	    gba_read16(g, g->twait_pc + 4) != 0xD9FC) {
+		return;   /* not the loop this was written for */
+	}
+	const uint32_t a = R[4];
+	if ((a & ~0xCu) != 0x04000100u) return;
+	const gba_timer_t *t = &g->timer[(a >> 2) & 3u];
+	if (!(t->cnt & 0x80) || (t->cnt & 0x04)) return;   /* stopped (fixed count) or count-up */
+	const uint32_t p = twait_prescale[t->cnt & 3];
+	int32_t done = g->slice_len - g->run_budget;
+	uint32_t acc = t->accum + (done > g->slice_synced ? (uint32_t) (done - g->slice_synced) : 0u);
+	uint32_t v = t->counter + acc / p;
+	uint64_t now = g->cycles + (uint64_t) done;
+	const uint64_t lap = now - g->twait_t;
+	if (g->twait_t && g->twait_slice == g->cycles && lap > 0 && lap <= 64 && v == g->twait_v && v < 0x10000u &&
+	    !gba_irq_pending(g) && !g->insn_hook) {
+		const uint32_t to_tick = p - acc % p;                  /* cycles until the count changes */
+		uint32_t n = (to_tick + (uint32_t) lap - 1) / (uint32_t) lap;   /* laps that start before it */
+		const uint32_t cap = (uint32_t) (g->run_budget - 1) / (uint32_t) lap;
+		if (n > cap) n = cap;
+		if (n) {
+			g->run_budget -= (int32_t) (n * lap);
+			g->instructions += 3u * n;
+			g->instr_where[0] += 3u * n;   /* Thumb ROM */
+			g->twait_skipped += n;
+			done = g->slice_len - g->run_budget;
+			acc = t->accum + (done > g->slice_synced ? (uint32_t) (done - g->slice_synced) : 0u);
+			v = t->counter + acc / p;
+			now = g->cycles + (uint64_t) done;
+		}
+	}
+	g->twait_t = now;   /* the lap about to run: when it starts, in which slice, what it reads */
+	g->twait_slice = g->cycles;
+	g->twait_v = v;
+}
+
 int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 	(void) cycles;
 	for (;;) {
@@ -842,6 +901,8 @@ int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 					break;
 				}
 				g->idle_waited = 0;
+			} else if (g->twait_pc && pc == g->twait_pc && thumb) {
+				twait(g);   /* the loop runs here, never native */
 			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
 				g->want_native = 1;
 				break;

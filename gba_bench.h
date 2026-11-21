@@ -849,6 +849,7 @@ static gba_t *gba_bench_load(void)
 	gba_set_rom_map(g, &map);
 	gba_reset(g, NULL, 16u << 20);
 	g->idle_pc = pp->idle_pc;
+	g->twait_pc = pp->twait_pc;   // the RFU timer wait, charged lap-free (gba.h)
 	{   // your battery save, GBA/*.sav (the 128 KB flash chip), so Continue works.
 		// Read only: nothing is written back to the card.
 		DIR dir;
@@ -973,7 +974,7 @@ static void gba_bench_run(void)
 #endif
 
 	uint32_t frames = 0, sum = 0, max = 0, ppu = 0, window_start = time_us_32();
-	uint64_t entries0 = 0, slow0 = 0, tpeek0 = 0;
+	uint64_t entries0 = 0, slow0 = 0, tpeek0 = 0, twait0 = 0;
 	uint16_t keys = 0;
 	uint32_t window = 0, waits0 = 0, over0 = 0, core1_0 = 0;
 	uint32_t reports = 0, print_us = 0;      // print_us: how long the last report took to print
@@ -1100,13 +1101,15 @@ static void gba_bench_run(void)
 		const uint32_t avg = sum / frames;
 		const bool on1 = g->ppu_defer != NULL;
 		printf("[GBA bench] === PPU on %s === frame avg %lu us max %lu us of 16735 (%lu%%) -> ~%lu fps uncapped | "
-		       "PPU %lu us, game %lu us | per frame: %lu native entries, %lu slow calls, %lu fast timer reads | %s\n",
+		       "PPU %lu us, game %lu us | per frame: %lu native entries, %lu slow calls, %lu fast timer reads, %lu "
+		       "timer-wait laps skipped | %s\n",
 		       on1 ? "core1" : "core0", (unsigned long)avg, (unsigned long)max, (unsigned long)(avg * 100u / 16735u),
 		       (unsigned long)(avg ? 1000000u / avg : 0), (unsigned long)(ppu / frames),
 		       (unsigned long)((sum - ppu) / frames),
 		       (unsigned long)((gba_bench_rt.st.entries - entries0) / frames),
 		       (unsigned long)((gba_bench_rt.st.slow - slow0) / frames),
-		       (unsigned long)((gba_bench_rt.st.tpeek - tpeek0) / frames), gba_bench_msg);
+		       (unsigned long)((gba_bench_rt.st.tpeek - tpeek0) / frames),
+		       (unsigned long)((g->twait_skipped - twait0) / frames), gba_bench_msg);
 		if (on1) {
 			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
 #if GBA_BENCH_DISPLAY
@@ -1180,6 +1183,7 @@ static void gba_bench_run(void)
 		entries0 = gba_bench_rt.st.entries;
 		slow0 = gba_bench_rt.st.slow;
 		tpeek0 = gba_bench_rt.st.tpeek;
+		twait0 = g->twait_skipped;
 		waits0 = gba_bench_defer->waits;
 		over0 = gba_bench_defer->overflows;
 		core1_0 = gba_core1_cyc;

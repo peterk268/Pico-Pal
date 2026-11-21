@@ -184,7 +184,8 @@ static int GBA_HOT(native_ready)(gba_t *g, uint32_t pc_t) {
 		g->native_skip_pc = 0;
 		return 0;
 	}
-	return (pc_t & ~1u) != rt->pp->idle_pc && gba_pp_lookup(rt->pp, rt->img, pc_t) != 0;
+	return (pc_t & ~1u) != rt->pp->idle_pc && (pc_t & ~1u) != rt->pp->twait_pc &&
+	       gba_pp_lookup(rt->pp, rt->img, pc_t) != 0;
 }
 
 static int32_t GBA_HOT(rt_run)(gba_t *g, int32_t cycles) {
