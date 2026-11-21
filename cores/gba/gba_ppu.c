@@ -58,6 +58,13 @@ static inline uint16_t pal16(const gba_t *g, uint32_t i) {
 	memcpy(&v, g->pal + i * 2, 2);
 	return (uint16_t) (v & 0x7FFF);
 }
+/* colour idx of a 16-colour bank (bank = pal + 32 * n): pal16 with the bank's
+ * address taken once per tile instead of per pixel */
+static inline uint16_t bank16(const uint8_t *bank, uint32_t idx) {
+	uint16_t v;
+	memcpy(&v, bank + idx * 2, 2);
+	return (uint16_t) (v & 0x7FFF);
+}
 static inline uint16_t vram16(const gba_t *g, uint32_t a) {
 	uint16_t v;
 	memcpy(&v, g->vram + a, 2);
@@ -71,21 +78,43 @@ static inline uint32_t vram32(const gba_t *g, uint32_t a) {
 
 /* ---------------------------------------------------------------- BGs */
 /* Paint one opaque pixel of a layer onto the compose stack (top: the output
- * row). TWO keeps the layer underneath; WIN applies the window mask. Both are
- * constants at every call site, so each painter below compiles four ways. */
+ * row). TWO keeps the layer underneath; WIN applies the window mask (both
+ * constants at every call site, so each painter compiles several ways); chk
+ * (front to back, below) skips a pixel a front layer already has. */
 #define PAINT(x, c, lp) do { \
 	if (WIN && !(win_mask[x] & bit)) break; \
+	if (chk && top_lp[x] != LP_BACKDROP) break; \
 	if (TWO) { sec_c[x] = top[x]; sec_lp[x] = top_lp[x]; } \
 	top[x] = (uint16_t) (c); \
 	top_lp[x] = (lp); \
 } while (0)
 
+/* Front to back (lines that can't blend: paint_bgs_1). The frontmost opaque,
+ * window-visible pixel wins either way, so painting front to back and
+ * skipping pixels already taken gives the same row as painting back to front
+ * and overwriting -- without painting the ~2.2x the overworld's layers
+ * overlap (the bottom one is fully opaque and mostly hidden). top_lp still
+ * at LP_BACKDROP = no layer has the pixel yet (a BG's lp is at most 0x33). A
+ * text span 8 pixels wide that's all taken costs no map or tile fetch. */
+#define LP_FREE4 (LP_BACKDROP * 0x01010101u)
+static inline int lp_any_free(uint32_t four) {   /* a byte of four == LP_BACKDROP */
+	uint32_t v = four ^ LP_FREE4;
+	return ((v - 0x01010101u) & ~v & 0x80808080u) != 0;
+}
+static inline int row4_opaque(uint32_t row) {    /* no 0 nibble: all 8 pixels opaque */
+	return ((row - 0x11111111u) & ~row & 0x88888888u) == 0;
+}
+
 /* Text BG without mosaic: one map entry and one tile row per 8-pixel span;
  * transparent pixels paint nothing, so an empty tile row costs nothing per
  * pixel. Same addresses and out-of-VRAM rules as render_text_bg (map entry
- * past 64 KB: transparent; tile data past 64 KB: index 0). */
-static inline __attribute__((always_inline)) void paint_text(gba_t *g, int bg, uint32_t yy, uint16_t *top,
-                                                             uint8_t lp, const int TWO, const int WIN) {
+ * past 64 KB: transparent; tile data past 64 KB: index 0). Front to back,
+ * taken = a front layer may have painted something on this line (until one
+ * has, nothing needs checking); returns whether this one may have. */
+static inline __attribute__((always_inline)) int paint_text(gba_t *g, int bg, uint32_t yy, uint16_t *top,
+                                                            uint8_t lp, const int TWO, const int WIN,
+                                                            const int F2B, int taken) {
+	int painted = 0;
 	uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) bg);
 	uint32_t hofs = lio16(REG_BG0HOFS + 4u * (uint32_t) bg) & 0x1FF;
 	uint32_t charbase = ((cnt >> 2) & 3) * 0x4000u;
@@ -102,10 +131,26 @@ static inline __attribute__((always_inline)) void paint_text(gba_t *g, int bg, u
 		uint32_t px0 = xx & 7;
 		int n = 8 - (int) px0;
 		if (n > GBA_W - x) n = GBA_W - x;
+		/* front to back: a span all taken is skipped before any fetch, one all
+		 * free paints as usual, and only a part-taken one checks per pixel */
+		int chk = 0, skip = 0;
+		if (F2B && taken) {
+			if (n == 8) {
+				uint32_t l0, l1;
+				memcpy(&l0, top_lp + x, 4);
+				memcpy(&l1, top_lp + x + 4, 4);
+				if (l0 != LP_FREE4 || l1 != LP_FREE4) {
+					if (lp_any_free(l0) || lp_any_free(l1)) chk = 1;
+					else skip = 1;
+				}
+			} else {
+				chk = 1;
+			}
+		}
 		uint32_t sb = sb_y, tx = xx >> 3;
 		if (tx >= 32) { sb += 0x800; tx -= 32; }
 		uint32_t ma = sb + (ty * 32 + tx) * 2;
-		if (ma < 0x10000) {
+		if (!skip && ma < 0x10000) {
 			uint16_t e = vram16(g, ma);
 			uint32_t tile = e & 0x3FF;
 			uint32_t py = (e & 0x800) ? 7 - py0 : py0;
@@ -114,6 +159,7 @@ static inline __attribute__((always_inline)) void paint_text(gba_t *g, int bg, u
 				if (a < 0x10000 && (vram32(g, a) | vram32(g, a + 4))) {
 					const uint8_t *row = vram + a;
 					int hf = (e & 0x400) != 0;
+					painted = 1;
 					for (int i = 0; i < n; ++i) {
 						uint32_t px = px0 + (uint32_t) i;
 						uint32_t idx = row[hf ? 7 - px : px];
@@ -128,11 +174,30 @@ static inline __attribute__((always_inline)) void paint_text(gba_t *g, int bg, u
 						row = __builtin_bswap32(row);
 						row = ((row >> 4) & 0x0F0F0F0Fu) | ((row & 0x0F0F0F0Fu) << 4);
 					}
-					row >>= px0 * 4;
-					uint32_t pb = (uint32_t) (e >> 12) * 16;
-					for (int i = 0; i < n; ++i, row >>= 4) {
-						uint32_t idx = row & 0xF;
-						if (idx) PAINT(x + i, pal16(g, pb + idx), lp);
+					const uint8_t *bank = g->pal + (uint32_t) (e >> 12) * 32u;   /* the tile's 16 colours */
+					painted = 1;
+					if (n == 8 && !TWO && !WIN && !chk && row4_opaque(row)) {
+						/* 8 opaque pixels onto 8 free ones (the commonest span:
+						 * ground and walls): no test per pixel, and the layer
+						 * byte 4 pixels at a time */
+						for (int i = 0; i < 8; ++i, row >>= 4) top[x + i] = bank16(bank, row & 0xF);
+						const uint32_t lp4 = lp * 0x01010101u;
+						memcpy(top_lp + x, &lp4, 4);
+						memcpy(top_lp + x + 4, &lp4, 4);
+					} else if (n == 8) {
+						/* a whole span (every one but a line's first and last
+						 * when the scroll isn't 8-aligned): unrolled with no
+						 * per-pixel length test */
+						for (int i = 0; i < 8; ++i, row >>= 4) {
+							uint32_t idx = row & 0xF;
+							if (idx) PAINT(x + i, bank16(bank, idx), lp);
+						}
+					} else {
+						row >>= px0 * 4;
+						for (int i = 0; i < n; ++i, row >>= 4) {
+							uint32_t idx = row & 0xF;
+							if (idx) PAINT(x + i, bank16(bank, idx), lp);
+						}
 					}
 				}
 			}
@@ -140,12 +205,14 @@ static inline __attribute__((always_inline)) void paint_text(gba_t *g, int bg, u
 		x += n;
 		xx = (xx + (uint32_t) n) & (w - 1);
 	}
+	return painted;
 }
 
 /* Affine BG without mosaic, stepped by pa/pc (the same int32 values as
  * rx + pa*x) */
 static inline __attribute__((always_inline)) void paint_affine(gba_t *g, int bg, uint16_t *top, uint8_t lp,
-                                                               const int TWO, const int WIN) {
+                                                               const int TWO, const int WIN, const int F2B) {
+	const int chk = 0;   /* front to back: checked before the texel fetch instead */
 	uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) bg);
 	uint32_t regs = bg == 2 ? REG_BG2PA : REG_BG3PA;
 	int32_t pa = (int16_t) lio16(regs), pc = (int16_t) lio16(regs + 4);
@@ -158,6 +225,7 @@ static inline __attribute__((always_inline)) void paint_affine(gba_t *g, int bg,
 	uint8_t bit = (uint8_t) (1u << bg);
 	const uint8_t *vram = g->vram;
 	for (int x = 0; x < GBA_W; ++x, ax += pa, ay += pc) {
+		if (F2B && top_lp[x] != LP_BACKDROP) continue;   /* a front layer has it */
 		int32_t px = ax >> 8, py = ay >> 8;
 		if (wrap) {
 			px &= size - 1;
@@ -174,10 +242,12 @@ static inline __attribute__((always_inline)) void paint_affine(gba_t *g, int bg,
 
 /* a BG already rendered into bg_line (mosaic, bitmap modes) */
 static inline __attribute__((always_inline)) void paint_line(int bg, uint16_t *top, uint8_t lp,
-                                                             const int TWO, const int WIN) {
+                                                             const int TWO, const int WIN, const int F2B) {
+	const int chk = 0;
 	uint8_t bit = (uint8_t) (1u << bg);
 	const uint32_t *src = bg_line[bg];
 	for (int x = 0; x < GBA_W; ++x) {
+		if (F2B && top_lp[x] != LP_BACKDROP) continue;   /* a front layer has it */
 		uint32_t c = src[x];
 		if (c != TRANSPARENT) PAINT(x, c, lp);
 	}
@@ -186,7 +256,7 @@ static inline __attribute__((always_inline)) void paint_line(int bg, uint16_t *t
 /* sprite pixels of priority p (only lines that can blend: elsewhere the
  * sprite goes on top in the final pass) */
 static inline __attribute__((always_inline)) void paint_objs(int p, uint16_t *top, const int WIN) {
-	const int TWO = 1;
+	const int TWO = 1, chk = 0;
 	uint8_t bit = 0x10, lp = (uint8_t) (4 | p << 4);
 	for (int x = obj_lo; x < obj_hi; ++x) {
 		if (obj_line[x] != OBJ_NONE && obj_prio[x] == p) PAINT(x, obj_line[x], lp);
@@ -567,54 +637,64 @@ static inline uint16_t blend_alpha(uint32_t a, uint32_t b, int eva, int evb) {
 	return (uint16_t) ((t & 0x7C1Fu) | ((t >> 16) & 0x03E0u));
 }
 
+/* Brightness fades, per channel c: brighten c + (31 - c) * evy / 16, darken
+ * c - c * evy / 16 (rounded down; evy <= 16), all three channels in one
+ * multiply as in blend_alpha: c * evy <= 496 fits the 9 bits each field has,
+ * the result stays in 0..31 (nothing carries or borrows across fields), and
+ * the mask after the shift drops the fractions. Checked equal to the
+ * per-channel versions when written: all 65,536 values x evy 0-16. */
 static inline uint16_t brighten(uint32_t a, int evy) {
-	int r = a & 31, gg = (a >> 5) & 31, b = (a >> 10) & 31;
-	r += ((31 - r) * evy) >> 4;
-	gg += ((31 - gg) * evy) >> 4;
-	b += ((31 - b) * evy) >> 4;
-	return (uint16_t) (r | (gg << 5) | (b << 10));
+	const uint32_t s = spread555(a);
+	const uint32_t d = s + ((((0x03E07C1Fu - s) * (uint32_t) evy) >> 4) & 0x03E07C1Fu);
+	return (uint16_t) ((d & 0x7C1Fu) | ((d >> 16) & 0x03E0u));
 }
 
 static inline uint16_t darken(uint32_t a, int evy) {
-	int r = a & 31, gg = (a >> 5) & 31, b = (a >> 10) & 31;
-	r -= (r * evy) >> 4;
-	gg -= (gg * evy) >> 4;
-	b -= (b * evy) >> 4;
-	return (uint16_t) (r | (gg << 5) | (b << 10));
+	const uint32_t s = spread555(a);
+	const uint32_t d = s - (((s * (uint32_t) evy) >> 4) & 0x03E07C1Fu);
+	return (uint16_t) ((d & 0x7C1Fu) | ((d >> 16) & 0x03E0u));
+}
+
+/* paint enabled BG b, of priority p */
+static inline __attribute__((always_inline)) int paint_layer(gba_t *g, int y, int b, int p, const uint8_t *how,
+                                                             uint16_t *top, const int TWO, const int WIN, const int F2B,
+                                                             int taken) {
+	uint8_t lp = (uint8_t) (b | p << 4);
+	int painted = 1;   /* affine and line-buffer BGs: assume they did */
+	if (how[b] == 1) {
+		uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) b);
+		uint32_t vofs = lio16(REG_BG0HOFS + 4u * (uint32_t) b + 2) & 0x1FF;
+		uint32_t h = (cnt & 0x8000) ? 512 : 256;
+		int my = y;
+		if (cnt & 0x40) {   /* vertical-only mosaic: the row changes, the painter doesn't */
+			int mv = ((lio16(REG_MOSAIC) >> 4) & 0xF) + 1;
+			my = y - y % mv;
+		}
+		painted = paint_text(g, b, ((uint32_t) my + vofs) & (h - 1), top, lp, TWO, WIN, F2B, taken);
+	} else if (how[b] == 2) {
+		paint_affine(g, b, top, lp, TWO, WIN, F2B);
+	} else {
+		paint_line(b, top, lp, TWO, WIN, F2B);
+	}
+	PPU_YIELD();
+	return painted;
 }
 
 /* paint every enabled BG of priority p, back to front (reverse index order) */
 static inline __attribute__((always_inline)) void paint_prio(gba_t *g, int y, int p, const int *order, const int *oprio,
                                                              int *k, const uint8_t *how, uint16_t *top,
                                                              const int TWO, const int WIN) {
-	for (; *k >= 0 && oprio[*k] == p; --*k) {
-		int b = order[*k];
-		uint8_t lp = (uint8_t) (b | p << 4);
-		if (how[b] == 1) {
-			uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) b);
-			uint32_t vofs = lio16(REG_BG0HOFS + 4u * (uint32_t) b + 2) & 0x1FF;
-			uint32_t h = (cnt & 0x8000) ? 512 : 256;
-			int my = y;
-			if (cnt & 0x40) {   /* vertical-only mosaic: the row changes, the painter doesn't */
-				int mv = ((lio16(REG_MOSAIC) >> 4) & 0xF) + 1;
-				my = y - y % mv;
-			}
-			paint_text(g, b, ((uint32_t) my + vofs) & (h - 1), top, lp, TWO, WIN);
-		} else if (how[b] == 2) {
-			paint_affine(g, b, top, lp, TWO, WIN);
-		} else {
-			paint_line(b, top, lp, TWO, WIN);
-		}
-		PPU_YIELD();
-	}
+	for (; *k >= 0 && oprio[*k] == p; --*k) (void) paint_layer(g, y, order[*k], p, how, top, TWO, WIN, 0, 0);
 }
 
+/* lines that can't blend: front to back, in (priority, index) order -- each
+ * pixel painted once, by the frontmost layer that has it (PAINT, chk) */
 static __attribute__((noinline)) void GBA_HOT(paint_bgs_1)(gba_t *g, int y, int nbg, const int *order, const int *oprio, const uint8_t *how,
                                  uint16_t *top, int win) {
-	int k = nbg - 1;
-	for (int p = 3; p >= 0; --p) {
-		if (win) paint_prio(g, y, p, order, oprio, &k, how, top, 0, 1);
-		else paint_prio(g, y, p, order, oprio, &k, how, top, 0, 0);
+	int taken = 0;   /* nothing painted yet: nothing to check (the overworld's BG0 is empty) */
+	for (int k = 0; k < nbg; ++k) {
+		if (win) taken |= paint_layer(g, y, order[k], oprio[k], how, top, 0, 1, 1, taken);
+		else taken |= paint_layer(g, y, order[k], oprio[k], how, top, 0, 0, 1, taken);
 	}
 }
 
@@ -765,20 +845,23 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 		 * frontmost visible opaque one wins), then put the sprite on top
 		 * where its priority <= the winning layer's */
 		paint_bgs_1(g, y, nbg, order, oprio, how, out, win);
-		int fx = bmode == 2 || bmode == 3;
-		int lo = fx ? 0 : obj_lo, hi = fx ? GBA_W : obj_hi;
-		for (int x = lo; x < hi; ++x) {
-			uint8_t m = win_mask[x];
-			uint32_t c = out[x];
-			int l = top_lp[x] & 0xF;
-			if ((m & 0x10) && obj_line[x] != OBJ_NONE && obj_prio[x] <= (top_lp[x] >> 4)) {
-				c = obj_line[x];
-				l = 4;
+		/* the sprite, in its columns only, where the window shows it and its
+		 * priority <= the top BG's (its layer is then OBJ, for the fade) */
+		for (int x = obj_lo; x < obj_hi; ++x) {
+			if ((win_mask[x] & 0x10) && obj_line[x] != OBJ_NONE && obj_prio[x] <= (top_lp[x] >> 4)) {
+				out[x] = obj_line[x];
+				top_lp[x] = 4;
 			}
-			if (fx && (m & 0x20) && ((bld >> l) & 1)) {
-				c = bmode == 2 ? brighten(c, evy) : darken(c, evy);
+		}
+		/* brightness fade on first-target pixels the window lets effects
+		 * reach (screen transitions: every pixel of every line) */
+		if (bmode == 2 || bmode == 3) {
+			const int every_x = !win && (umask & 0x20);   /* uniform window: no per-pixel test */
+			if (!win && !every_x) return;
+			for (int x = 0; x < GBA_W; ++x) {
+				if (!((bld >> (top_lp[x] & 0xF)) & 1) || (!every_x && !(win_mask[x] & 0x20))) continue;
+				out[x] = bmode == 2 ? brighten(out[x], evy) : darken(out[x], evy);
 			}
-			out[x] = (uint16_t) c;
 		}
 		return;
 	}

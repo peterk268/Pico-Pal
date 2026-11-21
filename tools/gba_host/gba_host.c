@@ -347,6 +347,12 @@ int main(int argc, char **argv) {
 	if (!getenv("GBA_HOST_NO_IDLE")) {
 		g->idle_pc = 0x080008C6;
 	}
+	/* AgbRFU_checkID's timer wait (three instructions that branch back to themselves), gba.h
+	 * twait_pc: exact, so GBA_HOST_NO_TWAIT=1 must give the same hashes and
+	 * pictures (only slower) */
+	if (!getenv("GBA_HOST_NO_TWAIT")) {
+		g->twait_pc = 0x082E6DCC;
+	}
 	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;
 	}
@@ -455,9 +461,10 @@ int main(int argc, char **argv) {
 		}
 	}
 	fclose(script);
-	printf("ran %lu frames  pc %08x  unknown_op %u  guest instructions/frame %.0f  idle skips %llu\n",
+	printf("ran %lu frames  pc %08x  unknown_op %u  guest instructions/frame %.0f  idle skips %llu  "
+	       "timer-wait laps skipped %llu\n",
 	       frames, g->cpu.next_pc, g->unknown_op, frames ? (double) g->instructions / (double) frames : 0.0,
-	       (unsigned long long) g->idle_skips);
+	       (unsigned long long) g->idle_skips, (unsigned long long) g->twait_skipped);
 	printf("busiest frame: %llu guest instructions (frame %lu)\n", (unsigned long long) max_frame_instr, max_frame_at);
 	printf("interpreted per frame: Thumb ROM %.0f, Thumb RAM %.0f, ARM ROM %.0f, ARM RAM/BIOS %.0f\n",
 	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,

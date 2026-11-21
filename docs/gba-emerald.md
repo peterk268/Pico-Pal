@@ -4,6 +4,8 @@ Written 2026-11-11. Active 2026-11-17 to 2026-11-18 (chosen over SNES).
 Parked 2026-11-18, **un-parked 2026-11-19**: start at §12, the current state.
 Parked again after run 12 (§13 = the to-do list); **resumed 2026-11-21** with
 the picture's scale (§14, run 13).
+**Parked again 2026-11-21 after run 15:** start at §13, "Parked 2026-11-21:
+next up".
 Companion doc: `docs/gba-dumping.md` (cartridge side, phases P0–P3).
 
 ---
@@ -250,6 +252,9 @@ The real budget is in §11 and is tight.
   needs. Move EWRAM (256 KB) to PSRAM. The game logic is light enough to take
   it. VRAM, palette, OAM and IWRAM stay in SRAM.
 - **Display:** 240×160 into the native 320 output mode.
+- **Superseded 2026-11-21 (§15, on hold):** the user would rather keep today's
+  4:3 scale, so characters don't shrink, and fill the bars with more map: a
+  240×216 view, not 1:1. The 1:1 plan below is kept for its notes.
 - **Idea (2026-11-14): fill the whole 320×288 output natively.** Because we run
   recompiled native code rather than emulating, we can patch the game itself to
   draw a bigger view. The alternative is letterboxing 240×160, which leaves
@@ -1624,6 +1629,53 @@ CONTINUE script with the user's save):
 
 ## 13. Parked (2026-11-19, after run 12): where it stands, what's next
 
+### Parked 2026-11-21 (after run 15): next up
+The user parked it again after run 15, on a good result.
+
+**Where it stands (all on hardware):**
+- plays from the user's ROM, new game and CONTINUE;
+- tear-free picture, area-scaled with no shimmer (§14);
+- sound good;
+- CONTINUE at 59.4 fps with the timer wait charged lap-free;
+- overworld at 59.7 fps, PPU 7.6–8.0 ms;
+- intro at 52.5 fps;
+- core0 fills ~30–50% of the scanlines in its waits (§15).
+
+**Next up, in this order:**
+1. **Win back EWRAM's fourth SRAM page.** Run 15's +4 KB of SRAM code left
+   placement ~1 KB short of `GBA_SRAM_RESERVE` (12 KB) plus a page, so the
+   busiest gHeap page now sits in PSRAM (native +0.5 ms in the overworld).
+   Free ~1 KB:
+   - move the rarely used mosaic and bitmap renderers (`render_text_bg`,
+     `render_affine_bg`, `render_bitmap_bg`) out of SRAM;
+   - or drop the scaler's nearest and area-across rows plus the SELECT + UP
+     switch (area both ways is the keeper);
+   - or lower the reserve by 1–2 KB.
+2. **Intro to 60 fps.** It still drops frames in bursts (71 repeats, 36 not
+   drawn) while core1 is ~30% idle on average. The next PPU target is the bike
+   ride's sprites (`render_objs` 0.56M of 1.96M M33 instructions in the
+   model: 19 plain sprites, several 64×64). Use `ppu_m33` with
+   `PPU_M33_HOT=render_objs`.
+3. **Then the rest of this list:** SD save write-back, the real app (GBA as an
+   `emu_core`), save states, on-device translation, recipe coverage, Play
+   Cartridge (see "After that" below).
+
+**On hold:** the taller overworld view (§15, blocked on SRAM).
+
+**Committed:** runs 13–14 (the scale, core0 scanout) in `4a5dbff`.
+
+**Staged, not committed:** run 15 (the timer wait, the PPU) and this doc:
+- `cores/gba`: `gba.h`, `gba_cpu.c`, `gba_ppu.c`, `gba_pp.c`/`.h`,
+  `gba_rec.c`/`.h`, `gba_rt.c`, `gba_state.c`;
+- `gba_bench.h`;
+- `tools/gba_host`: `gba_host.c`, `gba_rec_uc.c`, `ppu_m33/runner.c`.
+
+The gate was ALL PASS on all of it. The `.pp` is version 3; the image for the
+card is `build/gba_run15/emerald.pp`.
+
+**Local toggles, unchanged:** `GBA_BENCH 1` (settings.h) and `BOARD_REV_6 0`
+(board_rev.h). Set `GBA_BENCH` back to 0 for normal builds.
+
 ### Where it stands
 - **It plays on the device** from the user's own ROM: a new game, and CONTINUE
   from the user's save (loaded read-only).
@@ -1643,8 +1695,9 @@ CONTINUE script with the user's save):
   (board_rev.h). Set `GBA_BENCH` back to 0 for normal builds.
 
 ### Still to fix before going beyond audio and video
-1. **CONTINUE still drags a bit** (run 12 halved it, by ear). Next time, start
-   with a log of the CONTINUE windows:
+1. **CONTINUE still drags a bit** (run 12 halved it, by ear). **Run 15 (§15):
+   the timer wait is charged lap-free, exactly; not on hardware yet.** Before
+   that, the plan was to start with a log of the CONTINUE windows:
    - the first line: slow calls vs fast timer reads per frame;
    - the us/frame split.
 
@@ -1658,6 +1711,8 @@ CONTINUE script with the user's save):
    step (exactly, like the WaitForVBlank idle loop) instead of polling.
 2. **PPU speed (core1).** Heavy scenes take 14–19 ms per drawn frame, plus
    ~3 ms of scanout. The intro shows ~50 fps and one scene ~35–40 fps.
+   **Run 15 (§15): −31% M33 instructions (front to back, full spans, faster
+   fades), pixel-identical; not on hardware yet.**
    - Target: at most ~13 ms everywhere, so nothing is skipped.
    - Start from the cost model (`tools/gba_host/ppu_m33`) on the heavy scenes.
    - The scanout's ~3 ms a frame on core1 is worth a look too.
@@ -1708,6 +1763,8 @@ CONTINUE script with the user's save):
 - **Recipe coverage:** the miss log while the user plays through (the user's
   2026-11-17 decision), fed back to `gen_recipe.py`.
 - **Play Cartridge for a real Emerald cart:** needs v6 hardware.
+- **A taller overworld view at today's scale:** on hold (the user, 2026-11-21).
+  SRAM is the blocker (+53 KB); the trade-offs are in §15.
 
 ---
 
@@ -1872,3 +1929,186 @@ to 320×288 like the Emerald 3DS ports.
 - **Expect:** core0 to take ~40–50% of the lines (its idle share of the
   frame), ~2 ms off core1, and the overworld back at 59.7 fps in area both
   ways. The intro needs the PPU itself to get faster (§13, item 2).
+
+### Run 14 on hardware (2026-11-21): smooth again
+- **The user: "better now, a lot more smoother".** The keeper is area both
+  ways, the default (3 squares).
+- **The overworld, area both ways:**
+
+  | | Run 13 | Run 14 |
+  |---|---|---|
+  | Shown | 53–57 fps | 58.5–59.7 fps |
+  | Repeats per 5 s | 26–70 | 0 in most windows, 13 at worst |
+  | Scanout per frame (all) | 4.6–4.8 ms, all core1 | 4.5–5.1 ms, 38–45% by core0 |
+  | core1's own scanout | 4.6–4.8 ms | 2.5–3.2 ms |
+  | core1 idle | 12–15% | 18–24% |
+
+- **The modes in one spot** (each 59.7 fps, 0 repeats): core1 idle 24% in
+  area both ways, 28–29% in area across (scanout ~2.7–3.2 ms vs ~4.5 ms, all
+  cores). The nearest window was mixed with a switch, so it has no clean
+  figure.
+- **The intro:** 46.9 fps, up from 34–38 in run 13 (run 9: 49.8). The PPU, at
+  13.5 ms per drawn frame, is what's left.
+- **CONTINUE is unchanged:** core0-bound, 17.9 ms a frame and 15,078 fast
+  timer reads a frame (the wireless-adapter wait). 37.6 fps shown, 86 sound
+  underruns (§13, item 1).
+- **Load:** unchanged. EWRAM 4 of 64 pages in SRAM, flash 4 KB free. The
+  `[ALLOC] ... spilled/FAILED` lines at boot are the allocator wrapper logging
+  the loader's PSRAM-first tries for the 1 MB ROM chunks: expected.
+
+---
+
+## 15. Run 15 (2026-11-21): CONTINUE without the drag, and a faster PPU
+
+### The RFU timer wait, charged lap-free (`twait`, gba.h / gba_cpu.c)
+- **The loop:** AgbRFU_checkID's `while (TMxCNT_L < 32);` at **0x082E6DCC**,
+  three instructions that branch back to themselves. Timer prescaler 1024, so each
+  wait is ~2 ms, and it repeats 8 × maxTries times while it looks for a
+  wireless adapter (at boot and on CONTINUE).
+  - Native code polled it through the slow path: 15k timer reads a frame and
+    ~18 ms frames on the device (the run 13/14 CONTINUE windows), with sound
+    underruns.
+- **The fix:** the loop head is an interpreter stub (like WaitForVBlank's
+  `idle_pc`), and at it the interpreter charges in one go every lap that would
+  read the same count.
+  - Each lap only rewrites r0 and the flags, the same way for the same count.
+  - Laps are skipped only inside the slice, with budget to spare, and with no
+    IRQ pending.
+  - The three opcodes are checked, and r4 must point at a running, non-cascade
+    timer.
+- **The bug it had first:** a lap measured across a slice boundary included a
+  sound-FIFO refill DMA stall (~20 cycles), so laps were charged at the wrong
+  cost. Now a lap is only measured between two arrivals in the same slice
+  (`twait_slice`).
+- **Exact, shown three ways:**
+  - `GBA_HOST_NO_TWAIT=1` against on: boot state hashes equal every frame,
+    CONTINUE state hashes equal every 10 frames, the same pictures, and the
+    same guest instruction count (38,709 a frame);
+  - 3.38M laps skipped in the CONTINUE script;
+  - the gate: ALL PASS.
+- **Plumbing:**
+  - `.pp` version 3: the header has `twait_pc`. **The device needs the new
+    `emerald.pp` on the card**; the old one is refused.
+  - States version 5.
+  - The bench prints "timer-wait laps skipped" per frame.
+
+### PPU: −31% M33 instructions, pixel-identical
+Cost model (`tools/gba_host/ppu_m33`) on fresh snapshots, M instructions per
+frame:
+
+| Snapshot | Before | Full spans + bank | Front to back | + fades, opaque spans | + final pass |
+|---|---|---|---|---|---|
+| Overworld (the user's save) | 2.58 | 2.19 | 1.93 | 1.75 | **1.74** |
+| Overworld, walking | 2.64 | 2.26 | 2.00 | 1.82 | **1.82** |
+| Intro forest | 2.61 | 2.14 | 1.75 | 1.68 | **1.68** |
+| Intro bike ride | 2.58 | 2.26 | 2.14 | 1.98 | **1.96** |
+| Title | 1.57 | 1.51 | 1.58 | 1.50 | **1.11** |
+| Average | 2.39 | 2.07 | 1.88 | 1.75 | **1.66** |
+
+1. **Full 8-pixel spans** get their own unrolled loop, with no per-pixel
+   length test (GCC had put one between every pixel). Colours are read through
+   the tile's palette bank pointer.
+2. **Front to back** on lines that can't blend (`paint_bgs_1`).
+   - Overdraw was 2.2× in the overworld and 2.65× in the intro forest. The
+     bottom layer is fully opaque and mostly hidden.
+   - The frontmost opaque pixel wins either way. A pixel is free while its
+     `top_lp` still holds the backdrop marker 0x45.
+   - An 8-pixel span that's all taken skips its map and tile fetches.
+3. **Smaller wins:**
+   - no "taken?" checks until some layer on the line has painted (the
+     overworld's BG0 is empty);
+   - 8 opaque pixels on 8 free ones go in with no tests, the layer bytes 4 at
+     a time;
+   - SWAR brighten/darken (checked equal on all 65,536 values × evy 0–16).
+4. **The final pass is split:** the sprite pass runs over its own columns
+   only, and the fade pass skips the per-pixel window test when the window is
+   uniform. The title went from 1.50 to 1.11.
+
+- **Verified:** every frame of boot, newgame, battle and CONTINUE (23,669)
+  matches `ppu_frames.sha1`; the gate is ALL PASS.
+- **Cost:** +3.2 KB of SRAM code (19.1 → 22.4 KB).
+- **The tool:** `ppu_m33/runner.c` gained `PPU_M33_HOT=function`, a
+  per-instruction histogram of one function.
+- **Left for another round:** sprites in the bike ride (19 plain sprites,
+  several 64×64: `render_objs` 0.56M) and the per-span skeleton (~19
+  instructions for every span of every layer).
+
+### Run 15 on hardware (2026-11-21): both fixes work
+The user: "good". The new `.pp` went into flash in 59 s (958 of 1,406
+sectors), and the ROM chunks were re-tagged.
+
+| | Run 14 | Run 15 |
+|---|---|---|
+| CONTINUE | 37.6 fps, 86 sound underruns, core0 17.9 ms a frame, 15k fast timer reads | **59.4 fps, 3 underruns, 9.7 ms**, 20 fast timer reads, 10,344 laps skipped a frame |
+| Boot (RFU check) | 38.4 fps, 31 underruns, 1,544 fast timer reads | 39.1 fps, 23 underruns, 10 fast reads (1,456 laps skipped); still interpreter-bound (9.5 ms) |
+| Intro | 46.9 fps, PPU 13.5 ms per drawn frame | **52.5 fps, PPU 9.85 ms** (−27%) |
+| Overworld | PPU 9.4–10.1 ms, core1 idle 18–24% | **PPU 7.6–8.0 ms** (−20%), idle 27–32%, 59.5–59.7 fps |
+
+- **The model said −31%; the device gave −20 to −27%.**
+- **One cost: EWRAM 3 of 64 pages in SRAM (was 4).**
+  - The new code took 4 KB of SRAM: the heap went from 257 to 253 KB.
+  - Placement keeps `GBA_SRAM_RESERVE` (12 KB) free and found ~15 KB, about
+    1 KB short of a fourth page.
+  - Page 2, the busiest gHeap page and fourth hottest overall, now lives in
+    PSRAM. Overworld native time went from 3.3–3.7 to 3.7–4.3 ms, and XIP
+    misses from ~8.1k to 8.9–9.9k a frame.
+  - **To win it back,** trim ~1 KB of SRAM code (e.g. the rarely used mosaic
+    and bitmap renderers to flash, or the scaler's unused nearest and
+    area-across rows), or lower the reserve by 1–2 KB.
+- **core0 in the overworld read 10–14 ms a frame** (run 14: 9.4–11.8), mostly
+  waiting on VRAM-log syncs: 46–209 log-full events a window, against 21–60.
+  - The DMA bucket was up too, so this session probably scrolled the map more.
+  - No underruns.
+- **The intro still drops frames** (71 repeats, 36 not drawn) with core1 30%
+  idle on average: bursts. The bike ride's sprites (`render_objs`) are the
+  next PPU target.
+
+### A taller overworld at today's scale: ON HOLD (2026-11-21)
+**The user put this on hold: memory is too tight.** Explored, not built.
+
+**The idea (the user's):** keep the 4:3 scale, so characters keep their size,
+and fill the black bars above and below with more map: a 240×216 view, which
+scales to exactly 320×288. That's 56 more rows, 3.5 metatiles: 13.5 rows of
+map instead of 10. The 3DS ports compile the decompilation's C, where a
+bigger view is constants plus fixes. We can't ship that code, so we render
+more of what the game already draws and patch a few constants through the
+recipe.
+
+**Why it's feasible at all.**
+- `DrawWholeMapViewInternal` (field_camera.c) keeps a 16×16-metatile ring,
+  256×256 px, around the camera.
+- The picture is a 240×160 window into it, starting 8 px down
+  (`VOFS = yPixelOffset + 8`).
+- The 88 rows below that window cover the 56 needed, and the game keeps them
+  current as the camera moves.
+- So lines 160–215 can be drawn from line 159's registers with no change to
+  the game's map code.
+
+**The trade-offs:**
+
+| | What it costs | Notes |
+|---|---|---|
+| **SRAM (the blocker)** | Two 240×216 frames: 207 KB vs 154 KB now, **+53 KB**; ~10 KB free after run 15 | Options below; none is free |
+| core1 time | PPU, scanout and row conversion +35% in the overworld: ~13 ms of 16.7 (estimate after run 15) | Fits, with less headroom for weather and crowds |
+| NPCs | Hidden once a sprite's top is at y ≥ 176 (`UpdateObjectEventOffscreen`): they'd vanish in the bottom 40 rows | Patch the constant to 232. Field-effect sprites likely the same. They already spawn far enough down (`TrySpawnObjectEvents` +2 rows) |
+| Player position | The extra rows all come below the player, who sits ~28 px above centre | Centring needs the map drawing origin moved (a patch) |
+| Message box | Floats 56 px above the bottom | Move its window template (a patch), or live with it |
+| Other screens | Battles, menus and the bag stay 240×160, letterboxed | The picture changes height at every battle and menu. The game state picks per frame (main callback == overworld) |
+| Raster effects, weather | Lines 160–215 reuse line 159's registers; weather sprites cover 160 rows | Mostly invisible in the overworld; rain and snow would stop short |
+| Recipe | Needs a new "patch these bytes" entry; it only lists code today | Legal model unchanged: our bytes at the game's addresses |
+
+**Where the SRAM could come from:**
+
+| Option | Frees / saves | Costs |
+|---|---|---|
+| EWRAM's 4 SRAM pages to PSRAM | 16 KB | core0 slower: native XIP misses rose 2–3× when EWRAM pages moved before (run 9) |
+| Shrink the deferred PPU's VRAM log (8 KB) and line ring (17 KB) | up to 25 KB | core0 waits on core1 more; the log already fills 20–60 times per 5 s in the overworld |
+| Double-buffer rows 0–159 only, race the beam on rows 160–215 | needs +27 KB instead of +53 | The bottom band tears when core1 runs late |
+
+No single option covers +53 KB. The cheapest combination that fits is the
+shared bottom band (+27 KB) plus EWRAM's pages to PSRAM. That trades core0
+speed and some tearing for the view.
+
+**What would un-hold it:** SRAM freed elsewhere. For example, smaller
+deferred-PPU buffers once the PPU is fast enough that core0 rarely waits, or
+other statics moved out. Or the user accepting the shared-band compromise.

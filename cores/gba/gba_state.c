@@ -11,7 +11,7 @@
 #include <string.h>
 
 #define STATE_MAGIC   0x54535050u  /* "PPST" */
-#define STATE_VERSION 4u   /* 2: EWRAM and flash moved out of gba_t; 3: VRAM too; 4: EWRAM pages */
+#define STATE_VERSION 5u   /* 2: EWRAM and flash moved out of gba_t; 3: VRAM too; 4: EWRAM pages; 5: timer wait */
 
 typedef struct {
 	uint32_t magic, version, size, reserved;
@@ -56,7 +56,7 @@ int gba_state_load(gba_t *g, const uint8_t *buf, size_t len) {
 	__typeof__(g->native_ready) nr = g->native_ready;
 	__typeof__(g->cpu_run) cr = g->cpu_run;
 	__typeof__(g->insn_hook) ih = g->insn_hook;
-	uint32_t idle_pc = g->idle_pc;
+	uint32_t idle_pc = g->idle_pc, twait_pc = g->twait_pc;
 
 	memcpy(g, buf + sizeof(h), sizeof(*g));
 
@@ -78,6 +78,8 @@ int gba_state_load(gba_t *g, const uint8_t *buf, size_t len) {
 	g->cpu_run = cr;
 	g->insn_hook = ih;
 	g->idle_pc = idle_pc;
+	g->twait_pc = twait_pc;
+	g->twait_t = 0;   /* a lap must run before the next skip */
 	g->ppu_defer = pd;
 	if (pd) {   /* the loaded palette and OAM are current; nothing pending */
 		pd->vblank = 0;

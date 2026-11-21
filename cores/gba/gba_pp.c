@@ -95,6 +95,7 @@ uint8_t *gba_pp_build(const gba_rec_t *rec, const uint8_t *blob, uint32_t blob_l
 	h.disp_off = disp_off;
 	h.disp_slots = slots;
 	h.idle_pc = rec->idle_pc;
+	h.twait_pc = rec->twait_pc;
 	h.nseg = (uint32_t) rec->nseg;
 	for (int i = 0; i < rec->nseg; ++i) {
 		h.seg[i].lo = rec->seg[i].lo;
