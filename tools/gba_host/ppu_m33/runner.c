@@ -92,18 +92,24 @@ int main(int argc, char **argv) {
 		int bad = call(uc, frame, 0);
 		uc_hook_del(uc, h);
 		if (bad) return 1;
-		if (getenv("PPU_M33_FB")) {   /* the picture, RGB555 raw, next to the snapshot */
+		if (getenv("PPU_M33_FB")) {   /* the picture, raw, next to the snapshot */
+			/* PPU_M33_FB_BYTES: its size when it isn't a GBA frame (RGB555,
+			 * FB_PX pixels), e.g. tools/gba_host/scale's 320x213 RGB565 */
 			uint32_t fbp;
-			static uint16_t px[FB_PX];
+			const char *nb = getenv("PPU_M33_FB_BYTES");
+			size_t bytes = nb ? strtoul(nb, NULL, 0) : FB_PX * 2;
+			uint8_t *px = malloc(bytes);
+			if (!px) return 1;
 			call(uc, fbfn, 0);
 			uc_reg_read(uc, UC_ARM_REG_R0, &fbp);
-			uc_mem_read(uc, fbp, px, sizeof px);
+			uc_mem_read(uc, fbp, px, bytes);
 			char out[1024];
 			snprintf(out, sizeof out, "%s.m33.raw", argv[i]);
 			FILE *o = fopen(out, "wb");
-			if (o) { fwrite(px, 1, sizeof px, o); fclose(o); }
+			if (o) { fwrite(px, 1, bytes, o); fclose(o); }
+			free(px);
 		}
-		printf("%s: %.2f M instructions (%.1f ms at 340 MHz if 1 IPC)\n", argv[i], count / 1e6, count / 340e3);
+		printf("%s: %.3f M instructions (%.1f ms at 340 MHz if 1 IPC)\n", argv[i], count / 1e6, count / 340e3);
 		for (int s = 0; s < nsyms; ++s) {
 			if (syms[s].n * 100 >= count)
 				printf("    %-28s %6.2f M  %4.1f%%\n", syms[s].name, syms[s].n / 1e6, 100.0 * syms[s].n / count);

@@ -446,6 +446,9 @@ int GBA_HOT(gba_ppu_defer_step)(gba_t *g) {
 	return 1;
 }
 
+/* gba.h: what core0 does while it waits for another core's lines */
+void (*gba_ppu_wait)(void);
+
 /* until every captured line is drawn */
 static void GBA_HOT(ppu_drain)(gba_t *g) {
 	gba_ppu_defer_t *d = g->ppu_defer;
@@ -453,7 +456,9 @@ static void GBA_HOT(ppu_drain)(gba_t *g) {
 	++d->waits;
 	GBA_PROF_BEGIN(GBA_PROF_WAIT);
 	if (d->external) {
+		void (*const wait)(void) = gba_ppu_wait;
 		while (__atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE) != d->cap_seq) {
+			if (wait) wait();
 		}
 	} else {
 		while (gba_ppu_defer_step(g)) {

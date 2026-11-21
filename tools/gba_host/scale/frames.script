@@ -1,0 +1,16 @@
+# Frames for tools/gba_host/scale/run.sh: the intro's bike ride (the row of
+# pine trees scrolls fast across: the shimmer case), four in a row, then the
+# title screen and the main menu (text: the softness case).
+hold - 1400
+shot tools/gba_host/out/scale/bike_1400.ppm
+hold - 1
+shot tools/gba_host/out/scale/bike_1401.ppm
+hold - 1
+shot tools/gba_host/out/scale/bike_1402.ppm
+hold - 1
+shot tools/gba_host/out/scale/bike_1403.ppm
+tap START 4 60           # skip the rest of the intro
+hold - 240
+shot tools/gba_host/out/scale/title.ppm
+tap START 1 120          # title -> NEW GAME / OPTION
+shot tools/gba_host/out/scale/menu.ppm

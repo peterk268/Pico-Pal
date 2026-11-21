@@ -2,6 +2,8 @@
 
 Written 2026-11-11. Active 2026-11-17 to 2026-11-18 (chosen over SNES).
 Parked 2026-11-18, **un-parked 2026-11-19**: start at §12, the current state.
+Parked again after run 12 (§13 = the to-do list); **resumed 2026-11-21** with
+the picture's scale (§14, run 13).
 Companion doc: `docs/gba-dumping.md` (cartridge side, phases P0–P3).
 
 ---
@@ -1682,8 +1684,8 @@ CONTINUE script with the user's save):
 7. **Clock drift (minor).** The audio clock vs the panel (0.004%) shows as a
    skipped frame every few minutes. If it's ever noticeable, lock them exactly
    with 738/739 samples a frame.
-8. **Flicker when scrolling fast horizontally** (user, 2026-11-19; not looked
-   at yet). Suspects:
+8. **Flicker when scrolling fast horizontally** (user, 2026-11-19). **Worked on
+   in run 13 (§14): an area scale, switchable live.** Suspects:
    - **The 4:3 horizontal scale** (`a b c d e f → a a b c d d e f`): two of
      every six columns are doubled, and as the picture scrolls the doubled
      columns crawl over it, so it shimmers.
@@ -1706,3 +1708,167 @@ CONTINUE script with the user's save):
 - **Recipe coverage:** the miss log while the user plays through (the user's
   2026-11-17 decision), fed back to `gen_recipe.py`.
 - **Play Cartridge for a real Emerald cart:** needs v6 hardware.
+
+---
+
+## 14. Resumed (2026-11-21): the picture's scale (run 13)
+
+### Does the planned 320×288 view make this moot? No
+The user asked whether the shimmer matters, given the plan to widen the view
+to 320×288 like the Emerald 3DS ports.
+- **Where the view is widened, yes.** The overworld would draw 1:1, with
+  nothing scaled, so nothing shimmers.
+- **Everything else stays 240×160:** battles, menus, the bag, the summary, the
+  Pokédex, the intro and the title. They're either scaled 4:3 (and need this
+  fix) or shown 1:1 in a box (§2 "Idea"). Only the overworld was ever planned
+  to widen first.
+- **The wide view is far off.** It needs:
+  - a PPU that draws 2.4× the pixels (heavy scenes are 14–19 ms today at
+    240×160);
+  - a 180 KB frame, which only fits single-buffered, so no tear-free flips;
+  - patches to the ROM's machine code: map streaming, camera, NPC spawning,
+    windows. The 3DS ports are source ports that edit the decompilation's C;
+    we can only patch through the recipe.
+- **To decide before widening:** at 1:1 the overworld's pixels are 25% smaller
+  than today's picture. If battles stay 4:3, the pixel size changes between
+  screens.
+
+### The fix: an area scale (`cores/gba/gba_scale.h`)
+- **Why nearest shimmers:** `a b c → a a b c` doubles every 3rd column and
+  every 3rd line. A 1-pixel feature is 2 output pixels wide on one phase and 1
+  on the other two. While the picture scrolls, its width and brightness pulse
+  2:1:1. The intro's bike ride (a row of pine trees scrolling fast) is the
+  worst case.
+- **The area scale** gives each output pixel the source pixels it covers, by
+  area: `a b c → a, (a+2b)/3, (2b+c)/3, c`, and the same down the lines.
+  - Every source pixel lands on 4/3 of an output pixel whatever its phase, so
+    nothing pulses.
+  - The price is a slight softness: half the columns (and half the lines) are
+    blends.
+  - Weights are 11/32 and 21/32. A flat colour comes out exact.
+  - Two pixels a word: masks leave 5 spare bits above each colour field for
+    the products. MUL/MLA and PKHBT/PKHTB are single instructions.
+- **Three modes**, cycled live with **SELECT + UP** in the bench. 1–3 white
+  squares above the picture for ~2 s say which.
+
+  | Mode | Squares |
+  |---|---|
+  | nearest (run 12's look) | 1 |
+  | area across, nearest down | 2 |
+  | area both ways (**the default**, `GBA_BENCH_SCALE`) | 3 |
+
+  - While SELECT is held, the game sees neither it nor UP.
+  - A SELECT not used for the switch reaches the game on release, as a 4-frame
+    press.
+- **Rows become RGB565 once, right after the PPU draws them** (core1,
+  `gba_scale_row_to565`).
+  - The scanout reads every row ~2.7 times a frame, and it used to convert it
+    each time.
+  - The PPU and its gate are unchanged: the conversion is the bench's, after
+    `gba_ppu_defer_step`.
+  - In the single-buffer fallback, a row the scanout reads while the PPU is
+    composing it shows in odd colours for one refresh. It already tears there.
+- **GCC needed help** (the constants are hidden from it with an empty `asm`).
+  Without that, each multiply by 11 or 21 became 2–3 shift-adds and the masks
+  became runs of BICs: ~95 instructions per 6 pixels instead of 40. GCC also
+  never emits PKHBT/PKHTB from C, so those are inline asm, with a C fallback
+  for the host.
+
+### Checked on the PC: `tools/gba_host/scale/run.sh`
+- `run_tests.sh` runs it too (its last check), so the gate covers the scale.
+- Frames: the intro's bike ride (4 in a row), the title and the main menu,
+  made by `frames.script`.
+- **`scale_test` (host):**
+  - nearest is identical to plain nearest;
+  - area across is within 1 colour step (5-bit units) of a floating-point area
+    filter at every pixel, with mean −0.02;
+  - area both ways is within 2 steps (two truncating blends), with mean −0.05;
+  - flat colours are exact in every mode.
+- **Shimmer, a 1-pixel line moved one source pixel at a time:**
+
+  | | Its light varies | Its centre moves per step |
+  |---|---|---|
+  | nearest | 2.00:1 | 1.00–1.50 px |
+  | area | 1.02:1 | 1.26–1.49 px |
+
+  Down the lines, area across behaves like nearest; area both ways matches its
+  across numbers.
+- **The M33 build's picture is bit-identical to the host's** in every mode,
+  which also checks the PKH asm. The harness is `m33_harness.c`, run by
+  `ppu_m33/runner.c` (now with `PPU_M33_FB_BYTES`).
+- **Cost (M33 instructions, 1 per cycle at 340 MHz):**
+
+  | | Per refresh | Per GBA frame (2 refreshes + row conversion) | vs run 12 |
+  |---|---|---|---|
+  | run 12 (nearest, converting as it reads) | 0.88 ms | 1.77 ms | — |
+  | nearest | 0.31 ms | 1.16 ms | −0.61 ms |
+  | area across | 1.01 ms | 2.56 ms | +0.79 ms |
+  | area both ways | 1.51 ms | 3.55 ms | +1.78 ms |
+
+  - The row conversion is 0.54 ms of that, once per drawn frame.
+  - Run 12's model said 1.77 ms where the device reported ~3.0 ms of scanout
+    (black lines, scanvideo overhead and IRQs are outside the model). Expect
+    the device's figures to be higher by a similar margin.
+- **SRAM:** ~0.7 KB more code in SRAM (the row functions). No buffers: the
+  in-between lines blend inside the across pass.
+
+### What run 13 needs from the hardware (`build/gba_run13`)
+- **The look:** the intro's bike ride, and walking or biking in the overworld,
+  in each mode (SELECT + UP).
+- **If area both ways still flickers** in a window with 0 repeats and 0 frames
+  skipped, the cause is judder, not the scaler (§13, item 8).
+- **The cost**, from the display line. It now prints the mode, "rows to RGB565
+  … per drawn frame" next to the PPU, and the scanout per frame. Calm windows
+  and the heavy ones (intro, the 40 fps scene) in each mode give the real
+  numbers.
+- **The load summary's EWRAM pages in SRAM**, in case the extra code cost a
+  page.
+- **Then decide the default.** Area both ways costs core1 the most, and heavy
+  scenes will skip more until the PPU is faster (§13, item 2). The SMS/NES
+  5:4 scale (`render_scanline_idx`) has the same kind of shimmer, and the same
+  fix would apply.
+
+### Run 13 on hardware (2026-11-21)
+- **The user: "the shimmer seems gone, it just looks a bit jaggedy."** Area
+  both ways the whole session (no switch in the log).
+- **The cost is what made it jaggedy, most likely:** dropped frames, i.e.
+  choppy motion. In the overworld after CONTINUE:
+
+  | | Shown | Repeats per 5 s | core1 per frame |
+  |---|---|---|---|
+  | Run 9, calm windows | 59.7 fps | 0 | PPU 4.5–10.9 + scanout ~3.0 ms |
+  | Run 13, overworld | 53–57 fps | 26–70 | PPU 9.6–10.1 + rows 0.73 + scanout 4.6–4.8 ms (idle 12–15%) |
+
+  - A repeat holds a picture 25 ms instead of 17: a hitch in the scroll,
+    several times a second.
+  - The intro ran at 34–51 fps (PPU 12–15 ms per drawn frame).
+- **The display's real cost:** the scanout went from ~3.0 to ~4.7 ms a frame,
+  plus 0.73 ms of row conversion: +2.4 ms of core1 a frame. That's 1.35× the
+  model's +1.78 ms.
+- EWRAM had 4 of 64 pages in SRAM (run 9: 5).
+- **Not settled:** whether "jaggedy" also means the still picture. At 4:3 the
+  area scale draws a thin line crisp on one phase of the pattern and as two
+  soft columns on the next, so edges alternate crisp and soft. The blends are
+  in gamma-encoded values, so the soft phase also looks a little darker.
+
+### Run 14 (built): core0 fills scanlines while it waits
+- **Idea:** core0 idles ~7 ms a frame, waiting for room in the audio queue
+  (~6 ms) and for core1's lines (`ppu_drain`, ~1.5 ms). Both waits now fill
+  scanlines instead of spinning, so that share of the scanout leaves core1 at
+  no cost to the game.
+- **The hook:** `gba_ppu_wait` (gba.h), called by `ppu_drain` while it waits
+  for an external worker. It is NULL on the host, so the gate is unchanged.
+- **Order:** `gba_scanout_line` takes a line from scanvideo and moves the
+  picture state on to it (refresh, picture edges, flips) under one spin lock,
+  `gba_scan_lock`, then fills the pixels outside it.
+  - scanvideo hands lines out in order and queues finished ones by line
+    number, so two cores can fill at once.
+  - core1's frame-done flip takes the same lock.
+- **A flip right after a line is taken is safe:** it hands that line's buffer
+  to the PPU, which starts at row 0 while the line reads its own row (~10 µs;
+  the PPU reaches row 159 ~9 ms later).
+- **Report:** the display line keeps core1's own scanout (for its idle %) and
+  adds the total scanout per frame with core0's share.
+- **Expect:** core0 to take ~40–50% of the lines (its idle share of the
+  frame), ~2 ms off core1, and the overworld back at 59.7 fps in area both
+  ways. The intro needs the PPU itself to get faster (§13, item 2).

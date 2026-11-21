@@ -44,6 +44,7 @@ void gba_host_log(const char *fmt, ...)
 #include "cores/gba/gba.h"
 #include "cores/gba/gba_rt.h"
 #include "cores/gba/gba_pp.h"
+#include "cores/gba/gba_scale.h"
 #include "hardware/flash.h"
 #if LIB_PICO_STDIO_UART
 #include "pico/stdio_uart.h"   // stdio_uart: switched off in gba_bench_run
@@ -190,8 +191,16 @@ static void __no_inline_not_in_flash_func(gba_core1_worker)(void)
 
 // ---------------------------------------------------------------- the picture
 // GBA_BENCH_DISPLAY 1: core1 feeds the panel AND draws the lines (the PPU
-// stays on core1), and the buttons play the game. 240x160 (GBA BGR555) scaled
-// 4:3 to 320x213, centred in the 288-line game window the other systems use.
+// stays on core1), and the buttons play the game. 240x160 scaled 4:3 to
+// 320x213, centred in the 288-line game window the other systems use.
+//
+// The scale (cores/gba/gba_scale.h): AREA by default -- each output pixel the
+// source pixels it covers, by area, across and down -- which doesn't shimmer
+// when the picture scrolls, unlike nearest neighbour's doubled columns. SELECT
+// + UP cycles nearest / area across / area both ways to compare (1-3 squares
+// above the picture for ~2 s say which). core1 turns each row the PPU draws
+// into RGB565 in place right away, so the scanout, which reads every row ~2.7
+// times a frame, doesn't convert it each time.
 //
 // Tear-free: two frame buffers. The scanout reads the front one; the PPU draws
 // the next frame into the other, and starts a frame only once that one is
@@ -202,25 +211,44 @@ static void __no_inline_not_in_flash_func(gba_core1_worker)(void)
 // part new. A frame that isn't ready in time is shown a third time (a repeat)
 // instead of tearing. core0 runs on the audio clock ("the sound", below); a
 // finished frame waits for its turn on screen, and a frame core1 is too far
-// behind to start in time isn't drawn (frame skip). All of this runs on core1
-// (the scanout is filled from core1's loop and the PPU's yields, never from an
-// IRQ), so a flip can't race the PPU.
+// behind to start in time isn't drawn (frame skip).
+//
+// Both cores fill scanlines, never from an IRQ: core1 from its loop and the
+// PPU's yields, core0 whenever it would otherwise spin -- waiting for room in
+// the audio queue, or for core1's lines (gba_ppu_wait) -- which takes part of
+// the scanout off core1 at no cost to the game. A line is taken from scanvideo
+// and the picture state moved on to it under one lock (gba_scan_lock), so the
+// state sees the lines in order and a flip can't race; the pixels are filled
+// outside it, both cores at once.
 #ifndef GBA_BENCH_DISPLAY
 #define GBA_BENCH_DISPLAY 1
 #endif
+#ifndef GBA_BENCH_SCALE
+#define GBA_BENCH_SCALE GBA_SCALE_AREA                // the scale at boot (gba_scale.h)
+#endif
 #if GBA_BENCH_DISPLAY
-#define GBA_OUT_H   213                                // 160 * 4 / 3
-static uint16_t *gba_fb[2];                           // the frames ([0] == [1]: SRAM had room for one, it tears)
-static uint8_t gba_front;                             // the one the scanout reads
-static bool gba_back_ready;                           // the other holds a finished frame, not yet shown
+static volatile uint8_t gba_scale_mode = GBA_BENCH_SCALE;   // set by core0 (SELECT + UP), read per line
+static volatile uint8_t gba_scale_shown;              // pictures left showing the mode's squares
+static volatile uint32_t gba_conv_cyc;                // core1 cycles turning drawn rows into RGB565
+static const char *const gba_scale_names[GBA_SCALE_MODES] = { "nearest", "area across", "area both ways" };
+// The frames, RGB565 once drawn ([0] == [1]: SRAM had room for one, it tears,
+// and a row the scanout reads while the PPU composes it shows in odd colours)
+static uint16_t *gba_fb[2];
+// The picture state, under gba_scan_lock (both cores fill lines)
+static spin_lock_t *gba_scan_lock;
+static volatile bool gba_scanout_live;                // core1 has the panel's timing running
+static volatile uint8_t gba_front;                    // the one the scanout reads
+static volatile bool gba_back_ready;                  // the other holds a finished frame, not yet shown
 static uint8_t gba_passes = 2;                        // pictures the front has been in (2: the first frame shows at once)
 static bool gba_in_pic;                               // the scanout is inside the picture: no flip now
 static uint16_t gba_prev_line;
 static volatile uint32_t gba_flips;                   // frames put on screen (core0 paces on this)
 static volatile uint32_t gba_repeats;                 // pictures that showed a frame a 3rd+ time (it was late)
-static volatile uint32_t gba_scan_cyc_in, gba_scan_cyc_out;   // scanout cycles inside / outside drawing a line
-static bool gba_in_draw;
+// Scanout cycles: core1's inside / outside drawing a line, and core0's
+static volatile uint32_t gba_scan_cyc_in, gba_scan_cyc_out, gba_scan_cyc_c0;
+static bool gba_in_draw;                              // core1 is inside a PPU step
 
+// The flip and the picture's edges: always under gba_scan_lock
 static void __no_inline_not_in_flash_func(gba_flip)(void)
 {
 	gba_front ^= 1;
@@ -242,56 +270,74 @@ static void __no_inline_not_in_flash_func(gba_pic_begin)(void)
 static void __no_inline_not_in_flash_func(gba_pic_end)(void)
 {
 	gba_in_pic = false;
+	if (gba_scale_shown) gba_scale_shown--;
 	if (gba_passes < 255) gba_passes++;
 	if (gba_back_ready && gba_passes >= 2) gba_flip();
 }
 
-static void __no_inline_not_in_flash_func(gba_fill_scanline)(struct scanvideo_scanline_buffer *b)
+// One scanline, from either core. The next free buffer is taken and the
+// picture state moved on to it under gba_scan_lock: scanvideo hands lines out
+// in order, and taking and updating under one lock keeps the state in that
+// order with two cores filling. The pixels go in outside the lock. false: no
+// buffer free.
+static bool __no_inline_not_in_flash_func(gba_scanout_line)(void)
 {
+	const uint32_t save = spin_lock_blocking(gba_scan_lock);
+	struct scanvideo_scanline_buffer *const b = scanvideo_begin_scanline_generation(false);
+	if (!b) {
+		spin_unlock(gba_scan_lock, save);
+		return false;
+	}
 	const uint32_t line = scanvideo_scanline_number(b->scanline_id);
 	if (line < gba_prev_line && gba_in_pic) gba_pic_end();   // a new refresh, the picture's end skipped (late lines)
 	gba_prev_line = (uint16_t)line;
-	uint32_t *d = (uint32_t *)raw_scanline_prepare(b, VGA_MODE.width);   // 320 pixels
-	const int32_t oy = (int32_t)line - (int32_t)(g_top_padding + 1) - (FB_WIN_H - GBA_OUT_H) / 2;
-	if (oy < 0 || oy >= GBA_OUT_H) {
-		if (oy >= GBA_OUT_H && gba_in_pic) gba_pic_end();
-		for (int i = 0; i < 160; i++) d[i] = 0;
-	} else {
+	const int32_t oy = (int32_t)line - (int32_t)(g_top_padding + 1) - (FB_WIN_H - GBA_SCALE_OUT_H) / 2;
+	const bool pic = oy >= 0 && oy < GBA_SCALE_OUT_H;
+	if (pic) {
 		if (!gba_in_pic) gba_pic_begin();
-		// GBA line oy * 3/4; per 6 source pixels (3 words, 2 a word) 8 out:
-		// a b c d e f -> a a b c d d e f. BGR555 -> RGB565 two at a time.
-		const uint32_t *s = (const uint32_t *)(gba_fb[gba_front] + (((uint32_t)oy * 3u) >> 2) * GBA_W);
-#define GBA_565x2(w) ((((w) & 0x001F001Fu) << 11) | (((w) & 0x03E003E0u) << 1) | (((w) & 0x7C007C00u) >> 10))
-		for (int i = 0; i < GBA_W / 2; i += 3) {
-			const uint32_t w0 = GBA_565x2(s[i]), w1 = GBA_565x2(s[i + 1]), w2 = GBA_565x2(s[i + 2]);
-			d[0] = (w0 & 0xFFFFu) * 0x10001u;
-			d[1] = (w0 >> 16) | (w1 << 16);
-			d[2] = (w1 >> 16) * 0x10001u;
-			d[3] = w2;
-			d += 4;
-		}
-#undef GBA_565x2
+	} else if (oy >= GBA_SCALE_OUT_H && gba_in_pic) {
+		gba_pic_end();
+	}
+	// what this line shows, fixed before the lock goes: a flip after it
+	// hands the old front to the PPU, which starts at row 0 while this line
+	// reads its own row (~10 us; the PPU reaches row 159 ~9 ms later)
+	const uint16_t *const fb = gba_fb[gba_front];
+	const uint32_t mode = gba_scale_mode, shown = gba_scale_shown;
+	spin_unlock(gba_scan_lock, save);
+
+	uint32_t *d = (uint32_t *)raw_scanline_prepare(b, VGA_MODE.width);   // 320 pixels
+	if (pic) {
+		gba_scale_line(d, fb, (uint32_t)oy, mode);
+	} else {
+		for (int i = 0; i < 160; i++) d[i] = 0;
+		// the scale SELECT + UP just picked: 1-3 white 8x8 squares, 16 lines
+		// above the picture (inside the 37-line band over it)
+		if (shown && oy >= -24 && oy < -16)
+			for (uint32_t m = 0; m <= mode; m++)
+				for (uint32_t i = 0; i < 4; i++) d[4 + m * 6 + i] = 0xFFFFFFFFu;
 	}
 	raw_scanline_finish(b);
+	scanvideo_end_scanline_generation(b);   // (scanvideo queues lines in order, whoever finishes first)
+	return true;
 }
 
-// Fill every scanline buffer that is free: before each GBA line and between
-// its parts (gba_ppu_yield), so the panel never waits on the PPU. Only calls
-// that filled a line count as scanout time (idle polling doesn't).
+// Fill every scanline buffer that is free. core1: before each GBA line and
+// between its parts (gba_ppu_yield), so the panel never waits on the PPU.
+// core0: while it waits (gba_audio_out, gba_ppu_wait). Only calls that filled
+// a line count as scanout time (idle polling doesn't).
 static void __no_inline_not_in_flash_func(gba_scanout_service)(void)
 {
-	struct scanvideo_scanline_buffer *b = scanvideo_begin_scanline_generation(false);
-	if (!b) return;
+	if (!__atomic_load_n(&gba_scanout_live, __ATOMIC_ACQUIRE)) return;   // core1 hasn't started the panel yet
 #if GBA_PROFILE
-	const uint32_t t0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
+	const uint32_t t0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);   // this core's own counter
 #endif
-	do {
-		gba_fill_scanline(b);
-		scanvideo_end_scanline_generation(b);
-	} while ((b = scanvideo_begin_scanline_generation(false)) != NULL);
+	if (!gba_scanout_line()) return;
+	while (gba_scanout_line()) {
+	}
 #if GBA_PROFILE
 	const uint32_t dt = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t0;
-	if (gba_in_draw) gba_scan_cyc_in += dt;
+	if (get_core_num() == 0) gba_scan_cyc_c0 += dt;
+	else if (gba_in_draw) gba_scan_cyc_in += dt;
 	else gba_scan_cyc_out += dt;
 #endif
 }
@@ -307,6 +353,7 @@ static void __no_inline_not_in_flash_func(gba_core1_display)(void)
 	GBA_PROF_REG(PPB_BASE + M33_DEMCR_OFFSET) |= M33_DEMCR_TRCENA_BITS;
 	GBA_PROF_REG(PPB_BASE + M33_DWT_CTRL_OFFSET) |= M33_DWT_CTRL_CYCCNTENA_BITS;
 #endif
+	__atomic_store_n(&gba_scanout_live, true, __ATOMIC_RELEASE);   // core0 may fill lines from now on
 	for (;;) {
 		gba_scanout_service();
 		// the next captured line (only this core advances done_seq); a new
@@ -316,20 +363,30 @@ static void __no_inline_not_in_flash_func(gba_core1_display)(void)
 		const uint32_t y = d->line[done % GBA_H].y;
 		if (y == 0) {
 			if (gba_back_ready) continue;   // the last frame is still waiting for its turn on screen
+			// (no flip can happen now: one needs a ready frame, and only this
+			// core marks one ready)
 			g->frame_buf = gba_fb[gba_front ^ 1];
 		}
+		// the row the step draws, RGB565 in place once drawn (gba_scale.h)
+		uint32_t *const row = (uint32_t *)(g->frame_buf + y * GBA_W);
 #if GBA_PROFILE
 		const uint32_t t0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
 		gba_in_draw = true;
 		gba_ppu_defer_step(g);
 		gba_in_draw = false;
-		gba_core1_cyc += GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t0;
+		const uint32_t t1 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
+		gba_core1_cyc += t1 - t0;
+		gba_scale_row_to565(row);
+		gba_conv_cyc += GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t1;
 #else
 		gba_ppu_defer_step(g);
+		gba_scale_row_to565(row);
 #endif
 		if (y == GBA_H - 1) {   // the frame is done: on screen now if the scanout is between pictures
+			const uint32_t save = spin_lock_blocking(gba_scan_lock);
 			gba_back_ready = true;
 			if (!gba_in_pic && gba_passes >= 2) gba_flip();
+			spin_unlock(gba_scan_lock, save);
 		}
 	}
 }
@@ -420,7 +477,7 @@ static void gba_audio_out(const gba_t *g)
 {
 	if (!gba_audio_ok) return;
 	const uint32_t t0 = time_us_32();
-	while (gba_aq_count > GBA_AQ_N - 2u) tight_loop_contents();
+	while (gba_aq_count > GBA_AQ_N - 2u) gba_scanout_service();   // the wait fills scanlines (core1 gets the time)
 	const uint32_t slack = time_us_32() - t0;
 	if (slack < gba_audio_slack_min) gba_audio_slack_min = slack;
 	uint32_t ints = save_and_disable_interrupts();
@@ -924,11 +981,16 @@ static void gba_bench_run(void)
 	// The picture: the panel back on with core1 as ours -- it feeds the panel
 	// and draws the lines -- so the PPU stays on core1. Buttons play the game,
 	// and the sound is on.
-	uint32_t flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0, skipped0 = 0, late0 = 0;
+	uint32_t flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0, scan_c00 = 0, skipped0 = 0, late0 = 0, conv0 = 0;
+	bool sel_held = false, sel_used = false, sel_up = false, scale_switched = false;   // SELECT + UP
+	uint8_t sel_pulse = 0;
+	printf("[GBA bench] picture scale: %s (SELECT + UP: next)\n", gba_scale_names[gba_scale_mode]);
 	if (g) {
 		gba_audio_start(g);
 		gba_bench_set_defer(g, true);
+		gba_scan_lock = spin_lock_init(spin_lock_claim_unused(true));
 		gba_ppu_yield = gba_scanout_service;
+		gba_ppu_wait = gba_scanout_service;      // core0 fills lines while it waits for core1's
 		start_lcd(false, false);                 // panel up + timing on; core1 is launched here instead
 #if !PICO_SCANVIDEO_ENABLE_DEN_PIN
 		gpio_write(GPIO_DPI_DEN, 1);
@@ -968,7 +1030,34 @@ static void gba_bench_run(void)
 			if (!gpio_read(IOX_B_B))     keys |= GBA_KEY_B;
 			if (!gpio_read(IOX_B_START)) keys |= GBA_KEY_START;
 		}
+#if GBA_BENCH_DISPLAY
+		// SELECT + UP: the next picture scale (the bench's A/B switch). While
+		// SELECT is held the game sees neither it nor UP; a SELECT that wasn't
+		// used for the switch reaches the game on release, as a 4-frame press
+		// (a registered item, a menu's swap).
+		uint16_t game_keys = keys;
+		if (!gpio_read(GPIO_B_SELECT)) {
+			if ((keys & GBA_KEY_UP) && !sel_up) {
+				gba_scale_mode = (uint8_t)((gba_scale_mode + 1) % GBA_SCALE_MODES);
+				gba_scale_shown = 240;   // ~2 s of pictures
+				scale_switched = sel_used = true;
+				printf("[GBA bench] picture scale: %s\n", gba_scale_names[gba_scale_mode]);
+			}
+			sel_up = (keys & GBA_KEY_UP) != 0;
+			sel_held = true;
+			game_keys &= (uint16_t)~GBA_KEY_UP;
+		} else {
+			if (sel_held && !sel_used) sel_pulse = 4;
+			sel_held = sel_used = sel_up = false;
+		}
+		if (sel_pulse) {
+			sel_pulse--;
+			game_keys |= GBA_KEY_SELECT;
+		}
+		g->keys = game_keys;
+#else
 		g->keys = (uint16_t)(keys | (!gpio_read(GPIO_B_SELECT) ? GBA_KEY_SELECT : 0));
+#endif
 
 #if GBA_BENCH_DISPLAY
 		// frame skip: core1 still owes too much of the last frame for this one
@@ -1022,20 +1111,27 @@ static void gba_bench_run(void)
 			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
 #if GBA_BENCH_DISPLAY
 			const uint32_t s_in = gba_scan_cyc_in - scan_in0, s_out = gba_scan_cyc_out - scan_out0;
+			const uint32_t s_c0 = gba_scan_cyc_c0 - scan_c00;   // core0's share (in its waits)
 			const uint32_t ppu_cyc = gba_core1_cyc - core1_0 - s_in;
 			const uint32_t shown = gba_flips - flips0;
 			const uint32_t not_drawn = gba_bench_defer->skipped - skipped0;
 			const uint32_t drawn = frames > not_drawn ? frames - not_drawn : 1;
-			const uint64_t busy = (uint64_t)ppu_cyc + s_in + s_out, all = (uint64_t)win_us * mhz;
+			const uint32_t conv = gba_conv_cyc - conv0;
+			const uint64_t busy = (uint64_t)ppu_cyc + s_in + s_out + conv, all = (uint64_t)win_us * mhz;
 			const uint32_t fps10 = (uint32_t)((uint64_t)shown * 10000000u / win_us);
 			printf("[GBA bench] display: %lu frames shown in %lu ms = %lu.%lu fps, %lu repeats (a frame shown a 3rd time: "
-			       "late), %lu of %lu frames not drawn (frame skip) | core1: PPU %lu us per drawn frame + scanout %lu us per "
-			       "frame, idle %lu%% | core0 waited for core1 %lu times, VRAM log full %lu times | last report printed in %lu us\n",
+			       "late), %lu of %lu frames not drawn (frame skip) | core1: PPU %lu us + rows to RGB565 %lu us per drawn "
+			       "frame, scanout %lu us per frame, idle %lu%% | scanout (%s%s) %lu us per frame, %lu%% of it by core0 | "
+			       "core0 waited for core1 %lu times, VRAM log full %lu times | last report printed in %lu us\n",
 			       (unsigned long)shown, (unsigned long)(win_us / 1000), (unsigned long)(fps10 / 10),
 			       (unsigned long)(fps10 % 10), (unsigned long)(gba_repeats - repeats0),
 			       (unsigned long)not_drawn, (unsigned long)frames,
-			       (unsigned long)(ppu_cyc / mhz / drawn), (unsigned long)((s_in + s_out) / mhz / frames),
+			       (unsigned long)(ppu_cyc / mhz / drawn), (unsigned long)(conv / mhz / drawn),
+			       (unsigned long)((s_in + s_out) / mhz / frames),
 			       (unsigned long)(busy < all ? 100u - (uint32_t)(busy * 100u / all) : 0u),
+			       gba_scale_names[gba_scale_mode], scale_switched ? ", switched in this window" : "",
+			       (unsigned long)(((uint64_t)s_in + s_out + s_c0) / mhz / frames),
+			       (unsigned long)(s_in + s_out + s_c0 ? (uint64_t)s_c0 * 100u / ((uint64_t)s_in + s_out + s_c0) : 0u),
 			       (unsigned long)(gba_bench_defer->waits - waits0), (unsigned long)(gba_bench_defer->overflows - over0),
 			       (unsigned long)print_us);
 			if (gba_audio_ok)
@@ -1073,6 +1169,9 @@ static void gba_bench_run(void)
 		repeats0 = gba_repeats;
 		scan_in0 = gba_scan_cyc_in;
 		scan_out0 = gba_scan_cyc_out;
+		scan_c00 = gba_scan_cyc_c0;
+		conv0 = gba_conv_cyc;
+		scale_switched = false;
 		skipped0 = gba_bench_defer->skipped;
 		late0 = gba_audio_late;
 		gba_audio_slack_min = UINT32_MAX;

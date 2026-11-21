@@ -14,6 +14,7 @@
 #  2. reference: the plain interpreter must stay pixel-identical to mGBA at the
 #     frames that matched when E2 started (needs tools/gba_recipe/out/ng_*.ppm
 #     from tools/gba_recipe/run_gate.sh; skipped if missing)
+#  3. the picture's scale (tools/gba_host/scale/run.sh)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -154,6 +155,14 @@ if [ -f "$REF/ng_12.ppm" ]; then
 	fi
 else
 	echo "SKIP mGBA comparison (run tools/gba_recipe/run_gate.sh first)"
+fi
+
+# the picture's 4:3 scale (cores/gba/gba_scale.h; the device's scanout):
+# references, shimmer, and the M33 build's picture against the host's
+if "$HERE/scale/run.sh" > "$TMP/scale.txt" 2>&1; then
+	echo "PASS scale: $(grep -c '^PASS' "$TMP/scale.txt") checks (tools/gba_host/scale/run.sh)"
+else
+	echo "FAIL scale:"; grep -v '^PASS\|^info' "$TMP/scale.txt"; fail=1
 fi
 rm -rf "$TMP"
 [ $fail -eq 0 ] && echo "ALL PASS" || echo "FAILURES"
