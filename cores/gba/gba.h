@@ -444,6 +444,10 @@ void gba_ppu_sync(gba_t *g);
  * the core that draws also feeds the display, which can't wait a whole line.
  * NULL = nothing to do (the host, and core0 drawing). */
 extern void (*gba_ppu_yield)(void);
+/* called over and over while core0 waits for the worker (another core draws:
+ * external), so the waiting core can do other work meanwhile (the device's
+ * scanout). NULL = just spin (the host). */
+extern void (*gba_ppu_wait)(void);
 /* video memory as core0 must see it now (gba_mem.c, deferred PPU) */
 uint8_t *gba_video_read_ptr(gba_t *g, uint32_t region, uint32_t off);
 void gba_video_write(gba_t *g, uint32_t region, uint32_t off, uint32_t v, int size);
