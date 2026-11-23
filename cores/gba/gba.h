@@ -269,7 +269,11 @@ typedef struct gba {
 	uint8_t *flash;               /* GBA_FLASH_SIZE, the save chip */
 	uint8_t *vram;                /* GBA_VRAM_SIZE (the PPU reads it per pixel: SRAM) */
 	uint8_t *bios;                /* GBA_BIOS_SIZE (our 6-instruction stub; rarely read) */
-	uint16_t *frame_buf;          /* GBA_W * GBA_H, RGB555: the PPU's output */
+	/* The PPU's output, RGB555: row y (GBA_W pixels) at frame_rows[y], a
+	 * table of GBA_H pointers. Rows can be anywhere: the device packs a frame
+	 * into whatever SRAM holes it has, in bands. Swap the table to switch
+	 * frames. gba_frame_row() for any row. */
+	uint16_t **frame_rows;
 
 	gba_dma_t   dma[4];
 	gba_timer_t timer[4];
@@ -345,13 +349,22 @@ typedef struct gba {
 } gba_t;
 
 /* Hot code that must not run from flash on the device: there it competes with
- * the ROM data (PSRAM) for the 16 KB XIP cache. In SRAM via the SDK's
- * .time_critical sections (copied in at boot; dropped by --gc-sections from
- * builds that never reach the GBA core). Usage: void GBA_HOT(name)(args). */
+ * the ROM data (PSRAM) for the 16 KB XIP cache. In SRAM as the GBA core's
+ * slice of the game-only RAM region (.game_core_gba, linker_custom.ld): copied
+ * in when a GBA session starts, overlaid with the other cores' slices, so
+ * other apps don't pay for it. Usage: void GBA_HOT(name)(args).
+ *
+ * GBA_BSS(name): big ZERO-initialised statics, in the core's state slice
+ * (.game_bss_gba, NOLOAD: zeroed by whoever copies the slice in, not by crt0).
+ * Never for a static with an initialiser (it would read 0), and anything
+ * whose value must survive another core's session in between needs a reset
+ * in gba_reset. Usage, as GG_BSS: static T name[n] GBA_BSS(name); */
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
-#define GBA_HOT(name) __attribute__((section(".time_critical.gba." #name))) name
+#define GBA_HOT(name) __attribute__((section(".game_core_gba." #name))) name
+#define GBA_BSS(name) __attribute__((section(".game_bss_gba." #name)))
 #else
 #define GBA_HOT(name) name
+#define GBA_BSS(name)
 #endif
 
 /* Profiling for the device benchmark: every frame's cycles and XIP-cache
@@ -405,8 +418,12 @@ void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map);  /* kept across reset 
 typedef struct {
 	uint8_t *ewram[GBA_EWRAM_PAGES];   /* each 4 KB page anywhere (no two the same) */
 	uint8_t *flash, *vram, *bios;
-	uint16_t *frame_buf;
+	uint16_t **frame_rows;             /* GBA_H row pointers (gba_t.frame_rows) */
 } gba_memory_t;
+/* row y of the frame; always inlined: SRAM code calls it */
+static inline __attribute__((always_inline)) uint16_t *gba_frame_row(const struct gba *g, uint32_t y) {
+	return g->frame_rows[y];
+}
 void gba_set_memory(gba_t *g, const gba_memory_t *m);
 void gba_run_frame(gba_t *g);                 /* one full 228-line frame */
 
@@ -444,6 +461,7 @@ void gba_bios_init(gba_t *g);
 int  gba_bios_swi(gba_t *g, uint32_t num, int thumb); /* returns extra cycles */
 
 /* PPU (gba_ppu.c) */
+void gba_ppu_reset(void);                     /* gba_reset: the PPU's own state back to power-on */
 void gba_ppu_render_line(gba_t *g, int y);    /* capture + draw at once */
 void gba_ppu_capture_line(const gba_t *g, gba_ppu_line_t *ln, int y);
 void gba_ppu_draw_line(gba_t *g, const gba_ppu_line_t *ln);

@@ -48,7 +48,7 @@ int gba_state_load(gba_t *g, const uint8_t *buf, size_t len) {
 	const gba_rom_map_t *rom_map = g->rom_map;
 	uint8_t *ewram[GBA_EWRAM_PAGES], *flash = g->flash;
 	memcpy(ewram, g->ewram, sizeof(ewram));
-	uint16_t *frame_buf = g->frame_buf;
+	uint16_t **frame_rows = g->frame_rows;
 	uint8_t *vram = g->vram, *bios = g->bios;
 	int n_seg = g->n_ckpt_seg;
 	__typeof__(g->ckpt_seg) seg;
@@ -65,7 +65,7 @@ int gba_state_load(gba_t *g, const uint8_t *buf, size_t len) {
 	g->rom_map = rom_map;
 	memcpy(g->ewram, ewram, sizeof(ewram));
 	g->flash = flash;
-	g->frame_buf = frame_buf;
+	g->frame_rows = frame_rows;
 	g->vram = vram;
 	g->bios = bios;
 	memcpy(vram, buf + sizeof(h) + sizeof(*g) + GBA_EWRAM_SIZE + GBA_FLASH_SIZE, GBA_VRAM_SIZE);

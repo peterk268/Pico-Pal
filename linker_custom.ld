@@ -223,7 +223,8 @@ SECTIONS
 
     __game_core_start__ = .;
     .game_core_gb __game_core_start__ : {
-        *(.game_core_gb*)
+        /* not .game_core_gb*: that would take GBA's .game_core_gba.* too */
+        *(.game_core_gb .game_core_gb.*)
         . = ALIGN(4);
     } > RAM AT> FLASH
     __game_core_gb_start__  = ADDR(.game_core_gb);
@@ -249,13 +250,24 @@ SECTIONS
     __game_core_nes_end__    = ADDR(.game_core_nes) + SIZEOF(.game_core_nes);
     __game_core_nes_source__ = LOADADDR(.game_core_nes);
 
+    /* GBA core (cores/gba, GBA_HOT): same address again. Its VRAM, frames
+     * and deferred-PPU buffers are heap, not region (docs/gba-emerald.md §17). */
+    .game_core_gba __game_core_start__ : {
+        *(.game_core_gba*)
+        . = ALIGN(4);
+    } > RAM AT> FLASH
+    __game_core_gba_start__  = ADDR(.game_core_gba);
+    __game_core_gba_end__    = ADDR(.game_core_gba) + SIZEOF(.game_core_gba);
+    __game_core_gba_source__ = LOADADDR(.game_core_gba);
+
     __game_core_end__ = __game_core_start__ +
-                        MAX(MAX(SIZEOF(.game_core_gb), SIZEOF(.game_core_gg)), SIZEOF(.game_core_nes));
+                        MAX(MAX(MAX(SIZEOF(.game_core_gb), SIZEOF(.game_core_gg)), SIZEOF(.game_core_nes)),
+                            SIZEOF(.game_core_gba));
     . = __game_core_end__;
 
     __game_bss_start__ = ALIGN(8);
     .game_bss_gb __game_bss_start__ (NOLOAD) : {
-        *(.game_bss_gb*)
+        *(.game_bss_gb .game_bss_gb.*)   /* not .game_bss_gb*: GBA's .game_bss_gba.* */
         . = ALIGN(8);
     } > RAM
     __game_bss_gb_start__ = ADDR(.game_bss_gb);
@@ -275,8 +287,16 @@ SECTIONS
     __game_bss_nes_start__ = ADDR(.game_bss_nes);
     __game_bss_nes_end__   = ADDR(.game_bss_nes) + SIZEOF(.game_bss_nes);
 
+    .game_bss_gba __game_bss_start__ (NOLOAD) : {
+        *(.game_bss_gba*)
+        . = ALIGN(8);
+    } > RAM
+    __game_bss_gba_start__ = ADDR(.game_bss_gba);
+    __game_bss_gba_end__   = ADDR(.game_bss_gba) + SIZEOF(.game_bss_gba);
+
     __game_bss_end__ = __game_bss_start__ +
-                       MAX(MAX(SIZEOF(.game_bss_gb), SIZEOF(.game_bss_gg)), SIZEOF(.game_bss_nes));
+                       MAX(MAX(MAX(SIZEOF(.game_bss_gb), SIZEOF(.game_bss_gg)), SIZEOF(.game_bss_nes)),
+                           SIZEOF(.game_bss_gba));
     . = __game_bss_end__;
     __game_ram_end__ = .;
 
@@ -376,4 +396,4 @@ SECTIONS
 /* Game-only RAM region: only one core's slice is ever resident, so neither may
  * call into the other's code -- such a reference would link, then jump into
  * whatever the OTHER core's bytes are at that address. */
-NOCROSSREFS(.game_core_gb .game_core_gg .game_core_nes)
+NOCROSSREFS(.game_core_gb .game_core_gg .game_core_nes .game_core_gba)

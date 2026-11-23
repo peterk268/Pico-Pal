@@ -15,7 +15,7 @@
 
 #define BIOS_IF_ADDR 0x03007FF8u   /* the game's IRQ handler ORs handled bits here */
 
-static int16_t sin_tab[256];       /* sin(2*pi*i/256) in 1.14 fixed point */
+static int16_t sin_tab[256] GBA_BSS(sin_tab);   /* sin(2*pi*i/256) in 1.14 fixed point; built by gba_bios_init */
 
 static void put32(gba_t *g, uint32_t a, uint32_t v) {
 	g->bios[a] = (uint8_t) v;
@@ -107,7 +107,7 @@ static uint32_t arctan2(int32_t x, int32_t y) {
  * 16-bit units when dst is even (VRAM-safe), the odd last byte -- or every
  * byte when dst is odd -- on its own (halfword read-modify-write for VRAM). */
 #define BIOS_WIN 0x1000u
-static uint8_t bios_win[BIOS_WIN];
+static uint8_t bios_win[BIOS_WIN] GBA_BSS(bios_win);
 
 typedef struct {
 	gba_t   *g;

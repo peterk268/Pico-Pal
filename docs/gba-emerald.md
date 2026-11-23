@@ -2174,3 +2174,131 @@ cover the worst case, without touching the reserve:
 | Intro | 55.3 (run 15: 52.5) | PPU 9.08 ms per drawn frame (9.85); 43 repeats, 22 not drawn |
 | Title → CONTINUE | 57.6 | 10,377 laps skipped a frame, 4 underruns, 9 not drawn |
 | Overworld ×2 | 59.5 | 1 repeat, 0 underruns; PPU 7.3–7.5 ms, core1 idle 34–35% |
+
+---
+
+## 17. GBA as an emulator core (decided 2026-11-23)
+
+**The user's call:** port GBA into the games loop like GG, SMS and NES, not
+keep growing the bench. The shell then brings, for free: the ROM picker, the
+in-game menu, `.sav` write-back (`save_battery`), save states, power-off save,
+Exit & Save → Resume, battery saver, turbo, screenshots, Archive and Bluetooth
+audio (`audio_render`). The bench-only save write-back that was started is
+dropped. Follow [adding-a-core.md](adding-a-core.md): steps 1, 3–6 are done
+(in-house core, host gate, bench). Left: step 2 (the memory plan), 7
+(integrate), 8 (verify), 9 (paperwork).
+
+### The memory plan (measured from the run 16 build)
+| Part | Where | Size | Budget |
+|---|---|---|---|
+| GBA hot code (`GBA_HOT`, scale rows, line hand-off) | `.game_core_gba` slice (was `.time_critical`, in SRAM for every app) | ~44.4 KB | GB's code slice 44.8 KB |
+| `gba_t` + recompiler ctx + the core's statics (PPU line arrays 6.9 KB, BIOS 4.6 KB, pp 1 KB, io 0.3 KB) | `.game_bss_gba` slice | ~56 KB | GB's state slice 58.2 KB |
+| VRAM, two RGB565 frames, deferred-PPU log + line ring | Heap, laid over the shell's display buffers (`fb0`–`fb2` 138 KB + `lvgl_fb` 46 KB + `lv_buf1` 46 KB) for the session | 96 + 154 + ~26 KB | ~283 KB with the free heap |
+| EWRAM hot pages | What's left over the reserve, plus the region's shared-code area (4.5 KB: one page) while the game runs | 1–2 pages (bench: 4) | Run 16: page 4 made no measurable difference; pages 1–2 (sprites, palette buffer) may |
+| ROM, the rest of EWRAM, save chip, BIOS stub | PSRAM / flash cache, as the bench | — | PSRAM held by the shell (picker list, prefetch) must be freed first |
+
+- **The in-game menu** needs `lvgl_fb` and `lv_buf1` back while it's open. The
+  game is paused then, so they borrow the two GBA frames. A frame is redrawn
+  when play resumes.
+- **Moving the code out of `.time_critical` gives ~43 KB of SRAM back to every
+  other app** (it's only there in bench builds today).
+
+### Phases
+1. **Slices.** `.game_core_gba` / `.game_bss_gba` in linker_custom.ld (the
+   MAX()es, NOCROSSREFS). `GBA_HOT` points at the slice. Big statics go in
+   `GBA_BSS`. The bench copies the slice in itself (it runs before
+   `load_game_ram()`); VRAM leaves the region. Gate: `objdump -h` within budget,
+   `.bss` starts at `__game_ram_end__`, host gate ALL PASS, bench on HW.
+2. **Loader.** `EMU_SYS_GBA` / folder `GBA` / `.gba`. The picker lists it.
+   Launch: SHA1 = clean US Emerald, else a clear "not supported". The `.pp`
+   check / flash-slot write and ROM chunk placement move out of the bench into
+   one shared loader (+ the flash cache tag), with a progress screen on the
+   slow first launch. The `.pp` still comes from the PC (`GBA/emerald.pp`)
+   until the on-device translator exists.
+3. **Display.** A GBA mode in core1's `render_loop`: the area 4:3 scale,
+   tear-free flips at the panel rate, PPU line steps on core1 between
+   scanlines, core0 filling scanlines while it waits. CRT modes, top padding,
+   the menu overlay, screenshots and the backdrop via `fb_view_*`.
+4. **Adapter `gba_core.h`.** Input (no L/R buttons on the device: unmapped at
+   first; Emerald's own "L=A" option covers most uses), audio render / drain
+   (battery saver keeps register writes), frame skip, `.sav` = the 128 KB
+   flash in `GBA/Saves/<game>/save.sav` (the RTC offset in mGBA's 16-byte
+   footer, so the file still works in mGBA), states (gba_state v3, taken at
+   the frame boundary with core1's lines drained), `clock_sync` = the real
+   wall clock (the bench's fixed time goes), `session_end`.
+5. **Verify** (adding-a-core.md §8) + GB/NES regression, then paperwork.
+
+### Phase 1 built (2026-11-23, run 17: `build/gba_run17`, not on hardware yet)
+- **linker_custom.ld:** `.game_core_gba` / `.game_bss_gba` beside GB's, GG's
+  and NES's, in the MAX()es and NOCROSSREFS. **Gotcha:** GB's patterns were
+  `*(.game_core_gb*)` / `*(.game_bss_gb*)`, which also swallow
+  `.game_core_gba.*`. The first build put all of GBA into GB's slice (88 KB).
+  GB's patterns are now `.game_core_gb .game_core_gb.*` (GB only ever uses
+  `.game_core_gb.walnut_cgb`, `.game_bss_gb.gb`, `.game_bss_gb.evq`). Never
+  name a core's sections with another core's name as a prefix without
+  checking the patterns.
+- **`GBA_HOT`** → `.game_core_gba.<name>`. **`GBA_BSS(name)`** (after the
+  declarator, as `GG_BSS`) → `.game_bss_gba.<name>`, for the PPU's line
+  arrays, the BIOS sine table and LZ77 window, the pp lookup cache and the
+  flat ROM map. `obj_lo` / `obj_hi` / `obj_ncand` have initialisers, so they
+  stay in `.data`, and the new `gba_ppu_reset()` (called by `gba_reset`) puts
+  them back each session.
+- **Sizes:** code **43,592 B** (GB 44,824), state **43.6 KB machine + core
+  statics = 56,248 B** (GB 58,224). The region is unchanged (107,568 B), GB's
+  slices are byte-identical, and `.bss` starts at `__game_ram_end__`. Bench
+  builds: `.data` 77 → 32 KB, heap start 0x2003B70C → 0x2002DB44 (+55 KB).
+  Normal builds (`GBA_BENCH 0`): the GBA slices are empty, nothing changes.
+- **The bench** copies the slices in at the top of `gba_bench_load`. `gba_t`
+  and the ctx are statics in the state slice. VRAM is `malloc`'d (must be
+  SRAM, else "no 96 KB SRAM block for VRAM"). EWRAM's hottest pages fill the
+  region's unused spans first: the shared-code area (4.5 KB = 1 page) and
+  GBA's slack in both slices, with each span's remainder going to the heap.
+  The SRAM line now also prints "EWRAM pages in unused game-region space N".
+- **Checks:** host gate ALL PASS. `region_scan.py`: the GBA entry veneers are
+  called only from GBA's own flash code and the bench.
+- **On hardware, check:** it boots and plays as run 16 did; EWRAM pages in
+  SRAM (run 16: 4); overworld fps / core0 ms unchanged.
+
+### Run 17 on hardware (2026-11-23): horizontal-line glitches = tearing
+- **The user saw horizontal lines.** The log said "1 frame (no SRAM for a
+  2nd: it tears)", and `calloc(76800) spilled to PSRAM` (the second frame;
+  GCC folds malloc + memset into calloc). EWRAM got 23 pages instead, from
+  the space the frame didn't take.
+- **Cause: fragmentation, not total size.** After freeing the display
+  buffers the heap is 295 KB free, but in two holes: ~225 KB and ~70 KB (the
+  boot allocations sit between them, and phase 1's extra 55 KB landed in the
+  second). VRAM 96 KB + two 77 KB frames = 250 KB fits neither. Before phase
+  1, VRAM was in the region, so this never came up.
+- **Fix (run 17b, same folder):** each frame is two pieces, rows [0, 81) and
+  [81, 160), ~38 KB each. `gba_t.frame_buf_b` / `frame_split` (in the part
+  `gba_reset` keeps; kept across state loads), set through `gba_memory_t`.
+  Every row access goes through `gba_frame_row()` (always inlined).
+  - The split is a multiple of 3, because the area scale reads rows in threes
+    (`gba_scale_area_line(d, row_3g, k)`). `gba_scale_line` is unchanged for
+    the host checks.
+  - Expected packing: VRAM + 3 pieces in the big hole, 1 piece + the deferred
+    PPU (27.5 KB) in the other. That leaves ~2 heap EWRAM pages + 1 in the
+    region.
+  - The log now also says where the deferred PPU and VRAM landed.
+- **The host splits the frame too** (81 rows, allocated apart), and hashes and
+  writes screenshots row by row (FNV is byte-sequential: same digests). A
+  contiguity assumption now fails the gate on the PC, as EWRAM's page
+  scramble does. The ppu_m33 harness sets `frame_split = GBA_H`.
+- **Also fixed:** the scanout's black lines outside the picture compiled to a
+  `memset` call, and `memset` is in flash. core1 scanout reaching XIP is the
+  known white-line hazard. A zero GCC can't see keeps the loop inline. The
+  scanout and core1 loop now call only SRAM (checked in the disassembly).
+
+**Run 17b on hardware: still tearing in places.** Still "1 frame". Halves
+weren't enough: the heap is at least three holes, ~225 + ~54 + ~16 KB. With
+VRAM 96 + four ~38 KB halves + the deferred PPU 27.5 KB, the big hole would
+have to take 238 KB. In total there is room: ~18 KB over the need, as in run
+16. **Run 17c:** `gba_t.frame_rows` is a table of 160 row pointers (it
+replaces `frame_buf` and the split). The bench stores each frame as six bands
+of 27 rows (~13 KB, a multiple of 3) and allocates largest first: VRAM, the
+deferred PPU, then the bands. At 13 KB granularity a hole wastes under 13 KB.
+The log probes and prints the holes ("SRAM holes before the machine") and
+"frame bands in SRAM n/12". The host frame is six bands too, allocated last
+first. **Lesson for the games loop:** after boot the SRAM heap is several
+holes, so never ask it for one big frame; give every big buffer a form that
+packs.

@@ -281,6 +281,7 @@ session** (the slice swap).
 | Background tiles scrambled, sprites fine | Upstream's `-DLSB_FIRST` not carried over → name-table bytes swapped | Copy every upstream `-D` into `shared.h` |
 | `.bss` inside the game region | Linker region cursor continues from the last-placed (smaller) overlay section | Explicit addresses on `.tbss` / `.bss`; check `objdump -h` |
 | `ld: syntax error` | `NOCROSSREFS` inside `SECTIONS` | Top-level command, end of the script |
+| New core's slice came out empty, GB's doubled (GBA, Nov 2026) | GB's patterns `*(.game_core_gb*)` also matched `.game_core_gba.*` | Patterns are `.name .name.*`, never `.name*`; check `objdump -h` after adding a slice |
 | `junk at end of line` in the assembler | Section macro stringified `void name` | Return type outside the macro: `void Z80_HOT(name)(...)` |
 | Save state replay diverged after N frames | Load reset the CPU's cycle carry (`run_end = cyc`) | Restore it from the file |
 | Possible hang after reset / state load | `render_reset()` cleared the tile index but not the "slot used" flags | Clear the used flags too (vendored fix) |

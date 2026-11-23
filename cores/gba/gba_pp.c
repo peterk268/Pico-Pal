@@ -141,8 +141,8 @@ static uint32_t GBA_HOT(probe)(const uint32_t *t, uint32_t mask, uint32_t key) {
  * code after an IRQ returns). A small direct-mapped cache of answers, misses
  * included; transparent, so nothing else changes. */
 #define LK_N 128
-static const uint8_t *lk_img;
-static uint32_t lk_key[LK_N], lk_val[LK_N];
+static const uint8_t *lk_img GBA_BSS(lk_img);   /* zeroed with the slice each session: the cache starts over */
+static uint32_t lk_key[LK_N] GBA_BSS(lk_key), lk_val[LK_N] GBA_BSS(lk_val);
 
 uint32_t GBA_HOT(gba_pp_lookup)(const gba_pp_hdr_t *h, const uint8_t *img, uint32_t pc_t) {
 	if (!(pc_t & 1)) pc_t &= ~3u;
