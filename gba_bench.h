@@ -194,13 +194,14 @@ static void __no_inline_not_in_flash_func(gba_core1_worker)(void)
 // stays on core1), and the buttons play the game. 240x160 scaled 4:3 to
 // 320x213, centred in the 288-line game window the other systems use.
 //
-// The scale (cores/gba/gba_scale.h): AREA by default -- each output pixel the
+// The scale (cores/gba/gba_scale.h): AREA both ways -- each output pixel the
 // source pixels it covers, by area, across and down -- which doesn't shimmer
-// when the picture scrolls, unlike nearest neighbour's doubled columns. SELECT
-// + UP cycles nearest / area across / area both ways to compare (1-3 squares
-// above the picture for ~2 s say which). core1 turns each row the PPU draws
-// into RGB565 in place right away, so the scanout, which reads every row ~2.7
-// times a frame, doesn't convert it each time.
+// when the picture scrolls, unlike nearest neighbour's doubled columns. The
+// user's pick after run 14 compared all three; the SELECT + UP switch that did
+// it is gone (its SRAM code went to EWRAM's fourth page; tools/gba_host/scale
+// still checks every mode). core1 turns each row the PPU draws into RGB565 in
+// place right away, so the scanout, which reads every row ~2.7 times a frame,
+// doesn't convert it each time.
 //
 // Tear-free: two frame buffers. The scanout reads the front one; the PPU draws
 // the next frame into the other, and starts a frame only once that one is
@@ -223,14 +224,8 @@ static void __no_inline_not_in_flash_func(gba_core1_worker)(void)
 #ifndef GBA_BENCH_DISPLAY
 #define GBA_BENCH_DISPLAY 1
 #endif
-#ifndef GBA_BENCH_SCALE
-#define GBA_BENCH_SCALE GBA_SCALE_AREA                // the scale at boot (gba_scale.h)
-#endif
 #if GBA_BENCH_DISPLAY
-static volatile uint8_t gba_scale_mode = GBA_BENCH_SCALE;   // set by core0 (SELECT + UP), read per line
-static volatile uint8_t gba_scale_shown;              // pictures left showing the mode's squares
 static volatile uint32_t gba_conv_cyc;                // core1 cycles turning drawn rows into RGB565
-static const char *const gba_scale_names[GBA_SCALE_MODES] = { "nearest", "area across", "area both ways" };
 // The frames, RGB565 once drawn ([0] == [1]: SRAM had room for one, it tears,
 // and a row the scanout reads while the PPU composes it shows in odd colours)
 static uint16_t *gba_fb[2];
@@ -270,7 +265,6 @@ static void __no_inline_not_in_flash_func(gba_pic_begin)(void)
 static void __no_inline_not_in_flash_func(gba_pic_end)(void)
 {
 	gba_in_pic = false;
-	if (gba_scale_shown) gba_scale_shown--;
 	if (gba_passes < 255) gba_passes++;
 	if (gba_back_ready && gba_passes >= 2) gba_flip();
 }
@@ -302,19 +296,13 @@ static bool __no_inline_not_in_flash_func(gba_scanout_line)(void)
 	// hands the old front to the PPU, which starts at row 0 while this line
 	// reads its own row (~10 us; the PPU reaches row 159 ~9 ms later)
 	const uint16_t *const fb = gba_fb[gba_front];
-	const uint32_t mode = gba_scale_mode, shown = gba_scale_shown;
 	spin_unlock(gba_scan_lock, save);
 
 	uint32_t *d = (uint32_t *)raw_scanline_prepare(b, VGA_MODE.width);   // 320 pixels
 	if (pic) {
-		gba_scale_line(d, fb, (uint32_t)oy, mode);
+		gba_scale_line(d, fb, (uint32_t)oy, GBA_SCALE_AREA);
 	} else {
 		for (int i = 0; i < 160; i++) d[i] = 0;
-		// the scale SELECT + UP just picked: 1-3 white 8x8 squares, 16 lines
-		// above the picture (inside the 37-line band over it)
-		if (shown && oy >= -24 && oy < -16)
-			for (uint32_t m = 0; m <= mode; m++)
-				for (uint32_t i = 0; i < 4; i++) d[4 + m * 6 + i] = 0xFFFFFFFFu;
 	}
 	raw_scanline_finish(b);
 	scanvideo_end_scanline_generation(b);   // (scanvideo queues lines in order, whoever finishes first)
@@ -664,17 +652,29 @@ static gba_t *gba_bench_load(void)
 	uint64_t seen = 0;
 	bool ew_ok = true;
 	// the game-only region's tail after VRAM (~9 KB of SRAM nothing else uses
-	// while no GB game runs) takes the hottest pages first
+	// while no GB game runs) takes the hottest pages first. What's left past
+	// its last whole page (~1 KB) goes to the SRAM heap first, where it counts
+	// toward GBA_SRAM_RESERVE: with it, the next page fits a KB sooner.
 	uint8_t *ew_tail = (uint8_t *)(((uintptr_t)__game_ram_start__ + GBA_VRAM_SIZE + 31u) & ~(uintptr_t)31u);
+	uint32_t scrap_len = 0, ew_short = 0;   // ew_short: bytes the first page that missed SRAM was short of
+	if (ew_tail < (uint8_t *)__game_ram_end__) {
+		const uint32_t tail = (uint32_t)((uint8_t *)__game_ram_end__ - ew_tail);
+		uint8_t *const scrap = ew_tail + tail / GBA_EWRAM_PAGE * GBA_EWRAM_PAGE;
+		if (tail % GBA_EWRAM_PAGE >= 256u && sfe_mem_sram_add_region(scrap, tail % GBA_EWRAM_PAGE))
+			scrap_len = tail % GBA_EWRAM_PAGE;
+	}
 	for (int k = 0; k < GBA_EWRAM_PAGES; k++) {
 		const int i = gba_ewram_hot[k];
 		seen |= 1ull << i;
 		uint8_t *p = NULL;
+		const uint32_t sram_free = (uint32_t)(sfe_mem_sram_size() - sfe_mem_sram_used());
 		if (ew_tail + GBA_EWRAM_PAGE <= (uint8_t *)__game_ram_end__) {
 			p = ew_tail;
 			ew_tail += GBA_EWRAM_PAGE;
-		} else if (sfe_mem_sram_size() - sfe_mem_sram_used() >= GBA_EWRAM_PAGE + GBA_SRAM_RESERVE) {
+		} else if (sram_free >= GBA_EWRAM_PAGE + GBA_SRAM_RESERVE) {
 			p = malloc(GBA_EWRAM_PAGE);
+		} else if (!ew_short) {
+			ew_short = GBA_EWRAM_PAGE + GBA_SRAM_RESERVE - sram_free;
 		}
 		if (p && gba_in_sram(p)) gba_ew_sram++;
 		if (!p) p = gba_psram_alloc(GBA_EWRAM_PAGE);
@@ -888,9 +888,11 @@ static gba_t *gba_bench_load(void)
 		gba_rt_init(&gba_bench_rt, g, slot, ctx, a, gba_bench_exec);
 	}
 	gba_core1_g = g;   // core1 starts in gba_bench_run, once the card is unmounted
-	GBA_INFO("SRAM after the machine: %lu KB used of %lu, largest free block %lu KB\n",
+	GBA_INFO("SRAM after the machine: %lu KB used of %lu, %lu B free (reserve %lu), largest free block %lu KB | "
+	         "game-region scrap to the heap %lu B | next EWRAM page %lu B short\n",
 	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
-	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024));
+	         (unsigned long)(sfe_mem_sram_size() - sfe_mem_sram_used()), (unsigned long)GBA_SRAM_RESERVE,
+	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024), (unsigned long)scrap_len, (unsigned long)ew_short);
 #if GBA_BENCH_DISPLAY
 	const char *frames_note = gba_fb[1] != gba_fb[0] ? "2 frames (tear-free)" : "1 frame (no SRAM for a 2nd: it tears)";
 #else
@@ -983,9 +985,6 @@ static void gba_bench_run(void)
 	// and draws the lines -- so the PPU stays on core1. Buttons play the game,
 	// and the sound is on.
 	uint32_t flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0, scan_c00 = 0, skipped0 = 0, late0 = 0, conv0 = 0;
-	bool sel_held = false, sel_used = false, sel_up = false, scale_switched = false;   // SELECT + UP
-	uint8_t sel_pulse = 0;
-	printf("[GBA bench] picture scale: %s (SELECT + UP: next)\n", gba_scale_names[gba_scale_mode]);
 	if (g) {
 		gba_audio_start(g);
 		gba_bench_set_defer(g, true);
@@ -1031,34 +1030,7 @@ static void gba_bench_run(void)
 			if (!gpio_read(IOX_B_B))     keys |= GBA_KEY_B;
 			if (!gpio_read(IOX_B_START)) keys |= GBA_KEY_START;
 		}
-#if GBA_BENCH_DISPLAY
-		// SELECT + UP: the next picture scale (the bench's A/B switch). While
-		// SELECT is held the game sees neither it nor UP; a SELECT that wasn't
-		// used for the switch reaches the game on release, as a 4-frame press
-		// (a registered item, a menu's swap).
-		uint16_t game_keys = keys;
-		if (!gpio_read(GPIO_B_SELECT)) {
-			if ((keys & GBA_KEY_UP) && !sel_up) {
-				gba_scale_mode = (uint8_t)((gba_scale_mode + 1) % GBA_SCALE_MODES);
-				gba_scale_shown = 240;   // ~2 s of pictures
-				scale_switched = sel_used = true;
-				printf("[GBA bench] picture scale: %s\n", gba_scale_names[gba_scale_mode]);
-			}
-			sel_up = (keys & GBA_KEY_UP) != 0;
-			sel_held = true;
-			game_keys &= (uint16_t)~GBA_KEY_UP;
-		} else {
-			if (sel_held && !sel_used) sel_pulse = 4;
-			sel_held = sel_used = sel_up = false;
-		}
-		if (sel_pulse) {
-			sel_pulse--;
-			game_keys |= GBA_KEY_SELECT;
-		}
-		g->keys = game_keys;
-#else
 		g->keys = (uint16_t)(keys | (!gpio_read(GPIO_B_SELECT) ? GBA_KEY_SELECT : 0));
-#endif
 
 #if GBA_BENCH_DISPLAY
 		// frame skip: core1 still owes too much of the last frame for this one
@@ -1124,7 +1096,7 @@ static void gba_bench_run(void)
 			const uint32_t fps10 = (uint32_t)((uint64_t)shown * 10000000u / win_us);
 			printf("[GBA bench] display: %lu frames shown in %lu ms = %lu.%lu fps, %lu repeats (a frame shown a 3rd time: "
 			       "late), %lu of %lu frames not drawn (frame skip) | core1: PPU %lu us + rows to RGB565 %lu us per drawn "
-			       "frame, scanout %lu us per frame, idle %lu%% | scanout (%s%s) %lu us per frame, %lu%% of it by core0 | "
+			       "frame, scanout %lu us per frame, idle %lu%% | scanout %lu us per frame, %lu%% of it by core0 | "
 			       "core0 waited for core1 %lu times, VRAM log full %lu times | last report printed in %lu us\n",
 			       (unsigned long)shown, (unsigned long)(win_us / 1000), (unsigned long)(fps10 / 10),
 			       (unsigned long)(fps10 % 10), (unsigned long)(gba_repeats - repeats0),
@@ -1132,7 +1104,6 @@ static void gba_bench_run(void)
 			       (unsigned long)(ppu_cyc / mhz / drawn), (unsigned long)(conv / mhz / drawn),
 			       (unsigned long)((s_in + s_out) / mhz / frames),
 			       (unsigned long)(busy < all ? 100u - (uint32_t)(busy * 100u / all) : 0u),
-			       gba_scale_names[gba_scale_mode], scale_switched ? ", switched in this window" : "",
 			       (unsigned long)(((uint64_t)s_in + s_out + s_c0) / mhz / frames),
 			       (unsigned long)(s_in + s_out + s_c0 ? (uint64_t)s_c0 * 100u / ((uint64_t)s_in + s_out + s_c0) : 0u),
 			       (unsigned long)(gba_bench_defer->waits - waits0), (unsigned long)(gba_bench_defer->overflows - over0),
@@ -1174,7 +1145,6 @@ static void gba_bench_run(void)
 		scan_out0 = gba_scan_cyc_out;
 		scan_c00 = gba_scan_cyc_c0;
 		conv0 = gba_conv_cyc;
-		scale_switched = false;
 		skipped0 = gba_bench_defer->skipped;
 		late0 = gba_audio_late;
 		gba_audio_slack_min = UINT32_MAX;
