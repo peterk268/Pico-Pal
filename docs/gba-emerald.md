@@ -1642,7 +1642,9 @@ The user parked it again after run 15, on a good result.
 - core0 fills ~30–50% of the scanlines in its waits (§15).
 
 **Next up, in this order:**
-1. **Win back EWRAM's fourth SRAM page.** Run 15's +4 KB of SRAM code left
+1. **Win back EWRAM's fourth SRAM page.** **Run 16 (§16): built, about
+   2.5 KB back (the rare renderers to flash, the scale switch gone, the
+   game-region scrap to the heap); not on hardware yet.** Run 15's +4 KB of SRAM code left
    placement ~1 KB short of `GBA_SRAM_RESERVE` (12 KB) plus a page, so the
    busiest gHeap page now sits in PSRAM (native +0.5 ms in the overworld).
    Free ~1 KB:
@@ -2112,3 +2114,63 @@ speed and some tearing for the view.
 **What would un-hold it:** SRAM freed elsewhere. For example, smaller
 deferred-PPU buffers once the PPU is fast enough that core0 rarely waits, or
 other statics moved out. Or the user accepting the shared-band compromise.
+
+---
+
+## 16. Run 16 (2026-11-23): EWRAM's fourth SRAM page back
+
+Next-up item 1 from §13. Run 15 left placement about 1 KB short of a fourth
+EWRAM page. Its log ("238 KB used of 253") rounds both numbers down, so the
+real free space before page 4 was anywhere above 14 KB, against the 16 KB the
+check needs (`GBA_EWRAM_PAGE` + `GBA_SRAM_RESERVE`). Run 16 frees enough to
+cover the worst case, without touching the reserve:
+
+| Change | SRAM back |
+|---|---|
+| `render_text_bg`, `render_affine_bg`, `render_bitmap_bg` (gba_ppu.c) out of SRAM: `noinline`, not `GBA_HOT`. Only BGs with a horizontal mosaic and the bitmap modes use them. They were inlined into `gba_ppu_draw_line` (5.0 → 3.7 KB) | ~1.3 KB |
+| The bench's scale switch (SELECT + UP, the 1–3 squares, nearest and area-across rows) removed: area both ways only. SELECT goes straight to the game again | ~0.2 KB |
+| The game-region tail's scrap past its last whole EWRAM page (1,064 B after VRAM + 2 pages) handed to the SRAM heap (`sfe_mem_sram_add_region`) before placement, so it counts toward the reserve | ~1.0 KB |
+
+- **Heap start:** 0x2003BCCC → 0x2003B70C (−1,472 B of code) plus the 1 KB
+  scrap pool: about 2.5 KB in all. Worst case: just over 14 KB free before
+  page 4 in run 15, about 16.5 KB now.
+- **Considered, not done:** moving `paint_line` out of the SRAM painters saved
+  only ~46 B (the call cost nearly what the inlined loops did). Lowering the
+  reserve wasn't needed.
+- **`gba_scale.h` is unchanged:** `tools/gba_host/scale` still checks all
+  three modes. The device only compiles the area path, so the nearest row
+  isn't emitted.
+- **The log now prints exact bytes:** "SRAM after the machine: … N B free
+  (reserve 12288) … game-region scrap to the heap 1064 B | next EWRAM page
+  N B short". This means no more guessing from rounded KB.
+- **The `.pp` is unchanged** (version 3; the helper blob and the recompiler
+  didn't change). `build/gba_run15/emerald.pp` stays on the card.
+
+**What to look for on hardware (`build/gba_run16`):**
+- the info block: "EWRAM 4/64 pages SRAM" (was 3), and the new SRAM line;
+- overworld native time back to run 14's 3.3–3.7 ms (run 15: 3.7–4.3), and
+  XIP misses back toward ~8.1k a frame (run 15: 8.9–9.9k);
+- the mosaic effects still look right: they now run from flash, so they're a
+  little slower, but they're rare.
+
+### Run 16 on hardware (2026-11-23): the page is back
+- **EWRAM 4/64 pages in SRAM** (run 15: 3). The new log line: "14032 B free
+  (reserve 12288) … scrap 1064 B | next EWRAM page 2352 B short". So page 4
+  went in with ~1.8 KB to spare, and run 15 had been ~0.8 KB short. A fifth
+  page needs another 2.4 KB.
+- **The overworld did NOT get faster:** native 4.17 ms, 9.5k XIP misses a
+  frame. That's inside run 15's range (3.7–4.3 ms, 8.9–9.9k). The "+0.5 ms
+  from page 2 in PSRAM" read in §15 was probably the scene, not the page.
+  Native misses are mostly code fetch.
+- **The overworld's real core0 cost is now the VRAM log:** 153–222 log-full
+  waits a window. That's 2.4–3.4 ms a frame of core0 waiting on core1, plus
+  DMA ~1 ms. core0 reached 12.6–13.8 ms of 16.7, yet showed 59.5 fps with 1
+  repeat and 0 underruns. That leaves ~3 ms of headroom (§13 "Still to fix"
+  item 3).
+
+| Window | fps shown | Notes |
+|---|---|---|
+| Boot (RFU check) | 39.1 | interpreter 9.5 ms, as run 15 |
+| Intro | 55.3 (run 15: 52.5) | PPU 9.08 ms per drawn frame (9.85); 43 repeats, 22 not drawn |
+| Title → CONTINUE | 57.6 | 10,377 laps skipped a frame, 4 underruns, 9 not drawn |
+| Overworld ×2 | 59.5 | 1 repeat, 0 underruns; PPU 7.3–7.5 ms, core1 idle 34–35% |

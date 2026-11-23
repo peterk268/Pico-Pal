@@ -24,7 +24,7 @@ static inline uint16_t lio16(uint32_t off) {
 void (*gba_ppu_yield)(void);
 #define PPU_YIELD() do { if (gba_ppu_yield) gba_ppu_yield(); } while (0)
 
-static uint32_t bg_line[4][GBA_W];       /* only the mosaic and bitmap BG paths */
+static uint32_t bg_line[4][GBA_W];       /* only the mosaic and bitmap BG paths (their code is in flash: rare) */
 static uint16_t obj_line[GBA_W];
 static uint8_t  obj_prio[GBA_W];
 static uint8_t  obj_semi[GBA_W];
@@ -263,7 +263,11 @@ static inline __attribute__((always_inline)) void paint_objs(int p, uint16_t *to
 	}
 }
 
-static void GBA_HOT(render_text_bg)(gba_t *g, int bg, int y) {
+/* The per-pixel renderers into bg_line: only BGs with a horizontal mosaic, and
+ * the bitmap modes. Rare (Emerald draws its scenes with the painters above),
+ * so not GBA_HOT: their ~1.3 KB in SRAM bought back EWRAM's fourth SRAM page
+ * after run 15. */
+static __attribute__((noinline)) void render_text_bg(gba_t *g, int bg, int y) {
 	uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) bg);
 	uint32_t hofs = lio16(REG_BG0HOFS + 4u * (uint32_t) bg) & 0x1FF;
 	uint32_t vofs = lio16(REG_BG0HOFS + 4u * (uint32_t) bg + 2) & 0x1FF;
@@ -303,7 +307,7 @@ static void GBA_HOT(render_text_bg)(gba_t *g, int bg, int y) {
 	}
 }
 
-static void GBA_HOT(render_affine_bg)(gba_t *g, int bg, int y) {
+static __attribute__((noinline)) void render_affine_bg(gba_t *g, int bg, int y) {
 	(void) y;
 	uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) bg);
 	uint32_t regs = bg == 2 ? REG_BG2PA : REG_BG3PA;
@@ -334,7 +338,7 @@ static void GBA_HOT(render_affine_bg)(gba_t *g, int bg, int y) {
 	}
 }
 
-static void GBA_HOT(render_bitmap_bg)(gba_t *g, int mode, int y) {
+static __attribute__((noinline)) void render_bitmap_bg(gba_t *g, int mode, int y) {
 	(void) y;
 	int32_t pa = (int16_t) lio16(REG_BG2PA), pc = (int16_t) lio16(REG_BG2PA + 4);
 	int32_t rx = ppl->ref_x[0], ry = ppl->ref_y[0];
