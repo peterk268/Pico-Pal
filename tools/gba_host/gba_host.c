@@ -182,7 +182,8 @@ static void audio_frame(void) {
 }
 
 static void fb_line(unsigned long n) {
-	uint64_t hf = fnv(0xcbf29ce484222325ull, g->frame_buf, GBA_W * GBA_H * sizeof(uint16_t));
+	uint64_t hf = 0xcbf29ce484222325ull;   /* row by row: the frame is in bands */
+	for (uint32_t y = 0; y < GBA_H; ++y) hf = fnv(hf, gba_frame_row(g, y), GBA_W * sizeof(uint16_t));
 	fprintf(fbhash, "%lu %016llx\n", n, (unsigned long long) hf);
 }
 
@@ -254,7 +255,7 @@ static void shot(const char *path) {
 	}
 	fprintf(f, "P6\n%d %d\n255\n", GBA_W, GBA_H);
 	for (int i = 0; i < GBA_W * GBA_H; ++i) {
-		uint16_t c = g->frame_buf[i];
+		uint16_t c = gba_frame_row(g, (uint32_t) (i / GBA_W))[i % GBA_W];
 		uint8_t r = c & 31, gg = (c >> 5) & 31, b = (c >> 10) & 31;
 		uint8_t rgb[3] = { (uint8_t) ((r << 3) | (r >> 2)), (uint8_t) ((gg << 3) | (gg >> 2)), (uint8_t) ((b << 3) | (b >> 2)) };
 		fwrite(rgb, 1, 3, f);
@@ -322,11 +323,21 @@ int main(int argc, char **argv) {
 	if (posix_memalign((void **) &g, 0x4000, gsz)) return 1;
 	memset(g, 0, gsz);
 	uint8_t *ewram, *flash;   /* page aligned too: --rt maps EWRAM by pointer */
-	uint16_t *frame = calloc(GBA_W * GBA_H, sizeof(uint16_t));
+	/* the frame in bands of 27 rows, allocated apart (last band first), as the
+	 * device packs them into SRAM holes: anything that assumes one contiguous
+	 * frame breaks the picture checks here */
+	enum { HOST_FB_BAND = 27 };
+	static uint16_t *frame_rows[GBA_H];
+	for (int b = (GBA_H - 1) / HOST_FB_BAND; b >= 0; --b) {
+		int y0 = b * HOST_FB_BAND, n = GBA_H - y0 < HOST_FB_BAND ? GBA_H - y0 : HOST_FB_BAND;
+		uint16_t *band = calloc((size_t) n * GBA_W, sizeof(uint16_t));
+		if (!band) return 1;
+		for (int r = 0; r < n; ++r) frame_rows[y0 + r] = band + r * GBA_W;
+	}
 	uint8_t *vram, *bios = calloc(1, GBA_BIOS_SIZE);   /* VRAM page aligned: --rt maps it */
 	if (posix_memalign((void **) &ewram, 0x4000, GBA_EWRAM_SIZE) || posix_memalign((void **) &vram, 0x4000, 0x18000) ||
-	    !(flash = malloc(GBA_FLASH_SIZE)) || !frame || !bios) return 1;
-	gba_memory_t mem = { .flash = flash, .vram = vram, .bios = bios, .frame_buf = frame };
+	    !(flash = malloc(GBA_FLASH_SIZE)) || !bios) return 1;
+	gba_memory_t mem = { .flash = flash, .vram = vram, .bios = bios, .frame_rows = frame_rows };
 	/* EWRAM pages scrambled inside the block (page i at slot (37 i + 11) mod 64),
 	 * as the device scatters them over SRAM and PSRAM: anything that assumes
 	 * EWRAM is contiguous breaks the bit-exactness checks here, not on the device */

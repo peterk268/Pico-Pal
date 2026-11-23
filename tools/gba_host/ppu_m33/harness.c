@@ -16,6 +16,7 @@
 static gba_t G;
 static uint8_t vram[GBA_VRAM_SIZE];
 static uint16_t fb[GBA_W * GBA_H];
+static uint16_t *fb_rows[GBA_H];   /* gba_t.frame_rows: one piece here */
 
 void harness_setup(const uint8_t *snap) {
 	memcpy(G.io, snap + SNAP_IO, GBA_IO_SIZE);
@@ -23,7 +24,8 @@ void harness_setup(const uint8_t *snap) {
 	memcpy(vram, snap + SNAP_VRAM, GBA_VRAM_SIZE);
 	memcpy(G.oam, snap + SNAP_OAM, GBA_OAM_SIZE);
 	G.vram = vram;
-	G.frame_buf = fb;
+	for (int y = 0; y < GBA_H; ++y) fb_rows[y] = fb + y * GBA_W;
+	G.frame_rows = fb_rows;
 }
 
 void harness_frame(void) {

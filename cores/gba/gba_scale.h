@@ -141,6 +141,20 @@ static void __attribute__((noinline)) GBA_HOT(gba_scale_row_area_mix)(uint32_t *
 		               gba_scale_mix(p[2], q[2], m1, m2, k11, k21), m1, m2, k11, k21);
 }
 
+/* GBA_SCALE_AREA, output line 4g + k (k = 0..3) from rows 3g, 3g+1, 3g+2,
+ * which start at r0 and follow each other in memory (a frame stored in pieces
+ * splits at a multiple of 3 rows) */
+GBA_SCALE_INLINE void gba_scale_area_line(uint32_t *d, const uint16_t *r0_16, uint32_t k) {
+	const uint32_t *r0 = (const uint32_t *) r0_16;
+	const uint32_t row = GBA_W / 2;
+	switch (k & 3u) {
+	case 0: gba_scale_row_area(d, r0); break;
+	case 1: gba_scale_row_area_mix(d, r0, r0 + row); break;            /* 1/3 of 3g, 2/3 of 3g+1 */
+	case 2: gba_scale_row_area_mix(d, r0 + 2 * row, r0 + row); break;  /* 1/3 of 3g+2, 2/3 of 3g+1 */
+	default: gba_scale_row_area(d, r0 + 2 * row); break;
+	}
+}
+
 /* Output line oy (0 .. GBA_SCALE_OUT_H - 1) of frame fb (GBA_W x GBA_H
  * RGB565, word aligned) into d (GBA_SCALE_OUT_W RGB565). Down the lines,
  * rows 3g, 3g+1, 3g+2 make output lines 4g .. 4g+3:
@@ -155,13 +169,7 @@ GBA_SCALE_INLINE void gba_scale_line(uint32_t *d, const uint16_t *fb, uint32_t o
 		else gba_scale_row_area(d, s);
 		return;
 	}
-	const uint32_t *r0 = f + (oy >> 2) * 3u * row;
-	switch (oy & 3u) {
-	case 0: gba_scale_row_area(d, r0); break;
-	case 1: gba_scale_row_area_mix(d, r0, r0 + row); break;            /* 1/3 of 3g, 2/3 of 3g+1 */
-	case 2: gba_scale_row_area_mix(d, r0 + 2 * row, r0 + row); break;  /* 1/3 of 3g+2, 2/3 of 3g+1 */
-	default: gba_scale_row_area(d, r0 + 2 * row); break;
-	}
+	gba_scale_area_line(d, fb + (oy >> 2) * 3u * GBA_W, oy);
 }
 
 #endif

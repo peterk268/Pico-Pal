@@ -6,7 +6,8 @@
  * right. gba_ppu_render_line draws at once; with a deferred PPU another core
  * draws later from the capture (gba.h, gba_ppu_defer_t).
  *
- * Output: g->frame_buf, RGB555. One instance: only one core draws.
+ * Output: the frame (gba_frame_row: one piece, or two), RGB555. One instance:
+ * only one core draws.
  */
 #include "gba.h"
 #include <string.h>
@@ -24,26 +25,36 @@ static inline uint16_t lio16(uint32_t off) {
 void (*gba_ppu_yield)(void);
 #define PPU_YIELD() do { if (gba_ppu_yield) gba_ppu_yield(); } while (0)
 
-static uint32_t bg_line[4][GBA_W];       /* only the mosaic and bitmap BG paths (their code is in flash: rare) */
-static uint16_t obj_line[GBA_W];
-static uint8_t  obj_prio[GBA_W];
-static uint8_t  obj_semi[GBA_W];
-static uint8_t  obj_win[GBA_W];
+/* The per-line scratch arrays are in the core's state slice (GBA_BSS): zeroed
+ * when a session copies the slice in, never kept across sessions. */
+static uint32_t bg_line[4][GBA_W] GBA_BSS(bg_line);   /* only the mosaic and bitmap BG paths (their code is in flash: rare) */
+static uint16_t obj_line[GBA_W] GBA_BSS(obj_line);
+static uint8_t  obj_prio[GBA_W] GBA_BSS(obj_prio);
+static uint8_t  obj_semi[GBA_W] GBA_BSS(obj_semi);
+static uint8_t  obj_win[GBA_W] GBA_BSS(obj_win);
 /* Columns the sprite arrays may hold anything in; outside them they're clear
  * (OBJ_NONE, priority 4, no window, not semi). Starts as the whole line: the
- * zeroed .bss would read as black priority-0 sprite pixels. */
+ * zeroed arrays would read as black priority-0 sprite pixels. These three
+ * have initialisers, so they stay in .data and gba_ppu_reset puts them back:
+ * the arrays they describe are zeroed again by every session. */
 static int      obj_lo = 0, obj_hi = GBA_W;
-static uint32_t obj_shadow[128];         /* OAM attributes 0-1 the candidate list was built from */
-static uint8_t  obj_cand[128];           /* entries that can appear on some line, in OAM order */
+static uint32_t obj_shadow[128] GBA_BSS(obj_shadow);   /* OAM attributes 0-1 the candidate list was built from */
+static uint8_t  obj_cand[128] GBA_BSS(obj_cand);       /* entries that can appear on some line, in OAM order */
 static int      obj_ncand = -1;          /* -1: build on first use */
-static uint8_t  win_mask[GBA_W];
+static uint8_t  win_mask[GBA_W] GBA_BSS(win_mask);
 
 /* The compose stack. BGs paint into it back to front; the top colour is the
  * output row itself. lp = layer (0-3 BG, 4 OBJ, 5 backdrop) | priority << 4.
  * The second layer is kept only on lines that can alpha-blend. */
-static uint8_t  top_lp[GBA_W];
-static uint16_t sec_c[GBA_W];
-static uint8_t  sec_lp[GBA_W];
+static uint8_t  top_lp[GBA_W] GBA_BSS(top_lp);
+static uint16_t sec_c[GBA_W] GBA_BSS(sec_c);
+static uint8_t  sec_lp[GBA_W] GBA_BSS(sec_lp);
+
+void gba_ppu_reset(void) {
+	obj_lo = 0;
+	obj_hi = GBA_W;
+	obj_ncand = -1;
+}
 #define LP_BACKDROP (5 | 4 << 4)
 
 static const uint8_t obj_w[3][4] = { { 8, 16, 32, 64 }, { 16, 32, 32, 64 }, { 8, 8, 16, 32 } };
@@ -734,7 +745,7 @@ void GBA_HOT(gba_ppu_render_line)(gba_t *g, int y) {
 void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 	ppl = ln;
 	const int y = (int) ln->y;
-	uint16_t *out = g->frame_buf + y * GBA_W;
+	uint16_t *out = gba_frame_row(g, (uint32_t) y);
 	uint16_t dc = lio16(REG_DISPCNT);
 	if (dc & 0x80) { /* forced blank */
 		for (int x = 0; x < GBA_W; ++x) out[x] = 0x7FFF;

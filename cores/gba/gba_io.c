@@ -601,15 +601,15 @@ gba_prof_bucket_t gba_prof[GBA_PROF_N];
 uint32_t gba_prof_cur, gba_prof_c0, gba_prof_a0, gba_prof_h0;
 #endif
 
-static gba_rom_map_t flat_map;     /* gba_reset's map of a flat ROM */
-static const gba_rom_map_t *custom_map;
+static gba_rom_map_t flat_map GBA_BSS(flat_map);              /* gba_reset's map of a flat ROM */
+static const gba_rom_map_t *custom_map GBA_BSS(custom_map);   /* set by gba_set_rom_map each session */
 
 void gba_set_memory(gba_t *g, const gba_memory_t *m) {
 	memcpy(g->ewram, m->ewram, sizeof(g->ewram));
 	g->flash = m->flash;
 	g->vram = m->vram;
 	g->bios = m->bios;
-	g->frame_buf = m->frame_buf;
+	g->frame_rows = m->frame_rows;
 }
 
 void gba_set_rom_map(gba_t *g, const gba_rom_map_t *map) {
@@ -642,6 +642,7 @@ void gba_reset(gba_t *g, const uint8_t *rom, uint32_t rom_size) {
 	}
 	g->rom_map = custom_map ? custom_map : &flat_map;
 	gba_bios_init(g);
+	gba_ppu_reset();
 	gba_cpu_reset(g);
 	gba_io16_set(g, REG_KEYINPUT, 0x3FF);
 	g->rtc.status = 0x40;  /* 24-hour mode, no power-loss flag */
