@@ -618,10 +618,20 @@ void __no_inline_not_in_flash_func(render_loop)() {
             }
         } else
 #endif
-        render_scanline(scanline_buffer, (y < EMU_FB_H)
-        && is_content_scanline
-        && in_window && !blank_now
-        ? (gui_now ? lvgl_fb[y] : fb->data[y]) : black_fb);
+        {
+            // No game frame (fb NULL): an external picture (GBA) has no
+            // fb0-fb2, so only its UI lines come from this path. show_gui can
+            // go off between the loop's top (which would have handed the line
+            // to core1_run()) and gui_now -- the menu closing -- so that one
+            // line is black, and the next goes to core1_run(). Reading
+            // front_fb there faulted on core1 (GBA run 22).
+            const uint16_t *src = black_fb;
+            if ((y < EMU_FB_H) && is_content_scanline && in_window && !blank_now) {
+                if (gui_now) src = lvgl_fb[y];
+                else if (fb) src = fb->data[y];
+            }
+            render_scanline(scanline_buffer, src);
+        }
 
         scanvideo_end_scanline_generation(scanline_buffer);
 
@@ -809,6 +819,10 @@ void fb_deinit(void)
     write_fb = NULL;
     free_fb  = NULL;
     __atomic_store_n(&ready_fb, (framebuffer_t *)NULL, __ATOMIC_RELAXED);
+    // core1's "I let this one go" mailbox too: fb_publish_frame() marks what it
+    // finds there FB_FREE, and after a GBA session (which frees fb0-fb2 and
+    // fb_init()s new ones) a stale pointer there is freed memory.
+    __atomic_store_n(&freed_fb, (framebuffer_t *)NULL, __ATOMIC_RELAXED);
 }
 
 static framebuffer_t *fb_alloc_zeroed(void)
