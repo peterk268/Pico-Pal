@@ -3252,7 +3252,6 @@ static const char *g_rom_load_why = NULL;
 #if GBA_BENCH
 // gba_load.h (included later, from gba_bench.h): the GBA launch checks.
 bool gba_launch_check(FIL *rom, const char **why);
-bool gba_setup_cached(const char *path);
 #endif
 
 // Size of the ROM image in `rom` (load_cart_rom_file). The buffer itself is
@@ -6918,8 +6917,9 @@ void rom_file_selector() {
                         draw_rom_list(list, filename, num_file, selected, page_start);
                     } else if (!launched) {
                         force_auto_load = false;   // don't force a state load later
-                        lv_label_set_text(hint_left,  "SD read failed");
-                        lv_label_set_text(hint_right, "A: Retry");
+                        // A file turned down on purpose (GBA) says why, as A does
+                        lv_label_set_text(hint_left,  g_rom_load_why ? g_rom_load_why : "SD read failed");
+                        lv_label_set_text(hint_right, g_rom_load_why ? "" : "A: Retry");
                         hint_err_row = (int32_t)num_page * MAX_FILES + selected;
                         draw_rom_list(list, filename, num_file, selected, page_start);
                     }
@@ -6970,17 +6970,6 @@ void rom_file_selector() {
                 } else
 #endif
                 {
-#if GBA_BENCH
-                // GBA's first launch (or a new image / ROM file) rewrites flash
-                // with the panel dark for a minute or two: say so first, or it
-                // reads as a hang (gba_load.h).
-                if (has_gba_extension(filename[selected]) && !gba_setup_cached(filename[selected])) {
-                    lv_label_set_text(hint_left,  "First launch: 1-2 min");
-                    lv_label_set_text(hint_right, "Screen stays dark");
-                    lv_refr_now(NULL);
-                    sleep_ms(2500);
-                }
-#endif
                 /* copy the rom from the SD card to flash and start the game */
                 printf("LOADING\n");
                 if (load_cart_rom_file(filename[selected], true)) break;

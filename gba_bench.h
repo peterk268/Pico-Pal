@@ -704,8 +704,9 @@ static gba_t *gba_bench_load(const char *rom_path)
 		gba_rt_init(&gba_bench_rt, g, slot, ctx, a, gba_bench_exec);
 	}
 	gba_core1_g = g;   // core1 starts in gba_bench_run, once the card is unmounted
-	int bands_sram = 0;   // of both frames' 2 x GBA_FB_BANDS
-	for (int f = 0; f < 2; f++)
+	int bands_sram = 0;   // of both frames' 2 x GBA_FB_BANDS; one frame: the second's are the first's, not counted again
+	const int n_frames = gba_fb_rows[1][0] != gba_fb_rows[0][0] ? 2 : 1;
+	for (int f = 0; f < n_frames; f++)
 		for (uint32_t b = 0; b < GBA_FB_BANDS; b++) bands_sram += gba_in_sram(gba_fb_rows[f][b * GBA_FB_BAND]);
 	GBA_INFO("SRAM holes before the machine: %s KB | deferred PPU (%u B) in %s, VRAM in %s, frame bands in SRAM %d/%u\n",
 	         holes, (unsigned)sizeof(gba_ppu_defer_t), gba_in_sram(gba_bench_defer) ? "SRAM" : "PSRAM",
@@ -1002,6 +1003,17 @@ static void gba_bench_play(const char *rom_path)
 #if ENABLE_ESP
 	bt_app_release_esp();
 #endif
+	// The picker's background (the last game's screen, 160x144 RGB565 =
+	// 46,080 B) stays allocated when a game starts -- in SRAM. The machine
+	// needs that SRAM: run 19 measured 47 KB more SRAM in use than the
+	// power-on path (62 vs 15 KB after the display buffers went), and the
+	// second frame didn't fit -> one frame -> tearing. LVGL never draws again
+	// (the display is the bench's from here), so drop the image object's
+	// pointer instead of detaching it: after a picker with no background it
+	// can be a stale launcher object.
+	g_bg_img = NULL;
+	g_bg_fade = NULL;
+	lvgl_bg_free_current();
 	printf("[GBA] launching %s from the picker\n", rom_path);
 	gba_bench_run_rom(rom_path);
 }
