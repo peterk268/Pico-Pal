@@ -2360,11 +2360,9 @@ still behind `GBA_BENCH`; phase 4 gives GBA its own flag.
     tag (same file name, size and FAT date/time) and hash nothing.
 - **The picker:** `.gba` files in `GBA/` join the list (`ROM_PF_SCAN_GBA`,
   after NES). `EMU_SYS_GBA` has the folder `GBA`.
-  - Before a launch that will take the full path (`gba_setup_cached()`: the
-    tag, read from flash, no SD), the bottom bar says "First launch: 1-2 min /
-    Screen stays dark" for 2.5 s.
-  - Flash is written only with core1 reset, so the panel can't show progress
-    during the load.
+  - A launch looks like any other ROM load: the panel goes dark. The full
+    path just stays dark longer (flash is written only with core1 reset, so
+    the panel can't show progress).
 - **main.c:** right after `restart_rom:`, `g_emu_sys == EMU_SYS_GBA` →
   `gba_bench_play(active_rom_filename)` (never returns). It turns off the
   watchdog, releases the ESP and runs the bench on that file. LEFT at
@@ -2381,15 +2379,77 @@ still behind `GBA_BENCH`; phase 4 gives GBA its own flag.
   and turns it away with one byte changed. `cores/gba` is untouched (host
   gate not needed).
 
-**On hardware, check:**
-1. The picker lists the `.gba`. A launch shows the first-launch note, then the
-   screen stays dark for the full load. The log says "SHA-1 checked: clean
-   Emerald (US); tag written". Then it plays as run 17c did.
-2. Power off, power on and launch again from the picker: quick, "SHA-1
-   skipped (tag)".
-3. Compare the log's "SRAM holes before the machine", EWRAM pages in SRAM
-   (run 17c: 4) and "frame bands in SRAM" (12/12) with run 17c. The picker
-   leaves its own heap behind, unlike the power-on path.
-4. A `.gba` that isn't Emerald (or a renamed file) stays in the picker with
+**Run 18 on hardware: FAILED, every picker launch rebooted.** Run 18 had a
+"First launch: 1-2 min / Screen stays dark" note on the picker's bottom bar
+with a `sleep_ms(2500)` after it. The picker arms a 2 s watchdog for its
+whole session, so the pause rebooted the device before the load began. No
+load ever finished, so no tag was written, and the note came back on every
+launch. The note also collided with the bar's layout. **Run 19
+(`build/gba_run19`):** note, pause and `gba_setup_cached()` removed.
+Rule: anything that blocks inside the picker must feed the watchdog.
+
+**Run 19 on hardware (2026-11-24): loads and plays, but TEARS.**
+- **The load:** the full path took 52.4 s, with 693 sectors rewritten and
+  the SHA-1 clean. The tag was written. Chunks `PPPPPXFFFF.PFFX.`; 4 KB of
+  flash left free.
+- **Memory:** "1 frame (no SRAM for a 2nd: it tears)", EWRAM 10/64 pages in
+  SRAM. SRAM holes before the machine: 225 + 17 + 14 + 2 KB, against 17c's
+  ~225 + 54 + 16. After the display buffers were freed, 62 KB was still in
+  use, against 15 KB on the power-on path.
+- **The 47 KB is the picker's background.** `lvgl_set_last_exit_bg_from_sd`
+  puts the last game's screen (160×144 RGB565 = 46,080 B) in SRAM, as
+  `g_bg_pix`, and keeps it when a game starts.
+- **The fit:** the display needs VRAM 96 KB (one block) + the deferred PPU
+  27 KB + two frames of 6 bands (75 KB each) = ~273 KB. 258 KB of holes
+  can't hold that; ~303 KB can, whether or not the freed block merges with
+  the 225 KB hole.
+- The log's "frame bands in SRAM 12/12" was misleading: with one frame, it
+  counted frame 0's bands twice.
+
+**Run 20 (`build/gba_run20`):**
+- `gba_bench_play` frees the picker's background before the load. It nulls
+  `g_bg_img`/`g_bg_fade` first, because LVGL never draws again and the
+  object can be stale.
+- The band count only counts distinct bands.
+- START-resume of a refused `.gba` shows the reason, as A does.
+
+**Bottom bar check (run 20):** I measured the messages with the bar's font
+(Nunito Sans Medium 10, kerning applied). The bar's content area is 134 px;
+the left label starts at x = 18.
+- Widths: "Emerald (US) only" 86 px, "No GBA/emerald.pp" 95,
+  "emerald.pp: rebuild it" 101, "emerald.pp: other ROM" 111,
+  "Firmware too big for GBA" 121 (ends at x ≈ 139 < 160).
+- The right label is empty with every one of them.
+- The page dots (5 px, centred on the rule) reach 2 px below it; the
+  tallest glyph starts 4 px below it. No overlap.
+- Run 18's note collided because its left (~95 px) and right (~85 px)
+  labels overlapped each other.
+
+**On hardware (run 20), check:**
+1. Launch from the picker. Run 19 already wrote the tag, so this should be
+   the quick path: "SHA-1 skipped (tag)".
+2. **Tearing:** the status line says "2 frames (tear-free)". "heap after
+   freeing the display buffers" is ~17 KB used (run 19: 62). "SRAM holes"
+   look like 17c's (~225 + 54 + 16), and EWRAM is about 4/64 pages in SRAM.
+3. A `.gba` that isn't Emerald (or a renamed file) stays in the picker with
    "Emerald (US) only".
+4. Power-cycle and launch again: still quick.
 5. LEFT at power-on still works.
+
+**Run 20 on hardware (2026-11-24): PHASE 2 PASSES.** A launch from the picker
+loads and plays with no tearing (the user confirmed).
+
+### Parked 2026-11-24 (after phase 2)
+- **Resume with phase 3:** a GBA mode in core1's `render_loop`.
+- **Then phase 4:** the `gba_core.h` adapter. Its `session_end` must copy the
+  shared code back in before the picker runs again. The picker's background
+  must also stay freed (or be reloaded afterwards) in any GBA session.
+- **Rules learned in phase 2:**
+  - Anything that blocks in the picker feeds its 2 s watchdog.
+  - Any new way into the core gets its heap checked against the last good
+    run, with the fit arithmetic done, before it goes to hardware.
+  - No on-screen text the user hasn't approved.
+- **Firmware:** `build/gba_run20`. The flash tag on the device is v2, written
+  by run 19.
+- **Not committed:** the run 19/20 changes (gba_bench.h, gba_load.h, sd.h,
+  this doc). `GBA_BENCH 1` and `BOARD_REV_6 0` are still local toggles.

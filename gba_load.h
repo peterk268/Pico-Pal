@@ -5,7 +5,6 @@
 //
 //   gba_launch_check()  picker side, cheap (two small reads): is this the one
 //                       game we run, and is its recompiled image on the card?
-//   gba_setup_cached()  no SD at all: will the launch take the quick path?
 //   gba_load_image()    the image (GBA/emerald.pp) into the flash slot
 //   gba_load_rom()      the ROM's 1 MB chunks into PSRAM, then flash
 //
@@ -267,19 +266,6 @@ bool gba_launch_check(FIL *rom, const char **why)
 		return false;
 	}
 	return true;
-}
-
-// No SD: does the flash cache tag name this file and the image in the slot?
-// Then the launch takes seconds; else the full load (first launch, a new
-// image or a new ROM file) rewrites flash and takes a minute or two.
-bool gba_setup_cached(const char *path)
-{
-	const gba_cache_tag_t *t = (const gba_cache_tag_t *)(XIP_BASE + GBA_TAG_OFF);
-	const gba_pp_hdr_t *p = (const gba_pp_hdr_t *)gba_slot();
-	return t->magic == GBA_TAG_MAGIC && t->version == GBA_TAG_VERSION &&
-	       t->self_crc == gba_load_crc32(0, t, offsetof(gba_cache_tag_t, self_crc)) &&
-	       strncmp(t->rom_name, gba_basename(path), sizeof t->rom_name) == 0 && p->magic == GBA_PP_MAGIC &&
-	       p->crc == t->pp_crc && p->total_size == t->pp_size;
 }
 
 // ---------------------------------------------------------------- the image
