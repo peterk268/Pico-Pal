@@ -280,6 +280,95 @@ bool wait_for_core1_parked(uint32_t timeout_us) {
     return true;
 }
 
+// MARK: - CRT BACKLIGHT
+// The backlight half of the CRT modes, shared by render_loop and an external
+// picture's scanout (fb_ext, below): the level for each refresh, and the BFI /
+// phosphor strobe within it. RAM-resident like render_loop: core1 calls them
+// between scanlines.
+// Phosphor decay: crt_phosphor_step (0-3) picks the next bright phase's level;
+// it restarts every 2 refreshes (= 1 game frame at 60 Hz).
+static uint32_t crt_refreshes     = 0;
+static uint8_t  crt_phosphor_step = 0;
+
+// The light boost for a dimmed-line mask (indexed frames, GBA): its average
+// light is (100 + DIM) / 2 percent, made up with the same perceptual weighting
+// as the GB lines (their 50% loss gets 1.25x): half the loss (50% dim -> 1.125x).
+#define CRT_DIM_MASK_GAIN (1.0f + 0.5f * (100 - SMS_SCANLINE_DIM_PCT) / 100.0f * 0.5f)
+
+// The CRT effects only show over gameplay: a game running, no battery save,
+// no menu.
+static inline bool crt_effects_on(void) {
+    return __atomic_load_n(&emu_active, __ATOMIC_ACQUIRE)
+        && (run_mode != MODE_POWERSAVE)
+        && !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE);
+}
+
+// A new refresh. The modes that don't strobe set the backlight here, which
+// also restores it when BFI / phosphor are turned off; those two set it per
+// line (crt_strobe). scanline_gain: the boost for the scanlines this refresh
+// draws (render_loop). One PWM write each, so GCC has no tails to duplicate:
+// these are SRAM for every app.
+static void __no_inline_not_in_flash_func(crt_refresh_begin)(float scanline_gain) {
+    // The mode showing this refresh (none outside gameplay)
+    const uint8_t mode = crt_effects_on() ? crt_mode : CRT_OFF;
+    if (mode != CRT_BFI && mode != CRT_BOTH && mode != CRT_PHOSPHOR) {
+        uint16_t level = lcd_led_duty_cycle;
+        if (mode == CRT_SCANLINES) level = crt_compensated_brightness(level, scanline_gain);
+        lcd_set_pwm_direct(level);
+    }
+    // Phosphor: reset decay step every 2 display frames (60Hz cycle).
+    crt_refreshes++;
+    if (mode == CRT_PHOSPHOR && (crt_refreshes % 2 == 0)) {
+        crt_phosphor_step = 0;
+    }
+}
+
+// Line `scanline_count` of the refresh, a multiple of BFI_SCANLINES_PER_TOGGLE,
+// with crt_effects_on(): BFI and phosphor switch the backlight.
+static void __no_inline_not_in_flash_func(crt_strobe)(uint32_t scanline_count, float scanline_gain) {
+    const uint8_t mode = crt_mode;
+    if (mode != CRT_BFI && mode != CRT_BOTH && mode != CRT_PHOSPHOR) return;
+    const bool bright = ((scanline_count / BFI_SCANLINES_PER_TOGGLE) % 2 == 0);
+    uint32_t level = crt_compensated_brightness(lcd_led_duty_cycle, scanline_gain);
+    if (mode != CRT_PHOSPHOR) {
+        // Hard BFI: full bright or full dark (CRT_STROBE_PCT = 0).
+        if (!bright) level = level * CRT_STROBE_PCT / 100;
+    } else {
+        // Phosphor: bright phases follow exponential decay curve; dark phases = 0.
+        level = bright ? level * phosphor_levels[crt_phosphor_step++ % 4] / 100 : 0;
+    }
+    lcd_set_pwm_direct((uint16_t)level);
+}
+
+#if NATIVE_320_OUTPUT
+// MARK: - EXTERNAL PICTURE (GBA: docs/gba-emerald.md §17 phase 3)
+// A system whose picture core1 has to build between scanlines takes core1's
+// loop over while that picture is up. GBA: core1 draws the lines the core
+// captures (the deferred PPU), scales them 4:3 and flips its own two frames
+// tear-free (gba_video.h). render_loop calls core1_run() and gets core1 back
+// when it returns:
+//  - at once (fb_ext_stop): SD work or a display freeze (render_loop parks),
+//    or the session is over (fb_ext_end);
+//  - for the menu (show_gui), once the system's own work is done. render_loop
+//    draws the menu from lvgl_fb, and calls core1_run() again when it shuts.
+// The system uses fb0-fb2's memory for its own frames, so the frame view
+// (screenshots, the picker backdrop) reads its frame through view_row.
+typedef struct {
+    void (*core1_run)(void);               // core1, RAM-resident: the picture, until it must hand back
+    const uint16_t *(*view_row)(int y);    // core0: RGB565 row y (< h) of the frame on screen
+    uint16_t w, h;                         // that frame's size
+} fb_ext_t;
+static const fb_ext_t *fb_ext = NULL;      // core0: fb_ext_begin / fb_ext_end
+static bool fb_ext_running = false;        // core1 is inside core1_run()
+
+// core1_run() must return now.
+static inline bool fb_ext_stop(void) {
+    return __atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&display_frozen, __ATOMIC_ACQUIRE)
+        || !__atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE);
+}
+#endif
+
 // RAM-resident (.time_critical): core1's scanout hot path must not fetch from
 // XIP flash. A heavy PSRAM burst on core0 (e.g. the 1 MB playlist qsort at
 // "prefetch done") saturates the shared QMI bus and thrashes the XIP cache,
@@ -290,11 +379,9 @@ bool wait_for_core1_parked(uint32_t timeout_us) {
 void __no_inline_not_in_flash_func(render_loop)() {
     static uint32_t last_frame_num = 0;
     static uint32_t y = 0;
-    // Phosphor decay: step (0-3) tracks which decay level to use next bright phase.
-    // disp_frame_count resets step every 2 display frames (= 1 game frame @ 60Hz).
-    static uint32_t disp_frame_count = 0;
-    static uint8_t  phosphor_step    = 0;
 #if NATIVE_320_OUTPUT
+    // Back from an external picture (fb_ext) mid-refresh: black until the next one.
+    static bool ext_resync = false;
     // Indexed frames (fb_indexed): mode, buffer and geometry fixed at each vsync.
     static bool      idx_mode  = false;
     static fb_idx_t *idx_cur   = NULL;
@@ -340,6 +427,22 @@ void __no_inline_not_in_flash_func(render_loop)() {
             __atomic_store_n(&core1_parked, false, __ATOMIC_RELEASE);
             continue;
         }
+#if NATIVE_320_OUTPUT
+        // An external picture (GBA) runs core1 itself while it is up and the
+        // menu is shut. fb_ext_running goes up BEFORE fb_ext is read again, so
+        // fb_ext_end() either sees core1 inside or core1 sees it gone.
+        if (__atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&fb_ext_running, true, __ATOMIC_SEQ_CST);
+            const fb_ext_t *e = __atomic_load_n(&fb_ext, __ATOMIC_SEQ_CST);
+            if (e) e->core1_run();
+            __atomic_store_n(&fb_ext_running, false, __ATOMIC_SEQ_CST);
+            // It hands back mid-refresh: the menu's first refresh would start
+            // partway down the panel.
+            ext_resync = true;
+            continue;
+        }
+#endif
         // Wait for scanvideo to be ready for next scanline
         struct scanvideo_scanline_buffer *scanline_buffer =
             scanvideo_begin_scanline_generation(false);
@@ -351,6 +454,15 @@ void __no_inline_not_in_flash_func(render_loop)() {
         }
 
         uint32_t frame_num = scanvideo_frame_number(scanline_buffer->scanline_id);
+#if NATIVE_320_OUTPUT
+        if (ext_resync) {
+            // Not a new refresh: the rest of this one stays black (y past the
+            // frame), the next one starts at its top.
+            ext_resync = false;
+            last_frame_num = frame_num;
+            y = EMU_FB_H;
+        }
+#endif
 
         // Only update frame pointer when a new frame is ready
         if (frame_num != last_frame_num) {
@@ -392,11 +504,8 @@ void __no_inline_not_in_flash_func(render_loop)() {
                     idx_voff  = (FB_WIN_H - idx_out_h) / 2u;
                 }
                 win_line = 0;
-                // Mask of dimmed lines: average light (100 + DIM) / 2 percent,
-                // made up with the same perceptual weighting as the GB lines
-                // (their 50% loss gets 1.25x): half the loss (50% dim -> 1.125x).
-                scanline_gain = !idx_mode ? 1.25f
-                              : 1.0f + 0.5f * (100 - SMS_SCANLINE_DIM_PCT) / 100.0f * 0.5f;
+                // Mask of dimmed lines (CRT_DIM_MASK_GAIN) or the GB lines.
+                scanline_gain = !idx_mode ? 1.25f : CRT_DIM_MASK_GAIN;
 #if SMS_SCANLINE_DIM_PCT > 0
                 // The dimmed copy of the frame's palette the mask lines use.
                 // The shown buffer's LUT doesn't change while it is shown, so
@@ -460,49 +569,17 @@ void __no_inline_not_in_flash_func(render_loop)() {
             // At the start of each frame, set the correct backlight for non-BFI/phosphor modes.
             // BFI and Phosphor manage the backlight themselves per-scanline below.
             // This also handles restoring normal brightness when those modes are disabled.
-            {
-                bool crt_guard = __atomic_load_n(&emu_active, __ATOMIC_ACQUIRE)
-                              && run_mode != MODE_POWERSAVE
-                              && !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE);
-                bool strobing = (crt_mode == CRT_BFI || crt_mode == CRT_BOTH
-                              || crt_mode == CRT_PHOSPHOR) && crt_guard;
-                if (!strobing) {
-                    bool sl = (crt_mode == CRT_SCANLINES) && crt_guard;
-                    lcd_set_pwm_direct(sl ? crt_compensated_brightness(lcd_led_duty_cycle, scanline_gain)
-                                         : lcd_led_duty_cycle);
-                }
-                // Phosphor: reset decay step every 2 display frames (60Hz cycle).
-                disp_frame_count++;
-                if (crt_mode == CRT_PHOSPHOR && crt_guard && (disp_frame_count % 2 == 0)) {
-                    phosphor_step = 0;
-                }
-            }
+            crt_refresh_begin(scanline_gain);
         }
         // Render scanline
         framebuffer_t *fb = __atomic_load_n(&front_fb, __ATOMIC_ACQUIRE);
 
         // Common CRT guard: BFI and scanlines both require GB gameplay, no power save, no GUI.
-        bool crt_active = __atomic_load_n(&emu_active, __ATOMIC_ACQUIRE)
-                       && (run_mode != MODE_POWERSAVE)
-                       && !__atomic_load_n(&show_gui, __ATOMIC_ACQUIRE);
+        bool crt_active = crt_effects_on();
 
         // BFI/Phosphor: fire at every toggle boundary (every BFI_SCANLINES_PER_TOGGLE scanlines).
         if ((scanline_count % BFI_SCANLINES_PER_TOGGLE == 0) && crt_active) {
-            bool bright = ((scanline_count / BFI_SCANLINES_PER_TOGGLE) % 2 == 0);
-            uint16_t comp = crt_compensated_brightness(lcd_led_duty_cycle, scanline_gain);
-
-            if (crt_mode == CRT_BFI || crt_mode == CRT_BOTH) {
-                // Hard BFI: full bright or full dark (CRT_STROBE_PCT = 0).
-                lcd_set_pwm_direct(bright ? comp : comp * CRT_STROBE_PCT / 100);
-            } else if (crt_mode == CRT_PHOSPHOR) {
-                // Phosphor: bright phases follow exponential decay curve; dark phases = 0.
-                if (bright) {
-                    lcd_set_pwm_direct(comp * phosphor_levels[phosphor_step % 4] / 100);
-                    phosphor_step++;
-                } else {
-                    lcd_set_pwm_direct(0);
-                }
-            }
+            crt_strobe(scanline_count, scanline_gain);
         }
 
         // Scanlines active for CRT_SCANLINES and CRT_BOTH modes only.
@@ -1075,6 +1152,24 @@ static inline void fb_idx_publish(void) {
     __sev();
     idx_write = (f == &fb_idx[0]) ? &fb_idx[1] : &fb_idx[0];
 }
+
+// MARK: CORE0 EXTERNAL PICTURE (see EXTERNAL PICTURE above)
+// Hand core1 to e: it calls e->core1_run() at the top of its loop (or when it
+// is next launched), once nothing parks it and the menu is shut.
+static inline void fb_ext_begin(const fb_ext_t *e) {
+    __atomic_store_n(&fb_ext, e, __ATOMIC_SEQ_CST);
+    __sev();
+}
+
+// Take core1 back: returns once it is out of core1_run(), so the system can
+// free what that reads. Bounded (core1_run() checks fb_ext_stop() between
+// scanlines); a parked or reset core1 isn't in it.
+static inline void fb_ext_end(void) {
+    __atomic_store_n(&fb_ext, (const fb_ext_t *)NULL, __ATOMIC_SEQ_CST);
+    uint32_t t0 = time_us_32();
+    while (__atomic_load_n(&fb_ext_running, __ATOMIC_SEQ_CST) && (time_us_32() - t0) < 50000u)
+        tight_loop_contents();
+}
 #endif
 
 // Blank the game picture (Restart Game, back to the picker) so the old game's
@@ -1091,12 +1186,16 @@ static inline void fb_clear_front(void) {
 // backdrop are made from, whatever the frame format.
 static inline int fb_view_w(void) {
 #if NATIVE_320_OUTPUT
+    const fb_ext_t *e = __atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE);
+    if (e) return e->w;
     if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) return FB_IDX_W;
 #endif
     return EMU_FB_W;
 }
 static inline int fb_view_h(void) {
 #if NATIVE_320_OUTPUT
+    const fb_ext_t *e = __atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE);
+    if (e) return e->h;
     if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) return idx_front ? idx_front->src_h : 0;
 #endif
     return EMU_FB_H;
@@ -1104,6 +1203,11 @@ static inline int fb_view_h(void) {
 // Row y (< fb_view_h()) of fb_view_w() pixels into out.
 static inline void fb_view_row(int y, uint16_t *out) {
 #if NATIVE_320_OUTPUT
+    const fb_ext_t *e = __atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE);
+    if (e) {
+        memcpy(out, e->view_row(y), (size_t)e->w * sizeof(uint16_t));
+        return;
+    }
     if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) {
         const uint8_t *r = fb_idx_row(idx_front, (unsigned)y);
         for (int x = 0; x < FB_IDX_W; x++) out[x] = idx_front->lut[r[x]];

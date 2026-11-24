@@ -214,6 +214,15 @@ Work through this list; each line is a place GG had to touch.
   - Front-end-side video hand-off (GG: `gg_line_out`) in the core's code slice,
     with its palette cache going through `cgb_wash_rgb565()` so wash-out and
     night warmth apply.
+  - A picture core1 has to build between scanlines (GBA: core1 draws the
+    PPU's lines, scales them and flips its own frames) uses gpu.h's
+    **external picture** (`fb_ext_t`, `fb_ext_begin` / `fb_ext_end`) instead of
+    a frame hand-off: `render_loop` gives core1's loop to it while it's up
+    and takes it back for SD work, freezes and the menu. It calls
+    `crt_refresh_begin` / `crt_strobe` for the CRT backlight, and the frame
+    view reads its frame through `view_row`. Worked example:
+    [gba_video.h](../gba_video.h), [gba-emerald.md](gba-emerald.md) §17
+    phase 3.
 - [ ] **Linker:** `.game_core_<x>` at `__game_core_start__` and `.game_bss_<x>`
       at `__game_bss_start__` (`> RAM AT> FLASH` / `(NOLOAD) > RAM`), add both
       to the `MAX()`es, add the code section to the top-level `NOCROSSREFS(...)`

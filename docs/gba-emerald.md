@@ -2472,3 +2472,131 @@ loads and plays with no tearing (the user confirmed).
   by run 19.
 - **Not committed:** the run 19/20 changes (gba_bench.h, gba_load.h, sd.h,
   this doc). `GBA_BENCH 1` and `BOARD_REV_6 0` are still local toggles.
+
+### Phase 3 built (2026-11-24, run 21: `build/gba_run21`, not on hardware yet)
+The GBA picture now runs on the shell's core1. The bench no longer launches
+its own core1 loop: it starts the panel with `start_lcd(false, true)`, as
+any session does, and core1's `render_loop` hands its loop to the GBA picture.
+(Runs 19/20 were committed by the user since: 414af15, ff21c85, 832ea07.)
+
+- **gpu.h, the external picture (`fb_ext_t`).** A system whose picture core1
+  builds between scanlines registers `core1_run`, `view_row` and its size
+  with `fb_ext_begin()`. While `fb_ext` is set and the menu is shut,
+  `render_loop` calls `core1_run()` at the top of its loop. `core1_run()`
+  returns:
+  - at once (`fb_ext_stop()`) for SD work, a display freeze or
+    `fb_ext_end()`. `render_loop` then parks as usual;
+  - for the menu (`show_gui`), once every captured line is drawn. So a save
+    state taken from the menu (`gba_ppu_sync`) never waits on core1.
+  - Back in `render_loop`, the rest of that refresh is black
+    (`ext_resync`), so the menu's first refresh starts at the panel's top.
+  - `fb_view_*` (screenshots, the picker backdrop) read the GBA frame through
+    `view_row`: 240×160 RGB565.
+  - `fb_ext_end()` waits until core1 is out (bounded, 50 ms), so the session
+    can free its frames.
+- **CRT modes.** `render_loop`'s backlight code is now two helpers that both
+  paths call: `crt_refresh_begin(gain)` once a refresh and `crt_strobe(line,
+  gain)` at each BFI phase. GB, SMS and NES behaviour is unchanged. Each
+  helper has one PWM write, so GCC at -O3 has no tails to duplicate (two
+  writes each made them 484 B; now 400 B).
+  - The GBA scanout calls them under its lock. BFI and phosphor strobe as on
+    GB. Scanlines dim every other picture line to `SMS_SCANLINE_DIM_PCT`
+    (50%), as SMS and NES do, with the same backlight boost
+    (`CRT_DIM_MASK_GAIN`, 1.125×).
+  - The scanout tracks the BFI phase, not the exact line, so a late line
+    that skips a phase's first line still switches it.
+  - **Don't put these helpers at -Os.** `__attribute__((optimize("Os")))`
+    halved them, but GCC then called `lcd_set_pwm_direct` and
+    `crt_compensated_brightness` through veneers into flash, from core1.
+- **gba_video.h (new).** The bench's display code (bands, flips, scanout,
+  core1 loop), moved. It is in GBA's code slice instead of `.time_critical`,
+  so no other app pays for it.
+  - Its state is one struct (`gba_vid`, in GBA's state slice). As separate
+    statics, each one cost a literal and a load in every function, and the
+    slice came out 160 B over GB's.
+  - Coming in and going out take no lock. Every reason core1 leaves is
+    something core0 does between frames, never while it fills lines.
+  - `GBA_BENCH_DISPLAY` 0 is gone (the blind mode that alternated the PPU
+    between cores, runs 5–6).
+- **The bench:** `gba_video_begin()`, then `show_gui` off, then
+  `start_lcd(false, true)`. `lvgl_setup()` turns `show_gui` on at boot, and
+  only `restart_rom` clears it, so LEFT at power-on needs the bench to clear
+  it. A picker launch keeps `emu_active` on (it's a game session: CRT modes
+  apply). LEFT at power-on turns it off, as before.
+
+**Sizes against run 20:**
+
+| | Run 20 | Run 21 |
+|---|---|---|
+| GBA code slice (budget: GB's 44,824) | 43,576 | **44,824: at the budget, 0 B left** |
+| GBA state slice (GB's 58,224) | 56,248 | 57,584 |
+| `.data` (holds `.time_critical`) | 32,040 | 31,160 |
+| `.bss` | 48,932 | 47,616 |
+| Game region | 107,944 | 107,944 (unchanged: GB sessions lose nothing) |
+
+- `.bss` starts at `__game_ram_end__`.
+- **SRAM heap in a GBA session: 364 B less than run 20.** The main heap is
+  2,196 B bigger; the slices' leftovers that the bench adds to the heap are
+  2,560 B smaller.
+  - The frames are placed before those leftovers are added, so they have
+    ~2.2 KB more room than in run 20.
+  - EWRAM pages come after the leftovers. Run 17c's last heap page cleared
+    its threshold by 388 B. So EWRAM may now show 3/64 instead of 4/64. Run
+    16 measured no fps difference from page 4.
+- core1's GBA path calls only SRAM (checked in the disassembly). The two
+  exceptions were already in run 20: `gba_ppu_draw_line`'s text, affine and
+  bitmap BG renderers (in flash since run 16), and `render_loop`'s wait while
+  parked.
+- Builds with `GBA_BENCH` 1 and 0. `cores/gba` untouched, so the host gate
+  isn't needed.
+
+**On hardware (run 21), check:**
+1. Picker launch plays as run 20 did: "2 frames (tear-free)", no tearing,
+   overworld ~59.5 fps, core1 idle ~30%, no underruns in the overworld.
+2. The log's EWRAM count (4/64 expected, 3/64 possible: see above) and "SRAM
+   after the machine".
+3. CRT modes. Set one in a GB game's menu (the setting is saved), then launch
+   Emerald. BFI and phosphor should strobe as on GB. With scanlines, every
+   other line is dimmed and the backlight is a little brighter.
+4. Settings > Display Offset still moves the picture.
+5. LEFT at power-on still works (no CRT effects there).
+- Not testable until phase 4 (no menu yet): the menu overlay, screenshots,
+  the backdrop.
+
+**For phase 4 (learned here):**
+- **No GBA_HOT bytes are left.** Anything hot the adapter adds needs a trim
+  elsewhere first. Otherwise the region grows, and GB gameplay loses that
+  much heap.
+- **A GBA session frees fb0–fb2, `lvgl_fb`, `lv_buf1` and `black_fb`.** The
+  menu (`show_gui`) draws from `lvgl_fb`, with `black_fb` above and below.
+  The adapter's menu entry must allocate both (borrowing the GBA frames'
+  bands) and give them back on exit.
+- **`fb_clear_front()` touches `front_fb`.** GBA's `session_end` must call
+  `fb_ext_end()` and restore the shell's buffers before anything else runs.
+- **Call `gba_ppu_sync()` before any SD work in a session**, while core1
+  still draws: core1 parks at once for SD.
+- **Night warmth and wash-out don't reach the GBA picture yet.** GB and GG
+  pass their palettes through `cgb_wash_rgb565()`. GBA converts each row to
+  RGB565 in `gba_scale_row_to565`, so warmth would have to be applied there,
+  per pixel.
+- **Local toggles:** `GBA_BENCH 1` and `BOARD_REV_6 0`.
+
+**Run 21 on hardware (2026-11-24): the picture works through `render_loop`.**
+The user confirmed it plays. The log:
+- Quick path (tag): 4.2 s. SRAM holes before the machine: 225 + 48 + 19 +
+  14 + 2 KB. Deferred PPU, VRAM and all 12 frame bands in SRAM: "2 frames
+  (tear-free)".
+- **EWRAM 3/64** (1 page in the region, 2 in the heap). Run 17c had 4/64.
+  13,760 B were free after the machine, and the next page was 2,624 B
+  short. That gap is bigger than run 21's 364 B alone; the picker path holds
+  more than 17c's power-on path. Run 20's count was never recorded.
+- **Overworld:** 59.5 fps shown, 1 repeat, 0 underruns. core0 11.0 ms, PPU
+  7.3 ms, core1 idle 35%. Scanout 5.1 ms a frame, 41% of it by core0. That
+  matches 17c (59.3–59.7 fps, core0 9.7–13.9 ms, PPU 7.2–7.7 ms, idle
+  30–35%), so the lost EWRAM page costs nothing measurable, as in run 16.
+- **CONTINUE:** 56.7 fps shown, 15 frames not drawn, 1 underrun (17c: 56.5
+  fps, 3 underruns).
+- **Boot RFU check:** 38.7 fps, 22 underruns (known: interpreter-bound).
+- **Not in the log, so not confirmed:** CRT modes, Display Offset, LEFT at
+  power-on.
+- **Next:** phase 4, the `gba_core.h` adapter (see "For phase 4" above).
