@@ -2317,3 +2317,14 @@ free, next page 3,708 B short.
 - **The hole probe printed nothing:** TLSF rounds a big request up to its size
   class, so "largest block − 64 B" didn't fit the block and spilled. It now
   asks for 15/16 of it.
+
+### Parked 2026-11-24 (after phase 1)
+- **Resume with phase 2** (the loader, above).
+- **Not committed:** runs 16–17c. That's linker_custom.ld, `cores/gba`
+  (gba.h, gba_ppu.c, gba_io.c, gba_bios.c, gba_pp.c, gba_state.c,
+  gba_scale.h), gba_bench.h, `tools/gba_host` (gba_host.c,
+  ppu_m33/harness.c), docs/adding-a-core.md and this doc.
+- **Host gate:** ALL PASS.
+- **Firmware:** `build/gba_run17`. The image on the card is unchanged
+  (`.pp` v3, run 15's).
+- **Local toggles:** `GBA_BENCH 1`, `BOARD_REV_6 0`.
