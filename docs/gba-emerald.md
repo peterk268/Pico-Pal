@@ -2752,3 +2752,55 @@ bench (LEFT at power-on) still exists, on the same code, for measurements.
 - **A save from mGBA copied straight into `Saves/<game>/save.sav`** (not
   imported) keeps mGBA's time-zone offset.
 - **Local toggles:** `GBA_BENCH 1` and `BOARD_REV_6 0`.
+
+**Run 22 on hardware (2026-11-24): everything works except one crash.**
+The user tested launch, play, menu, Save Game, Save/Load State (~0.9 s for
+the 533 KB file), screenshot, Exit & Save → resume (backdrop and state
+right), and GB → Emerald → GB in one boot. EWRAM 3/64; overworld 59.4 fps,
+0 underruns.
+- **One Exit & Save rebooted the device.** The next run's Exit & Save was
+  fine. The log stopped after `Emulation Ended`. `/settings/boot_log.txt`
+  had the answer: `FAULT stage=DISPATCH pc=0x20000208 core=1`, which is
+  `render_scanline`'s first read of its source row.
+- **Cause: a race in `render_loop`.** The loop checks `show_gui` at its top
+  (true: stay on the shell's path), takes a scanline buffer, then reads
+  `show_gui` again for the line's source. If the menu closed in between, it
+  read `front_fb->data[y]`, and `front_fb` is NULL in a GBA session. Below
+  row ~102 that address is the bootrom and reads garbage; from there on it is
+  unmapped, so a bus fault on core1. The window is one line per menu close,
+  so it is rare. The `.sav` folder had nothing to do with it.
+- **Fix (run 23, `build/gba_run23`):** the line's source is one pointer.
+  With no game frame (`fb` NULL) and no UI, the line is black, and the next
+  goes to `core1_run()`. `render_loop` +44 B. To win that back, the
+  adapter's session-only statics moved into the state slice's slack
+  (58,064/58,224). Net: the SRAM heap is +32 B against run 22, where EWRAM's
+  3rd SRAM page had cleared its threshold by 60 B.
+- **Also fixed:** `fb_deinit()` now clears core1's `freed_fb` mailbox. After a
+  GBA session it pointed at freed memory, and a GB game's first
+  `fb_publish_frame` would have written a state word there.
+- **Lesson:** a value core1 decides on must be read once per line. A second
+  read can disagree with the first, and in a GBA session one of the two
+  answers points at a NULL `front_fb`.
+
+**Emerald's in-game SAVE runs at ~22 fps with crackle for ~4 s (run 22
+log: frame avg 25.8 ms, max 65 ms, 66 underruns).** Measured on the PC
+(`--pp`, the device's image: Continue, START → SAVE → YES → YES, against
+the same frames standing still):
+- **Slow calls 1,253,602 vs 155,305** (+1.1 M). That is Emerald's
+  flash driver, per byte of the ~56 KB it writes:
+  - 4 flash writes (AA, 55, A0, data: `st8` region E +230 k);
+  - ~12 I/O accesses: timer 2 for the timeout (0x108/0x10A), IE (0x200),
+    IF (0x202), IME (0x208).
+  - All of them are C (slow path) on the device: ~0.6 µs each.
+- **Misses 57,446 vs 74**, one per byte: the per-byte poll/verify runs from
+  a copy in RAM, which isn't in the recipe, so it goes to the interpreter
+  (Thumb RAM +480 k instructions).
+- Together that is ~1–1.5 s of extra core0 time, spread over the save's
+  frames, so they run slower than real time and the sound runs dry.
+- **The fix, if wanted:** an HLE stub for the flash driver's program-byte or
+  program-sector routine, as `twait` was for CONTINUE (run 15). It writes
+  the bytes straight into `g->flash` and charges the cycles the routine
+  would take. It would be checked bit-exact against the interpreter on the
+  host save script (state hashes after the save). Adding the RAM poll
+  routine's ROM source to the recipe would remove the misses alone.
+  - Either way it needs a new `emerald.pp`: one ~1 min first launch.

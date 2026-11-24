@@ -79,18 +79,23 @@ extern char __game_bss_gba_start__[], __game_bss_gba_end__[];
 static gba_t gba_gs GBA_BSS(gba_gs);
 static gba_rec_ctx_t gba_ctx_s GBA_BSS(gba_ctx_s);
 static gba_t *gba_g;                         // the running machine; NULL: none
-static gba_ppu_defer_t *gba_defer;           // its deferred PPU (core1 draws)
+// Session-only state below sits in the state slice's slack (GBA_BSS): no
+// .bss for other apps, and the SRAM heap a session has is that much bigger
+// (run 22: EWRAM's 3rd SRAM page cleared its threshold by 60 B). Zeroed by
+// gba_machine_load, set while it places the machine.
+static gba_ppu_defer_t *gba_defer GBA_BSS(gba_defer);   // its deferred PPU (core1 draws)
 static gba_rt_t gba_rt;                      // the recompiled code's runtime
 static gba_rt_addrs_t gba_rt_addrs;          // kept: switching the PPU between cores rebuilds the region tables
 static gba_rom_map_t gba_map GBA_BSS(gba_map);   // (the state slice's slack: no .bss for other apps)
-static uint32_t gba_idle_pc, gba_twait_pc;   // from the image (.pp): put back after a reset
-static void (*gba_enter)(gba_rec_ctx_t *, uint32_t);
+static uint32_t gba_idle_pc GBA_BSS(gba_idle_pc), gba_twait_pc GBA_BSS(gba_twait_pc);   // from the image (.pp): put back after a reset
+static void (*gba_enter)(gba_rec_ctx_t *, uint32_t) GBA_BSS(gba_enter);
 static void gba_exec(gba_rec_ctx_t *ctx, uint32_t host_pc) { gba_enter(ctx, host_pc); }
 // What the machine holds, for gba_machine_free
-static uint8_t *gba_vram, *gba_save, *gba_bios, *gba_zero, *gba_ff;
-static uint8_t *gba_vram_stash;              // PSRAM: VRAM while the UI borrows its block (ui_begin)
+static uint8_t *gba_vram GBA_BSS(gba_vram), *gba_save GBA_BSS(gba_save), *gba_bios GBA_BSS(gba_bios),
+               *gba_zero GBA_BSS(gba_zero), *gba_ff GBA_BSS(gba_ff);
+static uint8_t *gba_vram_stash GBA_BSS(gba_vram_stash);   // PSRAM: VRAM while the UI borrows its block (ui_begin)
 static uint8_t *gba_ew_page[GBA_EWRAM_PAGES] GBA_BSS(gba_ew_page);
-static uint64_t gba_ew_malloced;             // bit i: page i is a heap block (else part of the game region)
+static uint64_t gba_ew_malloced GBA_BSS(gba_ew_malloced);   // bit i: page i is a heap block (else part of the game region)
 static bool gba_used_shared_code;            // an EWRAM page sits where the games path's shared code goes
 static int gba_ew_sram;                      // EWRAM pages that got SRAM
 
@@ -558,7 +563,9 @@ static bool gba_sav_locked;     // the .sav on the card couldn't be read: never 
 static bool gba_ui_lent;        // the UI has VRAM's block (ui_begin)
 static bool gba_session_on;     // a session started (and isn't over): session_end has work
 #if GBA_TIMING
-static uint32_t gba_t_win, gba_t_frames, gba_t_sum, gba_t_max, gba_t_flips, gba_t_rep, gba_t_skip, gba_t_late;
+static uint32_t gba_t_win GBA_BSS(gba_t_win), gba_t_frames GBA_BSS(gba_t_frames), gba_t_sum GBA_BSS(gba_t_sum),
+                gba_t_max GBA_BSS(gba_t_max), gba_t_flips GBA_BSS(gba_t_flips), gba_t_rep GBA_BSS(gba_t_rep),
+                gba_t_skip GBA_BSS(gba_t_skip), gba_t_late GBA_BSS(gba_t_late);
 #endif
 
 // No L/R buttons on the device: unmapped (Emerald's own "L=A" option covers most uses).
