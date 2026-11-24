@@ -488,6 +488,14 @@ uint8_t gba_flash_read(gba_t *g, uint32_t a);
 void    gba_flash_write(gba_t *g, uint32_t a, uint8_t v);
 int     gba_gpio_read(gba_t *g, uint32_t a, uint16_t *out);  /* 1 if handled */
 int     gba_gpio_write(gba_t *g, uint32_t a, uint16_t v);    /* 1 if handled */
+/* The RTC's footer in a .sav, after the 128 KB save chip, as mGBA writes it
+ * (so a .sav moves between the device and mGBA either way): the date/time in
+ * BCD (year, month, day, weekday, hour, minute, second), the status/control
+ * byte, then the host's unix time when they were read (uint64, little-endian).
+ * load: 0 = the clock now runs from it, -1 = not a valid footer (ignored). */
+#define GBA_RTC_FOOTER_SIZE 16
+void    gba_rtc_footer_save(const gba_t *g, uint8_t out[GBA_RTC_FOOTER_SIZE]);
+int     gba_rtc_footer_load(gba_t *g, const uint8_t in[GBA_RTC_FOOTER_SIZE]);
 
 /* sound (gba_apu.c): DirectSound A/B + the four PSG channels, rendered to
  * apu.spf stereo samples per frame in apu.buf (filled by gba_run_frame) */
@@ -503,6 +511,14 @@ void gba_apu_end_frame(gba_t *g);
 size_t gba_state_size(void);
 void gba_state_save(gba_t *g, uint8_t *buf);   /* syncs a deferred PPU first */
 int  gba_state_load(gba_t *g, const uint8_t *buf, size_t len);  /* 0 = ok */
+/* The same in pieces through io(ctx, buf, len) (0 = ok), for a front end with
+ * no buffer as big as a state (~520 KB: EWRAM, the save chip and VRAM). Both
+ * buffer versions above go through these. load: len is what the source holds;
+ * 0 = loaded, -1 = refused (header, size: nothing changed), -2 = a read failed
+ * part way (the machine is in pieces: reset it). */
+typedef int (*gba_state_io_fn)(void *ctx, void *buf, size_t len);
+int  gba_state_save_stream(gba_t *g, gba_state_io_fn write, void *ctx);   /* 0 = ok */
+int  gba_state_load_stream(gba_t *g, gba_state_io_fn read, void *ctx, size_t len);
 
 /* host hooks (provided by the harness / front end) */
 /* profiling (device benchmark): when set, gba_run_frame adds the time spent

@@ -27,7 +27,7 @@ typedef enum {
 	EMU_SYS_GG,
 	EMU_SYS_SMS,
 	EMU_SYS_NES,
-	EMU_SYS_GBA,   // Pokemon Emerald (US) only, recompiled (docs/gba-emerald.md §17); listed only in GBA_BENCH builds for now
+	EMU_SYS_GBA,   // Pokemon Emerald (US) only, recompiled (docs/gba-emerald.md §17); listed only in ENABLE_GBA builds
 	EMU_SYS_COUNT
 } emu_sys_t;
 
@@ -164,4 +164,19 @@ typedef struct emu_core {
 	void (*clock_sync)(void);
 	// Leaving the game for the picker: free what the session allocated.
 	void (*session_end)(void);
+
+	// Optional (NULL = the loop's own path: audio_render into its buffer, then
+	// i2s_dma_write): play this frame's sound on the DAC itself, instead of
+	// audio_render + i2s_dma_write. GBA queues it (four half-frame chunks) so a
+	// slow frame doesn't run the DAC dry, and fills scanlines while it waits
+	// for room. Not used while BT streams (the loop renders and sends, as for
+	// every core) or in battery save (audio_drain).
+	void (*audio_play)(void);
+	// Optional (NULL = the shell's display buffers are always there): the shell
+	// is about to draw its UI over the game -- the in-game menu, the idle
+	// check-in, the low-battery screen -- and needs lvgl_fb, lv_buf1 and
+	// black_fb. ui_end, once show_gui is off again, takes them back. GBA frees
+	// them for its own frames and lends them its VRAM while the game is paused.
+	void (*ui_begin)(void);
+	void (*ui_end)(void);
 } emu_core_t;

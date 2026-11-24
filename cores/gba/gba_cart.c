@@ -136,6 +136,55 @@ static void rtc_set_time(gba_t *g, const uint8_t *in, int full) {
 	g->rtc.time_offset = (uint32_t) (int32_t) (want - host);
 }
 
+/* ---------------------------------------------------------------- the .sav's RTC footer (gba.h) */
+/* mGBA's GBASavedataRTCBuffer: time[7] BCD, control, lastLatch (uint64 LE).
+ * Our clock is the host's plus an offset (the game sets the time), so the
+ * footer holds the clock's reading and the host time it was taken at: their
+ * difference is the offset, which keeps the clock running across sessions. */
+static int bcd_in(uint8_t v, int lo, int hi) {
+	if ((v & 0xF) > 9 || (v >> 4) > 9) return 0;
+	int d = from_bcd(v);
+	return d >= lo && d <= hi;
+}
+
+void gba_rtc_footer_save(const gba_t *g, uint8_t out[GBA_RTC_FOOTER_SIZE]) {
+	const uint32_t host = gba_host_unix_time();
+	time_t t = (time_t) host + (time_t) (int32_t) g->rtc.time_offset;
+	struct tm tm;
+	gmtime_r(&t, &tm);
+	out[0] = bcd(tm.tm_year % 100);
+	out[1] = bcd(tm.tm_mon + 1);
+	out[2] = bcd(tm.tm_mday);
+	out[3] = bcd(tm.tm_wday);
+	out[4] = bcd(tm.tm_hour);
+	out[5] = bcd(tm.tm_min);
+	out[6] = bcd(tm.tm_sec);
+	out[7] = g->rtc.status;
+	for (int i = 0; i < 8; ++i) out[8 + i] = (uint8_t) ((uint64_t) host >> (8 * i));
+}
+
+int gba_rtc_footer_load(gba_t *g, const uint8_t in[GBA_RTC_FOOTER_SIZE]) {
+	if (!bcd_in(in[0], 0, 99) || !bcd_in(in[1], 1, 12) || !bcd_in(in[2], 1, 31) || !bcd_in(in[3], 0, 6) ||
+	    !bcd_in(in[4] & 0x3F, 0, 23) || !bcd_in(in[5], 0, 59) || !bcd_in(in[6], 0, 59)) {
+		return -1;   /* not a clock (a plain 128 KB save, or something else after it) */
+	}
+	uint64_t latch = 0;
+	for (int i = 7; i >= 0; --i) latch = (latch << 8) | in[8 + i];
+	struct tm tm;
+	memset(&tm, 0, sizeof tm);
+	tm.tm_year = from_bcd(in[0]) + 100;
+	tm.tm_mon = from_bcd(in[1]) - 1;
+	tm.tm_mday = from_bcd(in[2]);
+	tm.tm_hour = from_bcd(in[4] & 0x3F);
+	tm.tm_min = from_bcd(in[5]);
+	tm.tm_sec = from_bcd(in[6]);
+	const int64_t off = (int64_t) utc_seconds(&tm) - (int64_t) latch;
+	if (latch == 0 || latch > 0xFFFFFFFFull || off < INT32_MIN || off > INT32_MAX) return -1;
+	g->rtc.time_offset = (uint32_t) (int32_t) off;
+	g->rtc.status = in[7] & 0x7F;   /* never the power-loss flag: the game would say its battery ran dry */
+	return 0;
+}
+
 static void rtc_byte(gba_t *g) {
 	gba_rtc_t *r = &g->rtc;
 	if (r->state == 1) { /* command byte, received LSB first: magic in the low nibble */
