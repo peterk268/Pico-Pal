@@ -2449,6 +2449,25 @@ loads and plays with no tearing (the user confirmed).
   - Any new way into the core gets its heap checked against the last good
     run, with the fit arithmetic done, before it goes to hardware.
   - No on-screen text the user hasn't approved.
+- **First-launch wait: no note now (decided 2026-11-24).** The full load
+  (~52 s, dark) runs only when the ROM file or the `.pp` changes. For now
+  the `.pp` comes from the PC, so whoever copies it knows a load is coming.
+  - The wait gets its screen when the on-device translator does (E4: "a
+    first-launch recompile progress screen"). The screen covers the whole
+    first launch: translating, writing the image, writing the ROM chunks.
+  - It must stay lit with live progress. A static "takes a while" line
+    before a dark panel doesn't help.
+  - **The design problem:** flash is written only with core1 reset
+    (`shutdown_lcd(.., true)`), and that is why the panel goes dark. To keep
+    it lit, either:
+    - (a) core1's scanout and everything it calls, IRQs included, run from
+      SRAM only, with core1 held off flash for each sector write
+      (`flash_safe_execute` / multicore lockout); or
+    - (b) core1 is restarted between batches of writes to redraw the
+      progress, which flickers and costs time per batch.
+    - Prefer (a). The bench's scanout is already SRAM-only (checked in the
+      disassembly, run 17); the progress drawing would have to be too.
+  - Any text on it is shown to the user before it's built.
 - **Firmware:** `build/gba_run20`. The flash tag on the device is v2, written
   by run 19.
 - **Not committed:** the run 19/20 changes (gba_bench.h, gba_load.h, sd.h,
