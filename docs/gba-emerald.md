@@ -2302,3 +2302,18 @@ The log probes and prints the holes ("SRAM holes before the machine") and
 first. **Lesson for the games loop:** after boot the SRAM heap is several
 holes, so never ask it for one big frame; give every big buffer a form that
 packs.
+
+**Run 17c on hardware (2026-11-24): tear-free, phase 1 PASSES.** The user saw
+no tearing. Log: "2 frames (tear-free)", bands 12/12 in SRAM, deferred PPU
+and VRAM in SRAM, **EWRAM 4/64** (1 region + 3 heap, same as run 16), 12,676 B
+free, next page 3,708 B short.
+- **Overworld:** 59.3–59.7 fps, 0–5 repeats; core0 9.7–13.9 ms (the worst
+  window: 4.1 ms waiting on VRAM-log syncs, 187 a window); PPU 7.2–7.7 ms;
+  core1 idle 30–35%.
+- **Intro:** 51.1 fps. **CONTINUE:** 56.5 fps.
+- **Sound:** 0 underruns in 6 of 8 windows. 1 in the intro, 3 around
+  CONTINUE (as run 15), and 23 in the boot RFU check (interpreter-bound,
+  known).
+- **The hole probe printed nothing:** TLSF rounds a big request up to its size
+  class, so "largest block − 64 B" didn't fit the block and spilled. It now
+  asks for 15/16 of it.
