@@ -982,6 +982,14 @@ restart_rom:
     __atomic_store_n(&emu_active, true, __ATOMIC_RELEASE);
 
 
+#if GBA_BENCH
+	// GBA (docs/gba-emerald.md §17, phase 2): until its adapter exists (phase
+	// 4), a GBA game runs in the bench's loop -- it loads the image and the ROM
+	// itself (gba_load.h), then plays with picture and sound; no menu, no saves
+	// written, the power switch ends it. Never returns.
+	if (g_emu_sys == EMU_SYS_GBA) gba_bench_play(active_rom_filename);
+#endif
+
 	// MARK: - Core for this ROM
 	// load_cart_rom_file() set g_emu_sys from the ROM's name; make that core
 	// the running one (and its RAM slice resident) before anything calls it.
