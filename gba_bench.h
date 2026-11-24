@@ -687,12 +687,14 @@ static gba_t *gba_bench_load(void)
 		while (np < 6) {
 			const size_t m = sfe_mem_sram_max_free_size();
 			if (m < 2048) break;
-			void *p = malloc(m - 64);
+			snprintf(holes + strlen(holes), sizeof holes - strlen(holes), "%s%u", np ? " + " : "",
+			         (unsigned)(m / 1024));
+			// TLSF rounds a big request up to its size class: ask for less
+			// than the block, or it won't fit the block it came from (run 17c)
+			void *p = malloc(m - m / 16);
 			if (!p) break;
 			probe[np++] = p;
 			if (!gba_in_sram(p)) break;
-			snprintf(holes + strlen(holes), sizeof holes - strlen(holes), "%s%u", np > 1 ? " + " : "",
-			         (unsigned)(m / 1024));
 		}
 		while (np > 0) free(probe[--np]);
 	}
