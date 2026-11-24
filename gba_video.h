@@ -117,6 +117,7 @@ static bool gba_frame_alloc(int f, bool need_sram)
 		if (!band || (need_sram && !gba_in_sram(band))) {
 			if (band) free(band);
 			while (b > 0) free(gba_fb_rows[f][--b * GBA_FB_BAND]);
+			memset(gba_fb_rows[f], 0, sizeof gba_fb_rows[f]);
 			return false;
 		}
 		memset(band, 0, n * GBA_W * sizeof(uint16_t));
@@ -317,6 +318,55 @@ static const fb_ext_t gba_video_ext = {
 	.h = GBA_H,
 };
 
+// core0, while it waits for core1's lines (gba_ppu_wait, from the core's
+// gba_ppu_sync and its frame's syncs). core1 on the picture: fill scanlines
+// meanwhile. core1 away -- parked for SD work, or showing the UI -- and kept
+// away by what core0 itself set (sd_busy, show_gui, a freeze): nothing would
+// ever draw the lines, so draw them here, the way core1 does (minus the
+// flip: a finished frame waits for core1, and one still waiting is dropped
+// for the next). Flash code: core0 only, and rare.
+static void gba_video_c0_step(gba_vid_t *v)
+{
+	gba_t *const g = v->g;
+	gba_ppu_defer_t *const d = v->defer;
+	const uint32_t done = d->done_seq;
+	if (done == __atomic_load_n(&d->cap_seq, __ATOMIC_ACQUIRE)) return;
+	const uint32_t y = d->line[done % GBA_H].y;
+	if (y == 0) {
+		v->back_ready = false;   // nobody shows it while core1 is away
+		g->frame_rows = v->rows[v->front ^ 1];
+	}
+	uint32_t *const row = (uint32_t *)gba_frame_row(g, y);
+	gba_ppu_defer_step(g);
+	gba_scale_row_to565(row);
+	if (y == GBA_H - 1) v->back_ready = true;   // shown once core1 is back (gba_pic_edge)
+}
+
+static void gba_video_c0_wait(void)
+{
+	gba_vid_t *const v = &gba_vid;
+	if (__atomic_load_n(&v->live, __ATOMIC_ACQUIRE)) {
+		gba_scanout_service();
+	} else if (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE) || __atomic_load_n(&show_gui, __ATOMIC_ACQUIRE) ||
+	           __atomic_load_n(&display_frozen, __ATOMIC_ACQUIRE)) {
+		gba_video_c0_step(v);
+	}   // (else core1 is on its way back in: wait for it)
+}
+
+// Both frames black, frame 0 on screen next (Restart Game). With core1 away
+// from the picture.
+static void gba_video_clear(void)
+{
+	gba_vid_t *const v = &gba_vid;
+	for (int f = 0; f < 2; f++)
+		for (uint32_t y = 0; y < GBA_H; y++)
+			if (v->rows[f][y]) memset(v->rows[f][y], 0, GBA_W * sizeof(uint16_t));
+	v->front = 0;
+	v->back_ready = false;
+	v->passes = 2;
+	if (v->g) v->g->frame_rows = v->rows[0];
+}
+
 // core0, before the panel and core1 are (re)started (start_lcd): the picture
 // of machine g, drawn by core1 through d (its deferred PPU, external) into
 // the frames in gba_fb_rows. Frame 0 shows first, black until the first frame
@@ -333,6 +383,14 @@ static void gba_video_begin(gba_t *g, gba_ppu_defer_t *d)
 	v->passes = 2;
 	v->live = false;
 	gba_ppu_yield = gba_scanout_service;   // core1 fills lines between the parts of a PPU line...
-	gba_ppu_wait = gba_scanout_service;    // ...and core0 while it waits for core1's
+	gba_ppu_wait = gba_video_c0_wait;      // ...and core0 while it waits for core1's
 	fb_ext_begin(&gba_video_ext);
+}
+
+// core0, with core1 out of the picture (fb_ext_end): no more hooks.
+static void gba_video_end(void)
+{
+	gba_ppu_yield = NULL;
+	gba_ppu_wait = NULL;
+	gba_vid.live = false;
 }

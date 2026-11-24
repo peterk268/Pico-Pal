@@ -211,6 +211,12 @@ Work through this list; each line is a place GG had to touch.
     core's own magic.
   - `session_end` frees what the session allocated; `clock_sync` NULL unless
     the cart has a clock.
+  - Optional, NULL unless needed (GBA uses all three, gba_core.h):
+    `audio_play` (play the frame on the DAC yourself instead of the loop's
+    one-buffer `i2s_dma_write`: a queue for a core with slow frames),
+    `ui_begin` / `ui_end` (the shell is about to draw its UI over the game:
+    give it `lvgl_fb`, `lv_buf1` and `black_fb` back if the session took
+    their memory).
   - Front-end-side video hand-off (GG: `gg_line_out`) in the core's code slice,
     with its palette cache going through `cgb_wash_rgb565()` so wash-out and
     night warmth apply.

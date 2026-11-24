@@ -592,6 +592,9 @@ static void ig_set_mode_turbo(void) {
 }
 
 static void ig_set_mode_powersave(void) {
+    // GBA has none: at POWERSAVE_CLOCK_KHZ Emerald runs at ~80% speed with a
+    // 30 fps picture (the row is hidden; this catches START+A).
+    if (g_emu_sys == EMU_SYS_GBA) return;
     // If we were turbo, we’re switching modes anyway. Just force powersave behavior.
     run_mode = MODE_POWERSAVE;
     underclock_cpu(true);
@@ -742,7 +745,8 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Turbo                 ", IG_ITEM_TOGGLE, ig_get_fast_forward_text,
         ig_toggle_fast_forward, ig_toggle_fast_forward, ig_toggle_fast_forward, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){
+    // Not on GBA: its clock (POWERSAVE_CLOCK_KHZ) is too slow for Emerald.
+    if (full && g_emu_sys != EMU_SYS_GBA) IG_PUT(((ig_menu_item_t){
         "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
     // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not when the game reads
@@ -880,6 +884,7 @@ static void ig_enter_sleep(void);
 // the game, otherwise the device auto-sleeps after GAME_CHECKIN_SLEEP_US. Mirrors
 // the in-game menu's LVGL bring-up/teardown so it overlays the game cleanly.
 void ig_idle_checkin(void) {
+    if (g_core->ui_begin) g_core->ui_begin();   // GBA: lvgl_fb / lv_buf1 (emu_core.h)
     g_in_game_menu = true;   // tells core1 / the rest of the system a GUI is up
 
     lv_deinit();
@@ -978,9 +983,11 @@ void ig_idle_checkin(void) {
     sleep_ms(20);
     g_in_game_menu = false;
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+    if (g_core->ui_end) g_core->ui_end();
 }
 
 void in_game_menu() {
+    if (g_core->ui_begin) g_core->ui_begin();   // GBA: lvgl_fb / lv_buf1 (emu_core.h)
     g_in_game_menu = true;
 
     // Essential
@@ -1228,6 +1235,7 @@ void in_game_menu() {
     g_request_exit_menu = false;
     g_in_game_menu = false;
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+    if (g_core->ui_end) g_core->ui_end();
 }
 
 // Sleep's save: a crash backup, not a commit (sd.h g_save_to_sleep_backup).

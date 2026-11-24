@@ -1176,6 +1176,9 @@ static inline void fb_ext_end(void) {
 // last frame doesn't flash. Ends an indexed session.
 static inline void fb_clear_front(void) {
 #if NATIVE_320_OUTPUT
+    // An external picture (GBA) blanks its own frames, and fb0-fb2 are its
+    // memory until its session_end gives them back.
+    if (__atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) { fb_idx_end(); return; }
 #endif
     memset(front_fb->data, 0, sizeof(front_fb->data));

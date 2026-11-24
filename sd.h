@@ -3249,7 +3249,7 @@ static bool g_rom_load_missing = false;
 // read error): a short reason for the picker's bottom bar. NULL otherwise.
 static const char *g_rom_load_why = NULL;
 
-#if GBA_BENCH
+#if ENABLE_GBA
 // gba_load.h (included later, from gba_bench.h): the GBA launch checks.
 bool gba_launch_check(FIL *rom, const char **why);
 #endif
@@ -3319,7 +3319,7 @@ bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) 
     // only the cheap checks, while the picker can still say what's wrong.
     if (emu_sys_from_path(filename) == EMU_SYS_GBA) {
         const char *why = "GBA not in this build";
-#if GBA_BENCH
+#if ENABLE_GBA
         const bool ok = gba_launch_check(&fil, &why);
 #else
         const bool ok = false;
@@ -3728,7 +3728,7 @@ static bool has_nes_extension(const char *name) {
 }
 
 // True only for ".gba" (case-insensitive): GBA ROMs. Listed only in builds
-// with the GBA loader (GBA_BENCH for now: docs/gba-emerald.md §17).
+// with the GBA loader (ENABLE_GBA: docs/gba-emerald.md §17).
 static bool has_gba_extension(const char *name) {
     size_t len = strlen(name);
     if (len < 4) return false;
@@ -3751,7 +3751,7 @@ typedef enum {
     ROM_PF_SCAN_GG,     // reading .gg entries from the GG/ folder (Game Gear)
     ROM_PF_SCAN_SMS,    // reading .sms entries from the SMS/ folder (Master System)
     ROM_PF_SCAN_NES,    // reading .nes entries from the NES/ folder
-    ROM_PF_SCAN_GBA,    // reading .gba entries from the GBA/ folder (GBA_BENCH builds only)
+    ROM_PF_SCAN_GBA,    // reading .gba entries from the GBA/ folder (ENABLE_GBA builds only)
     ROM_PF_SORT,        // alphabetical sort (single step)
     ROM_PF_DONE,        // ready; g_rom_list_prefetched set if any ROMs found
     ROM_PF_FAILED,      // mount/alloc/opendir failed — fall back to live scan
@@ -3800,7 +3800,7 @@ static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno)
     // extension shows which is which, and load_cart_rom_file picks the core.
     bool ok = has_gb_extension(fno->fname) || has_gg_extension(fno->fname) ||
               has_sms_extension(fno->fname) || has_nes_extension(fno->fname);
-#if GBA_BENCH
+#if ENABLE_GBA
     ok = ok || has_gba_extension(fno->fname);
 #endif
     if (!ok) return;
@@ -3847,7 +3847,7 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
         } else if (f_opendir(&g_rpf_dir, "NES") == FR_OK) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_NES;
-#if GBA_BENCH
+#if ENABLE_GBA
         } else if (f_opendir(&g_rpf_dir, "GBA") == FR_OK) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBA;
 #endif
@@ -3886,7 +3886,7 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
                     } else if (done < ROM_PF_SCAN_NES && f_opendir(&g_rpf_dir, "NES") == FR_OK) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_NES;
-#if GBA_BENCH
+#if ENABLE_GBA
                     } else if (done < ROM_PF_SCAN_GBA && f_opendir(&g_rpf_dir, "GBA") == FR_OK) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBA;
 #endif

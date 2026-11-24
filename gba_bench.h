@@ -7,190 +7,24 @@
 //                    tools/gba_host/gba_host ROM tools/gba_host/boot.script \
 //                        --rt tools/gba_recipe/out/emerald_usa.recipe --pp-out emerald.pp
 //   GBA/<name>.gba   your Pokemon Emerald (US) ROM
-// Memory (docs/gba-emerald.md §17): the core's hot code and gba_t + the
-// recompiler context are its slices of the game-only RAM region, copied in
-// here; VRAM, the frames and the deferred PPU's buffers come from the SRAM
-// heap the display buffers left; the hottest EWRAM pages go into the region's
-// unused parts, then SRAM; the rest of EWRAM, the save chip, the BIOS stub
-// and the ROM chunks to PSRAM (and flash).
-//
-// Two ways in: LEFT held at power-on (the first .gba in GBA/), or -- since
-// phase 2 of §17 -- picking the .gba in the ROM picker (gba_bench_play), until
-// the GBA adapter exists. Loading is gba_load.h: the first launch writes the
-// image into the flash slot at 4.75 MB and the ROM chunks PSRAM doesn't take
-// into flash after it, SHA-1-checks the whole ROM, and last writes a cache tag
-// in flash's last sector (a minute or two, screen dark); later launches check
-// the image and the tagged chunks in place and read only the PSRAM chunks.
-// Then the game runs with the picture and sound, and the bench prints every
-// 5 s (USB serial reconnects after boot): frame timing, the display's and the
-// sound's health, where everything landed. The picture is the games loop's
-// own since phase 3 (gba_video.h): the shell's core1 (render_loop) hands its
-// loop to it. Buttons: A B START SELECT D-pad. Power switch off = off.
+//   GBA/*.sav        optional: the first one is loaded (read only) so CONTINUE works
+// It plays the first .gba in GBA/ outside the games loop, on the same code as
+// a games-loop session (gba_core.h: the machine's memory, the sound's queue;
+// gba_video.h: the picture on core1), and prints every 5 s (USB serial
+// reconnects after boot): frame timing, the display's and the sound's health,
+// the per-part split, where everything landed. Since phase 4 the ROM picker
+// launches Emerald into the games loop; this is for measurements only.
+// Buttons: A B START SELECT D-pad. Power switch off = off.
 // ================================================================
 
-#include <stdarg.h>
-
-// The core's two host hooks (cores/gba/gba.h). Always defined: the core's
-// files are in every build (unreferenced unless GBA_BENCH, so the linker
-// drops them).
-uint32_t gba_host_unix_time(void) { return 1763380800u; }   // 2026-11-17 12:00 UTC, as the PC tool
-void gba_host_log(const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	vprintf(fmt, ap);
-	va_end(ap);
-}
-
 #if GBA_BENCH
-#include "gba_load.h"        // the slot, the cache tag, the image + ROM loaders (shared with the games loop)
-#include "gba_video.h"       // the picture on core1 (shared with the games loop)
 #if LIB_PICO_STDIO_UART
 #include "pico/stdio_uart.h"   // stdio_uart: switched off in gba_bench_run
 #endif
 
-// The game-only RAM region (linker_custom.ld). The bench runs before
-// load_game_ram(), so it copies the GBA core's slices in itself (as
-// gg_bench.h does) and gives the parts no GBA slice uses to EWRAM pages.
-extern char __game_ram_start__[], __game_ram_end__[];
-extern char __game_core_start__[], __game_core_end__[], __game_bss_end__[];
-extern char __game_core_gba_start__[], __game_core_gba_end__[], __game_core_gba_source__[];
-extern char __game_bss_gba_start__[], __game_bss_gba_end__[];
-// The machine's two biggest hot structs, in the core's state slice (GBA_BSS)
-static gba_t gba_bench_gs GBA_BSS(gba_bench_gs);
-static gba_rec_ctx_t gba_bench_ctx_s GBA_BSS(gba_bench_ctx_s);
-// (the frames: gba_fb_rows and gba_frame_alloc, gba_video.h)
-
 // (gba_load_msg / gba_load_info, gba_load.h: the load's result and details,
 // reprinted every 5 s)
 static uint32_t gba_bench_us(void) { return time_us_32(); }
-
-// EWRAM pages in measured order of use, hottest first (host memory profile:
-// new game + a wild battle, 22k frames). 90% of all accesses fall in the
-// first 4 (sprites, palette buffers, one heap page), 99% in the first 25,
-// 99.9% in the first 44; the last 10 were never touched.
-static const uint8_t gba_ewram_hot[GBA_EWRAM_PAGES] = {
-	33, 55, 32,  2,  3, 59, 36,  0, 58,  1, 15, 56, 57, 38, 16, 60,
-	37,  4, 34,  7, 50,  5,  6, 28,  8,  9, 14, 10, 39, 40, 48, 47,
-	46, 45, 44, 43, 42, 41, 49, 51, 12, 11, 17, 22, 18, 13, 54, 53,
-	52, 20, 19, 21, 29, 35, 63, 62, 61, 31, 30, 27, 26, 25, 24, 23,
-};
-#define GBA_SRAM_RESERVE (12u * 1024u)   // left free for the firmware (printf, USB...)
-static int gba_ew_sram;                  // EWRAM pages that got SRAM
-
-// The main PSRAM pool (never SRAM), else whatever malloc finds.
-static void *gba_psram_alloc(size_t n)
-{
-	void *p = sfe_mem_psram_malloc(n);
-	return p ? p : malloc(n);
-}
-
-// Deferred PPU (gba.h): core1 draws the lines core0 captures (gba_video.h).
-static gba_ppu_defer_t *gba_bench_defer;
-
-// ---------------------------------------------------------------- the sound
-// As in the games loop (main.c: render a frame, i2s_dma_write), the emulation
-// runs on the audio clock: each frame's 738 stereo samples go to the DAC, and
-// core0 waits for room for them. They are widened straight into the queue's
-// chunks (below) -- i2s_dma_write's copy without its staging buffer.
-//
-// The rate: 738 samples a frame at 44.1 kHz is 59.754 fps, 0.043% faster than
-// the panel's 59.728 (one frame every ~39 s to drop). 44,080 Hz is the closest
-// the PIO dividers get to 738 x the panel rate (44,081 Hz, 0.004% off; the
-// pitch change is inaudible). What drift is left, and any scene core1 can't
-// draw in time, is taken up by frame skip (GBA_SKIP_BACKLOG).
-#define GBA_AUDIO_HZ     44080u
-#define GBA_SKIP_BACKLOG 40u      // lines core1 may still owe when a frame starts, else that frame isn't drawn
-
-// The queue: 4 half-frame chunks (2 frames, 33 ms) the DMA plays one after
-// another, restarted from its completion IRQ, so a single slow frame (a map
-// load, a wait for core1: 18-30 ms seen) no longer runs the DAC dry -- with
-// one buffer, anything over 16.7 ms was a gap (a pop). No new memory, all
-// SRAM: the driver's dma_buf (two chunks), the games loop's `stream` (one
-// chunk exactly; idle here) and gba_stage (idle once the card is read).
-#define GBA_AQ_N     4u
-#define GBA_AQ_WORDS (AUDIO_SAMPLES * I2S_DMA_WORDS_PER_FRAME / 2u)   // one chunk: half a frame
-#define GBA_AQ_IRQ   3u                                                 // DMA_IRQ_3 (0: scanvideo, 1: SD)
-
-static bool gba_audio_ok;
-static uint32_t *gba_aq[GBA_AQ_N];
-static volatile uint32_t gba_aq_head;     // the chunk the DMA plays (or plays next)
-static volatile uint32_t gba_aq_count;    // chunks queued, the playing one included
-static volatile bool gba_aq_running;      // the DMA is on a chunk
-static volatile uint32_t gba_audio_late;  // the queue ran dry (a gap: underrun)
-static uint32_t gba_audio_slack_min = UINT32_MAX;   // shortest wait for room this window (us)
-
-static void __isr __not_in_flash_func(gba_aq_isr)(void)
-{
-	const uint ch = i2s_config.dma_channel;
-	if (!dma_irqn_get_channel_status(GBA_AQ_IRQ, ch)) return;   // a shared line: not ours
-	dma_irqn_acknowledge_channel(GBA_AQ_IRQ, ch);
-	gba_aq_head = (gba_aq_head + 1u) % GBA_AQ_N;
-	if (--gba_aq_count) {
-		dma_channel_transfer_from_buffer_now(ch, gba_aq[gba_aq_head], GBA_AQ_WORDS);
-	} else {
-		gba_aq_running = false;
-		gba_audio_late++;
-	}
-}
-
-static void gba_audio_start(const gba_t *g)
-{
-	gba_audio_ok = i2s_config.dma_buf != NULL && stream != NULL && (AUDIO_SAMPLES % 2u) == 0 &&
-	               i2s_config.dma_trans_count == g->apu.spf * I2S_DMA_WORDS_PER_FRAME &&
-	               AUDIO_BUFFER_SIZE_BYTES >= GBA_AQ_WORDS * 4u && sizeof gba_stage >= GBA_AQ_WORDS * 4u;
-	if (!gba_audio_ok) return;
-	const uint ch = i2s_config.dma_channel;
-	dma_channel_wait_for_finish_blocking(ch);   // nothing of the boot's left in flight
-	gba_aq[0] = (uint32_t *)i2s_config.dma_buf;
-	gba_aq[1] = (uint32_t *)i2s_config.dma_buf + GBA_AQ_WORDS;
-	gba_aq[2] = (uint32_t *)(void *)stream;
-	gba_aq[3] = (uint32_t *)(void *)gba_stage;
-	i2s_set_sample_freq(&i2s_config, GBA_AUDIO_HZ, false);
-	dma_irqn_acknowledge_channel(GBA_AQ_IRQ, ch);
-	irq_add_shared_handler(DMA_IRQ_0 + GBA_AQ_IRQ, gba_aq_isr, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
-	dma_irqn_set_channel_enabled(GBA_AQ_IRQ, ch, true);
-	irq_set_enabled(DMA_IRQ_0 + GBA_AQ_IRQ, true);   // on core0, which runs this
-}
-
-// n stereo samples into a chunk: the APU's pairs are (right, left) (SOUNDCNT
-// bit order), the DAC takes (left, right).
-static void gba_audio_fill(uint32_t *d, const int16_t *s, uint32_t n)
-{
-#if I2S_DMA_WORDS_PER_FRAME == 2
-	for (uint32_t i = 0; i < n; i++) {   // 32-bit I2S: one word per channel
-		d[2 * i] = (uint32_t)((int32_t)s[2 * i + 1] << 16);
-		d[2 * i + 1] = (uint32_t)((int32_t)s[2 * i] << 16);
-	}
-#else
-	for (uint32_t i = 0; i < n; i++)     // 16-bit I2S: left in the low half
-		d[i] = (uint16_t)s[2 * i + 1] | ((uint32_t)(uint16_t)s[2 * i] << 16);
-#endif
-}
-
-// One frame of sound into the queue: waits for room for its two chunks (this
-// paces the emulation to the audio clock), starts the DMA if it had run dry.
-static void gba_audio_out(const gba_t *g)
-{
-	if (!gba_audio_ok) return;
-	const uint32_t t0 = time_us_32();
-	while (gba_aq_count > GBA_AQ_N - 2u) gba_scanout_service();   // the wait fills scanlines (core1 gets the time)
-	const uint32_t slack = time_us_32() - t0;
-	if (slack < gba_audio_slack_min) gba_audio_slack_min = slack;
-	uint32_t ints = save_and_disable_interrupts();
-	const uint32_t tail = (gba_aq_head + gba_aq_count) % GBA_AQ_N;   // head + count: the ISR keeps it
-	restore_interrupts(ints);
-	const uint32_t half = AUDIO_SAMPLES / 2u;
-	gba_audio_fill(gba_aq[tail], g->apu.buf, half);
-	gba_audio_fill(gba_aq[(tail + 1u) % GBA_AQ_N], g->apu.buf + 2u * half, half);
-	ints = save_and_disable_interrupts();
-	gba_aq_count += 2u;
-	if (!gba_aq_running) {
-		gba_aq_running = true;
-		dma_channel_transfer_from_buffer_now(i2s_config.dma_channel, gba_aq[gba_aq_head], GBA_AQ_WORDS);
-	}
-	restore_interrupts(ints);
-}
 
 // What the DAC is set to, read back over I2C (with the load summary): a silent
 // speaker shows as a difference between L and R in power, mute or volume.
@@ -212,275 +46,6 @@ static void gba_audio_dump(void)
 	       vl, vr, cls & 0x80 ? "on" : "OFF", cls & 0x40 ? "on" : "OFF", spl & 0x04 ? "unmuted" : "MUTED",
 	       spr & 0x04 ? "unmuted" : "MUTED", spl, spr, al, ar, headphones_present ? "in" : "out", (int)g_channel_mode,
 	       (int)g_mono_audio);
-}
-
-static gba_rt_t gba_bench_rt;
-static gba_rt_addrs_t gba_bench_addrs;
-static gba_rec_ctx_t *gba_bench_ctx;
-static void (*gba_bench_enter)(gba_rec_ctx_t *, uint32_t);
-static void gba_bench_exec(gba_rec_ctx_t *ctx, uint32_t host_pc) { gba_bench_enter(ctx, host_pc); }
-
-// Draw on core1 (deferred) or at once on core0. Between frames only: drains
-// first, then rebuilds the native code's region tables (video memory goes
-// through C while deferred). The worker's counters stay monotonic.
-static void gba_bench_set_defer(gba_t *g, bool on)
-{
-	if (on == (g->ppu_defer != NULL)) return;
-	gba_ppu_sync(g);
-	if (on) {
-		gba_bench_defer->vblank = 0;
-		gba_bench_defer->log_n = 0;
-	}
-	__atomic_store_n(&g->ppu_defer, on ? gba_bench_defer : NULL, __ATOMIC_RELEASE);
-	gba_rt_init(&gba_bench_rt, g, (const uint8_t *)(XIP_BASE + GBA_SLOT_OFF), gba_bench_ctx, &gba_bench_addrs,
-	            gba_bench_exec);
-}
-
-// Everything from the SD card (gba_load.h does the image and the ROM). rom_path:
-// "GBA/<name>.gba", or NULL for the first .gba in GBA/ (the power-on trigger).
-// NULL + gba_load_msg on failure.
-static gba_t *gba_bench_load(const char *rom_path)
-{
-	static gba_rom_map_t map;
-	static char rom_buf[300];
-	gba_t *g = NULL;
-	const uint8_t *slot = gba_slot();
-	const gba_pp_hdr_t *pp = NULL;
-	bool lcd_off = false;
-	// The core's code and state slices, before any GBA_HOT code runs
-	memcpy(__game_core_gba_start__, __game_core_gba_source__,
-	       (size_t)(__game_core_gba_end__ - __game_core_gba_start__));
-	memset(__game_bss_gba_start__, 0, (size_t)(__game_bss_gba_end__ - __game_bss_gba_start__));
-	__dsb();
-	__isb();
-	GBA_INFO("heap at start: SRAM %lu KB used of %lu, largest free block %lu KB | PSRAM %lu KB used of %lu, "
-	       "explicit %lu KB used of %lu\n",
-	       (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
-	       (unsigned long)(sfe_mem_sram_max_free_size() / 1024), (unsigned long)(sfe_mem_psram_used() / 1024),
-	       (unsigned long)(sfe_mem_psram_size() / 1024), (unsigned long)(psram_explicit_used() / 1024),
-	       (unsigned long)(psram_explicit_size() / 1024));
-
-	shutdown_lcd(false, true);   // core1 reset: flash may be written
-	sd_card_t *pSD = sd_get_by_num(0);
-	// Blind while loading: the display stays off (core1 stays reset), so its
-	// buffers -- GB's three frame buffers and LVGL's full-screen + draw
-	// buffers, ~288 KB -- go back to the SRAM heap for the machine, as a game
-	// session would have it.
-	lcd_off = true;
-	fb_deinit();
-	black_fb_deinit();
-	lvgl_free_buffers();
-	GBA_INFO("heap after freeing the display buffers: SRAM %lu KB used of %lu, largest free block %lu KB\n",
-	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
-	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024));
-	if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) {
-		GBA_FAIL("SD mount failed");
-		goto out_nomount;
-	}
-	if (rom_path) {
-		snprintf(rom_buf, sizeof rom_buf, "%s", rom_path);
-	} else {
-		DIR dir;
-		FILINFO fno;
-		if (f_findfirst(&dir, &fno, "GBA", "*.gba") != FR_OK || !fno.fname[0]) {
-			GBA_FAIL("no .gba in GBA/ on the SD card");
-			goto out;
-		}
-		snprintf(rom_buf, sizeof rom_buf, "GBA/%s", fno.fname);
-		f_closedir(&dir);
-	}
-
-	// 1. the image into the flash slot
-	pp = gba_load_image();
-	if (!pp) goto out;
-
-	// 2. the machine, hottest first so it gets the SRAM. gba_t (IWRAM = the
-	// guest stack, palette, OAM, I/O) and the context are in the core's state
-	// slice. From the heap, largest piece first so the holes pack: VRAM (read
-	// per pixel by the PPU), the deferred PPU's buffers, then the frames' bands
-	// (the second frame's only in SRAM). Then EWRAM page by page in the
-	// measured order of use (gba_ewram_hot): first the game region's parts no
-	// GBA slice uses, then the heap while SRAM keeps GBA_SRAM_RESERVE free. The
-	// rest of EWRAM and what is touched rarely (save chip, BIOS stub, the ROM's
-	// zero / 0xFF pages) go to the main PSRAM pool: the explicit heap is kept
-	// for ROM chunks.
-	g = &gba_bench_gs;
-	gba_rec_ctx_t *ctx = &gba_bench_ctx_s;
-	// The SRAM holes all that has to fit in, for the log: take the largest
-	// free block in turn, note it, then give them all back (they coalesce).
-	char holes[64] = "";
-	{
-		void *probe[6];
-		int np = 0;
-		while (np < 6) {
-			const size_t m = sfe_mem_sram_max_free_size();
-			if (m < 2048) break;
-			snprintf(holes + strlen(holes), sizeof holes - strlen(holes), "%s%u", np ? " + " : "",
-			         (unsigned)(m / 1024));
-			// TLSF rounds a big request up to its size class: ask for less
-			// than the block, or it won't fit the block it came from (run 17c)
-			void *p = malloc(m - m / 16);
-			if (!p) break;
-			probe[np++] = p;
-			if (!gba_in_sram(p)) break;
-		}
-		while (np > 0) free(probe[--np]);
-	}
-	uint8_t *vram = malloc(GBA_VRAM_SIZE);
-	if (vram && !gba_in_sram(vram)) {   // the PPU reads it per pixel: never PSRAM
-		free(vram);
-		vram = NULL;
-	}
-	gba_bench_defer = calloc(1, sizeof(gba_ppu_defer_t));   // core1's line captures + core0's back copies / log
-	if (gba_bench_defer) gba_bench_defer->external = 1;
-	const bool frame_ok = gba_frame_alloc(0, false);
-	// The second frame (tear-free picture) before EWRAM: it must be SRAM (the
-	// scanout reads a frame ~2.7 times over), and EWRAM barely notices the
-	// pages it costs (90% of EWRAM accesses are in its 4 hottest pages). No
-	// room in SRAM: one frame, and the picture tears.
-	if (!gba_frame_alloc(1, true)) memcpy(gba_fb_rows[1], gba_fb_rows[0], sizeof gba_fb_rows[0]);
-	gba_memory_t mem;
-	memset(&mem, 0, sizeof mem);
-	uint64_t seen = 0;
-	bool ew_ok = true;
-	// The game region's parts no GBA slice uses (SRAM nothing else touches in
-	// the bench): the shared games-path code (the ROM loader: never copied in,
-	// the bench runs before load_game_ram) and what the other cores' bigger
-	// slices leave after GBA's code and state. Whole pages from each take the
-	// hottest pages first; each remainder (>= 256 B) goes to the SRAM heap,
-	// where it counts toward GBA_SRAM_RESERVE.
-	struct { uint8_t *lo, *hi; } span[3] = {
-		{ (uint8_t *)__game_ram_start__, (uint8_t *)__game_core_start__ },
-		{ (uint8_t *)__game_core_gba_end__, (uint8_t *)__game_core_end__ },
-		{ (uint8_t *)__game_bss_gba_end__, (uint8_t *)__game_bss_end__ },
-	};
-	uint32_t scrap_len = 0, ew_short = 0;   // ew_short: bytes the first page that missed SRAM was short of
-	int region_pages = 0;
-	for (int s = 0; s < 3; s++) {
-		span[s].lo = (uint8_t *)(((uintptr_t)span[s].lo + 31u) & ~(uintptr_t)31u);
-		if (span[s].lo >= span[s].hi) {
-			span[s].hi = span[s].lo;
-			continue;
-		}
-		const uint32_t len = (uint32_t)(span[s].hi - span[s].lo), rest = len % GBA_EWRAM_PAGE;
-		span[s].hi -= rest;   // whole pages only
-		if (rest >= 256u && sfe_mem_sram_add_region(span[s].hi, rest)) scrap_len += rest;
-	}
-	for (int k = 0; k < GBA_EWRAM_PAGES; k++) {
-		const int i = gba_ewram_hot[k];
-		seen |= 1ull << i;
-		uint8_t *p = NULL;
-		const uint32_t sram_free = (uint32_t)(sfe_mem_sram_size() - sfe_mem_sram_used());
-		int s = 0;
-		while (s < 3 && span[s].lo == span[s].hi) s++;
-		if (s < 3) {
-			p = span[s].lo;
-			span[s].lo += GBA_EWRAM_PAGE;
-			region_pages++;
-		} else if (sram_free >= GBA_EWRAM_PAGE + GBA_SRAM_RESERVE) {
-			p = malloc(GBA_EWRAM_PAGE);
-		} else if (!ew_short) {
-			ew_short = GBA_EWRAM_PAGE + GBA_SRAM_RESERVE - sram_free;
-		}
-		if (p && gba_in_sram(p)) gba_ew_sram++;
-		if (!p) p = gba_psram_alloc(GBA_EWRAM_PAGE);
-		if (!p) ew_ok = false;
-		mem.ewram[i] = p;
-	}
-	uint8_t *save = gba_psram_alloc(GBA_FLASH_SIZE), *bios = gba_psram_alloc(GBA_BIOS_SIZE);
-	uint8_t *zero = pp->zero_len ? gba_psram_alloc(pp->zero_len) : NULL;
-	const bool need_ff = gba_rt_rom_needs_fill(pp->rom_len, pp->rom_fill, 0xFF);
-	uint8_t *ff = need_ff ? gba_psram_alloc(GBA_RT_ROM_PAGE) : NULL;
-	if (!vram || !gba_bench_defer || !ew_ok || seen != ~0ull || !save || !bios || !frame_ok || (pp->zero_len && !zero) ||
-	    (need_ff && !ff)) {
-		snprintf(gba_load_msg, sizeof gba_load_msg, "out of memory for the machine%s",
-		         vram ? "" : " (no 96 KB SRAM block for VRAM)");
-		g = NULL;
-		goto out;
-	}
-	if (zero) memset(zero, 0x00, pp->zero_len);
-	if (ff) memset(ff, 0xFF, GBA_RT_ROM_PAGE);
-	memset(g, 0, sizeof(gba_t));
-
-	// 3. the ROM, chunk by chunk: PSRAM while it lasts, then flash after the image
-	if (!gba_load_rom(rom_buf, pp, &map)) {
-		g = NULL;
-		goto out;
-	}
-
-	// 4. reset and hook up the runtime
-	mem.flash = save;
-	mem.vram = vram;
-	mem.bios = bios;
-	mem.frame_rows = gba_fb_rows[0];
-	gba_set_memory(g, &mem);
-	gba_set_rom_map(g, &map);
-	gba_reset(g, NULL, 16u << 20);
-	g->idle_pc = pp->idle_pc;
-	g->twait_pc = pp->twait_pc;   // the RFU timer wait, charged lap-free (gba.h)
-	{   // your battery save, GBA/*.sav (the 128 KB flash chip), so Continue works.
-		// Read only: nothing is written back to the card.
-		DIR dir;
-		FILINFO fno;
-		FIL fil;
-		if (f_findfirst(&dir, &fno, "GBA", "*.sav") == FR_OK && fno.fname[0]) {
-			char path[300];
-			snprintf(path, sizeof path, "GBA/%s", fno.fname);
-			UINT br = 0;
-			if (f_open(&fil, path, FA_READ) == FR_OK) {
-				// the first 128 KB, as gba_host --sav: mGBA appends a 16-byte RTC footer
-				if (f_size(&fil) >= GBA_FLASH_SIZE && f_read(&fil, save, GBA_FLASH_SIZE, &br) == FR_OK && br == GBA_FLASH_SIZE)
-					GBA_INFO("save: %s loaded (read only)\n", fno.fname);
-				else
-					GBA_INFO("save: %s is smaller than a 128 KB flash save: ignored\n", fno.fname);
-				f_close(&fil);
-			}
-		} else {
-			GBA_INFO("save: none in GBA/ (new game only)\n");
-		}
-		f_closedir(&dir);
-	}
-	{   // kept: switching the PPU between cores rebuilds the region tables
-		gba_rt_addrs_t *a = &gba_bench_addrs;
-		memset(a, 0, sizeof *a);
-		a->ctx = (uint32_t)ctx;
-		a->g = (uint32_t)g;
-		for (int i = 0; i < GBA_EWRAM_PAGES; i++) a->ewram[i] = (uint32_t)mem.ewram[i];
-		a->vram = (uint32_t)vram;
-		for (int c = 0; c < 16; c++) a->rom_chunk[c] = (uint32_t)map.ptr[c];
-		a->zero = (uint32_t)zero;
-		a->ff = (uint32_t)ff;
-		a->slow = (uint32_t)gba_rt_slow;
-		gba_bench_ctx = ctx;
-		gba_bench_enter = (void (*)(gba_rec_ctx_t *, uint32_t))(gba_rt_entry(pp, slot, GBA_RT_ENTER) | 1);
-		gba_rt_init(&gba_bench_rt, g, slot, ctx, a, gba_bench_exec);
-	}
-	int bands_sram = 0;   // of both frames' 2 x GBA_FB_BANDS; one frame: the second's are the first's, not counted again
-	const int n_frames = gba_fb_rows[1][0] != gba_fb_rows[0][0] ? 2 : 1;
-	for (int f = 0; f < n_frames; f++)
-		for (uint32_t b = 0; b < GBA_FB_BANDS; b++) bands_sram += gba_in_sram(gba_fb_rows[f][b * GBA_FB_BAND]);
-	GBA_INFO("SRAM holes before the machine: %s KB | deferred PPU (%u B) in %s, VRAM in %s, frame bands in SRAM %d/%u\n",
-	         holes, (unsigned)sizeof(gba_ppu_defer_t), gba_in_sram(gba_bench_defer) ? "SRAM" : "PSRAM",
-	         gba_in_sram(g->vram) ? "SRAM" : "PSRAM", bands_sram, (unsigned)(2 * GBA_FB_BANDS));
-	GBA_INFO("SRAM after the machine: %lu KB used of %lu, %lu B free (reserve %lu), largest free block %lu KB | "
-	         "EWRAM pages in unused game-region space %d, its scraps to the heap %lu B | next EWRAM page %lu B short\n",
-	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
-	         (unsigned long)(sfe_mem_sram_size() - sfe_mem_sram_used()), (unsigned long)GBA_SRAM_RESERVE,
-	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024), region_pages, (unsigned long)scrap_len,
-	         (unsigned long)ew_short);
-	const char *frames_note = gba_fb_rows[1][0] != gba_fb_rows[0][0] ? "2 frames (tear-free)" : "1 frame (no SRAM for a 2nd: it tears)";
-	snprintf(gba_load_msg, sizeof gba_load_msg,
-	         "%s | gba_t %s (%u B), ctx %s, EWRAM %d/64 pages SRAM (hottest first), %s %s | ROM %d chunks PSRAM (%lu KB) + %d flash (%lu KB)",
-	         gba_load_st.rom_name, gba_in_sram(g) ? "SRAM" : "PSRAM", (unsigned)sizeof(gba_t), gba_in_sram(ctx) ? "SRAM" : "PSRAM",
-	         gba_ew_sram, frames_note, gba_in_sram(gba_fb_rows[0][0]) ? "SRAM" : "PSRAM",
-	         gba_load_st.n_psram, (unsigned long)gba_load_st.kb_psram, gba_load_st.n_flash,
-	         (unsigned long)gba_load_st.kb_flash);
-
-out:
-	f_unmount(pSD->pcName);
-out_nomount:
-	if (!lcd_off) start_lcd(false, true);   // display buffers freed: it stays off
-	return g;
 }
 
 #if GBA_PROFILE
@@ -528,9 +93,8 @@ static void gba_bench_prof_rebase(void)
 }
 #endif
 
-// rom_path: "GBA/<name>.gba" (a picker launch) or NULL (the power-on trigger:
-// the first .gba in GBA/). Never returns; the power switch ends it.
-static void gba_bench_run_rom(const char *rom_path)
+// The first .gba in GBA/. Never returns; the power switch ends it.
+static void gba_bench_run(void)
 {
 #if LIB_PICO_STDIO_UART
 	// printf also goes to UART0, whose TX pin (GPIO0) becomes the PSRAM chip
@@ -538,10 +102,39 @@ static void gba_bench_run_rom(const char *rom_path)
 	// at 115200 baud -- ~130 ms per 5 s report, a visible freeze. USB only here.
 	stdio_set_driver_enabled(&stdio_uart, false);
 #endif
-	gba_t *g = gba_bench_load(rom_path);
-	// A picker launch is a game session, so the CRT modes apply (main.c set
-	// emu_active at restart_rom); the power-on bench isn't one.
-	if (!rom_path) __atomic_store_n(&emu_active, false, __ATOMIC_RELEASE);
+	// The bench runs before load_game_ram(): the core's code slice is copied
+	// in here (gba_machine_load zeroes the state slice).
+	memcpy(__game_core_gba_start__, __game_core_gba_source__,
+	       (size_t)(__game_core_gba_end__ - __game_core_gba_start__));
+	__dsb();
+	__isb();
+	gba_clock_read();
+	gba_t *g = gba_machine_load(NULL, true);
+	if (g) {   // your battery save, the first GBA/*.sav (the 128 KB flash chip), so Continue works. Read only.
+		DIR dir;
+		FILINFO fno;
+		FIL fil;
+		if (f_mount(&sd_get_by_num(0)->fatfs, sd_get_by_num(0)->pcName, 1) == FR_OK) {
+			if (f_findfirst(&dir, &fno, "GBA", "*.sav") == FR_OK && fno.fname[0]) {
+				char path[300];
+				snprintf(path, sizeof path, "GBA/%s", fno.fname);
+				UINT br = 0;
+				if (f_open(&fil, path, FA_READ) == FR_OK) {
+					if (f_size(&fil) >= GBA_FLASH_SIZE && f_read(&fil, g->flash, GBA_FLASH_SIZE, &br) == FR_OK &&
+					    br == GBA_FLASH_SIZE)
+						GBA_INFO("save: %s loaded (read only)\n", fno.fname);
+					else
+						GBA_INFO("save: %s is smaller than a 128 KB flash save: ignored\n", fno.fname);
+					f_close(&fil);
+				}
+			} else {
+				GBA_INFO("save: none in GBA/ (new game only)\n");
+			}
+			f_closedir(&dir);
+			f_unmount(sd_get_by_num(0)->pcName);
+		}
+	}
+	__atomic_store_n(&emu_active, false, __ATOMIC_RELEASE);   // not a game session: no CRT effects
 	gba_prof_now = gba_bench_us;
 #if GBA_PROFILE
 	// the M33's DWT cycle counter clocks the split
@@ -563,8 +156,8 @@ static void gba_bench_run_rom(const char *rom_path)
 	uint32_t flips0 = 0, repeats0 = 0, scan_in0 = 0, scan_out0 = 0, scan_c00 = 0, skipped0 = 0, late0 = 0, conv0 = 0;
 	if (g) {
 		gba_audio_start(g);
-		gba_bench_set_defer(g, true);
-		gba_video_begin(g, gba_bench_defer);
+		gba_set_defer(g, true);
+		gba_video_begin(g, gba_defer);
 		// The menu is shut, as at the games loop's restart_rom (lvgl_setup
 		// turned show_gui on at boot): else render_loop keeps core1 drawing the
 		// UI, and core0 waits forever on its first sync for lines nobody draws.
@@ -603,9 +196,9 @@ static void gba_bench_run_rom(const char *rom_path)
 
 		// frame skip: core1 still owes too much of the last frame for this one
 		// to be drawn in time without making core0 (and so the sound) wait
-		gba_bench_defer->skip_frame =
-		    __atomic_load_n(&gba_bench_defer->cap_seq, __ATOMIC_RELAXED) -
-		    __atomic_load_n(&gba_bench_defer->done_seq, __ATOMIC_ACQUIRE) > GBA_SKIP_BACKLOG;
+		gba_defer->skip_frame =
+		    __atomic_load_n(&gba_defer->cap_seq, __ATOMIC_RELAXED) -
+		    __atomic_load_n(&gba_defer->done_seq, __ATOMIC_ACQUIRE) > GBA_SKIP_BACKLOG;
 		gba_prof_ppu = 0;
 #if GBA_PROFILE
 		gba_bench_prof_rebase();
@@ -641,9 +234,9 @@ static void gba_bench_run_rom(const char *rom_path)
 		       on1 ? "core1" : "core0", (unsigned long)avg, (unsigned long)max, (unsigned long)(avg * 100u / 16735u),
 		       (unsigned long)(avg ? 1000000u / avg : 0), (unsigned long)(ppu / frames),
 		       (unsigned long)((sum - ppu) / frames),
-		       (unsigned long)((gba_bench_rt.st.entries - entries0) / frames),
-		       (unsigned long)((gba_bench_rt.st.slow - slow0) / frames),
-		       (unsigned long)((gba_bench_rt.st.tpeek - tpeek0) / frames),
+		       (unsigned long)((gba_rt.st.entries - entries0) / frames),
+		       (unsigned long)((gba_rt.st.slow - slow0) / frames),
+		       (unsigned long)((gba_rt.st.tpeek - tpeek0) / frames),
 		       (unsigned long)((g->twait_skipped - twait0) / frames), gba_load_msg);
 		if (on1) {
 			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
@@ -651,7 +244,7 @@ static void gba_bench_run_rom(const char *rom_path)
 			const uint32_t s_c0 = gba_vid.scan_cyc_c0 - scan_c00;   // core0's share (in its waits)
 			const uint32_t ppu_cyc = gba_vid.core1_cyc - core1_0 - s_in;
 			const uint32_t shown = gba_vid.flips - flips0;
-			const uint32_t not_drawn = gba_bench_defer->skipped - skipped0;
+			const uint32_t not_drawn = gba_defer->skipped - skipped0;
 			const uint32_t drawn = frames > not_drawn ? frames - not_drawn : 1;
 			const uint32_t conv = gba_vid.conv_cyc - conv0;
 			const uint64_t busy = (uint64_t)ppu_cyc + s_in + s_out + conv, all = (uint64_t)win_us * mhz;
@@ -668,7 +261,7 @@ static void gba_bench_run_rom(const char *rom_path)
 			       (unsigned long)(busy < all ? 100u - (uint32_t)(busy * 100u / all) : 0u),
 			       (unsigned long)(((uint64_t)s_in + s_out + s_c0) / mhz / frames),
 			       (unsigned long)(s_in + s_out + s_c0 ? (uint64_t)s_c0 * 100u / ((uint64_t)s_in + s_out + s_c0) : 0u),
-			       (unsigned long)(gba_bench_defer->waits - waits0), (unsigned long)(gba_bench_defer->overflows - over0),
+			       (unsigned long)(gba_defer->waits - waits0), (unsigned long)(gba_defer->overflows - over0),
 			       (unsigned long)print_us);
 			if (gba_audio_ok)
 				printf("[GBA bench] sound: %lu Hz, %lu frames run in %lu ms = %lu.%lu fps (the audio clock), %lu underruns "
@@ -692,49 +285,21 @@ static void gba_bench_run_rom(const char *rom_path)
 		scan_out0 = gba_vid.scan_cyc_out;
 		scan_c00 = gba_vid.scan_cyc_c0;
 		conv0 = gba_vid.conv_cyc;
-		skipped0 = gba_bench_defer->skipped;
+		skipped0 = gba_defer->skipped;
 		late0 = gba_audio_late;
 		gba_audio_slack_min = UINT32_MAX;
 		frames = sum = max = ppu = 0;
-		entries0 = gba_bench_rt.st.entries;
-		slow0 = gba_bench_rt.st.slow;
-		tpeek0 = gba_bench_rt.st.tpeek;
+		entries0 = gba_rt.st.entries;
+		slow0 = gba_rt.st.slow;
+		tpeek0 = gba_rt.st.tpeek;
 		twait0 = g->twait_skipped;
-		waits0 = gba_bench_defer->waits;
-		over0 = gba_bench_defer->overflows;
+		waits0 = gba_defer->waits;
+		over0 = gba_defer->overflows;
 		core1_0 = gba_vid.core1_cyc;
 		print_us = time_us_32() - p0;
 		window_start = time_us_32();
 	}
 }
 
-// The power-on trigger (main.c: LEFT held)
-static void gba_bench_run(void) { gba_bench_run_rom(NULL); }
-
-// A .gba picked in the ROM picker (docs/gba-emerald.md §17 phase 2): until the
-// adapter (phase 4) exists, the game runs in this loop -- picture, sound,
-// buttons, no menu, no saves written; the power switch ends it. Called from
-// the games loop after load_cart_rom_file() accepted the file (gba_launch_check)
-// with the LCD shut down. Never returns.
-static void gba_bench_play(const char *rom_path)
-{
-	watchdog_disable();   // the load takes seconds (a minute or two the first time); nothing here feeds it
-#if ENABLE_ESP
-	bt_app_release_esp();
-#endif
-	// The picker's background (the last game's screen, 160x144 RGB565 =
-	// 46,080 B) stays allocated when a game starts -- in SRAM. The machine
-	// needs that SRAM: run 19 measured 47 KB more SRAM in use than the
-	// power-on path (62 vs 15 KB after the display buffers went), and the
-	// second frame didn't fit -> one frame -> tearing. LVGL never draws again
-	// (the panel shows the GBA picture from here), so drop the image object's
-	// pointer instead of detaching it: after a picker with no background it
-	// can be a stale launcher object.
-	g_bg_img = NULL;
-	g_bg_fade = NULL;
-	lvgl_bg_free_current();
-	printf("[GBA] launching %s from the picker\n", rom_path);
-	gba_bench_run_rom(rom_path);
-}
 
 #endif // GBA_BENCH

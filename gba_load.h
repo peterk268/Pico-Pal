@@ -24,7 +24,7 @@
 // ================================================================
 #pragma once
 
-#if GBA_BENCH   // phase 4 (the adapter) gives GBA its own flag
+#if ENABLE_GBA
 #include "cores/gba/gba.h"
 #include "cores/gba/gba_rt.h"
 #include "cores/gba/gba_pp.h"
@@ -342,6 +342,23 @@ static const gba_pp_hdr_t *gba_load_image(void)
 // path reads the whole file in order -- each chunk's stored bytes into PSRAM
 // or flash, and its tail, which must be all fill (gba_rt_rom_layout) -- hashes
 // it, and writes the tag only if the SHA-1 is the clean Emerald's.
+// The ROM chunks gba_load_rom put in PSRAM, per chunk: P main pool (malloc),
+// X explicit heap (psram_malloc), F flash written, C flash cache, . empty.
+// Kept so the session can give them back (gba_rom_free), even after a load
+// that failed part way.
+static char gba_rom_where[17] = "................";
+static uint8_t *gba_rom_buf[16];
+
+static void gba_rom_free(void)
+{
+	for (int c = 0; c < 16; c++) {
+		if (!gba_rom_buf[c]) continue;
+		if (gba_rom_where[c] == 'X') psram_free(gba_rom_buf[c]);
+		else free(gba_rom_buf[c]);
+		gba_rom_buf[c] = NULL;
+	}
+}
+
 static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t *map)
 {
 	FIL fil;
@@ -399,8 +416,11 @@ static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t
 	// first, each into the main PSRAM pool, else the explicit heap, else flash
 	// -- so the smaller chunks fill the gaps.
 	uint8_t order[16], n_order = 0;
-	char where[17] = "................";   // per chunk: P main pool, X explicit heap, F flash, C flash cache, . empty
-	uint8_t *buf[16] = { 0 };
+	// (where / buf: gba_rom_where / gba_rom_buf, kept for gba_rom_free)
+	char *const where = gba_rom_where;
+	uint8_t **const buf = gba_rom_buf;
+	gba_rom_free();   // a load that failed before
+	memcpy(where, "................", 17);
 	for (uint32_t c = 0; c < 16; c++) {
 		map->len[c] = pp->rom_len[c];
 		map->fill[c] = pp->rom_fill[c];
@@ -532,4 +552,4 @@ fail:
 	return false;
 }
 
-#endif // GBA_BENCH
+#endif // ENABLE_GBA

@@ -73,6 +73,7 @@
 #include "gb_core.h"    /* GB core adapter (g_core); needs rtc.h + gen2_clock.h */
 #include "gg_core.h"    /* Game Gear core, front-end side (cores/gg) */
 #include "nes_core.h"   /* NES core, front-end side (cores/nes); after gg_core.h */
+#include "gba_core.h"   /* GBA core (Emerald), front-end side (cores/gba); after gg_core.h */
 #include "night_profile.h"
 #include "imu.h"
 #include "step_counter.h"
@@ -153,6 +154,13 @@ extern char __game_bss_start__[], __game_bss_end__[];
 // as before.
 static const emu_core_t *g_core_resident = NULL;   // whose slice is in SRAM now
 
+#if USE_I2S_32BIT
+// The 32-bit I2S copy of a frame's sound (the games loop's DAC path, ~5.8 KB),
+// made on a session's first frame and freed when the session ends: a GBA
+// session after a GB one needs that SRAM for its machine.
+static int32_t *gb_stream_int32 = NULL;
+#endif
+
 static void load_core_slice(const emu_core_t *core) {
 	memcpy(core->ram_code_start, core->ram_code_source,
 	       (size_t)(core->ram_code_end - core->ram_code_start));
@@ -177,6 +185,9 @@ static void load_game_ram(void) {
 static void emu_select_core(void) {
 	g_core = (g_emu_sys == EMU_SYS_GG)  ? &gg_core :
 	         (g_emu_sys == EMU_SYS_SMS) ? &sms_core :
+#if ENABLE_GBA
+	         (g_emu_sys == EMU_SYS_GBA) ? &gba_core :
+#endif
 	         (g_emu_sys == EMU_SYS_NES) ? &nes_core : &gb_core;
 	if (g_core_resident != g_core) {
 		printf("I core: %s slice resident\n", g_core->name);
@@ -982,19 +993,25 @@ restart_rom:
     __atomic_store_n(&emu_active, true, __ATOMIC_RELEASE);
 
 
-#if GBA_BENCH
-	// GBA (docs/gba-emerald.md §17, phase 2): until its adapter exists (phase
-	// 4), a GBA game runs in the bench's loop -- it loads the image and the ROM
-	// itself (gba_load.h), then plays with picture and sound; no menu, no saves
-	// written, the power switch ends it. Never returns.
-	if (g_emu_sys == EMU_SYS_GBA) gba_bench_play(active_rom_filename);
-#endif
-
 	// MARK: - Core for this ROM
 	// load_cart_rom_file() set g_emu_sys from the ROM's name; make that core
 	// the running one (and its RAM slice resident) before anything calls it.
 	emu_select_core();
 
+#if ENABLE_GBA
+	if (g_emu_sys == EMU_SYS_GBA) {
+	// MARK: - Initialise GBA context
+	// Fresh ROM: the session loads the recompiled image, the ROM's chunks and
+	// the machine itself (gba_core.h; load_cart_rom_file only checked the
+	// file). Restart Game: a console reset, then the .sav the menu just wrote.
+	if (!gba_session_start(rom_restarting)) goto out;
+	emu_btn = 0;
+	emu_btn_prev = 0;
+	putstdio("GBA ");
+	if (rom_restarting && run_mode != MODE_NORMAL)
+		g_core->set_frame_skip(true);
+	} else
+#endif
 	if (g_emu_sys == EMU_SYS_NES) {
 	// MARK: - Initialise NES context
 	// Fresh ROM: the core takes the iNES image in `rom`. Restart Game: a
@@ -1315,6 +1332,7 @@ restart_rom:
 #if ENABLE_BAT_MONITORING
 		if (low_power_shutdown) {
 			// need this before everything else because sd busy will shut off lcd
+			if (g_core->ui_begin) g_core->ui_begin();   // GBA: the screen's buffers (emu_core.h)
 			shutdown_screen(1500);
 
 			uint16_t temp_lcd_led = lcd_led_duty_cycle;
@@ -1400,6 +1418,16 @@ restart_rom:
 			// setters in in_game_menu.h are the only writers of either.)
 			if (!should_skip_audio_frame || run_mode == MODE_NORMAL || !SKIP_AUDIO_FRAMES_IN_FRAME_SKIP) {
 				read_volume(&i2s_config);
+#if ENABLE_ESP
+				const bool bt_now = g_bt_streaming;
+#else
+				const bool bt_now = false;
+#endif
+				if (g_core->audio_play && !bt_now) {
+					// The core plays it on the DAC itself (GBA: its own DMA queue,
+					// emu_core.h audio_play).
+					g_core->audio_play();
+				} else {
 				g_core->audio_render((int16_t *)stream);
 #if ENABLE_ESP
 				if (g_bt_streaming) {
@@ -1416,7 +1444,7 @@ restart_rom:
 #endif
 				{
 #if USE_I2S_32BIT
-				static int32_t *gb_stream_int32 = NULL;
+				// (gb_stream_int32: file scope, freed when the session ends)
 				// GB_AUDIO_FORCE_PSRAM=0 (default): SRAM via plain malloc (SRAM-first).
 				// This ~5.8KB buffer is widened here then copied by i2s_dma_write into the
 				// SRAM dma_buf, so keeping it in PSRAM was a pointless round-trip that added
@@ -1438,6 +1466,7 @@ restart_rom:
 #else
 				i2s_dma_write(&i2s_config, (const int16_t *)stream);
 #endif
+				}
 				}
 			} else if (run_mode == MODE_TURBO) {
 				// Turbo skips audio output on alternate frames to keep the
@@ -1884,6 +1913,16 @@ restart_rom:
 			rom = NULL;
 		}
 		g_core->session_end();   // GB: cart RAM block; GG: core buffers
+#if USE_I2S_32BIT
+		if (gb_stream_int32) {
+#if GB_AUDIO_FORCE_PSRAM
+			psram_free(gb_stream_int32);
+#else
+			free(gb_stream_int32);
+#endif
+			gb_stream_int32 = NULL;
+		}
+#endif
 		if (filename) {
 			free(filename);
 			filename = NULL;

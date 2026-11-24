@@ -2600,3 +2600,155 @@ The user confirmed it plays. The log:
 - **Not in the log, so not confirmed:** CRT modes, Display Offset, LEFT at
   power-on.
 - **Next:** phase 4, the `gba_core.h` adapter (see "For phase 4" above).
+
+### Phase 4 built (2026-11-24, run 22: `build/gba_run22`, not on hardware yet)
+Emerald is a games-loop system now: the picker launches it into main.c's
+loop like GB, GG, SMS and NES, with the shared menu, saves, states,
+screenshots, Exit & Save → Resume, Restart Game, sleep and power-off. The
+bench (LEFT at power-on) still exists, on the same code, for measurements.
+
+**Files**
+- **`gba_core.h` (new): the adapter.** It also holds what the bench and a
+  session share, moved out of gba_bench.h:
+  - `gba_machine_load()` / `gba_machine_free()`: the machine's memory,
+    placed as in run 21;
+  - the sound's 4-chunk DMA queue;
+  - the clock.
+- **`emu_core.h`:** three optional vtable entries, NULL for every other
+  core:
+  - `audio_play()`: the core plays the frame on the DAC itself (GBA: its
+    queue);
+  - `ui_begin()` / `ui_end()`: around any shell UI drawn over the game.
+- **`settings.h`:** `ENABLE_GBA` (lists `.gba` in the picker) and
+  `GBA_TIMING` (a line every 5 s). Both follow `GBA_BENCH`, so committed
+  builds have no GBA.
+- **The core (`cores/gba`):**
+  - `gba_state_save_stream` / `gba_state_load_stream`: a state is ~520 KB,
+    more than any buffer the device has. The buffer versions go through the
+    same code.
+  - `gba_rtc_footer_save` / `_load`: mGBA's 16-byte RTC footer.
+  - **Host gate: ALL PASS** (states: 3 round trips bit-identical in all 4
+    modes).
+
+**How each part works**
+- **The session:**
+  - *Start:* free the picker's background; load (gba_load.h quick or full
+    path); place the machine; sound queue at 44,080 Hz; picture on core1;
+    `start_lcd(false, true)`.
+  - *End:* park core1; `fb_ext_end`; sound back to the loop's path at
+    44.1 kHz; free everything; copy the games path's shared code back (an
+    EWRAM page sat on it); `fb_init()`.
+  - A failed start cleans up after itself and returns to the picker.
+  - The state slice is zeroed at every load, because a second Emerald
+    session reuses the resident slice.
+- **No region scraps go to the heap in a session.** The heap can't give a
+  region back, and the next core copies its slices there. Only the bench
+  still adds them.
+- **Saves:** `GBA/Saves/<game>/save.sav` = the 128 KB flash chip plus
+  mGBA's footer.
+  - With no `save.sav` yet, `GBA/<rom>.sav` (mGBA's name, where the bench
+    read it) is imported once.
+  - mGBA's footer stamps local time against a UTC latch, which would offset
+    the RTC by the PC's time zone. So an imported save's clock runs on the
+    system clock (offset 0).
+  - Written only when the game wrote the chip (`flash_ctl.dirty`). A `.sav`
+    that fails to read part way locks writes for the session, so the card's
+    copy is never overwritten with half of it.
+- **States:** streamed to and from `stateN.sta` (header `GBA1` v1,
+  532,928 B payload).
+  - Load checks magic, version, payload size and file size first.
+  - A read that fails part way leaves the machine half old, half new. It
+    resets and reloads the `.sav`.
+  - After a load the chip is marked dirty, so the next save writes the
+    state's save.
+- **The deferred PPU and SD work:** every adapter entry point syncs before
+  its SD work. If core1 is parked anyway (sd_busy, the UI, a freeze), core0's
+  wait hook (`gba_video_c0_wait`) draws the pending lines itself. A sync can
+  never wait on a core1 that is gone.
+- **The UI over the game** (menu, idle check-in, low-battery screen):
+  `ui_begin` syncs, copies VRAM to PSRAM (`psram_malloc`, 96 KB) and points
+  `g->vram` at the copy. `lvgl_fb`, `lv_buf1` and `black_fb` then use VRAM's
+  SRAM block (46 + 46 KB + 320 B).
+  - Both frames stay, so screenshots and the Exit & Save backdrop work from
+    the menu.
+  - A state saved or loaded from the menu uses the copy.
+  - `ui_end` (after `show_gui` goes off, 100 µs for core1's last line)
+    copies VRAM back.
+- **Sound:** `audio_play` = the bench's queue (four half-frame chunks:
+  `dma_buf` ×2, `stream`, `gba_stage`), waiting for room while filling
+  scanlines.
+  - If no room appears for 100 ms, the queue starts over (sleep, I2S
+    restart).
+  - BT: the loop renders into `stream` and sends, as for every core.
+- **Turbo:** draws every other frame and runs as fast as core0 goes
+  (~1.7× estimated). **It is silent:** two frames take ~20 ms, so 16.7 ms of
+  turbo sound would run the DAC dry every time.
+- **Battery Saving: hidden for GBA** (menu row; START+A does nothing). At
+  180 MHz Emerald runs at ~80% speed and shows 30 fps.
+- **Input:** A B START SELECT D-pad; no L/R.
+- **RTC:** the system clock plus the game's offset. It is read over I2C at
+  start and on the shell's 20 s tick, and counted on `time_us_64` between
+  (`gba_host_unix_time`). Unreadable clock: 2026-01-01.
+- **`fb_clear_front()`** returns early under `fb_ext`.
+- **Archive:** `GBA` and `GBA/Archive` (`ARC_MAX_DIRS` 9 → 11). Moving a
+  ROM keeps its flash cache: `f_rename` keeps the name, size and date the
+  tag checks.
+- **Photos:** `.gba` names for the screenshot banner.
+- **main.c:** the loop's 32-bit audio copy (`gb_stream_int32`, 5.9 KB) is
+  freed at every session end. A GB game played before Emerald used to keep
+  it.
+
+**Sizes and heap**
+- GBA code slice 44,824/44,824 (unchanged since run 21); state slice
+  57,984/58,224. `gba_map` and `gba_ew_page` moved into the state slice's
+  slack instead of `.bss`.
+- Region unchanged (107,944); `.bss` at `__game_ram_end__`; `.bss` +12 B
+  vs run 21.
+- core1's GBA path is unchanged and all SRAM. New region entries: the core0
+  fallback's calls (`gba_ppu_defer_step`, `gba_scale_row_to565`).
+- Builds with GBA_BENCH 1, with both flags 0, and with `ENABLE_GBA` 1 +
+  `GBA_BENCH` 0.
+- **Heap vs run 21 (picker):** main heap −28 B; region scraps no longer
+  added, −~1,400 B.
+  - The frames are placed before either, so tear-free as in run 21.
+  - EWRAM: run 21's last heap page cleared its threshold by ~1,470 B, so
+    run 22 keeps 3/64 by ~44 B, or drops to 2/64. Pages 1–3 are sprites,
+    the palette buffer and a heap page.
+- **PSRAM:** + the 96 KB VRAM copy (explicit heap; ~500 KB were free after
+  the ROM's chunks).
+
+**On hardware (run 22), check:**
+1. **Launch from the picker:** quick path, plays, no tearing, sound. The log
+   says `.sav loaded: GBA/Pokemon - Emerald Version.sav (clock from the
+   system (mGBA save))`. CONTINUE shows your save.
+2. **`[GBA]` lines every 5 s:** overworld ~59.5 fps, 0 underruns. Also check
+   the load lines' EWRAM count and "frames".
+3. **Menu (SELECT+START):** opens over the game. B returns with the picture
+   intact. CRT and brightness changes apply live.
+4. **Saves:** save in Emerald, then the menu's Save Game. Log: `.sav
+   written: …/GBA/Saves/<game>/save.sav`. Relaunch: it loads from there.
+5. **States:** Save State and Load State (menu and START+LEFT/RIGHT). The log
+   gives each write's time.
+6. **Screenshots** (START+B, the menu): the Photos app shows them with the
+   title.
+7. **Exit & Save:** the picker shows the backdrop, and START resumes.
+   **Restart Game:** boots fresh, and CONTINUE is still there.
+8. **Turbo (SELECT+A):** silent and faster. Off: sound back. Battery
+   Saving: no row, and START+A does nothing.
+9. **Sleep** (the menu row, idle, pocket) and **power off mid-game**, then
+   boot holding START.
+10. **GB regression:** GB game → Emerald → GB game in one boot (slice
+    swap, heap), with save, state and turbo.
+
+**Not done / open:**
+- **Emerald's in-game SAVE only reaches the card at Save Game, Exit &
+  Save, sleep or power-off.** It is not written when the game saves. A
+  128 KB write would blank the panel ~0.1–0.3 s and pop the sound right
+  after the game's own save, so there is no autosave as GB has. A crash
+  before one of those loses that in-game save.
+- **Night warmth and wash-out** still don't reach the GBA picture.
+- **BT:** core0 doesn't fill scanlines while BT paces the loop (it sleeps),
+  so the picture may show more repeats.
+- **A save from mGBA copied straight into `Saves/<game>/save.sav`** (not
+  imported) keeps mGBA's time-zone offset.
+- **Local toggles:** `GBA_BENCH 1` and `BOARD_REV_6 0`.
