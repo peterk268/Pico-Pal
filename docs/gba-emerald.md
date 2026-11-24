@@ -2320,7 +2320,8 @@ free, next page 3,708 B short.
 
 ### Parked 2026-11-24 (after phase 1)
 - **Resume with phase 2** (the loader, above).
-- **Not committed:** runs 16–17c. That's linker_custom.ld, `cores/gba`
+- **Not committed** at the time (since committed by the user: 5059404,
+  f64b4ee): runs 16–17c. That's linker_custom.ld, `cores/gba`
   (gba.h, gba_ppu.c, gba_io.c, gba_bios.c, gba_pp.c, gba_state.c,
   gba_scale.h), gba_bench.h, `tools/gba_host` (gba_host.c,
   ppu_m33/harness.c), docs/adding-a-core.md and this doc.
@@ -2328,3 +2329,67 @@ free, next page 3,708 B short.
 - **Firmware:** `build/gba_run17`. The image on the card is unchanged
   (`.pp` v3, run 15's).
 - **Local toggles:** `GBA_BENCH 1`, `BOARD_REV_6 0`.
+
+### Phase 2 built (2026-11-24, run 18: `build/gba_run18`, not on hardware yet)
+The loader is shared now, and Emerald launches from the ROM picker. The
+adapter (phase 4) doesn't exist yet, so after the load a picker launch hands
+over to the bench's loop: picture, sound and buttons as in run 17c, but no
+in-game menu and no saves written. The power switch ends it. Everything is
+still behind `GBA_BENCH`; phase 4 gives GBA its own flag.
+
+- **`gba_load.h` (new)** has what was in the bench, used by both ways in: the
+  slot, the flash cache tag, CRC-32, the flash writes, `gba_load_image()` and
+  `gba_load_rom()`. The bench keeps the machine's memory placement, which runs
+  between the two (the machine takes its PSRAM before the ROM chunks do).
+- **Only the clean US Emerald runs.** The checks, cheapest first:
+  - In the picker, `load_cart_rom_file()` → `gba_launch_check()`:
+    - the file is 16 MB and its header is `POKEMON EMER` / `BPEE` / `01` /
+      version 0;
+    - the firmware ends below the slot;
+    - `GBA/emerald.pp` is there and is an image for this slot, these helpers
+      and the Emerald SHA-1.
+    - A refusal stays in the picker with the reason on the bottom bar
+      (`g_rom_load_why`): "Emerald (US) only", "No GBA/emerald.pp",
+      "emerald.pp: rebuild it", "emerald.pp: other ROM".
+  - On the full load, `gba_load_rom()` reads the whole file in order and
+    hashes it (SHA-1, in-house, ~1 s for 16 MB). It reads each chunk's stored
+    bytes into PSRAM or flash, then the chunk's tail, which must be all fill.
+    The tag is written only if the hash is the clean Emerald's.
+  - **Tag version 2:** v1 tags were written without the hash check, so the
+    first launch on run 18 takes the full path once. Quick launches trust the
+    tag (same file name, size and FAT date/time) and hash nothing.
+- **The picker:** `.gba` files in `GBA/` join the list (`ROM_PF_SCAN_GBA`,
+  after NES). `EMU_SYS_GBA` has the folder `GBA`.
+  - Before a launch that will take the full path (`gba_setup_cached()`: the
+    tag, read from flash, no SD), the bottom bar says "First launch: 1-2 min /
+    Screen stays dark" for 2.5 s.
+  - Flash is written only with core1 reset, so the panel can't show progress
+    during the load.
+- **main.c:** right after `restart_rom:`, `g_emu_sys == EMU_SYS_GBA` →
+  `gba_bench_play(active_rom_filename)` (never returns). It turns off the
+  watchdog, releases the ESP and runs the bench on that file. LEFT at
+  power-on still runs the first `.gba` in `GBA/`.
+- **From the picker, the bench still takes the game region's shared-code
+  area for an EWRAM page.** That area holds `load_cart_rom_file()`, and
+  nothing calls it again because the bench never returns. Phase 4's
+  `session_end` must copy the shared code back in (`load_game_ram()`'s first
+  half) before the picker runs again.
+- **Checks:** builds with `GBA_BENCH` 1 and 0 (0: syntax check of main.c).
+  `.bss` starts at `__game_ram_end__`. The shared code is 4,896 B (one EWRAM
+  page + a scrap, as before). SHA-1 checked on the PC against the ROM
+  (f3ae0881…) and the FIPS test vectors. The header check accepts the ROM
+  and turns it away with one byte changed. `cores/gba` is untouched (host
+  gate not needed).
+
+**On hardware, check:**
+1. The picker lists the `.gba`. A launch shows the first-launch note, then the
+   screen stays dark for the full load. The log says "SHA-1 checked: clean
+   Emerald (US); tag written". Then it plays as run 17c did.
+2. Power off, power on and launch again from the picker: quick, "SHA-1
+   skipped (tag)".
+3. Compare the log's "SRAM holes before the machine", EWRAM pages in SRAM
+   (run 17c: 4) and "frame bands in SRAM" (12/12) with run 17c. The picker
+   leaves its own heap behind, unlike the power-on path.
+4. A `.gba` that isn't Emerald (or a renamed file) stays in the picker with
+   "Emerald (US) only".
+5. LEFT at power-on still works.

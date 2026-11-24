@@ -3245,6 +3245,16 @@ static bool repro_depatch_image(const char *rom_path, uint32_t orig_crc,
 // Only the first means the resume pointer is dead -- see rom_resume_forget().
 static bool g_rom_load_missing = false;
 
+// Set by load_cart_rom_file() when it turned the file down on purpose (not a
+// read error): a short reason for the picker's bottom bar. NULL otherwise.
+static const char *g_rom_load_why = NULL;
+
+#if GBA_BENCH
+// gba_load.h (included later, from gba_bench.h): the GBA launch checks.
+bool gba_launch_check(FIL *rom, const char **why);
+bool gba_setup_cached(const char *path);
+#endif
+
 // Size of the ROM image in `rom` (load_cart_rom_file). The buffer itself is
 // ROM_TAIL_PAD bytes longer, filled with 0xFF: the Game Gear core maps a
 // partial last 16 KB bank whole, so it may read that far past the end.
@@ -3254,6 +3264,7 @@ static uint32_t g_rom_size = 0;
 bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) {
     while(led_ramp_done == false) sleep_ms(1); // Wait for LED fade-in to complete
     g_rom_load_missing = false;
+    g_rom_load_why = NULL;
 
     // A new ROM is a new session: whatever the last one redirected its saves to,
     // or wrote them back to, stops here. Play Cartridge sets its session up
@@ -3302,6 +3313,32 @@ bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) 
         f_unmount(pSD->pcName);
         start_lcd(false, false);
         return false;
+    }
+
+    // GBA (Pokemon Emerald US only, docs/gba-emerald.md §17): no ROM buffer --
+    // the session loads the image and the ROM chunks itself (gba_load.h). Here
+    // only the cheap checks, while the picker can still say what's wrong.
+    if (emu_sys_from_path(filename) == EMU_SYS_GBA) {
+        const char *why = "GBA not in this build";
+#if GBA_BENCH
+        const bool ok = gba_launch_check(&fil, &why);
+#else
+        const bool ok = false;
+#endif
+        f_close(&fil);
+        f_unmount(pSD->pcName);
+        if (!ok) {
+            g_rom_load_why = why;
+            start_lcd(false, false);
+            return false;
+        }
+        g_rom_size = 0;
+        g_emu_sys = EMU_SYS_GBA;
+        save_rom_settings(filename, 0, 1);
+        strncpy(active_rom_filename, filename, FILENAME_MAX_LEN - 1);
+        active_rom_filename[FILENAME_MAX_LEN - 1] = '\0';
+        if (!hold_sd_busy) start_lcd(false, false);
+        return true;
     }
 
 	watchdog_disable();
@@ -3691,6 +3728,16 @@ static bool has_nes_extension(const char *name) {
            tolower((unsigned char)e[2]) == 'e' && tolower((unsigned char)e[3]) == 's';
 }
 
+// True only for ".gba" (case-insensitive): GBA ROMs. Listed only in builds
+// with the GBA loader (GBA_BENCH for now: docs/gba-emerald.md §17).
+static bool has_gba_extension(const char *name) {
+    size_t len = strlen(name);
+    if (len < 4) return false;
+    const char *e = name + len - 4;
+    return e[0] == '.' && tolower((unsigned char)e[1]) == 'g' &&
+           tolower((unsigned char)e[2]) == 'b' && tolower((unsigned char)e[3]) == 'a';
+}
+
 #define ROM_PF_MAX_FILES  4096                 // cap (deliberately NOT MP3_MAX_TRACKS)
 #define ROM_PF_PATH_LEN   256                  // "GBC/<name>" relative path
 
@@ -3705,6 +3752,7 @@ typedef enum {
     ROM_PF_SCAN_GG,     // reading .gg entries from the GG/ folder (Game Gear)
     ROM_PF_SCAN_SMS,    // reading .sms entries from the SMS/ folder (Master System)
     ROM_PF_SCAN_NES,    // reading .nes entries from the NES/ folder
+    ROM_PF_SCAN_GBA,    // reading .gba entries from the GBA/ folder (GBA_BENCH builds only)
     ROM_PF_SORT,        // alphabetical sort (single step)
     ROM_PF_DONE,        // ready; g_rom_list_prefetched set if any ROMs found
     ROM_PF_FAILED,      // mount/alloc/opendir failed — fall back to live scan
@@ -3751,8 +3799,12 @@ static inline void rom_prefetch_consider(const char *prefix, const FILINFO *fno)
     if (fno->fname[0] == '.')         return;   // skip hidden / ._ metadata
     // GB, Game Gear and Master System ROMs share ONE alphabetical list: the
     // extension shows which is which, and load_cart_rom_file picks the core.
-    if (!has_gb_extension(fno->fname) && !has_gg_extension(fno->fname) &&
-        !has_sms_extension(fno->fname) && !has_nes_extension(fno->fname)) return;
+    bool ok = has_gb_extension(fno->fname) || has_gg_extension(fno->fname) ||
+              has_sms_extension(fno->fname) || has_nes_extension(fno->fname);
+#if GBA_BENCH
+    ok = ok || has_gba_extension(fno->fname);
+#endif
+    if (!ok) return;
     if (g_rom_count >= ROM_PF_MAX_FILES) return;
     snprintf(g_rom_list[g_rom_count], ROM_PF_PATH_LEN, "%s%s", prefix, fno->fname);
     g_rom_count++;
@@ -3796,6 +3848,10 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
         } else if (f_opendir(&g_rpf_dir, "NES") == FR_OK) {
             g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_NES;
+#if GBA_BENCH
+        } else if (f_opendir(&g_rpf_dir, "GBA") == FR_OK) {
+            g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBA;
+#endif
         } else {
             g_rpf_phase = ROM_PF_SORT;   // no readable dirs -> sort 0 entries
         }
@@ -3806,18 +3862,20 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
     case ROM_PF_SCAN_GBC:
     case ROM_PF_SCAN_GG:
     case ROM_PF_SCAN_SMS:
-    case ROM_PF_SCAN_NES: {
+    case ROM_PF_SCAN_NES:
+    case ROM_PF_SCAN_GBA: {
         const char *prefix = (g_rpf_phase == ROM_PF_SCAN_ROOT) ? "" :
                              (g_rpf_phase == ROM_PF_SCAN_GBC)  ? "GBC/" :
                              (g_rpf_phase == ROM_PF_SCAN_GG)   ? "GG/" :
-                             (g_rpf_phase == ROM_PF_SCAN_SMS)  ? "SMS/" : "NES/";
+                             (g_rpf_phase == ROM_PF_SCAN_SMS)  ? "SMS/" :
+                             (g_rpf_phase == ROM_PF_SCAN_NES)  ? "NES/" : "GBA/";
         FILINFO fno;
         for (int i = 0; i < budget; i++) {
             // End of this directory (read error or empty name) or list full.
             if (f_readdir(&g_rpf_dir, &fno) != FR_OK || fno.fname[0] == '\0' ||
                 g_rom_count >= ROM_PF_MAX_FILES) {
                 f_closedir(&g_rpf_dir); g_rpf_dir_open = false;
-                // Next folder: root -> GBC/ -> GG/ -> SMS/ -> NES/ (a missing one is skipped).
+                // Next folder: root -> GBC/ -> GG/ -> SMS/ -> NES/ -> GBA/ (a missing one is skipped).
                 const rom_prefetch_phase_t done = g_rpf_phase;
                 g_rpf_phase = ROM_PF_SORT;
                 if (g_rom_count < ROM_PF_MAX_FILES) {
@@ -3829,6 +3887,10 @@ static void rom_prefetch_run(int budget, uint64_t deadline_us) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_SMS;
                     } else if (done < ROM_PF_SCAN_NES && f_opendir(&g_rpf_dir, "NES") == FR_OK) {
                         g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_NES;
+#if GBA_BENCH
+                    } else if (done < ROM_PF_SCAN_GBA && f_opendir(&g_rpf_dir, "GBA") == FR_OK) {
+                        g_rpf_dir_open = true; g_rpf_phase = ROM_PF_SCAN_GBA;
+#endif
                     }
                 }
                 return;
@@ -6908,13 +6970,26 @@ void rom_file_selector() {
                 } else
 #endif
                 {
+#if GBA_BENCH
+                // GBA's first launch (or a new image / ROM file) rewrites flash
+                // with the panel dark for a minute or two: say so first, or it
+                // reads as a hang (gba_load.h).
+                if (has_gba_extension(filename[selected]) && !gba_setup_cached(filename[selected])) {
+                    lv_label_set_text(hint_left,  "First launch: 1-2 min");
+                    lv_label_set_text(hint_right, "Screen stays dark");
+                    lv_refr_now(NULL);
+                    sleep_ms(2500);
+                }
+#endif
                 /* copy the rom from the SD card to flash and start the game */
                 printf("LOADING\n");
                 if (load_cart_rom_file(filename[selected], true)) break;
                 // Short/failed read: buffer freed, card re-inited, panel back.
                 // Stay in the picker and say so rather than booting a hole.
-                lv_label_set_text(hint_left,  "SD read failed");
-                lv_label_set_text(hint_right, "A: Retry");
+                // A file turned down on purpose (GBA: not Emerald US, no
+                // image) says why instead.
+                lv_label_set_text(hint_left,  g_rom_load_why ? g_rom_load_why : "SD read failed");
+                lv_label_set_text(hint_right, g_rom_load_why ? "" : "A: Retry");
                 hint_err_row = (int32_t)num_page * MAX_FILES + selected;
                 draw_rom_list(list, filename, num_file, selected, page_start);
                 }

@@ -27,6 +27,7 @@ typedef enum {
 	EMU_SYS_GG,
 	EMU_SYS_SMS,
 	EMU_SYS_NES,
+	EMU_SYS_GBA,   // Pokemon Emerald (US) only, recompiled (docs/gba-emerald.md §17); listed only in GBA_BENCH builds for now
 	EMU_SYS_COUNT
 } emu_sys_t;
 
@@ -39,6 +40,7 @@ static const emu_sys_info_t emu_sys_info[EMU_SYS_COUNT] = {
 	[EMU_SYS_GG] = { .dir = "GG" },
 	[EMU_SYS_SMS] = { .dir = "SMS" },
 	[EMU_SYS_NES] = { .dir = "NES" },
+	[EMU_SYS_GBA] = { .dir = "GBA" },
 };
 
 // The system of the game being played (or about to be): set from the ROM's
@@ -48,7 +50,7 @@ static emu_sys_t g_emu_sys = EMU_SYS_GB;
 
 static inline const char *emu_dir(void) { return emu_sys_info[g_emu_sys].dir; }
 
-// ".gg" -> Game Gear, ".sms" -> Master System, ".nes" -> NES (any case);
+// ".gg" -> Game Gear, ".sms" -> Master System, ".nes" -> NES, ".gba" -> GBA (any case);
 // everything else the picker lists is GB.
 static inline emu_sys_t emu_sys_from_path(const char *path)
 {
@@ -63,6 +65,9 @@ static inline emu_sys_t emu_sys_from_path(const char *path)
 	if (n >= 4 && path[n - 4] == '.' && (path[n - 3] | 0x20) == 'n' &&
 	    (path[n - 2] | 0x20) == 'e' && (path[n - 1] | 0x20) == 's')
 		return EMU_SYS_NES;
+	if (n >= 4 && path[n - 4] == '.' && (path[n - 3] | 0x20) == 'g' &&
+	    (path[n - 2] | 0x20) == 'b' && (path[n - 1] | 0x20) == 'a')
+		return EMU_SYS_GBA;
 	return EMU_SYS_GB;
 }
 
