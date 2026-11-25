@@ -15,6 +15,8 @@
 #     frames that matched when E2 started (needs tools/gba_recipe/out/ng_*.ppm
 #     from tools/gba_recipe/run_gate.sh; skipped if missing)
 #  3. the picture's scale (tools/gba_host/scale/run.sh)
+#  (and, with a real save in the repo root: an in-game SAVE through the flash
+#  program loop stub, compared with the real loop: gba.h fprog_pc)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -103,8 +105,32 @@ if [ -f "$SAV" ] && [ "$(od -An -tx1 -N1 -j 4084 "$SAV" | tr -d ' ')" != "ff" ];
 	# CONTINUE) runs on the native code's fast timer read (gba_timer_peek); a
 	# version that slipped 5 cycles at frame 10 healed by 20, so 30 can't see it
 	check continue "$HERE/continue.script" 10 --sav "$SAV"
+	# an in-game SAVE (14 flash sectors), through the flash program loop stub
+	check save "$HERE/save.script" 30 --sav "$SAV"
+	# The stub (gba.h fprog_pc) isn't exact like twait: against the real loop
+	# (GBA_HOST_NO_FPROG=1) it must leave the same save chip and every frame's
+	# picture the same, and must have done nearly all the bytes (what differs:
+	# dead stack bytes below SP, and events landing up to an iteration late)
+	for v in stub real; do
+		sed "s#tools/gba_host/out/save_chip.bin#$TMP/chip_$v.bin#" "$HERE/save.script" > "$TMP/save_$v.script"
+		if [ $v = real ]; then
+			GBA_HOST_NO_FPROG=1 "$BIN" "$ROM" "$TMP/save_$v.script" --pp "$PP" --sav "$SAV" --fbhash "$TMP/fpfb_$v" 2> /dev/null > "$TMP/fp_$v.txt"
+		else
+			"$BIN" "$ROM" "$TMP/save_$v.script" --pp "$PP" --sav "$SAV" --fbhash "$TMP/fpfb_$v" 2> /dev/null > "$TMP/fp_$v.txt"
+		fi
+	done
+	bytes=$(sed -n 's/^flash bytes programmed by the stub (fprog): //p' "$TMP/fp_stub.txt")
+	head -c 131072 "$SAV" > "$TMP/chip_before.bin"
+	if [ -s "$TMP/chip_stub.bin" ] && cmp -s "$TMP/chip_stub.bin" "$TMP/chip_real.bin" &&
+	   ! cmp -s "$TMP/chip_real.bin" "$TMP/chip_before.bin" && [ -s "$TMP/fpfb_stub" ] &&
+	   cmp -s "$TMP/fpfb_stub" "$TMP/fpfb_real" && [ "${bytes:-0}" -gt 50000 ]; then
+		echo "PASS fprog: an in-game save, $bytes bytes by the stub: the same save chip and $(wc -l < "$TMP/fpfb_stub" | tr -d ' ') frames pixel-identical to the real loop"
+	else
+		echo "FAIL fprog: stub bytes ${bytes:-?}; save chip same as the real loop's: $(cmp -s "$TMP/chip_stub.bin" "$TMP/chip_real.bin" && echo yes || echo NO); pictures same: $(cmp -s "$TMP/fpfb_stub" "$TMP/fpfb_real" && echo yes || echo NO)"
+		fail=1
+	fi
 else
-	echo "SKIP battle, continue (need a real save in the repo root: 'Pokemon - Emerald Version.sav')"
+	echo "SKIP battle, continue, save (need a real save in the repo root: 'Pokemon - Emerald Version.sav')"
 fi
 
 # save states: save, play, load, replay must be bit-identical (picture, RAM, sound)

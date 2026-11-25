@@ -451,6 +451,16 @@ void gba_cpu_reset(gba_t *g);
 int32_t gba_cpu_run(gba_t *g, int32_t cycles); /* returns cycles executed */
 void gba_cpu_set_mode(gba_t *g, uint32_t mode);
 int  gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb);
+/* Flash program loop (gba_cpu.c, fprog): the head of the byte loop in
+ * Emerald's ProgramFlashSector_MX, where the interpreter does the bytes of a
+ * sector itself -- an in-game SAVE writes ~56 KB a byte at a time, each one
+ * ~20 I/O and flash accesses plus a poll through code in RAM, which ran far
+ * slower than real time on the device. Not exact like twait: see gba_cpu.c.
+ * 0 = off. The .pp image carries it (like twait_pc); kept out of gba_t so
+ * save states keep their layout. */
+void     gba_set_fprog_pc(uint32_t pc);
+uint32_t gba_get_fprog_pc(void);
+uint64_t gba_fprog_bytes(void);               /* bytes it programmed (stats) */
 /* the interpreter's load semantics, shared with the recompiler's helpers */
 uint32_t gba_ld32_rot(gba_t *g, uint32_t a);    /* LDR: unaligned rotates */
 uint32_t gba_ld16_rot(gba_t *g, uint32_t a);    /* LDRH: odd address rotates */

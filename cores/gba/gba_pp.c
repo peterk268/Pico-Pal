@@ -17,6 +17,8 @@ uint32_t gba_pp_crc32(uint32_t crc, const void *p, uint32_t len) {
 	return ~crc;
 }
 
+_Static_assert(sizeof(gba_pp_hdr_t) <= GBA_PP_HDR, "the header fits its 512 bytes");
+
 uint32_t gba_pp_code_off(uint32_t blob_len) { return GBA_PP_HDR + ALIGN16(blob_len); }
 
 /* every translated halfword the image indexes: allowed entries (dispatch
@@ -96,6 +98,7 @@ uint8_t *gba_pp_build(const gba_rec_t *rec, const uint8_t *blob, uint32_t blob_l
 	h.disp_slots = slots;
 	h.idle_pc = rec->idle_pc;
 	h.twait_pc = rec->twait_pc;
+	h.fprog_pc = rec->fprog_pc;
 	h.nseg = (uint32_t) rec->nseg;
 	for (int i = 0; i < rec->nseg; ++i) {
 		h.seg[i].lo = rec->seg[i].lo;

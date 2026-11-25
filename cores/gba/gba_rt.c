@@ -185,6 +185,7 @@ static int GBA_HOT(native_ready)(gba_t *g, uint32_t pc_t) {
 		return 0;
 	}
 	return (pc_t & ~1u) != rt->pp->idle_pc && (pc_t & ~1u) != rt->pp->twait_pc &&
+	       (pc_t & ~1u) != rt->pp->fprog_pc &&
 	       gba_pp_lookup(rt->pp, rt->img, pc_t) != 0;
 }
 

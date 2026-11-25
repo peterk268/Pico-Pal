@@ -364,6 +364,12 @@ int main(int argc, char **argv) {
 	if (!getenv("GBA_HOST_NO_TWAIT")) {
 		g->twait_pc = 0x082E6DCC;
 	}
+	/* ProgramFlashSector_MX's byte loop head (ldrh r0, [r6]), gba.h fprog_pc:
+	 * not exact like twait (gba_cpu.c says how), so run_tests.sh compares a
+	 * save made with it against GBA_HOST_NO_FPROG=1 (the real loop) */
+	if (!getenv("GBA_HOST_NO_FPROG")) {
+		gba_set_fprog_pc(0x082E212E);
+	}
 	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;
 	}
@@ -457,6 +463,15 @@ int main(int argc, char **argv) {
 				fwrite(&g->cpu.next_pc, 4, 1, df);
 				fclose(df);
 			}
+		} else if (!strcmp(cmd, "savout") && n >= 2) {
+			/* savout FILE: the save chip (128 KB), as a .sav without the RTC footer */
+			FILE *sf = fopen(a1, "wb");
+			if (!sf || fwrite(g->flash, 1, GBA_FLASH_SIZE, sf) != GBA_FLASH_SIZE) {
+				fprintf(stderr, "cannot write %s\n", a1);
+				return 1;
+			}
+			fclose(sf);
+			printf("frame %lu: save chip written to %s\n", frames, a1);
 		} else if (!strcmp(cmd, "peek") && n >= 2) {
 			/* peek ADDR [BYTES]: hex dump of guest memory (debugging) */
 			uint32_t a = (uint32_t) strtoul(a1, NULL, 16);
@@ -477,6 +492,7 @@ int main(int argc, char **argv) {
 	       frames, g->cpu.next_pc, g->unknown_op, frames ? (double) g->instructions / (double) frames : 0.0,
 	       (unsigned long long) g->idle_skips, (unsigned long long) g->twait_skipped);
 	printf("busiest frame: %llu guest instructions (frame %lu)\n", (unsigned long long) max_frame_instr, max_frame_at);
+	printf("flash bytes programmed by the stub (fprog): %llu\n", (unsigned long long) gba_fprog_bytes());
 	printf("interpreted per frame: Thumb ROM %.0f, Thumb RAM %.0f, ARM ROM %.0f, ARM RAM/BIOS %.0f\n",
 	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,
 	       (double) g->instr_where[2] / frames, (double) g->instr_where[3] / frames);
