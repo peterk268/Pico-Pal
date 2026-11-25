@@ -23,6 +23,7 @@
  */
 #include "../../cores/gba/gba.h"
 #include "gba_rec_uc.h"
+#include "../../cores/gba/gba_mp2k.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -153,7 +154,115 @@ static uint32_t wav_rate(void) {
 	return (uint32_t) ((uint64_t) g->apu.spf * 16777216u / GBA_FRAME_CYCLES);
 }
 
+/* --mp2k: Emerald's music from the MP2K HLE mixer (gba_mp2k.h) instead of the
+ * game's 8-bit one. Output only: the machine and its hashes are unchanged. */
+static int mp2k_on;
+static gba_mp2k_t mp2k;
+
+/* GBA_HOST_MP2K_CHECK=1: a second HLE at the game's own rate (224 a frame),
+ * rendered right after each frame and compared with the pcmBuffer slot the
+ * game just mixed: the HLE's channel tracking against the real thing. */
+static gba_mp2k_t mp2k_chk;
+static uint64_t chk_frames, chk_bad, chk_same, chk_n, chk_cmp, chk_rev;
+static double chk_err, chk_sig;
+static void mp2k_check(void) {
+	const uint8_t *ptr = mp2k_ram(g, MP2K_INFO_PTR);
+	const uint8_t *si = ptr ? mp2k_ram(g, mp2k_rd32(ptr)) : 0;
+	if (!si || mp2k_rd32(si) != MP2K_ID) return;
+	const uint32_t spv = mp2k_rd32(si + MP2K_SI_SPV), P = si[MP2K_SI_PERIOD], cnt = si[0x04];
+	if (!mp2k_chk.rev) {
+		mp2k_chk.out_spf = spv;
+		mp2k_chk.rev = calloc(MP2K_REV_CAP, sizeof(int16_t));
+	}
+	const uint8_t ds_mute = g->apu.ds_mute;
+	gba_mp2k_frame(&mp2k_chk, g);
+	g->apu.ds_mute = ds_mute;
+	/* the game's own arithmetic over the HLE's plan (m4a_1.s): linear
+	 * interpolation in 2^23 units, floor(sample * vol / 256) per channel into
+	 * a byte that wraps, after the reverb from the slot's old contents */
+	static int8_t prev_buf[2 * 1584];
+	static int have_prev;
+	const uint32_t slot = cnt > 1 ? P - (cnt - 1) : 0, nslot = cnt == 2 ? 0 : slot + 1;
+	const int8_t *pa = (const int8_t *) si + 0x350 + slot * spv, *pb = pa + 1584;
+	const uint8_t rev = si[MP2K_SI_REVERB];
+	double e = 0, sg = 0;
+	uint32_t same = 0;
+	static mp2k_live_t lv[MP2K_CHANS];   /* the HLE's own sample reader (compressed / reversed too) */
+	for (int c = 0; c < MP2K_CHANS; ++c) {
+		const gba_mp2k_seg_t *k = &mp2k_chk.plan[mp2k_chk.newest].ch[c];
+		lv[c].k = k;
+		lv[c].blk = -1;
+		lv[c].p = k->play && !k->cmp ? mp2k_rom_span(g->rom_map, k->data, k->size) : 0;
+	}
+	{
+		int any_cmp = 0, any_rev = 0;
+		for (int c = 0; c < MP2K_CHANS; ++c) {
+			const gba_mp2k_seg_t *k = &mp2k_chk.plan[mp2k_chk.newest].ch[c];
+			any_cmp |= k->play && k->cmp;
+			any_rev |= k->play && k->rev;
+		}
+		chk_cmp += any_cmp;
+		chk_rev += any_rev;
+	}
+	for (uint32_t i = 0; i < spv; ++i) {
+		int32_t a = 0;
+		if (rev && have_prev) {
+			const int8_t *o = prev_buf + slot * spv, *nx = (const int8_t *) si + 0x350 + nslot * spv;
+			int32_t r = (o[i] + o[i + 1584] + nx[i] + nx[i + 1584]) * rev >> 9;
+			if (r & 0x80) r += 1;
+			a = (int8_t) r;
+		}
+		int32_t b = a;
+		for (int c = 0; c < MP2K_CHANS; ++c) {
+			const gba_mp2k_seg_t *k = &mp2k_chk.plan[mp2k_chk.newest].ch[c];
+			if (!k->play) continue;
+			uint64_t pos = k->start + k->step * i;
+			if (pos >= (uint64_t) k->size << MP2K_FRAC) {
+				if (!k->loop || k->loop_start >= k->size) continue;
+				const uint64_t ls = (uint64_t) k->loop_start << MP2K_FRAC;
+				pos = ls + (pos - ls) % (((uint64_t) k->size << MP2K_FRAC) - ls);
+			}
+			const int64_t s = (int64_t) (pos >> MP2K_FRAC);
+			const int32_t s0 = (int32_t) mp2k_at(g->rom_map, &lv[c], s), s1 = (int32_t) mp2k_at(g->rom_map, &lv[c], s + 1);
+			const int32_t fw = (int32_t) (pos & ((1u << MP2K_FRAC) - 1));
+			const int32_t lr = s0 + (int32_t) (((int64_t) fw * (s1 - s0)) >> 23);
+			a += (lr * (int32_t) k->v1r) >> 8;
+			b += (lr * (int32_t) k->v1l) >> 8;
+		}
+		const int8_t ea = (int8_t) a, eb = (int8_t) b;
+		same += (ea == pa[i]) + (eb == pb[i]);
+		e += (double) (ea - pa[i]) * (ea - pa[i]) + (double) (eb - pb[i]) * (eb - pb[i]);
+		sg += (double) pa[i] * pa[i] + (double) pb[i] * pb[i];
+	}
+	memcpy(prev_buf, si + 0x350, sizeof prev_buf);
+	have_prev = 1;
+	chk_frames++;
+	chk_err += e;
+	chk_sig += sg;
+	chk_same += same;
+	chk_n += 2 * spv;
+	if (sg > 1000 && e > 0.05 * sg) {
+		if (chk_bad++ < 12) {
+			fprintf(stderr, "mp2k frame %llu: err %.1f%% (slot %u cnt %u)", (unsigned long long) g->frame, 100 * e / sg, slot, cnt);
+			for (int c = 0; c < MP2K_CHANS; ++c) {
+				const gba_mp2k_seg_t *k = &mp2k_chk.plan[mp2k_chk.newest].ch[c];
+				if (k->play) fprintf(stderr, " [%d %s%x st%.2f v%.0f/%.0f]", c, k->loop ? "L" : "", k->data, (double) (k->start >> 23), k->v1r, k->v1l);
+			}
+			fprintf(stderr, "\n");
+		}
+	}
+}
+
 static void audio_frame(void) {
+	if (getenv("GBA_HOST_MP2K_CHECK")) mp2k_check();
+	if (mp2k_on) {
+		if (!mp2k.rev) {
+			mp2k.out_spf = g->apu.spf;
+			mp2k.rev = calloc(MP2K_REV_CAP, sizeof(int16_t));
+		}
+		gba_mp2k_render(&mp2k, g, g->apu.buf, g->apu.spf);   /* last frame's mix: the hardware plays it now */
+		gba_mp2k_frame(&mp2k, g);                             /* this frame's, for the next */
+	}
 	if (!wav) return;
 	fwrite(g->apu.buf, 4, g->apu.spf, wav);
 	wav_samples += g->apu.spf;
@@ -301,6 +410,7 @@ int main(int argc, char **argv) {
 			ppu_time = 1;
 			if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') ppu_time = atoi(argv[++i]);
 		}
+		else if (!strcmp(argv[i], "--mp2k")) mp2k_on = 1;
 		else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
 			wav = fopen(argv[++i], "wb");
 			if (!wav) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
@@ -501,6 +611,12 @@ int main(int argc, char **argv) {
 		printf("ppu: %.1f us/frame on this host (%lu frames)\n", (double) ppu_ns / 1000.0 / (double) frames, frames);
 	if (ppu_skip) fb_flush();   /* the last drawn frame's picture */
 	if (fbhash) fclose(fbhash);
+	if (chk_frames)
+		printf("mp2k check: %llu frames, %.2f%% of bytes exact, error %.1f dB, %llu frames over 5%% "
+		       "(%llu with a compressed sample, %llu reversed)\n",
+		       (unsigned long long) chk_frames, chk_n ? 100.0 * chk_same / chk_n : 0.0,
+		       chk_sig > 0 ? 10 * log10(chk_err / chk_sig) : 0.0, (unsigned long long) chk_bad,
+		       (unsigned long long) chk_cmp, (unsigned long long) chk_rev);
 	if (wav) {
 		fseek(wav, 0, SEEK_SET);
 		wav_header(wav, wav_rate(), wav_samples);

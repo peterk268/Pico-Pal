@@ -197,11 +197,13 @@ static void GBA_HOT(advance)(gba_t *g, uint32_t target) {
 				if (cnt_l & (0x100 << c)) A.acc[0] += v * psg_mul[0];  /* right */
 				if (cnt_l & (0x1000 << c)) A.acc[1] += v * psg_mul[1]; /* left */
 			}
-			int64_t la = (int64_t) g->dsound.latch[0] * dsa * s, lb = (int64_t) g->dsound.latch[1] * dsb * s;
-			if (cnt_h & 0x0100) A.acc[0] += la;
-			if (cnt_h & 0x0200) A.acc[1] += la;
-			if (cnt_h & 0x1000) A.acc[0] += lb;
-			if (cnt_h & 0x2000) A.acc[1] += lb;
+			if (!A.ds_mute) {
+				int64_t la = (int64_t) g->dsound.latch[0] * dsa * s, lb = (int64_t) g->dsound.latch[1] * dsb * s;
+				if (cnt_h & 0x0100) A.acc[0] += la;
+				if (cnt_h & 0x0200) A.acc[1] += la;
+				if (cnt_h & 0x1000) A.acc[0] += lb;
+				if (cnt_h & 0x2000) A.acc[1] += lb;
+			}
 		} else {
 			for (int c = 0; c < 4; ++c) integrate(g, c, s);
 		}
