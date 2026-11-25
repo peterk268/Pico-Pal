@@ -53,7 +53,9 @@ static int tracing(const gba_t *g) {
 	return trace_on && g->frame >= trace_from && g->frame <= trace_to;
 }
 static void trace_ckpt(const gba_t *g, uint32_t pc_t) {
-	printf("C %08x %llu\n", pc_t, (unsigned long long) (g->cycles + (uint64_t) (g->slice_len - g->run_budget)));
+	printf("C %08x %llu", pc_t, (unsigned long long) (g->cycles + (uint64_t) (g->slice_len - g->run_budget)));
+	if (getenv("GBA_REC_TRACE_X")) printf(" cyc %llu len %d bud %d debt %d stall %u vc %u lc %u", (unsigned long long) g->cycles, g->slice_len, g->run_budget, g->cycle_debt, g->dma_stall, g->vcount, g->line_cycle);
+	printf("\n");
 }
 static gba_recipe_t recipe;
 static gba_t *G;
@@ -250,7 +252,7 @@ static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 	case REC_H_SWI: {
 		uint32_t next = rd(UC_ARM_REG_R11) & ~1u;
 		state_in();
-		G->cpu.cpsr = (G->cpu.cpsr & 0x0FFFFFFFu) | read_flags();
+		G->cpu.cpsr = (G->cpu.cpsr & 0x0FFFFFFFu & ~PSR_T) | read_flags() | ((rd(UC_ARM_REG_R11) & 1u) ? PSR_T : 0u);   /* (the call site's state, as gba_rt.c) */
 		G->cpu.next_pc = next;
 		int extra = gba_bios_swi(G, a, 1);
 		G->run_budget -= extra;
@@ -273,6 +275,14 @@ static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 	case REC_H_INTERP:
 		stop(EX_INTERP, a & ~1u, a & 1, read_flags());
 		return;
+	case REC_H_SYSREG:   /* an ARM MRS/MSR at guest pc a: as gba_rt.c REC_OP_SYSREG */
+		state_in();
+		G->cpu.cpsr = (G->cpu.cpsr & 0x0FFFFFFFu & ~PSR_T) | read_flags();
+		G->run_budget -= gba_cpu_step_arm(G, a);
+		state_out();
+		wr(UC_ARM_REG_APSR_NZCVQ, G->cpu.cpsr & 0xF0000000u);
+		check_event();
+		return;
 	default:
 		fprintf(stderr, "rec: bad helper %d\n", h);
 		stop(EX_INTERP, G->cpu.next_pc, 1, read_flags());
@@ -286,6 +296,8 @@ static void hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 
 static void enter_native(gba_t *g, uint32_t pc_t) {
 	uint32_t pc = pc_t & ~1u;
+	if (getenv("GBA_REC_TRACE_ENTRY") && g->frame < 2)   /* (debug: every native entry, no forced exits) */
+		printf("E %08x %llu\n", pc_t, (unsigned long long) (g->cycles + (uint64_t) (g->slice_len - g->run_budget)));
 	uint32_t host = gba_rec_lookup(&rec, pc_t);
 	gba_rec_ctx_t c;
 	memset(&c, 0, sizeof(c));
@@ -316,6 +328,7 @@ static void enter_native(gba_t *g, uint32_t pc_t) {
 	++st.exits[ex.reason];
 	if (ex.reason == EX_INTERP) {
 		g->native_skip_pc = ex.pc;  /* in gba_t so save states stay exact */
+		if (!getenv("GBA_HOST_NO_RESUME")) gba_resume_pc = ex.pc + (ex.thumb ? 2u : 4u);
 	}
 }
 

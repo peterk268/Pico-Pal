@@ -57,6 +57,7 @@
 #define OP_PUSH    10
 #define OP_POP     11
 #define OP_POPPC   12
+#define OP_SYSREG  13
 
 	.section .text.gba_rt, "ax", %progbits
 	.balign 4
@@ -87,6 +88,7 @@ gba_rt_table:
 	.word h_dispatch - gba_rt_table
 	.word h_exit - gba_rt_table
 	.word h_interp - gba_rt_table
+	.word h_sysreg - gba_rt_table
 	.word enter - gba_rt_table
 	.word slow_trap - gba_rt_table
 	.word stop_pad - gba_rt_table
@@ -402,6 +404,15 @@ h_exit:
 	mov.w	r11, #EX_CKPT
 	str.w	r11, [r10, #C_REASON]
 	b.w	exit_regs
+
+/* ------------------------------------------------------------ SYSREG: r12 = guest pc of an ARM MRS/MSR
+ * The C slow path runs it with the interpreter's own step; slow_call reloads
+ * every guest register, SP (a mode switch banks it) and the flags. */
+	.balign 4
+h_sysreg:
+	push	{lr}
+	SLOW	OP_SYSREG, 0
+	pop	{pc}
 
 /* ------------------------------------------------------------ INTERP: r12 = pc | T */
 h_interp:

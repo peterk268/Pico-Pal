@@ -3544,3 +3544,148 @@ counts are charged.
 - or MRS/MSR native through a helper (banked SP/LR swap);
 - or an exact IRQ-entry/exit stub for the BIOS stub + IntrMain, like the
   mixer's.
+
+**Run 34 on hardware (2026-11-25):** the boot stall is gone. The first window
+after launch is 59.5 fps (run 33: 38 fps, a 153 ms frame); its one 75 ms frame
+is the game clearing memory once (`bios` 30 + `slow` 22 + `native` 20 ms), before
+the first picture. Still slow:
+- title/CONTINUE (46 fps, 67 frames not drawn): worst frame `dma` 19.6 +
+  **`wait` 18.7 ms**;
+- map loads: `dma` 23.9 + `native` 17.7 ms (20k misses);
+- trainer battle (46 fps, 57 underruns): `interp` 13.4 + `native` 26.7 ms (36k
+  misses).
+EWRAM still 3/64 SRAM pages (12,344 B free vs the 12,288 reserve).
+
+### Run 35 (2026-11-25): DMA as blocks, and native code after INTERP stubs (`build/gba_run35`, **`.pp` v6**)
+**1. DMA (gba_io.c `dma_block`, gba_video_write_block).** `GBA_HOST_FRAME_PROF`
+now lists each frame's DMAs. The big ones are Emerald clearing VRAM: 98,304 B in
+one fill (~49k halfword units), or 24 × 4 KB on CONTINUE. Map loads are several
+4 KB copies into VRAM a frame. One unit at a time each costs a read and a write
+call. From VBlank on, each VRAM write is a log entry, so a big one overflowed
+the log (1,024 entries) into a sync: core0 waiting until core1 has drawn the
+whole last frame, which itself may wait its turn on screen (the 18.7 ms).
+- A DMA of ≥16 units, between plain memory, is done as blocks:
+  - sources EWRAM, IWRAM or ROM (stored bytes only: not the GPIO port, a
+    chunk's fill tail, or past the end), incrementing or fixed (a fill);
+  - destinations EWRAM, IWRAM or VRAM, incrementing.
+  - RAM to the same RAM only if the ranges can't overlap. Anything else
+    (I/O, palette, OAM, the save chip, decrementing) is refused before
+    anything is touched, and the unit loop runs.
+- VRAM writes keep the deferred PPU's rules, now for a block at once
+  (`gba_video_write_block`):
+  - mid-frame: drain, then straight in;
+  - from VBlank, straight in if the worker is done and nothing is logged;
+  - else **one range entry** (two log slots): a fill carries its value, and a
+    copy's bytes go to a **stage** (`gba_ppu_defer_t.stage`). The device
+    gives it 64 KB of PSRAM per session (`GBA_DEFER_STAGE`); none = single
+    writes as before. `gba_ppu_sync` applies ranges in order with the single
+    entries.
+- PC: CONTINUE's full-log overflows 11 → 2. Hashes and pictures are
+  identical (with and without the stage: `GBA_HOST_NO_STAGE=1`).
+
+**2. Resume after INTERP stubs (gba.h `gba_resume_pc`).** With the user's
+trainer state, `GBA_HOST_PC_HIST` showed ~58 ARM instructions interpreted per
+HBlank IRQ (148 a frame): after IntrMain's first `mrs` (an INTERP stub), the
+interpreter ran on to the next checkpoint.
+- The translator already makes the instruction after any INTERP stub a block
+  start. Those points are now **indexed in the image (`.pp` v6)** as
+  checkpoint-only keys, so the dispatcher for indirect jumps never takes
+  them.
+- The runner sets `gba_resume_pc` = the next instruction. Arriving there (not
+  a checkpoint), the interpreter asks `native_ready` and hands over. No
+  checkpoint is added, so the budget and IRQ checks stay where they were.
+  Host `--rec` has it too (`GBA_HOST_NO_RESUME=1` turns it off there).
+- **Bug it exposed (fixed):** the SWI slow path took the Thumb bit from
+  `g->cpu.cpsr`, which keeps the state native code was *entered* in. Native
+  ARM code that `bx`-es into Thumb and then calls a SWI (crt0 → AgbMain →
+  RegisterRamReset) handed the interpreter a Thumb return address as ARM:
+  garbage from frame 1. The SWI call site passes `next | T`, and both runners
+  now take T from there. Latent until now: ARM → Thumb branches only ever ran
+  interpreted (crt0, IntrMain).
+- Trainer transition (`state1.sta`, frames 16278–16329), per frame:
+  13,559 → **3,690** interpreted instructions (left per IRQ: the BIOS stub's
+  8 and the 5 MRS/MSR themselves), native entries 590 → 1,774, M33
+  instructions 399k → 650k. On the device that should be ~13 → ~4 ms of
+  interpreter plus ~2 ms of extra entries.
+
+**Gate:** ALL PASS (CONTINUE: 127 hashes identical to the reference in `--rec`
+and `--pp`). Debug-only host options added on the way: `GBA_REC_TRACE_X=1`
+(scheduler fields on checkpoint trace lines) and `GBA_REC_TRACE_ENTRY=1`
+(every native entry in frames 0–1, no forced exits). `GBA_REC_TRACE` forces
+an exit at every checkpoint, which can hide bugs that need long native runs:
+it hid this one.
+
+**Sizes:** GBA code slice 44,696 (+240; 128 B left under GB's 44,824);
+`gba_ppu_defer_t` +12 B (SRAM heap), `.bss` +4: ~40 B left above the SRAM
+reserve.
+
+**On hardware (run 35), check:**
+1. **Copy `build/gba_run35/emerald.pp` to the card as `GBA/emerald.pp` (v6)**
+   and flash `build/gba_run35/RP2350_GBC.uf2`. The first launch rewrites the
+   flash slot (~1 min dark).
+2. The load line: still `EWRAM 3/64 pages SRAM`.
+3. Title → CONTINUE, a map change, the trainer battle (`state1.sta`): the
+   `[GBA]` lines (fps, undrawn, underruns) and the `[GBA] worst` lines
+   (`dma`, `wait` and `interp` should be small).
+
+**Run 35 on hardware (2026-11-25):** title, CONTINUE and map changes are clean:
+no worst frame over 33 ms (run 34: `dma` 20–24 + `wait` 18.7 ms). EWRAM still 3/64
+SRAM (12,332 B free vs 12,288). The trainer transition **still drops frames**:
+51.4 fps, 57 underruns, FPS 55 → 36 for about a second. Its worst frame is 49 ms,
+now `native` 30 ms / 44.6k misses (cold code at the battle's start) +
+`interp` 7 ms (was 13.4) + `sched` 4.2 ms. The worst line is one frame, and the
+transition's typical frame isn't visible. On the PC a transition frame is
+1,774 native entries, 1,379 interpreter exits, 2,746 slow calls and 3.7k
+interpreted instructions (per HBlank IRQ: ~12 round trips between native code
+and the interpreter, ~18 slow calls).
+
+### Run 36 (2026-11-25): the slow frames' average (`build/gba_run36`, `.pp` v6 unchanged)
+`gba_core.h` only: frames over 16 ms (`GBA_SLOW_FRAME_US`) sum their buckets
+and the runtime's counts (native entries, interpreter exits, misses, slow calls)
+into the PSRAM struct. A window with ≥5 of them prints
+
+    [GBA] N slow frames, avg U us: sched us/misses ... | each: E native entries, I interp exits, M misses, S slow calls
+
+so the cost of an IRQ round trip and a slow call on the device can be read
+against the PC's counts. Same sizes as run 35.
+
+**Run 36 on hardware (2026-11-25), the trainer transition:** 64 slow frames,
+**avg 26.7 ms**: `native` 8.8 (20.5k misses), `interp` 5.8, `apu` 3.4, `sched` 3.3,
+`slow` 1.6, `bios` 0.9, `wait` 0.8, `dma` 0.3, music ~1.6. Each frame: 1,566 native
+entries, 1,216 interpreter exits, 202 MISS exits, 2,429 slow calls. Every HBlank
+IRQ still bounced between native code and the interpreter ~8 times (the BIOS stub,
+IntrMain's five MRS/MSR, the return), and on the device each bounce costs a few
+µs: `interp` + most of `sched`.
+
+### Run 37 (2026-11-25): MRS/MSR inside native code (`build/gba_run37`, **`.pp` v7**)
+**A `SYSREG` helper (gba_rec.h).** The translator emits `mov r12, pc` + a call
+for ARM MRS/MSR (register and immediate forms) instead of an INTERP stub.
+`h_sysreg` (gba_rt_m33.S) is a SLOW call: `slow_call` spills every guest
+register, SP, the budget and the flags into the context and reloads them all,
+so the C side may switch modes. `rt_slow` `REC_OP_SYSREG` runs
+`gba_cpu_step_arm` (the interpreter's prologue + `arm_psr`: its banking, SPSR and
+cost), with T forced to 0 (native ARM code is running; `g`'s T bit is stale),
+then `check_event` (a cleared I bit lets a pending IRQ in at the next
+checkpoint). The host `--rec` runner has the same hook. Exact as before: the
+interpreter's step and cost, the same checkpoints.
+- The wrapper is not `step_arm` itself: a second caller made the compiler
+  move step_arm's ARM handlers (`arm_data_proc`, `arm_block`, `arm_single`,
+  `arm_halfword`) out of `gba_cpu_run`'s SRAM copy into flash (the GBA slice
+  shrank 3.4 KB: the tell). Only `arm_psr` (272 B) is shared in flash now. **Check
+  with `nm` after touching gba_cpu.c that nothing of the interpreter left SRAM.**
+- Trainer transition per frame (PC): interpreter exits 1,379 → **2**, native
+  entries 1,774 → **397**, interpreted instructions 3,690 → 2,314 (our BIOS stub,
+  7 a IRQ, and the idle loop), slow calls 2,746 → 4,123 (the MRS/MSR, each a
+  slow call instead of two exits and two entries).
+- Testing note: **zsh doesn't word-split `$var`.** `$mode` holding
+  `--rec <path>` reached gba_host as one unknown argument, so the run was the plain
+  interpreter, which "differed". Spell the arguments out.
+
+**Sizes:** GBA code slice 44,680 (144 B left); `.bss`, state slice and heap
+as run 35.
+
+**On hardware (run 37):** copy `build/gba_run37/emerald.pp` (v7) to
+`GBA/emerald.pp`, flash the uf2. Trainer battle from `state1.sta`: the slow-frame
+line's `interp`, `sched`, entries and exits should drop. What's left is
+`native` misses + `apu` + music, and the BIOS stub (next if needed: translate
+it, or HLE the IRQ entry/return).

@@ -432,6 +432,18 @@ static void fb_flush(void) {
  * --ppu-defer the worker waits / full VRAM logs. Finds the expensive frames of
  * a scene (the battle transition's stall on the device). */
 static int frame_prof;
+/* this frame's DMAs (GBA_HOST_FRAME_PROF): units moved and the biggest one */
+static uint32_t fp_dma_units, fp_dma_n, fp_dma_big, fp_dma_big_src, fp_dma_big_dst, fp_dma_big_ctl;
+void gba_host_dma_note(int ch, uint32_t src, uint32_t dst, uint32_t count, int word, int sctl, int dctl) {
+	fp_dma_units += count;
+	++fp_dma_n;
+	if (count * (word ? 4u : 2u) > fp_dma_big) {
+		fp_dma_big = count * (word ? 4u : 2u);
+		fp_dma_big_src = src;
+		fp_dma_big_dst = dst;
+		fp_dma_big_ctl = (uint32_t) (ch | word << 4 | sctl << 8 | dctl << 12);
+	}
+}
 /* GBA_HOST_PC_HIST=FROM,TO: count the interpreted instructions by pc in frames
  * FROM..TO (inclusive) and print the busiest at the end (what --pp leaves to
  * the interpreter). Off the hook outside the range, so twait still skips. */
@@ -500,6 +512,11 @@ static void frame_prof_line(uint64_t instr_before, uint64_t frame_ns) {
 		if (g->swi_count[i] != swi_last[i]) printf(" swi%02x:%u", i, g->swi_count[i] - swi_last[i]);
 		swi_last[i] = g->swi_count[i];
 	}
+	if (fp_dma_n)
+		printf(" dma %u/%u units, biggest %u B %08x->%08x ch%u w%u s%u d%u", fp_dma_n, fp_dma_units, fp_dma_big,
+		       fp_dma_big_src, fp_dma_big_dst, fp_dma_big_ctl & 3, (fp_dma_big_ctl >> 4) & 1, (fp_dma_big_ctl >> 8) & 3,
+		       (fp_dma_big_ctl >> 12) & 3);
+	fp_dma_units = fp_dma_n = fp_dma_big = 0;
 	printf("\n");
 	last = c;
 	idle_last = g->idle_skips;
@@ -667,6 +684,12 @@ int main(int argc, char **argv) {
 	if (ppu_defer) {
 		g->ppu_defer = calloc(1, sizeof(gba_ppu_defer_t));
 		if (!g->ppu_defer) return 1;
+		/* the stage for DMAs into VRAM after VBlank, as the device's (gba_core.h);
+		 * GBA_HOST_NO_STAGE=1: none (single writes, as before) */
+		if (!getenv("GBA_HOST_NO_STAGE")) {
+			g->ppu_defer->stage = malloc(64 * 1024);
+			g->ppu_defer->stage_cap = 64 * 1024;
+		}
 	}
 	gba_reset(g, rom, rom_size);
 	/* WaitForVBlank's poll loop head (ldrh r1, [r2, #0x1c]) in US Emerald.

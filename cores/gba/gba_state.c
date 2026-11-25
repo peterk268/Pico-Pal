@@ -80,6 +80,7 @@ int gba_state_load_stream(gba_t *g, gba_state_io_fn read, void *ctx, size_t len)
 	if (pd) {   /* the loaded palette and OAM are current; nothing pending */
 		pd->vblank = 0;
 		pd->log_n = 0;
+		pd->stage_used = 0;
 	}
 	for (int i = 0; i < GBA_EWRAM_PAGES && !bad; ++i) bad = read(ctx, ewram[i], GBA_EWRAM_PAGE);
 	if (!bad) bad = read(ctx, flash, GBA_FLASH_SIZE);

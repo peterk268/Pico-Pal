@@ -62,7 +62,98 @@ static void GBA_HOT(fifo_pop)(gba_t *g, int ch) {
 }
 
 /* ---------------------------------------------------------------- DMA */
+#ifdef GBA_HOST
+void gba_host_dma_note(int ch, uint32_t src, uint32_t dst, uint32_t count, int word, int sctl, int dctl);   /* tools/gba_host */
+#endif
 static void dma_body(gba_t *g, int i);
+
+/* A DMA between plain memory as blocks: what the unit loop below would leave,
+ * without a read and a write call per unit. Sources EWRAM, IWRAM and ROM
+ * (stored bytes only: not the cart's GPIO port, a chunk's fill tail or past
+ * the end), incrementing or fixed (a fill); destinations EWRAM, IWRAM and VRAM
+ * (gba_video_write_block: the deferred PPU's rules), incrementing. Anything
+ * else -- I/O, palette, OAM, the save chip, decrementing, overlapping RAM --
+ * returns 0 before touching anything, and the unit loop runs. Flash: once per
+ * DMA. The big ones are Emerald clearing VRAM (96 KB at once, or 4 KB at a
+ * time) and loading tiles and maps: up to ~24 ms a frame on the device as
+ * single units, and the log of VRAM writes since VBlank overflowing into a
+ * wait for core1 (run 34's worst frames). */
+static int __attribute__((noinline)) dma_block(gba_t *g, uint32_t s, uint32_t t, uint32_t count, int word, int sctl,
+                                               int dctl) {
+	if ((sctl != 0 && sctl != 2) || (dctl != 0 && dctl != 3)) return 0;
+	const uint32_t unit = word ? 4u : 2u, len = count * unit;
+	s &= ~(unit - 1u);   /* (the unit loop aligns every unit; with a step of one unit, all alike) */
+	t &= ~(unit - 1u);
+	const uint32_t sr = s >> 24, dr = t >> 24;
+	if (dr != 2 && dr != 3 && dr != 6) return 0;
+	if ((t + len - 1u) >> 24 != dr) return 0;
+	const int is_rom = sr >= 8 && sr <= 0xD;
+	if (sr != 2 && sr != 3 && !is_rom) return 0;
+	const uint32_t slen = sctl == 2 ? unit : len;
+	if ((s + slen - 1u) >> 24 != sr) return 0;
+	if (is_rom) {
+		const uint32_t off = s & 0x1FFFFFFu;
+		if (off + slen > g->rom_size || (off < 0xCAu && off + slen > 0xC4u)) return 0;   /* open bus, GPIO */
+		for (uint32_t c = off >> 20; c <= (off + slen - 1u) >> 20; ++c) {   /* stored bytes only */
+			const uint32_t end = (off + slen - 1u) >> 20 == c ? ((off + slen - 1u) & (GBA_ROM_CHUNK - 1u)) : GBA_ROM_CHUNK - 1u;
+			if (end >= g->rom_map->len[c]) return 0;
+		}
+	}
+	if (sctl == 0 && sr == dr && sr != 6) {   /* RAM to the same RAM: only if they can't overlap */
+		const uint32_t m = sr == 2 ? 0x3FFFFu : 0x7FFFu, so = s & m, to = t & m;
+		if (so + len > m + 1u || to + len > m + 1u || (so < to + len && to < so + len)) return 0;
+	}
+	uint32_t fill = 0;
+	if (sctl == 2) fill = word ? gba_read32(g, s) : gba_read16(g, s);   /* (no side effects in these regions) */
+	uint32_t left = len;
+	while (left) {
+		uint32_t k = left;
+		const uint8_t *sp = NULL;
+		if (sctl == 0) {
+			uint32_t avail;
+			if (sr == 2) {
+				sp = gba_ewram_at(g, s);
+				avail = GBA_EWRAM_PAGE - (s & (GBA_EWRAM_PAGE - 1u));
+			} else if (sr == 3) {
+				sp = g->iwram + (s & 0x7FFFu);
+				avail = 0x8000u - (s & 0x7FFFu);
+			} else {
+				const uint32_t off = s & 0x1FFFFFFu, c = off >> 20, i = off & (GBA_ROM_CHUNK - 1u);
+				sp = g->rom_map->ptr[c] + i;
+				avail = g->rom_map->len[c] - i;
+			}
+			if (k > avail) k = avail;
+		}
+		uint8_t *dp = NULL;
+		uint32_t voff = 0;
+		if (dr == 2) {
+			dp = gba_ewram_at(g, t);
+			if (k > GBA_EWRAM_PAGE - (t & (GBA_EWRAM_PAGE - 1u))) k = GBA_EWRAM_PAGE - (t & (GBA_EWRAM_PAGE - 1u));
+		} else if (dr == 3) {
+			dp = g->iwram + (t & 0x7FFFu);
+			if (k > 0x8000u - (t & 0x7FFFu)) k = 0x8000u - (t & 0x7FFFu);
+		} else {
+			const uint32_t a = t & 0x1FFFFu, edge = a < 0x18000u ? 0x18000u : 0x20000u;   /* vram_off's pieces */
+			voff = a < 0x18000u ? a : a - 0x8000u;
+			if (k > edge - a) k = edge - a;
+		}
+		if (dr == 6) {
+			gba_video_write_block(g, voff, sp, fill, k, (int) unit);
+		} else if (sp) {
+			memcpy(dp, sp, k);
+		} else if (word) {
+			for (uint32_t i = 0; i < k; i += 4) memcpy(dp + i, &fill, 4);
+		} else {
+			const uint16_t h = (uint16_t) fill;
+			for (uint32_t i = 0; i < k; i += 2) memcpy(dp + i, &h, 2);
+		}
+		if (sctl == 0) s += k;
+		t += k;
+		left -= k;
+	}
+	return 1;
+}
+
 static void GBA_HOT(dma_run)(gba_t *g, int i) {
 	GBA_PROF_BEGIN(GBA_PROF_DMA);
 	dma_body(g, i);
@@ -86,16 +177,24 @@ static void GBA_HOT(dma_body)(gba_t *g, int i) {
 	int32_t sstep = sctl == 0 ? step : sctl == 1 ? -step : 0;
 	int32_t dstep = (dctl == 0 || dctl == 3) ? step : dctl == 1 ? -step : 0;
 	uint32_t s = d->src, t = d->dst;
-	for (uint32_t n = 0; n < count; ++n) {
-		if (word) {
-			gba_write32(g, t & ~3u, gba_read32(g, s & ~3u));
-		} else {
-			gba_write16(g, t & ~1u, gba_read16(g, s & ~1u));
+	if (!fifo && count >= 16u && dma_block(g, s, t, count, word, sctl, dctl)) {
+		s += (uint32_t) sstep * count;
+		t += (uint32_t) dstep * count;
+	} else {
+		for (uint32_t n = 0; n < count; ++n) {
+			if (word) {
+				gba_write32(g, t & ~3u, gba_read32(g, s & ~3u));
+			} else {
+				gba_write16(g, t & ~1u, gba_read16(g, s & ~1u));
+			}
+			s += (uint32_t) sstep;
+			t += (uint32_t) dstep;
 		}
-		s += (uint32_t) sstep;
-		t += (uint32_t) dstep;
 	}
 	g->dma_stall += count * 2 + 2;
+#ifdef GBA_HOST
+	gba_host_dma_note(i, d->src, d->dst, count, word, sctl, dctl);
+#endif
 	d->src = s;
 	if (!fifo) {
 		d->dst = t;
@@ -467,6 +566,60 @@ static void GBA_HOT(ppu_drain)(gba_t *g) {
 	GBA_PROF_END();
 }
 
+/* len bytes at p: a copy of src, or (src NULL) unit-sized fill values. Flash:
+ * only DMA blocks come here */
+static void __attribute__((noinline)) vram_block_put(uint8_t *p, const uint8_t *src, uint32_t fill, uint32_t len, int unit) {
+	if (src) {
+		memcpy(p, src, len);
+	} else if (unit == 4) {
+		for (uint32_t i = 0; i < len; i += 4) memcpy(p + i, &fill, 4);
+	} else {
+		const uint16_t h = (uint16_t) fill;
+		for (uint32_t i = 0; i < len; i += 2) memcpy(p + i, &h, 2);
+	}
+}
+
+void GBA_HOT(gba_ppu_sync)(gba_t *g);
+
+/* gba.h. As len / unit gba_video_write calls would leave it: mid-frame, the
+ * lines captured so far drawn first, then straight in (no line is captured in
+ * between: a DMA is one step); from VBlank, straight in if the worker is done
+ * and nothing is logged, else one range entry (a copy's bytes staged), else as
+ * single writes (no stage, or it's full: they log until the log fills, then
+ * the sync, as before). */
+void gba_video_write_block(gba_t *g, uint32_t off, const uint8_t *src, uint32_t fill, uint32_t len, int unit) {
+	gba_ppu_defer_t *d = g->ppu_defer;
+	if (d) {
+		if (!d->vblank) {
+			ppu_drain(g);
+		} else if (d->log_n || __atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE) != d->cap_seq) {
+			const int fits = d->log_n + 2u <= GBA_PPU_LOG_MAX;
+			if (fits && !src) {
+				d->log_a[d->log_n] = off | GBA_PPU_LOG_RANGE | GBA_PPU_LOG_FILL | (unit == 4 ? 0x80000000u : 0);
+				d->log_v[d->log_n++] = len;
+				d->log_v[d->log_n++] = fill;
+				return;
+			}
+			if (fits && d->stage && d->stage_used + len <= d->stage_cap) {
+				memcpy(d->stage + d->stage_used, src, len);
+				d->log_a[d->log_n] = off | GBA_PPU_LOG_RANGE | (unit == 4 ? 0x80000000u : 0);
+				d->log_v[d->log_n++] = len;
+				d->log_v[d->log_n++] = d->stage_used;
+				d->stage_used += len;
+				return;
+			}
+			for (uint32_t i = 0; i < len; i += (uint32_t) unit) {   /* single writes, as before */
+				uint32_t v = 0;
+				if (src) memcpy(&v, src + i, (size_t) unit);
+				else v = fill;
+				gba_video_write(g, 6, off + i, v, unit);
+			}
+			return;
+		}
+	}
+	vram_block_put(g->vram + off, src, fill, len, unit);
+}
+
 void GBA_HOT(gba_ppu_sync)(gba_t *g) {
 	gba_ppu_defer_t *d = g->ppu_defer;
 	if (!d) return;
@@ -477,6 +630,11 @@ void GBA_HOT(gba_ppu_sync)(gba_t *g) {
 	}
 	for (uint32_t i = 0; i < d->log_n; ++i) {
 		uint32_t a = d->log_a[i], off = a & 0x1FFFF;
+		if (a & GBA_PPU_LOG_RANGE) {   /* a DMA's block: two slots */
+			const uint32_t len = d->log_v[i], v = d->log_v[++i];
+			vram_block_put(g->vram + off, (a & GBA_PPU_LOG_FILL) ? NULL : d->stage + v, v, len, (a >> 31) ? 4 : 2);
+			continue;
+		}
 		if (a >> 31) {
 			memcpy(g->vram + off, &d->log_v[i], 4);
 		} else {
@@ -485,6 +643,7 @@ void GBA_HOT(gba_ppu_sync)(gba_t *g) {
 		}
 	}
 	d->log_n = 0;
+	d->stage_used = 0;
 }
 
 uint8_t *GBA_HOT(gba_video_read_ptr)(gba_t *g, uint32_t region, uint32_t off) {
