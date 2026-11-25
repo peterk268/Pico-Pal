@@ -2749,7 +2749,7 @@ bench (LEFT at power-on) still exists, on the same code, for measurements.
 - **Night warmth and wash-out** still don't reach the GBA picture. (Done in
   run 25.)
 - **BT:** core0 doesn't fill scanlines while BT paces the loop (it sleeps),
-  so the picture may show more repeats.
+  so the picture may show more repeats. (Done in run 26.)
 - **A save from mGBA copied straight into `Saves/<game>/save.sav`** (not
   imported) keeps mGBA's time-zone offset.
 - **Local toggles:** `GBA_BENCH 1` and `BOARD_REV_6 0`.
@@ -2942,3 +2942,150 @@ region unchanged). State slice unchanged (58,168; `tint` fit in padding).
    With wash-out on too, the same (core1 does +2 ms).
 4. Screenshot at night: the PNG has no warm cast.
 5. Night Mode **Off** (or Auto by day): the picture is as in run 24.
+
+**Run 25 on hardware (2026-11-25): works.** The user: "its good". Night
+warmth and wash-out show on the Emerald picture.
+
+**Decided 2026-11-25: the in-game SAVE reaching the card only at Save Game,
+Exit & Save, sleep or power-off stays as it is.** The user: the other cores
+work the same way, and a crash in between is very unlikely (none seen in a
+year of play). Not an open item any more.
+
+### Run 26 (2026-11-25): Battery Saving and BT pacing for GBA (`build/gba_run26`)
+Built on run 25. Same `emerald.pp` (v4). The user (2026-11-25): GBA should
+have every feature the other systems have, **Battery Saving especially**,
+"even if gameplay is slowed down".
+
+**Battery Saving is on for GBA.**
+- The menu row is back and START+A works. Both were blocked for GBA
+  (`in_game_menu.h` `ig_set_mode_powersave`, `ig_build_menu_items`).
+- It works exactly as it does for the other systems:
+  - the clock drops to `POWERSAVE_CLOCK_KHZ` (180 MHz);
+  - the button LED goes off and the audio rail is cut
+    (`extreme_powersave_enter`);
+  - the loop calls `audio_drain` instead of `audio_play`;
+  - the loop is capped at 60 fps;
+  - frame skip is on.
+- **What it means for Emerald:** about **80% speed**, no sound, and every
+  other frame drawn. The scanout refresh halves with the clock (~60 Hz) and
+  each frame stays up for 2 refreshes, so about 24 drawn fps. No CRT effects
+  (`crt_effects_on` is off in battery save).
+- **Why nothing else had to change:**
+  - `underclock_cpu` re-derives PSRAM timing, the I2S divider (it keeps
+    `sample_freq`, so GBA's 44,080 Hz) and the PWM.
+  - Frame skip with synth off is the path turbo already takes, tested on
+    hardware ("Off: sound back").
+  - The APU keeps updating its registers while silent (`synth = 0`).
+  - The GBA DAC queue runs dry on its own when the rail goes, and restarts
+    on the first `audio_play` after. If the I2S restart left it stuck, its
+    100 ms watchdog starts the queue over.
+  - Core1 draws only from SRAM (VRAM, palette, OAM, frames), so the clock
+    switch never has it reading PSRAM between the clock change and
+    `sfe_psram_update_timing`.
+
+**The loop's pacing waits go through the core (`emu_core.h` `idle_until`).**
+- BT streaming (paced by the ESP's ring) and battery save (the fps cap) used
+  to `sleep_us`. Meanwhile core1 alone fed the scanout.
+- GBA now spins `gba_video_c0_wait` until the deadline, as its own DAC wait
+  does, so core1 has that time for the PPU. With BT, the picture should
+  show no more repeats than on the speaker.
+- Other cores: NULL, still `sleep_us`. In battery save Emerald is behind the
+  cap anyway, so it hardly waits.
+
+**BT audio itself already worked for GBA** (`audio_render` hands the loop
+the samples; the loop sends them). **Turbo over BT is silent**, as turbo on
+the speaker is (synth off). GB and GG send pitched-up sound there.
+
+**Sizes:** GBA code slice unchanged (44,368: the hook is core0 flash code).
+
+**On hardware (run 26), check:**
+1. In Emerald's in-game menu, **Battery Saving** is there. On: slower
+   (~80%), silent, button LED off, the picture choppier but whole, no CRT
+   effects. Off: speed, sound, LED and CRT effects back, with no long
+   silence.
+2. **START+A** toggles it in game.
+3. While in battery save: Save Game, Save/Load State, a screenshot, Sleep
+   and wake, Exit & Save. Then a GB game (its battery save still works).
+4. **BT headphones** with Emerald: sound plays, and the `[GBA]` line's
+   "late" count looks like it does on the speaker. Turbo over BT is silent.
+
+**Run 26 on hardware (2026-11-25): Battery Saving works.** The user: "it
+feels good and boy is it efficient". From the `[GBA]` lines at 180 MHz
+(PSRAM SCK 60 MHz, divider 3):
+- **Light scenes run at full speed:** 301 frames in 5 s (the 60 fps cap),
+  frame avg ~13.0 ms, max ~15 ms. 30 shown fps (every other frame), 16–17
+  late.
+- **Busier stretches:** 265–277 frames in 5 s (~53–55 fps, ~90% speed),
+  avg 17–18 ms, 26–27 shown fps.
+- **Worst window:** 180 frames (36 fps, 60%), avg 27 ms. Two windows around
+  the toggle read 8–21 fps; those are the clock switch and the menu.
+- **0 underruns** throughout (silent anyway).
+- **After turning it off:** back to 59.7 fps, 0 late, 0 undrawn, avg
+  ~10 ms. Save Game, Save State (867 ms) and Exit & Save were fine after.
+- So the 80% estimate was pessimistic: most play is at full speed.
+
+BT (step 4) still to test, on the bodged boards.
+
+**Run 26 over BT (2026-11-25, bodged v6 board, `BOARD_REV_6 1`).**
+- **First launch on a board that never had Emerald:** image 1,391 of 1,406
+  sectors in 78 s, then the ROM's chunks (1,472 sectors) plus SHA-1, 90 s.
+  Black throughout, as expected. Later launches take the quick path.
+- **BT works.** Turbo over BT is silent.
+- **The picture drops frames over BT** (the speaker drops none):
+  - Littleroot overworld: 55–59 fps shown at a full 60 run, 3–24 frames in
+    5 s not drawn.
+  - Right after the truck (Littleroot, the opening): 33–42 fps shown,
+    76–133 not drawn.
+  - The house: 54–58 fps.
+- **The user hears some popping** in the opening, and it is stable in the
+  house.
+- **Why the frames drop:** the ring's deadline (`bt_ring_status_seen`)
+  follows the ring's level, which the sink drains in bursts. Frame starts
+  jitter by several ms either way. GB draws on core0, so for GB that is
+  only slight judder. GBA's core1 needs ~12 ms a frame and runs a frame
+  behind, so two close starts put it over `GBA_SKIP_BACKLOG` and a frame
+  isn't drawn.
+- **Underruns read 0 over BT:** they count the DAC queue, which BT
+  bypasses.
+
+### Run 27 (2026-11-25): smoothed BT pacing for GBA (`build/gba_run27`, `BOARD_REV_6 1`)
+- **`emu_core.h` `idle_until(deadline, ring)`:** main.c now calls it after
+  every BT send, even when the deadline has passed, with `ring = true`. The
+  battery-save timer still calls it only for a wait, with `ring = false`.
+  GB, GG and NES are untouched (NULL hook: `sleep_us` as before).
+- **GBA keeps its own beat:** `gba_bt_next`, one frame of audio
+  (`GBA_BT_FRAME_US` = 16,735 µs) a frame. Each frame it moves 1/8 of the
+  way toward the ring's deadline.
+  - It re-seeds from the ring's deadline when more than 50 ms off: the
+    first send, after the menu, after a stall.
+  - The ring's 139 ms target easily covers the slower correction.
+  - Frame starts should come ~16.7 ms apart, and core1 keeps up.
+- **Diagnostic:** the `[GBA]` line ends in `| BT ring min N ms` while BT
+  streams: the ring's lowest estimated fill in that window.
+  - **0 ms would mean the sink ran dry:** a pop from our side.
+  - **Pops with a healthy minimum** (tens of ms or more) are on the ESP or
+    radio side, which GB would hear too.
+- **Sizes:** GBA code slice unchanged; state slice 58,176 of 58,224.
+
+**On hardware (run 27), check:**
+1. Over BT, Littleroot and the house: "undrawn" near 0 and shown near
+   59.5, as on the speaker.
+2. The opening after the truck: compare with run 26's 33–42 fps.
+3. The `BT ring min` values, and whether the popping still happens. If it
+   does, does a GB game over the same headphones pop too?
+4. Speaker play (no BT) unchanged: 59.5, 0 late.
+
+**Run 27 on hardware (2026-11-25): the BT picture is fixed.** The user: "told
+u it was mostly fine".
+- **Over BT:** 58.1–59.5 fps shown, 0–8 frames not drawn and 0–14 late per
+  5 s. Run 26 had 3–133 not drawn.
+- **Speaker:** 59.3–59.5 fps, 0–1 not drawn, as before.
+- **`BT ring min`: 12–117 ms. The ring never ran dry,** so the
+  pops/poor sound don't come from our side starving the sink.
+- **But the low readings (12–25 ms, in busier stretches) are far below the
+  139 ms target.** The smoothing only sees the ring's deadline. Below
+  target, that deadline is just "now" (`bt_ring_status_seen` clamps the wait
+  at 0), so the beat catches up only ~0.75 ms a frame. Possible fix: steer
+  `gba_bt_next` by the measured fill (`s_bt_free_est`) instead, so a low ring
+  pulls the beat forward hard.
+- **Next (user):** the BT audio itself sounds poor. Look into that.

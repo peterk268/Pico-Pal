@@ -1845,8 +1845,12 @@ restart_rom:
 		if (bt_ring_metronome) {
 			next_us = 0;                       // re-seed the timer paths on hand-back
 			if (bt_audio_pushed) {
-				int32_t delta = (int32_t)(g_bt_pace_until_us - time_us_32());
-				if (delta > 0) sleep_us((uint32_t)delta);
+				if (g_core->idle_until) {
+					g_core->idle_until(g_bt_pace_until_us, true);   // GBA: smoothed, fills scanlines
+				} else {
+					int32_t delta = (int32_t)(g_bt_pace_until_us - time_us_32());
+					if (delta > 0) sleep_us((uint32_t)delta);
+				}
 			}
 		} else
 #endif
@@ -1878,7 +1882,8 @@ restart_rom:
 
 			int32_t delta = (int32_t)(next_us - now);
 			if (delta > 0) {
-				sleep_us((uint32_t)delta);
+				if (g_core->idle_until) g_core->idle_until(next_us, false);   // GBA: fills scanlines
+				else sleep_us((uint32_t)delta);
 			} else if (delta < -(int32_t)(target_us * 4u)) {
 				// Fell far behind (pause / SD stall) — resync so we don't then burn
 				// a burst of un-paced catch-up frames.

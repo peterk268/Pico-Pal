@@ -592,9 +592,9 @@ static void ig_set_mode_turbo(void) {
 }
 
 static void ig_set_mode_powersave(void) {
-    // GBA has none: at POWERSAVE_CLOCK_KHZ Emerald runs at ~80% speed with a
-    // 30 fps picture (the row is hidden; this catches START+A).
-    if (g_emu_sys == EMU_SYS_GBA) return;
+    // GBA too (user 2026-11-25: every feature, slow is fine): at
+    // POWERSAVE_CLOCK_KHZ Emerald runs at ~80% speed, silent, drawing every
+    // other frame.
     // If we were turbo, we’re switching modes anyway. Just force powersave behavior.
     run_mode = MODE_POWERSAVE;
     underclock_cpu(true);
@@ -745,8 +745,7 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Turbo                 ", IG_ITEM_TOGGLE, ig_get_fast_forward_text,
         ig_toggle_fast_forward, ig_toggle_fast_forward, ig_toggle_fast_forward, IG_ACT_NONE }));
-    // Not on GBA: its clock (POWERSAVE_CLOCK_KHZ) is too slow for Emerald.
-    if (full && g_emu_sys != EMU_SYS_GBA) IG_PUT(((ig_menu_item_t){
+    if (full) IG_PUT(((ig_menu_item_t){
         "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
     // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not when the game reads

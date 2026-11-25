@@ -560,7 +560,7 @@ static void gba_audio_out(const gba_t *g)
 }
 
 // ---------------------------------------------------------------- the adapter
-static bool gba_fskip;          // frame skip on (turbo: GBA has no battery saver)
+static bool gba_fskip;          // frame skip on (turbo, battery save)
 static bool gba_fphase;         // draws every other frame
 static bool gba_sav_locked;     // the .sav on the card couldn't be read: never write over it this session
 static bool gba_ui_lent;        // the UI has VRAM's block (ui_begin)
@@ -569,6 +569,9 @@ static bool gba_session_on;     // a session started (and isn't over): session_e
 static uint32_t gba_t_win GBA_BSS(gba_t_win), gba_t_frames GBA_BSS(gba_t_frames), gba_t_sum GBA_BSS(gba_t_sum),
                 gba_t_max GBA_BSS(gba_t_max), gba_t_flips GBA_BSS(gba_t_flips), gba_t_rep GBA_BSS(gba_t_rep),
                 gba_t_skip GBA_BSS(gba_t_skip), gba_t_late GBA_BSS(gba_t_late);
+#if ENABLE_ESP
+static uint32_t gba_t_ring_min GBA_BSS(gba_t_ring_min);   // lowest BT ring fill this window + 1 (0: no reading)
+#endif
 #endif
 
 // No L/R buttons on the device: unmapped (Emerald's own "L=A" option covers most uses).
@@ -614,11 +617,18 @@ static void gba_core_run_frame(void)
 	if (now - gba_t_win >= 5000000u) {
 		const uint32_t ms = (now - gba_t_win) / 1000u, fl = gba_vid.flips - gba_t_flips;
 		// (short: in the games loop printf also feeds the dead UART, ~87 us a character)
-		printf("[GBA] %lu run, %lu shown %lu.%lu fps, %lu late, %lu undrawn | avg %lu max %lu us | %lu underruns\n",
+		printf("[GBA] %lu run, %lu shown %lu.%lu fps, %lu late, %lu undrawn | avg %lu max %lu us | %lu underruns",
 		       (unsigned long)gba_t_frames, (unsigned long)fl, (unsigned long)(fl * 1000u / ms),
 		       (unsigned long)(fl * 10000u / ms % 10u), (unsigned long)(gba_vid.repeats - gba_t_rep),
 		       (unsigned long)(gba_defer->skipped - gba_t_skip), (unsigned long)(gba_t_sum / gba_t_frames),
 		       (unsigned long)gba_t_max, (unsigned long)(gba_audio_late - gba_t_late));
+#if ENABLE_ESP
+		// over BT the DAC queue's underruns don't apply: the ring's lowest fill does
+		// (0 ms = the sink ran dry: a pop)
+		if (gba_t_ring_min) printf(" | BT ring min %lu ms", (unsigned long)((gba_t_ring_min - 1u) * 1000u / 44100u));
+		gba_t_ring_min = 0;
+#endif
+		printf("\n");
 		gba_t_win = now;
 		gba_t_frames = gba_t_sum = gba_t_max = 0;
 		gba_t_flips = gba_vid.flips;
@@ -631,10 +641,11 @@ static void gba_core_run_frame(void)
 #endif
 }
 
-// Turbo (the only frame skip GBA gets: battery save's 180 MHz can't run it)
-// draws every other frame and runs as fast as core0 goes (~1.7x): its sound
-// is off, as two frames take ~20 ms -- the 16.7 ms of sound they make would
-// run the DAC dry every time (audio_play doesn't queue in turbo).
+// Frame skip: turbo and battery save. Draws every other frame, sound off.
+// Turbo runs as fast as core0 goes (~1.7x): two frames take ~20 ms, and the
+// 16.7 ms of sound they make would run the DAC dry every time (audio_play
+// doesn't queue in turbo). Battery save (180 MHz) runs at ~80% speed and is
+// silent anyway (the loop calls audio_drain).
 static void gba_core_set_frame_skip(bool on)
 {
 	gba_fskip = on;
@@ -668,6 +679,39 @@ static void gba_core_audio_drain(void)         { gba_g->apu.synth = 0; }
 static void gba_core_audio_extend_window(void) { }
 static void gba_core_audio_reset_window(void)  { }
 static bool gba_core_uses_motion(void)         { return false; }
+
+// The loop's metronome (BT, battery save) waits: fill scanlines meanwhile, as
+// gba_audio_out does, instead of sleeping -- core1 gets that time back.
+//
+// Over BT the deadline comes from the ESP ring's level, which the sink drains
+// in bursts: it jitters by several ms either way (run 26 on hardware: 10-130
+// frames in 5 s not drawn, 0 on the speaker). Core1 needs ~12 ms a frame, so
+// two frames started close together leave it a frame behind and the next isn't
+// drawn (GBA_SKIP_BACKLOG). So keep a steady beat of one frame's audio
+// (GBA_BT_FRAME_US) and pull it 1/8 of the way toward the ring's deadline each
+// frame. The ring's 139 ms target easily covers the slower correction. Far off
+// (the first send, after the menu or a long stall): take the ring's.
+#define GBA_BT_FRAME_US  16735   // 738 samples at 44.1 kHz: what the sink drains in a frame
+#define GBA_BT_RESEED_US 50000
+static uint32_t gba_bt_next GBA_BSS(gba_bt_next);   // the smoothed deadline (0: none yet)
+static void gba_core_idle_until(uint32_t deadline_us, bool ring)
+{
+#if ENABLE_ESP
+	if (ring) {
+		const int32_t err = (int32_t)(deadline_us - (gba_bt_next + GBA_BT_FRAME_US));
+		if (!gba_bt_next || err > GBA_BT_RESEED_US || err < -GBA_BT_RESEED_US) gba_bt_next = deadline_us;
+		else gba_bt_next += (uint32_t)(GBA_BT_FRAME_US + err / 8);
+		deadline_us = gba_bt_next;
+#if GBA_TIMING
+		const uint32_t fill = ESP_SPI_AUDIO_RING_FRAMES - (s_bt_free_est < ESP_SPI_AUDIO_RING_FRAMES ? s_bt_free_est : ESP_SPI_AUDIO_RING_FRAMES);
+		if (!gba_t_ring_min || fill + 1u < gba_t_ring_min) gba_t_ring_min = fill + 1u;
+#endif
+	}
+#else
+	(void)ring;
+#endif
+	while ((int32_t)(deadline_us - time_us_32()) > 0) gba_video_c0_wait();
+}
 
 // ---- Saves -------------------------------------------------------------
 // GBA/Saves/<game>/save.sav: the 128 KB save chip, then the RTC's 16-byte
@@ -984,6 +1028,7 @@ static const emu_core_t gba_core = {
 	.clock_sync   = gba_core_clock_sync,
 	.session_end  = gba_core_session_end,
 	.audio_play   = gba_core_audio_play,
+	.idle_until   = gba_core_idle_until,
 	.ui_begin     = gba_core_ui_begin,
 	.ui_end       = gba_core_ui_end,
 };
