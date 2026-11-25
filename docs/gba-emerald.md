@@ -2746,7 +2746,8 @@ bench (LEFT at power-on) still exists, on the same code, for measurements.
   128 KB write would blank the panel ~0.1–0.3 s and pop the sound right
   after the game's own save, so there is no autosave as GB has. A crash
   before one of those loses that in-game save.
-- **Night warmth and wash-out** still don't reach the GBA picture.
+- **Night warmth and wash-out** still don't reach the GBA picture. (Done in
+  run 25.)
 - **BT:** core0 doesn't fill scanlines while BT paces the loop (it sleeps),
   so the picture may show more repeats.
 - **A save from mGBA copied straight into `Saves/<game>/save.sav`** (not
@@ -2867,3 +2868,77 @@ unchanged from run 23.
    underruns). No crackle.
 3. Exit, relaunch, CONTINUE: the save is there. Save states made before this
    run still load.
+
+**Run 24 on hardware (2026-11-25): the in-game SAVE works and is fast.** The
+user: "it held the save and got faster".
+- **First launch with the v4 `.pp`:** image 1,007 of 1,406 sectors rewritten
+  in 62 s, then the ROM's chunks in 12.8 s (SHA-1 checked, tag written).
+  Later launches take the quick path again (~5 s).
+- **Overworld:** 59.5–59.7 fps, 0 underruns, frame avg 7–8 ms.
+- **The save** (between `.sav` loads) no longer shows as a slow stretch: no
+  run-22-style 22 fps / 66 underruns window. Windows with 40–50 ms frames
+  and a few underruns are still there, as before. They are most likely map
+  and area loads (the bench measured 18–30 ms), not the save.
+- Exit & Save → state (917 ms, 533 KB) and backdrop, power-off, resume: all
+  fine.
+
+### Run 25 (2026-11-25): night warmth and wash-out on the GBA picture (`build/gba_run25`)
+Built on run 24. **No new `emerald.pp`**: the v4 file on the card stays.
+
+**Why it needed its own path.** GB, GG, SMS and NES get wash-out and night
+warmth for free: `gpu.h` `washed_desaturate_level` is applied to their
+palettes (`cgb_wash_rgb565`, `fb_idx_put_line`), so the pixels cost nothing.
+GBA has no palette to bake into: the PPU writes BGR555 rows straight, with
+blending and fades already done. So the tint goes into the row conversion
+core1 already does (`gba_scale_row_to565`), per pixel, and only while one of
+them is on.
+
+**The code.**
+- `cores/gba/gba_scale.h`: `gba_scale_tint_word(wash, warmth)` packs the
+  settings into one word (`kg | wq << 8`; 0 = nothing on), and
+  `gba_scale_row_to565_tint` converts a row with it.
+  - **Wash-out:** `c' = (c (256 − 3 kg) + (r + g + b) kg) / 256` per channel,
+    `kg = 256 L / 765`. That is gpu.h's mix toward grey; full wash = grey,
+    and a grey stays itself.
+  - **Warmth:** red + `wq`, blue − `wq`, clamped (`USAT`). `wq` is gpu.h's
+    `warmth / 4` on the 8-bit channel, in 5-bit units.
+  - **Warmth alone** (the usual night: wash-out 0) takes a packed path, two
+    pixels a word, with `UQADD16` / `UQSUB16`. It is bit-identical to the
+    per-pixel sums.
+- `gba_video.h`: `gba_vid.tint`, set by core0 at the start of each frame
+  (`gba_video_tint`, from `gba_core_run_frame`), read by every conversion
+  (`gba_video_to565`: core1's, and core0's when core1 is parked). A change
+  from the menu or `night_profile_tick` shows from the next drawn frame. Rows
+  drawn mid-frame across a change can split that one frame.
+- **Screenshots** were already right: `sd.h` runs every `fb_view_row` pixel
+  through `unwarm_rgb565`, so the PNG drops the warmth and keeps the
+  wash-out, as on GB.
+- The LEFT bench never calls `gba_video_tint`, so it stays untinted.
+
+**Checked on the PC** (`tools/gba_host/scale/run.sh`, part of
+`run_tests.sh`: ALL PASS):
+- Every BGR555 colour at every wash level (0–255) and warmth (0–255):
+  - the warmth-only path equals the per-pixel sums;
+  - tint 0 equals the plain conversion;
+  - the word is 0 only when nothing would change;
+  - it is within **R 1/31, G 2/63, B 1/31** of gpu.h's GB math.
+- The M33 build (Unicorn harness, `-DTINT=`) makes the same tinted pictures
+  as the host build, bit for bit, at warmth 96 and at wash 128 + warmth 96.
+- **Cost on core1 per drawn frame** (Unicorn instruction counts at 340 MHz):
+  plain conversion 0.54 ms; **warmth only +0.54 ms**; **wash-out + warmth
+  +2.01 ms**. Run 21 measured core1 35% idle (~5.8 ms a frame), so either
+  fits. Both off = no change from run 24.
+
+**Sizes:** GBA code slice 44,104 → **44,368** (456 B under GB's 44,824:
+region unchanged). State slice unchanged (58,168; `tint` fit in padding).
+
+**On hardware (run 25), check:**
+1. Night Mode **On**, Night Warmth around the middle. Launch Emerald: the
+   picture is warmer than by day (whites go cream, blues dull). Compare with
+   a GB game at the same setting: about the same shift.
+2. In the in-game menu, move **Night Warmth** and **Wash Out**. Back in the
+   game, the next frame shows the change. Wash Out at max = grey.
+3. The `[GBA]` line with warmth on: overworld still ~59.5 fps, 0 underruns.
+   With wash-out on too, the same (core1 does +2 ms).
+4. Screenshot at night: the PNG has no warm cast.
+5. Night Mode **Off** (or Auto by day): the picture is as in run 24.

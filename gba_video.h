@@ -88,6 +88,7 @@ typedef struct {
 	bool in_draw;                             // core1 is inside a PPU step (GBA_PROFILE)
 	uint16_t prev_line;                       // the last line taken (0xFFFF: none since core1 came in)
 	uint16_t crt_seg;                         // the BFI / phosphor phase the last line was in
+	volatile uint32_t tint;                   // wash-out + night warmth for the conversion, 0 = none (gba_video_tint)
 	// For the bench's report
 	volatile uint32_t flips;                  // frames put on screen
 	volatile uint32_t repeats;                // pictures that showed a frame a 3rd+ time (it was late)
@@ -249,6 +250,24 @@ static void __attribute__((noinline)) GBA_HOT(gba_scanout_service)(void)
 #endif
 }
 
+// A drawn row (BGR555) -> RGB565 in place, with the shell's wash-out and
+// night warmth if either is on (gba_scale_row_to565_tint; GB and GG bake them
+// into their palettes, GBA has none to bake into).
+static inline __attribute__((always_inline)) void gba_video_to565(const gba_vid_t *v, uint32_t *row)
+{
+	const uint32_t t = v->tint;
+	if (t) gba_scale_row_to565_tint(row, t);
+	else gba_scale_row_to565(row);
+}
+
+// core0, each frame: the tint for the rows drawn from now on (gpu.h's
+// wash_out_level and active_warmth: the in-game menu and night_profile_tick
+// change them).
+static void gba_video_tint(void)
+{
+	gba_vid.tint = gba_scale_tint_word(wash_out_level, active_warmth);
+}
+
 // fb_ext's core1_run: render_loop calls it while the picture is up and the
 // menu is shut; it returns when core1 must go back (above).
 static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
@@ -291,11 +310,11 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
 		v->in_draw = false;
 		const uint32_t t1 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
 		v->core1_cyc += t1 - t0;
-		gba_scale_row_to565(row);
+		gba_video_to565(v, row);
 		v->conv_cyc += GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - t1;
 #else
 		gba_ppu_defer_step(g);
-		gba_scale_row_to565(row);
+		gba_video_to565(v, row);
 #endif
 		if (y == GBA_H - 1) {   // the frame is done: on screen now if the scanout is between pictures
 			const uint32_t save = spin_lock_blocking(v->lock);
@@ -338,7 +357,7 @@ static void gba_video_c0_step(gba_vid_t *v)
 	}
 	uint32_t *const row = (uint32_t *)gba_frame_row(g, y);
 	gba_ppu_defer_step(g);
-	gba_scale_row_to565(row);
+	gba_video_to565(v, row);
 	if (y == GBA_H - 1) v->back_ready = true;   // shown once core1 is back (gba_pic_edge)
 }
 

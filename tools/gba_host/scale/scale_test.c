@@ -11,6 +11,12 @@
  *     on screen at each phase (max/min; 1.00 = steady) and how far its centre
  *     moves per step (min..max output pixels; 1.33 each = smooth).
  *  3. --out DIR: each frame in each mode as 320x213 PPMs, to look at.
+ *  4. Wash-out / night warmth (gba_scale_row_to565_tint), every BGR555 colour
+ *     at every wash level and warmth: the warmth-only fast path == the
+ *     per-pixel sums, tint 0 == the plain conversion, and within a colour
+ *     step of gpu.h's washed_desaturate_level (R/B 1 of 31, G 2 of 63).
+ *     With --out, also each frame converted with TINTS[] and area-scaled
+ *     (<frame>_tint<word>.565), for run.sh's compare with the M33 build.
  *
  * usage: scale_test [--out DIR] FRAME.ppm...    (240x160 P6, gba_host `shot`)
  * exit 0 = all pass. */
@@ -70,6 +76,68 @@ static void scale_all(void) {
 	for (int m = 0; m < GBA_SCALE_MODES; ++m)
 		for (uint32_t oy = 0; oy < OH; ++oy)
 			gba_scale_line(out32[m] + oy * (OW / 2), fb565, oy, (uint32_t) m);
+}
+
+/* run.sh builds the M33 harness with these same words (-DTINT=) */
+static const uint32_t TINTS[][2] = { { 0, 96 }, { 128, 96 } };   /* { wash level, warmth } */
+
+/* the frame in src, converted with tint t and area-scaled, into out32[0] */
+static void scale_tint(uint32_t t) {
+	memcpy(fb565_32, src32, sizeof src32);
+	for (int y = 0; y < GBA_H; ++y) gba_scale_row_to565_tint(fb565_32 + y * (GBA_W / 2), t);
+	for (uint32_t oy = 0; oy < OH; ++oy) gba_scale_line(out32[0] + oy * (OW / 2), fb565, oy, GBA_SCALE_AREA);
+}
+
+/* gpu.h's wash-out + warmth (washed_desaturate_level) on a BGR555 colour, as
+ * GB applies it to its palette: to 8 bits, wash, warm, to RGB565 */
+static uint16_t tint_ref(uint16_t c, uint32_t level, uint32_t warmth) {
+	uint32_t r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+	r = r << 3 | r >> 2, g = g << 3 | g >> 2, b = b << 3 | b >> 2;
+	if (level) {
+		const uint32_t grey = (r + g + b) / 3;
+		r = (r * (255 - level) + grey * level) / 255;
+		g = (g * (255 - level) + grey * level) / 255;
+		b = (b * (255 - level) + grey * level) / 255;
+	}
+	if (warmth) {
+		const uint32_t w = warmth >> 2;
+		r = r + w > 255 ? 255 : r + w;
+		b = b > w ? b - w : 0;
+	}
+	return (uint16_t) ((r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3);
+}
+
+/* section 4; returns failures */
+static int check_tint(void) {
+	static uint32_t row[GBA_W / 2];
+	uint16_t *const p = (uint16_t *) row;
+	int fast_bad = 0, id_bad = 0, word_bad = 0, emax[3] = { 0, 0, 0 };
+	for (uint32_t c = 0; c < 32768; ++c)
+		id_bad += gba_scale_tint1(c, 256, 0, 0) != (gba_scale_565x2(c, 0x07C007C0u) & 0xFFFFu);
+	for (uint32_t warmth = 0; warmth < 256; ++warmth)
+		for (uint32_t level = 0; level < 256; ++level) {
+			const uint32_t t = gba_scale_tint_word(level, warmth), kg = t & 0xFFu;
+			if (!t) { word_bad += warmth >= 4 || level >= 2; continue; }   /* 0 only when it changes nothing */
+			for (uint32_t base = 0; base < 32768; base += GBA_W) {
+				for (int i = 0; i < GBA_W; ++i) p[i] = (uint16_t) (base + (uint32_t) i);
+				gba_scale_row_to565_tint(row, t);
+				for (int i = 0; i < GBA_W; ++i) {
+					const uint16_t c = (uint16_t) (base + (uint32_t) i);
+					const uint16_t one = (uint16_t) gba_scale_tint1(c, 256 - 3 * kg, kg, (int32_t) (t >> 8));
+					fast_bad += one != p[i];
+					const uint16_t rf = tint_ref(c, level, warmth);
+					const int e[3] = { abs((p[i] >> 11) - (rf >> 11)), abs(((p[i] >> 5) & 63) - ((rf >> 5) & 63)),
+					                   abs((p[i] & 31) - (rf & 31)) };
+					for (int k = 0; k < 3; ++k)
+						if (e[k] > emax[k]) emax[k] = e[k];
+				}
+			}
+		}
+	const int ref_bad = emax[0] > 1 || emax[1] > 2 || emax[2] > 1;
+	printf("%s tint: fast path %s, tint 0 %s, word %s; vs gpu.h max error R %d/31 G %d/63 B %d/31\n",
+	       fast_bad || id_bad || word_bad || ref_bad ? "FAIL" : "PASS", fast_bad ? "DIFFERS" : "== per pixel",
+	       id_bad ? "DIFFERS" : "== plain", word_bad ? "0 while on" : "ok", emax[0], emax[1], emax[2]);
+	return fast_bad || id_bad || word_bad || ref_bad;
 }
 
 /* how much of source pixel s (0..n_src-1) output pixel o covers, 4:3 */
@@ -188,6 +256,19 @@ int main(int argc, char **argv) {
 				if (f) { fwrite(out32[m], 1, sizeof out32[m], f); fclose(f); }
 			}
 		}
+		if (outdir) {   /* tinted (section 4), after the modes: scale_tint takes out32[0] */
+			const char *base = strrchr(argv[i], '/');
+			base = base ? base + 1 : argv[i];
+			for (size_t k = 0; k < sizeof TINTS / sizeof TINTS[0]; ++k) {
+				const uint32_t t = gba_scale_tint_word(TINTS[k][0], TINTS[k][1]);
+				scale_tint(t);
+				char path[1024];
+				snprintf(path, sizeof path, "%s/%.*s_tint%lu.565", outdir, (int) (strlen(base) - 4), base,
+				         (unsigned long) t);
+				FILE *f = fopen(path, "wb");
+				if (f) { fwrite(out32[0], 1, sizeof out32[0], f); fclose(f); }
+			}
+		}
 		++frames;
 	}
 	if (frames) {
@@ -227,6 +308,7 @@ int main(int argc, char **argv) {
 			fail |= !ok;
 		}
 	}
+	fail |= check_tint();
 	printf(fail ? "SCALE FAILED\n" : "SCALE ALL PASS\n");
 	return fail;
 }

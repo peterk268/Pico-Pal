@@ -90,6 +90,76 @@ static void __attribute__((noinline)) GBA_HOT(gba_scale_row_to565)(uint32_t *r) 
 	}
 }
 
+/* The shell's wash-out and night warmth (gpu.h washed_desaturate_level, which
+ * GB and GG bake into their palettes) for a picture with no palette to bake
+ * into: per pixel, in the conversion, only while one of them is on.
+ *   tint = kg | wq << 8 (gba_scale_tint_word):
+ *   c' = (c (256 - 3 kg) + (r + g + b) kg) / 256    kg = 256 L / 765, so L = 255
+ *        is grey and a grey stays itself, as gpu.h's (c (255 - L) + grey L) / 255
+ *   red + wq, blue - wq, clamped                   wq = (warmth / 4) / 8 of a
+ *        5-bit step, as gpu.h adds warmth / 4 to the 8-bit channel
+ * in 5-bit channels with 8 fraction bits. Green comes out as the plain
+ * conversion's does (g5 << 1), so tint 0 here == gba_scale_row_to565. */
+GBA_SCALE_INLINE uint32_t gba_scale_tint_word(uint32_t wash_level, uint32_t warmth) {
+	return (wash_level * 256u + 382u) / 765u | ((warmth >> 2) * 32u) << 8;
+}
+
+GBA_SCALE_INLINE int32_t gba_scale_sat5(int32_t v) {
+#if defined(__ARM_FEATURE_SAT) && __ARM_FEATURE_SAT
+	return (int32_t) __builtin_arm_usat(v, 5);
+#else
+	return v < 0 ? 0 : v > 31 ? 31 : v;
+#endif
+}
+
+GBA_SCALE_INLINE uint32_t gba_scale_tint1(uint32_t c, uint32_t ka, uint32_t kg, int32_t wq) {
+	const uint32_t r = c & 31u, g = (c >> 5) & 31u, b = (c >> 10) & 31u;
+	const uint32_t s = (r + g + b) * kg;
+	const int32_t rr = (int32_t) (r * ka + s) + wq, bb = (int32_t) (b * ka + s) - wq;
+	return (uint32_t) gba_scale_sat5(rr >> 8) << 11 | ((g * ka + s) >> 7) << 5 | (uint32_t) gba_scale_sat5(bb >> 8);
+}
+
+/* Saturating halfword add / subtract (UQADD16 / UQSUB16 on the M33) */
+GBA_SCALE_INLINE uint32_t gba_scale_uqadd16(uint32_t a, uint32_t b) {
+#if defined(__ARM_FEATURE_SIMD32) && __ARM_FEATURE_SIMD32
+	return __builtin_arm_uqadd16(a, b);
+#else
+	const uint32_t lo = (a & 0xFFFFu) + (b & 0xFFFFu), hi = (a >> 16) + (b >> 16);
+	return (lo > 0xFFFFu ? 0xFFFFu : lo) | (hi > 0xFFFFu ? 0xFFFFu : hi) << 16;
+#endif
+}
+GBA_SCALE_INLINE uint32_t gba_scale_uqsub16(uint32_t a, uint32_t b) {
+#if defined(__ARM_FEATURE_SIMD32) && __ARM_FEATURE_SIMD32
+	return __builtin_arm_uqsub16(a, b);
+#else
+	const uint32_t al = a & 0xFFFFu, bl = b & 0xFFFFu, ah = a >> 16, bh = b >> 16;
+	return (al > bl ? al - bl : 0) | (ah > bh ? ah - bh : 0) << 16;
+#endif
+}
+
+/* gba_scale_row_to565 with the tint above (tint != 0). Warmth alone (kg 0,
+ * the usual night) takes two pixels a word: red + wq / 256 rounded down, blue
+ * - wq / 256 rounded up, as the per-pixel sums give (~3x cheaper). */
+static void __attribute__((noinline)) GBA_HOT(gba_scale_row_to565_tint)(uint32_t *r, uint32_t tint) {
+	const uint32_t kg = tint & 0xFFu, ka = 256u - 3u * kg;
+	const int32_t wq = (int32_t) (tint >> 8);
+	if (kg == 0) {
+		uint32_t g7c0 = 0x07C007C0u;
+		GBA_SCALE_REG(g7c0);
+		const uint32_t dr = ((uint32_t) wq >> 8) * 0x08000800u, db = (((uint32_t) wq + 255u) >> 8) * 0x00010001u;
+		for (uint32_t *end = r + GBA_W / 2; r < end; r++) {
+			const uint32_t w = gba_scale_565x2(*r, g7c0);
+			*r = (w & g7c0) | (gba_scale_uqadd16(w & 0xF800F800u, dr) & 0xF800F800u) |
+			     gba_scale_uqsub16(w & 0x001F001Fu, db);
+		}
+		return;
+	}
+	for (uint32_t *end = r + GBA_W / 2; r < end; r++) {
+		const uint32_t w = *r;
+		*r = gba_scale_tint1(w & 0xFFFFu, ka, kg, wq) | gba_scale_tint1(w >> 16, ka, kg, wq) << 16;
+	}
+}
+
 /* One RGB565 row (GBA_W / 2 words) -> one 320-pixel line (GBA_SCALE_OUT_W / 2
  * words). Per pass, 6 source pixels a b c d e f (3 words) -> 8 out (4 words). */
 
