@@ -508,18 +508,47 @@ static void gba_audio_stop(void)
 	gba_audio_ok = false;
 }
 
+// ---------------------------------------------------------------- the tone
+// Emerald mixes its music at 13,379 Hz, 8-bit, and the hardware holds each
+// sample until the next: every step leaves images of the music from 6.7 kHz
+// up, flat at ~-23.5 dB a band to 22 kHz in the intro (docs/gba-emerald.md,
+// run 28). A real GBA's speaker and output stage softened them; the DAC and
+// headphones played them as a ringing, metallic layer, and they ate SBC's bits
+// over BT. A 4th-order Butterworth low-pass at 8 kHz (the user's pick of four
+// on A/B files: "A just sounds very ringy") takes them out: -0.7 dB at 6.7 kHz
+// (the samples hold nothing higher), -27.5 dB at 13.4 kHz. Output only: the
+// machine, its states and the host checks never see it. Float, two biquads a
+// channel (transposed direct form II), ~0.13 ms of core0 a frame.
+static const float gba_lp_sos[2][5] = {   // b0 b1 b2 a1 a2, fs = GBA_AUDIO_HZ
+	{ 0.034236724f, 0.068473447f, 0.034236724f, -0.453687427f, 0.087197093f },
+	{ 1.000000000f, 2.000000000f, 1.000000000f, -0.619244890f, 0.483931897f },
+};
+static float gba_lp_z[2][2][2] GBA_BSS(gba_lp_z);   // [channel: 0 left, 1 right][stage][z1, z2]
+
+static inline int16_t gba_lp(float x, float (*z)[2])
+{
+	for (int k = 0; k < 2; k++) {
+		const float *c = gba_lp_sos[k];
+		const float y = c[0] * x + z[k][0];
+		z[k][0] = c[1] * x - c[3] * y + z[k][1];
+		z[k][1] = c[2] * x - c[4] * y;
+		x = y;
+	}
+	return (int16_t)(x > 32767.0f ? 32767 : x < -32768.0f ? -32768 : (int32_t)x);
+}
+
 // n stereo samples into a chunk: the APU's pairs are (right, left) (SOUNDCNT
 // bit order), the DAC takes (left, right).
 static void gba_audio_fill(uint32_t *d, const int16_t *s, uint32_t n)
 {
 #if I2S_DMA_WORDS_PER_FRAME == 2
 	for (uint32_t i = 0; i < n; i++) {   // 32-bit I2S: one word per channel
-		d[2 * i] = (uint32_t)((int32_t)s[2 * i + 1] << 16);
-		d[2 * i + 1] = (uint32_t)((int32_t)s[2 * i] << 16);
+		d[2 * i] = (uint32_t)((int32_t)gba_lp(s[2 * i + 1], gba_lp_z[0]) << 16);
+		d[2 * i + 1] = (uint32_t)((int32_t)gba_lp(s[2 * i], gba_lp_z[1]) << 16);
 	}
 #else
 	for (uint32_t i = 0; i < n; i++)     // 16-bit I2S: left in the low half
-		d[i] = (uint16_t)s[2 * i + 1] | ((uint32_t)(uint16_t)s[2 * i] << 16);
+		d[i] = (uint16_t)gba_lp(s[2 * i + 1], gba_lp_z[0]) | ((uint32_t)(uint16_t)gba_lp(s[2 * i], gba_lp_z[1]) << 16);
 #endif
 }
 
@@ -661,9 +690,9 @@ static void gba_core_audio_render(int16_t *stereo)
 	gba_t *g = gba_g;
 	if (!gba_fskip) g->apu.synth = 1;
 	const int16_t *s = g->apu.buf;
-	for (uint32_t i = 0; i < AUDIO_SAMPLES; i++) {
-		stereo[2 * i] = s[2 * i + 1];
-		stereo[2 * i + 1] = s[2 * i];
+	for (uint32_t i = 0; i < AUDIO_SAMPLES; i++) {   // the same low-pass as the DAC's (gba_lp)
+		stereo[2 * i] = gba_lp(s[2 * i + 1], gba_lp_z[0]);
+		stereo[2 * i + 1] = gba_lp(s[2 * i], gba_lp_z[1]);
 	}
 }
 

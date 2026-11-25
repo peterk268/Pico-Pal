@@ -3089,3 +3089,59 @@ u it was mostly fine".
   `gba_bt_next` by the measured fill (`s_bt_free_est`) instead, so a low ring
   pulls the beat forward hard.
 - **Next (user):** the BT audio itself sounds poor. Look into that.
+
+### Run 28 (2026-11-25): an 8 kHz low-pass on GBA sound (`build/gba_run28`, `BOARD_REV_6 1`)
+**The complaint:** Emerald sounds "low bitrate" on the speaker, wired
+headphones and BT alike. GB over the same BT headphones sounds great.
+
+**The cause:** Emerald's m4a engine mixes its music in software at
+**13,379 Hz, 8-bit**. The FIFO holds each sample until the next, and every
+step leaves images of the music above 6.7 kHz.
+- Measured on the host render (`gba_host … title.script --wav`, intro +
+  Birch, 27.7 s): the energy above 6.7 kHz is **flat at ~−23.5 dB a band
+  all the way to 22 kHz**. Real content would roll off; this is images
+  and noise.
+- A real GBA's speaker and output stage softened it. A good DAC and
+  headphones play it as a ringing, metallic layer.
+- **Over BT it costs twice:** SBC spends its bits on that layer. An SBC
+  round trip (ffmpeg, 328 kbps) gave 35.5 dB SNR below 7 kHz as sent,
+  42.7 dB with the images filtered.
+- The APU's own resolution is not the problem: it is at least as fine as
+  the GBA's 9-bit output.
+
+**The pick:** the user compared four renders (as today; 4th-order
+Butterworth low-pass at 10 / 8 / 6.5 kHz) and chose **8 kHz**: "going back
+to A just sounds very ringy and high harmonics".
+
+| Render | 6.7–10 kHz | 10–13.4 kHz | 13.4–22 kHz |
+|---|---|---|---|
+| As today | −23.5 dB | −23.4 dB | −24.2 dB |
+| **8 kHz (chosen)** | **−27.5 dB** | **−40.6 dB** | **−60.1 dB** |
+
+Below 6.7 kHz the change is 0.0 dB. The samples hold nothing higher than
+that anyway.
+
+**The code (`gba_core.h`, "the tone"):**
+- `gba_lp`: two float biquads a channel (transposed direct form II),
+  designed at `GBA_AUDIO_HZ` = 44,080. Response: −0.7 dB at 6.7 kHz,
+  −3 dB at 8 kHz, −27.5 dB at 13.4 kHz.
+- Applied in `gba_audio_fill` (the DAC queue) and `gba_core_audio_render`
+  (BT), so both paths sound the same.
+- **Output only:** `apu.buf`, the machine, save states and the host gate
+  are untouched. Old `.sta` files load as before.
+- State: 32 B in GBA's state slice (58,208 of 58,224, **16 B left**). Code
+  slice unchanged (the filter is core0 flash code, all FPU, ~0.13 ms a
+  frame).
+
+**Not fixed, by design:** the 8-bit, 13 kHz grain inside the music. That is
+how Emerald mixes. The known fix is a "high-quality mixer": patch the
+m4a engine to mix at 26,758 or 31,536 Hz. It would need a new
+`emerald.pp`, more core0 time and a check of the PCM buffer sizes, so it
+is left for later.
+
+**On hardware (run 28), check:**
+1. Speaker, wired headphones and BT: the ringing / metallic top is gone,
+   and it sounds like the C file.
+2. Nothing else changed: `[GBA]` line fps and underruns as in run 27.
+3. Turbo stays silent and Battery Saving stays silent. Sound comes back
+   after both.
