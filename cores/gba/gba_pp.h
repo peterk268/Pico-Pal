@@ -25,9 +25,10 @@
 #include "gba_rec.h"
 
 #define GBA_PP_MAGIC   0x4D455050u   /* "PPEM" */
-#define GBA_PP_VERSION 4   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
+#define GBA_PP_VERSION 5   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
                             * 3: twait_pc (the timer wait, gba.h);
-                            * 4: fprog_pc (the flash program loop, gba.h) */
+                            * 4: fprog_pc (the flash program loop, gba.h);
+                            * 5: mix_pc (the music mixer, gba.h) */
 #define GBA_PP_HDR     512u
 #define GBA_PP_CKPT_ONLY 0x80000000u /* dispatch-hash key flag */
 
@@ -49,6 +50,7 @@ typedef struct {
 	uint32_t idle_pc;
 	uint32_t twait_pc;      /* the timer wait's head (gba.h): an interpreter stub, 0 = none */
 	uint32_t fprog_pc;      /* the flash program loop's head (gba.h): an interpreter stub, 0 = none */
+	uint32_t mix_pc;        /* the music mixer's entry (gba.h): an interpreter stub, 0 = none */
 	uint32_t nseg;
 	gba_pp_seg_t seg[REC_MAX_SEG];
 	uint32_t rom_len[16];   /* the ROM's stored chunks (gba_rom_map_t), whole 64 KB pages */

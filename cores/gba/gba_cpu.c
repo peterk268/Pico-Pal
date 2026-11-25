@@ -922,6 +922,12 @@ static uint64_t fprog_ins[4] GBA_BSS(fprog_ins);             /* the instruction 
 static uint32_t fprog_rem GBA_BSS(fprog_rem), fprog_dest GBA_BSS(fprog_dest), fprog_src GBA_BSS(fprog_src);   /* and where */
 static uint64_t fprog_bytes GBA_BSS(fprog_bytes);            /* bytes programmed here (stats) */
 
+/* gba.h mix_pc (the music mixer's stub lives in gba_mix.c): here, next to
+ * fprog_pc, so the interpreter's loop tests it as a plain load */
+static uint32_t mix_pc GBA_BSS(mix_pc);
+void gba_set_mix_pc(uint32_t pc) { mix_pc = pc & ~1u; }
+uint32_t gba_get_mix_pc(void) { return mix_pc; }
+
 void gba_set_fprog_pc(uint32_t pc) {
 	fprog_pc = pc & ~1u;
 	fprog_lap = 0;
@@ -1025,6 +1031,7 @@ static int __attribute__((noinline)) cpu_stub(gba_t *g, uint32_t pc) {
 		twait(g);
 		return 0;
 	}
+	if (pc == mix_pc) return gba_mix_stub(g);   /* the music mixer (gba_mix.c) */
 	return fprog(g);
 }
 
@@ -1052,7 +1059,7 @@ int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 					break;
 				}
 				g->idle_waited = 0;
-			} else if (pc && (pc == g->twait_pc || pc == fprog_pc) && thumb) {
+			} else if (pc && (pc == g->twait_pc || pc == fprog_pc || pc == mix_pc) && thumb) {
 				if (cpu_stub(g, pc)) continue;   /* the loops run here, never native */
 			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
 				g->want_native = 1;

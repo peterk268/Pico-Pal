@@ -24,6 +24,6 @@ cc -O2 -std=gnu11 -DGBA_HOST -Wall -Wextra -Wno-unused-parameter $SAN \
    "$ROOT/tools/gba_host/gba_host.c" "$ROOT/tools/gba_host/gba_rec_uc.c" \
    "$ROOT/cores/gba/gba_cpu.c" "$ROOT/cores/gba/gba_mem.c" "$ROOT/cores/gba/gba_io.c" \
    "$ROOT/cores/gba/gba_bios.c" "$ROOT/cores/gba/gba_ppu.c" "$ROOT/cores/gba/gba_cart.c" \
-   "$ROOT/cores/gba/gba_recipe.c" "$ROOT/cores/gba/gba_rec.c" "$ROOT/cores/gba/gba_rt.c" "$ROOT/cores/gba/gba_pp.c" "$ROOT/cores/gba/gba_state.c" "$ROOT/cores/gba/gba_apu.c" \
+   "$ROOT/cores/gba/gba_recipe.c" "$ROOT/cores/gba/gba_rec.c" "$ROOT/cores/gba/gba_rt.c" "$ROOT/cores/gba/gba_pp.c" "$ROOT/cores/gba/gba_state.c" "$ROOT/cores/gba/gba_apu.c" "$ROOT/cores/gba/gba_mix.c" \
    -L"$UC/lib" -lunicorn -Wl,-rpath,"$UC/lib" -lm
 echo "built $OUT"

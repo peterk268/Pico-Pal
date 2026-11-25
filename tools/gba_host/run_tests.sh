@@ -180,6 +180,54 @@ for s in title battle; do
 	fi
 done
 
+# the music mixer stub (cores/gba/gba_mix.c, gba.h mix_pc): at every entry the
+# model runs on a copy, the real SoundMainRAM runs, and the channels it leaves
+# and the cycles it costs must be the model's, exactly. Fuzzed: the channels
+# scrambled before each run, so the reversed, compressed and looped paths the
+# scripts never reach run too.
+for s in title battle fuzz; do
+	if [ $s = fuzz ]; then
+		out=$(GBA_HOST_MIX_CHECK=1 GBA_HOST_MIX_FUZZ=1 "$BIN" "$ROM" "$HERE/newgame.script" 2> /dev/null | grep '^mix check')
+	else
+		out=$(GBA_HOST_MIX_CHECK=1 "$BIN" "$ROM" "$HERE/$s.script" 2> /dev/null | grep '^mix check')
+	fi
+	runs=$(echo "$out" | sed -n 's/^mix check: \([0-9]*\) runs.*/\1/p')
+	chx=$(echo "$out" | sed -n 's/.*channels exact in \([0-9]*\),.*/\1/p')
+	cyx=$(echo "$out" | sed -n 's/.*cycles exact in \([0-9]*\) .*/\1/p')
+	if [ "${runs:-0}" -gt 1000 ] && [ "$runs" = "$chx" ] && [ "$runs" = "$cyx" ]; then
+		echo "PASS mix ($s): $runs mixer runs, channels and cycles exactly the real mixer's ($(echo "$out" | sed -n 's/.*), \(.*\)/\1/p'))"
+	else
+		echo "FAIL mix ($s): ${out:-no check output}"; fail=1
+	fi
+done
+# ...and with the stub on (as on the device: the game's mixer never runs), the
+# device image plays the same game: every frame's picture as recorded
+mixon() { # name script [extra args]
+	local want got
+	GBA_HOST_MIX=1 "$BIN" "$ROM" "$2" --pp "$PP" --fbhash "$TMP/mixon_$1.fb" "${@:3}" > "$TMP/mixon_$1.txt" 2> /dev/null
+	want=$(awk -v n="$1" '$1 == n { print $2 }' "$HERE/ppu_frames.sha1")
+	got=$(shasum < "$TMP/mixon_$1.fb" | cut -c1-40)
+	runs=$(sed -n 's/^mixer stub: \([0-9]*\) runs.*/\1/p' "$TMP/mixon_$1.txt")
+	if [ -n "$want" ] && [ "$want" = "$got" ] && [ "${runs:-0}" -gt 0 ]; then
+		echo "PASS mix-on $1: $(wc -l < "$TMP/mixon_$1.fb" | tr -d ' ') frames pixel-identical with the game's mixer stubbed ($runs runs)"
+	else
+		echo "FAIL mix-on $1: pictures $got, expected ${want:-<none>}; stub runs ${runs:-0}"; fail=1
+	fi
+}
+mixon boot "$HERE/boot.script"
+SAV="$ROOT/Pokemon - Emerald Version.sav"
+if [ -f "$SAV" ] && [ "$(od -An -tx1 -N1 -j 4084 "$SAV" | tr -d ' ')" != "ff" ]; then
+	mixon battle "$HERE/battle.script" --sav "$SAV"
+	mixon continue "$HERE/continue.script" --sav "$SAV"
+	sed "s#tools/gba_host/out/save_chip.bin#$TMP/chip_mixon.bin#" "$HERE/save.script" > "$TMP/save_mixon.script"
+	mixon save "$TMP/save_mixon.script" --sav "$SAV"
+	if [ -s "$TMP/chip_mixon.bin" ] && [ -s "$TMP/chip_real.bin" ] && cmp -s "$TMP/chip_mixon.bin" "$TMP/chip_real.bin"; then
+		echo "PASS mix-on save chip: an in-game SAVE writes the same bytes with the game's mixer stubbed"
+	else
+		echo "FAIL mix-on save chip: differs from the real run's"; fail=1
+	fi
+fi
+
 REF="$ROOT/tools/gba_recipe/out"
 if [ -f "$REF/ng_12.ppm" ]; then
 	"$BIN" "$ROM" "$HERE/newgame.script" > /dev/null 2>&1
