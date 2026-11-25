@@ -145,6 +145,7 @@ typedef struct {
 	uint32_t helper[REC_H_COUNT];    /* run addresses of the helpers */
 	uint32_t idle_pc;                /* handed to the interpreter (idle-loop halt) */
 	uint32_t twait_pc;               /* handed to the interpreter (timer wait, gba.h) */
+	uint32_t fprog_pc;               /* handed to the interpreter (flash program loop, gba.h) */
 
 	/* outputs */
 	uint8_t *code;

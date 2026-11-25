@@ -2804,3 +2804,66 @@ the same frames standing still):
   host save script (state hashes after the save). Adding the RAM poll
   routine's ROM source to the recipe would remove the misses alone.
   - Either way it needs a new `emerald.pp`: one ~1 min first launch.
+
+### Run 24 (2026-11-25): the in-game SAVE at full speed (`fprog`, `build/gba_run24`)
+Built on run 23 (the `render_loop` race fix). Needs a new **`emerald.pp`
+(v4)**. The picker says "emerald.pp: rebuild it" until it's on the card, and
+the first launch then rewrites the flash slot (~1 min, dark).
+
+**The stub (`cores/gba/gba_cpu.c`, `fprog`; gba.h `fprog_pc` = `0x082E212E`).**
+- It sits at the head of `ProgramFlashSector_MX`'s byte loop. After the
+  first byte, each iteration leaves the machine as the one before did. Only
+  the byte, `src` (r7), `dest` (r4) and `gFlashNumRemainingBytes` move on.
+- **Timing a lap:** two arrivals one byte apart in the same slice, so no
+  event, IRQ or DMA stall falls inside. The cost (cycles, and instructions by
+  kind) has to be measured twice.
+- **Then:** the following iterations up to the slice's end are done in C.
+  - Each byte goes through the chip's own command sequence
+    (`gba_flash_write` AA 55 A0 + byte).
+  - Each one is charged the measured cost.
+  - The last runs past the slice's end, as native blocks do (`cycle_debt`).
+- **Always real:** each sector's first iterations (until timed) and its last
+  byte.
+- **It checks the code first:** the loop head's and `ProgramByte`'s
+  halfwords, their literals, `WaitForFlashWrite` = the MX routine, and that
+  r6 points at the count. Anything else and the real loop runs.
+- **Not exact like `twait`.** An event or IRQ due mid-iteration lands up to
+  one iteration late, at the head. r1–r3/r12 (dead there) keep the last real
+  iteration's values.
+- **Where it lives:** the stub's state is core statics (`GBA_BSS`), not
+  `gba_t`, so existing save states keep loading. It is in flash: one call per
+  slice during a save. `twait` moved out of `GBA_HOT` too, behind the same
+  check (`cpu_stub`), since it is called once per batch of laps.
+
+**Checked on the PC** (Continue, START → SAVE → YES → YES, then walk; stub
+against `GBA_HOST_NO_FPROG=1`, the real loop):
+- The stub programs 57,311 of the 57,344 bytes. The **save chip is
+  byte-identical**.
+- **All 2,178 frames are pixel-identical**, through the save and after it.
+- After the save, registers, EWRAM, I/O, VRAM and the cycle count are
+  identical. The only difference: **87 bytes of IWRAM at
+  0x03007BC0–0x03007CDB, all below SP (0x03007DF4)**, stale stack no code
+  reads.
+- **On the device's path (`--pp`):** slow calls **1,241,917 → 152,828** and
+  recompiler misses **57,446 → 135**. That is what the same frames cost
+  standing still (155k / 74). Run 22 on hardware saved at ~22 fps, 66
+  underruns.
+- **The gate:** `tools/gba_host/save.script` is checked in every mode like
+  the other scripts (cross-mode hashes plus a new `ppu_frames.sha1` entry).
+  The `fprog` check runs it against the real loop: same save chip, same
+  pictures, and more than 50k bytes done by the stub. The harness gained a
+  `savout FILE` command, which writes the save chip out.
+
+**Sizes:** GBA code slice 44,824 → **44,104** (720 B free again; `twait`
+left it). State slice 58,064 → 58,168 of 58,224. Region and session heap
+unchanged from run 23.
+
+**On hardware (run 24), check:**
+1. Copy the new `emerald.pp` to `GBA/` (built by `run_tests.sh` into
+   `tools/gba_host/out/emerald.pp`, or by the command in gba_bench.h).
+   Launch: the first one is the slow, dark rewrite.
+2. In Emerald, SAVE from the start menu. The `[GBA]` line over the save
+   should stay near 59.5 fps with 0 underruns (run 22: 36 fps shown, 66
+   underruns). No crackle.
+3. Exit, relaunch, CONTINUE: the save is there. Save states made before this
+   run still load.

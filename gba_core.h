@@ -211,6 +211,9 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	if (!pp) goto out;
 	gba_idle_pc = pp->idle_pc;
 	gba_twait_pc = pp->twait_pc;
+	// the flash program loop (an in-game SAVE's bytes, gba.h): a core static
+	// in the state slice, zeroed above, so set here every session
+	gba_set_fprog_pc(pp->fprog_pc);
 
 	// 2. the machine, hottest first so it gets the SRAM. gba_t (IWRAM = the
 	// guest stack, palette, OAM, I/O) and the context are in the core's state

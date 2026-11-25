@@ -840,7 +840,8 @@ int gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb) {
  *    across one charged laps at the wrong cost. Anything else -- the first
  *    lap, a new slice, a return from an IRQ handler -- just records. */
 static const uint32_t twait_prescale[4] = { 1, 64, 256, 1024 };
-static void GBA_HOT(twait)(gba_t *g) {
+/* (flash, not GBA_HOT: once per batch of laps, ~270 a frame on CONTINUE) */
+static void twait(gba_t *g) {
 	if (gba_read16(g, g->twait_pc) != 0x8820 || gba_read16(g, g->twait_pc + 2) != 0x281F ||
 	    gba_read16(g, g->twait_pc + 4) != 0xD9FC) {
 		return;   /* not the loop this was written for */
@@ -877,6 +878,156 @@ static void GBA_HOT(twait)(gba_t *g) {
 	g->twait_v = v;
 }
 
+/* ---------------------------------------------------------------- flash program loop */
+/* gba.h, fprog_pc: Emerald's ProgramFlashSector_MX writes a 4 KB sector a byte
+ * at a time:
+ *     while (gFlashNumRemainingBytes > 0) {        <- fprog_pc, r6 = &that count
+ *         if (ProgramByte(src, dest)) break;          r7 = src, r4 = dest
+ *         gFlashNumRemainingBytes--; src++; dest++;
+ *     }
+ * ProgramByte sends the chip AA 55 A0 and the byte, then WaitForFlashWrite arms
+ * timer N as a timeout (IME, IE, IF, the timer's reload and control), polls
+ * the byte through a copy of ReadFlash1 on the stack, and disarms it. Our chip
+ * is done at once (one poll), so every iteration after the first leaves the
+ * machine as the one before did: the same I/O registers, timer, chip state
+ * and stack frame; only the byte, src, dest and the count move on. On the
+ * device each iteration is ~20 slow I/O and flash accesses plus a trip to the
+ * interpreter for the RAM poll: an in-game SAVE (14 sectors) ran at ~22 fps,
+ * with the sound starving, for ~4 s.
+ *
+ * Here, at the loop head: once an iteration has been timed (two arrivals one
+ * byte apart in the same slice, so no event, IRQ or DMA stall in it) and the
+ * same cost measured twice, the iterations up to the slice's end are done
+ * in C -- each byte through the chip's own command sequence, each charged the
+ * measured cycles and instructions -- the last one running past the end as
+ * native blocks do (cycle_debt). Then the slice ends at the head, events and
+ * IRQs are handled there, and the next slice carries on.
+ *
+ * Not exact like twait: an event or IRQ that would have landed mid-iteration
+ * lands up to one iteration (~a few hundred cycles) later, at the head, and
+ * r1-r3/r12 (dead at the head: ProgramByte's scratch) keep the last real
+ * iteration's values, which an IRQ in between pushes on its stack. The flash
+ * contents, the count, src, dest and every register the code reads are what
+ * the loop would leave. The first iterations of each sector (until timed) and
+ * its last byte always run for real. tools/gba_host/run_tests.sh checks it
+ * against the real loop (GBA_HOST_NO_FPROG=1): same flash contents after a
+ * save, the same game afterwards. */
+static uint32_t fprog_pc GBA_BSS(fprog_pc);
+static uint32_t fprog_lap GBA_BSS(fprog_lap);                /* an iteration's cycles (0: not timed) */
+static uint32_t fprog_lap_ins[4] GBA_BSS(fprog_lap_ins);     /* ...and instructions, as instr_where */
+static uint8_t  fprog_sure GBA_BSS(fprog_sure);              /* the same cost timed twice */
+static uint64_t fprog_t GBA_BSS(fprog_t);                    /* the last arrival: when (0: none), */
+static uint64_t fprog_slice GBA_BSS(fprog_slice);            /* in which slice, */
+static uint64_t fprog_ins[4] GBA_BSS(fprog_ins);             /* the instruction counts then, */
+static uint32_t fprog_rem GBA_BSS(fprog_rem), fprog_dest GBA_BSS(fprog_dest), fprog_src GBA_BSS(fprog_src);   /* and where */
+static uint64_t fprog_bytes GBA_BSS(fprog_bytes);            /* bytes programmed here (stats) */
+
+void gba_set_fprog_pc(uint32_t pc) {
+	fprog_pc = pc & ~1u;
+	fprog_lap = 0;
+	fprog_sure = 0;
+	fprog_t = 0;
+}
+uint32_t gba_get_fprog_pc(void) { return fprog_pc; }
+uint64_t gba_fprog_bytes(void) { return fprog_bytes; }
+
+/* the loop head and ProgramByte (0xBA before it) in US Emerald, and its literals */
+static const uint16_t fprog_head_code[11] = { 0x8830, 0x2800, 0xD007, 0x1C38, 0x1C21, 0xF7FF,
+                                              0xFF9C, 0x0400, 0x0C05, 0x2D00, 0xD0EF };
+static const uint16_t fprog_byte_code[22] = { 0xB510, 0x4C0A, 0x22AA, 0x7022, 0x4B09, 0x2255, 0x701A, 0x22A0,
+                                              0x7022, 0x7802, 0x700A, 0x4B07, 0x7802, 0x681B, 0x2001, 0xF005,
+                                              0xF823, 0x0400, 0x0C00, 0xBC10, 0xBC02, 0x4708 };
+#define FPROG_COUNT   0x03007858u   /* gFlashNumRemainingBytes */
+#define FPROG_WAITFN  0x03007848u   /* WaitForFlashWrite, the pointer ProgramByte calls */
+#define FPROG_WAIT_MX 0x082E1DFDu   /* ...= WaitForFlashWrite_Common (the MX chip's), Thumb */
+
+static int fprog_code_ok(gba_t *g) {
+	const uint32_t pc = fprog_pc, pb = fprog_pc - 0xBAu;
+	for (int i = 0; i < 11; ++i)
+		if (gba_read16(g, pc + 2u * (uint32_t) i) != fprog_head_code[i]) return 0;
+	for (int i = 0; i < 22; ++i)
+		if (gba_read16(g, pb + 2u * (uint32_t) i) != fprog_byte_code[i]) return 0;
+	return gba_read32(g, pb + 0x2Cu) == 0x0E005555u && gba_read32(g, pb + 0x30u) == 0x0E002AAAu &&
+	       gba_read32(g, pb + 0x34u) == FPROG_WAITFN && gba_read32(g, FPROG_WAITFN) == FPROG_WAIT_MX;
+}
+
+/* 1: it programmed bytes (the interpreter goes back to the checkpoint, where
+ * the slice ends or an IRQ is taken); 0: the real loop runs from here */
+static int fprog(gba_t *g) {
+	const uint32_t rem = gba_read16(g, FPROG_COUNT), dest = R[4], src = R[7];
+	const gba_flash_t *f = &g->flash_ctl;
+	if (R[6] != FPROG_COUNT || (dest >> 24) != 0x0Eu || (dest & 0xFFFu) + rem != 0x1000u || f->state ||
+	    f->id_mode || f->erase_armed || !fprog_code_ok(g)) {
+		fprog_t = 0;
+		return 0;
+	}
+	int32_t done = g->slice_len - g->run_budget;
+	uint64_t now = g->cycles + (uint64_t) done;
+	/* one byte on from the last arrival (a real iteration ran), or the same
+	 * place (bytes were done here, then the slice ended or an IRQ ran) */
+	const int next = fprog_t && rem + 1u == fprog_rem && dest == fprog_dest + 1u && src == fprog_src + 1u;
+	const int same = fprog_t && rem == fprog_rem && dest == fprog_dest && src == fprog_src;
+	if (next && fprog_slice == g->cycles) {   /* a whole real iteration in this slice: its cost */
+		const uint32_t lap = (uint32_t) (now - fprog_t);
+		uint32_t ins[4];
+		int eq = lap == fprog_lap;
+		for (int k = 0; k < 4; ++k) {
+			ins[k] = (uint32_t) (g->instr_where[k] - fprog_ins[k]);
+			eq = eq && ins[k] == fprog_lap_ins[k];
+		}
+		if (eq) {
+			fprog_sure = 1;
+		} else {
+			fprog_lap = lap;
+			for (int k = 0; k < 4; ++k) fprog_lap_ins[k] = ins[k];
+			fprog_sure = 0;
+		}
+	}
+	int did = 0;
+	if ((next || same) && fprog_sure && fprog_lap && rem > 1u && g->run_budget > 0 && !gba_irq_pending(g) &&
+	    !g->insn_hook) {
+		/* to the slice's end, the last one past it; never the sector's last byte */
+		uint32_t n = ((uint32_t) g->run_budget + fprog_lap - 1u) / fprog_lap;
+		if (n > rem - 1u) n = rem - 1u;
+		for (uint32_t i = 0; i < n; ++i) {
+			const uint8_t v = gba_read8(g, src + i);
+			gba_flash_write(g, 0x0E005555u, 0xAA);
+			gba_flash_write(g, 0x0E002AAAu, 0x55);
+			gba_flash_write(g, 0x0E005555u, 0xA0);
+			gba_flash_write(g, dest + i, v);
+		}
+		gba_write16(g, FPROG_COUNT, (uint16_t) (rem - n));
+		R[4] = dest + n;
+		R[7] = src + n;
+		g->run_budget -= (int32_t) (n * fprog_lap);
+		for (int k = 0; k < 4; ++k) {
+			g->instr_where[k] += (uint64_t) n * fprog_lap_ins[k];
+			g->instructions += (uint64_t) n * fprog_lap_ins[k];
+		}
+		fprog_bytes += n;
+		done = g->slice_len - g->run_budget;
+		now = g->cycles + (uint64_t) done;
+		did = 1;
+	}
+	fprog_t = now;   /* this arrival: when, in which slice, the counts, where */
+	fprog_slice = g->cycles;
+	for (int k = 0; k < 4; ++k) fprog_ins[k] = g->instr_where[k];
+	fprog_rem = did ? gba_read16(g, FPROG_COUNT) : rem;
+	fprog_dest = R[4];
+	fprog_src = R[7];
+	return did;
+}
+
+/* The interpreter's stubs (twait_pc, fprog_pc). Flash, not GBA_HOT: rare next
+ * to the instructions around them. 1 = go back to the checkpoint. */
+static int __attribute__((noinline)) cpu_stub(gba_t *g, uint32_t pc) {
+	if (pc == g->twait_pc) {
+		twait(g);
+		return 0;
+	}
+	return fprog(g);
+}
+
 int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 	(void) cycles;
 	for (;;) {
@@ -901,8 +1052,8 @@ int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 					break;
 				}
 				g->idle_waited = 0;
-			} else if (g->twait_pc && pc == g->twait_pc && thumb) {
-				twait(g);   /* the loop runs here, never native */
+			} else if (pc && (pc == g->twait_pc || pc == fprog_pc) && thumb) {
+				if (cpu_stub(g, pc)) continue;   /* the loops run here, never native */
 			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
 				g->want_native = 1;
 				break;
