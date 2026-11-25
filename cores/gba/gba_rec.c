@@ -410,7 +410,7 @@ static int direct_thumb_target(const ctx_t *c, uint32_t t) {
 	if (!INR(c->s, t)) return 0;
 	uint8_t f = c->flags[IDX(c->s, t)];
 	return (f & F_INSN) && (f & F_THUMB) && !(f & F_BLSUF) && t != c->r->idle_pc && t != c->r->twait_pc &&
-	       t != c->r->fprog_pc;
+	       t != c->r->fprog_pc && t != c->r->mix_pc;
 }
 
 static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in) {
@@ -1029,7 +1029,8 @@ static void emit_segment(ctx_t *c, const grange_t *rg, int nrg) {
 			++r->n_insn;
 			if (c->flags[i] & F_BLOCK) {
 				++r->n_blocks;
-				if (pc == r->idle_pc || (r->twait_pc && pc == r->twait_pc) || (r->fprog_pc && pc == r->fprog_pc)) {
+				if (pc == r->idle_pc || (r->twait_pc && pc == r->twait_pc) || (r->fprog_pc && pc == r->fprog_pc) ||
+				    (r->mix_pc && pc == r->mix_pc)) {
 					interp_stub(r, pc_t);
 					pc += step;
 					continue;
@@ -1101,6 +1102,7 @@ int gba_rec_translate(gba_rec_t *r) {
 		if (r->idle_pc) mark(&c, r->idle_pc, F_BLOCK | F_CKPT);
 		if (r->twait_pc) mark(&c, r->twait_pc, F_BLOCK | F_CKPT);
 		if (r->fprog_pc) mark(&c, r->fprog_pc, F_BLOCK | F_CKPT);
+		if (r->mix_pc) mark(&c, r->mix_pc, F_BLOCK | F_CKPT);
 		emit_segment(&c, rg, nrg);
 		for (uint32_t i = 0; i < n; ++i) {
 			uint8_t f = c.flags[i];

@@ -253,6 +253,129 @@ static void mp2k_check(void) {
 	}
 }
 
+/* GBA_HOST_MIX_CHECK=1: the music mixer stub (cores/gba/gba_mix.c) against
+ * the real SoundMainRAM. At every entry the model runs on a copy of the
+ * channels; then the real code runs (the interpreter, instruction by
+ * instruction: the stub stands aside while a hook is set) and the channels it
+ * leaves, and the cycles its instructions cost, must be the model's. */
+#define MIX_PC_EMERALD 0x03001AA8u
+#define MIX_LEN_EMERALD 0x704u
+static struct {
+	int active;
+	uint32_t sp0, si, pred, cost, n, cmp, rev;
+	uint8_t want[12 * 64];
+} mc;
+static uint64_t mc_runs, mc_ch_ok, mc_cy_ok, mc_cmp, mc_rev, mc_shown;
+static int64_t mc_cy_worst;
+/* GBA_HOST_MIX_FUZZ=1 (with the check): before each real run, scramble the
+ * channels -- type bits (reversed, fixed, compressed-or-not), status and
+ * envelope, counts, positions, pitch, reverb on/off, and wav swapped among
+ * real samples the game has played (cries are compressed) -- so every path
+ * of the mixer runs, reversed and looped ones too. The game's music is noise
+ * then; each frame must still match. */
+static uint32_t fz_seed = 12345, fz_wav[64], fz_nwav;
+static uint32_t fz_rand(void) { fz_seed = fz_seed * 1103515245u + 12345u; return fz_seed >> 8; }
+static void mixchk_fuzz(gba_t *gg, uint8_t *si) {
+	for (int i = 0; i < 12 && i < si[6]; ++i) {
+		uint8_t *ch = si + 0x50 + 64 * i;
+		const uint32_t w = mp2k_rd32(ch + 0x24);
+		if ((w >> 25) == 4 && fz_nwav < 64) {
+			int seen = 0;
+			for (uint32_t k = 0; k < fz_nwav; ++k) seen |= fz_wav[k] == w;
+			if (!seen) fz_wav[fz_nwav++] = w;
+		}
+	}
+	if (!fz_nwav) return;
+	for (int i = 0; i < 12 && i < si[6]; ++i) {
+		uint8_t *ch = si + 0x50 + 64 * i;
+		if (fz_rand() % 3) continue;
+		const uint32_t w = fz_wav[fz_rand() % fz_nwav];
+		const uint32_t size = gba_read32(gg, w + 12), ls = gba_read32(gg, w + 8);
+		const int loop = (gba_read8(gg, w + 3) & 0xC0) && ls < size;
+		static const uint8_t st[] = { 0x80, 0x83, 0xC0, 0x03, 0x02, 0x01, 0x00, 0x40, 0x04, 0x13, 0x12, 0x11, 0x53, 0x33, 0x23, 0x43 };
+		ch[0] = st[fz_rand() % sizeof st];
+		ch[1] = (uint8_t) ((fz_rand() & 0x38));           /* FIX / REV / CMP bits */
+		ch[2] = (uint8_t) fz_rand(), ch[3] = (uint8_t) fz_rand();
+		ch[4] = (uint8_t) fz_rand(), ch[5] = (uint8_t) fz_rand(), ch[6] = (uint8_t) fz_rand(), ch[7] = (uint8_t) fz_rand();
+		ch[9] = (uint8_t) fz_rand(), ch[0xC] = (uint8_t) (fz_rand() % 4 ? fz_rand() % 16 : 0);
+		ch[0xD] = (uint8_t) (fz_rand() % 4);
+		uint32_t cnt;
+		switch (fz_rand() % 6) {
+		case 0: cnt = 0; break;
+		case 1: cnt = 1 + fz_rand() % 8; break;
+		case 2: cnt = size; break;
+		default: cnt = size ? fz_rand() % size : 0;
+		}
+		const uint32_t freq = (uint32_t) (fz_rand() % 0x20000u) + 0x100u;
+		ch[0x20] = (uint8_t) freq, ch[0x21] = (uint8_t) (freq >> 8), ch[0x22] = (uint8_t) (freq >> 16), ch[0x23] = 0;
+		ch[0x24] = (uint8_t) w, ch[0x25] = (uint8_t) (w >> 8), ch[0x26] = (uint8_t) (w >> 16), ch[0x27] = (uint8_t) (w >> 24);
+		const uint32_t fw = fz_rand() & 0x7FFFFF;
+		ch[0x1C] = (uint8_t) fw, ch[0x1D] = (uint8_t) (fw >> 8), ch[0x1E] = (uint8_t) (fw >> 16), ch[0x1F] = 0;
+		if (ch[0] & 0x80) {   /* START: count is the start offset */
+			cnt = size ? fz_rand() % size : 0;
+		} else if (ch[1] & 0x30) {   /* Unk1 keeps an index / backwards pointer once SPECIAL: start fresh */
+			ch[0] = (uint8_t) ((ch[0] & ~0x20) | 0x80);
+			cnt = size ? fz_rand() % size : 0;
+		} else {   /* plain: a pointer inside the sample, count what's left */
+			const uint32_t pos = size ? fz_rand() % size : 0, cur = w + 16 + pos;
+			cnt = size - pos;
+			ch[0x28] = (uint8_t) cur, ch[0x29] = (uint8_t) (cur >> 8), ch[0x2A] = (uint8_t) (cur >> 16), ch[0x2B] = (uint8_t) (cur >> 24);
+		}
+		if (!loop) ch[0] &= (uint8_t) ~0x10;
+		ch[0x18] = (uint8_t) cnt, ch[0x19] = (uint8_t) (cnt >> 8), ch[0x1A] = (uint8_t) (cnt >> 16), ch[0x1B] = (uint8_t) (cnt >> 24);
+		ch[0x3C] = (uint8_t) fz_rand(), ch[0x3D] = (uint8_t) fz_rand(), ch[0x3E] = 0, ch[0x3F] = 0;
+	}
+}
+
+static void mixchk_hook(gba_t *gg, uint32_t pc_t, int c) {
+	const uint32_t pc = pc_t & ~1u;
+	const int in = pc >= MIX_PC_EMERALD && pc < MIX_PC_EMERALD + MIX_LEN_EMERALD;
+	if (!mc.active) {
+		if (pc_t != (MIX_PC_EMERALD | 1u) || gg->cpu.r[6] != 0x630) return;
+		const uint8_t *si = mp2k_ram(gg, gg->cpu.r[0]);   /* (the ldrb at the entry has run: it changes only r3) */
+		if (!si || ((gg->cpu.r[0] >> 24) != 3)) return;
+		if (getenv("GBA_HOST_MIX_FUZZ")) mixchk_fuzz(gg, (uint8_t *) si);
+		memcpy(mc.want, si + 0x50, sizeof mc.want);
+		mc.cmp = mc.rev = 0;
+		for (int i = 0; i < 12 && i < si[6]; ++i) {
+			const uint8_t *ch = si + 0x50 + 64 * i;
+			if ((ch[0] & 0xC7) && (ch[1] & 0x30)) {
+				if (gba_read16(gg, mp2k_rd32(ch + 0x24))) mc.cmp = 1; else mc.rev = 1;
+			}
+		}
+		mc.pred = gba_mix_model(gg, si, mc.want);
+		mc.cost = (uint32_t) c;
+		mc.sp0 = gg->cpu.r[13];
+		mc.si = gg->cpu.r[0];
+		mc.active = 1;
+		return;
+	}
+	if (!in) return;   /* an IRQ handler in between: not the mixer's */
+	mc.cost += (uint32_t) c;
+	const uint32_t nx = gg->cpu.next_pc;
+	if (nx >= MIX_PC_EMERALD && nx < MIX_PC_EMERALD + MIX_LEN_EMERALD) return;
+	/* the final bx r3: back in m4aSoundMain */
+	mc.active = 0;
+	uint8_t *si = (uint8_t *) mp2k_ram(gg, mc.si);
+	const int ch_ok = !memcmp(mc.want, si + 0x50, sizeof mc.want);
+	const int cy_ok = mc.pred == mc.cost;
+	++mc_runs;
+	mc_ch_ok += ch_ok;
+	mc_cy_ok += cy_ok;
+	mc_cmp += mc.cmp;
+	mc_rev += mc.rev;
+	const int64_t d = (int64_t) mc.pred - (int64_t) mc.cost;
+	if ((d < 0 ? -d : d) > (mc_cy_worst < 0 ? -mc_cy_worst : mc_cy_worst)) mc_cy_worst = d;
+	/* (the entry's first instruction reads reverb before the hook runs: flip it for the next run) */
+	if (getenv("GBA_HOST_MIX_FUZZ") && fz_rand() % 4 == 0) si[5] = (uint8_t) (fz_rand() % 3 ? 0 : 0x40);
+	if ((!ch_ok || !cy_ok) && mc_shown++ < 16) {
+		fprintf(stderr, "mix frame %llu: cycles model %u real %u", (unsigned long long) gg->frame, mc.pred, mc.cost);
+		for (int i = 0; i < 12 * 64; ++i)
+			if (mc.want[i] != si[0x50 + i]) fprintf(stderr, " [ch%d+%02x model %02x real %02x]", i / 64, i % 64, mc.want[i], si[0x50 + i]);
+		fprintf(stderr, "\n");
+	}
+}
+
 static void audio_frame(void) {
 	if (getenv("GBA_HOST_MP2K_CHECK")) mp2k_check();
 	if (mp2k_on) {
@@ -410,7 +533,7 @@ int main(int argc, char **argv) {
 			ppu_time = 1;
 			if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') ppu_time = atoi(argv[++i]);
 		}
-		else if (!strcmp(argv[i], "--mp2k")) mp2k_on = 1;
+		else if (!strcmp(argv[i], "--mp2k")) mp2k_on = 1;   /* (and the mixer stub, as on the device) */
 		else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
 			wav = fopen(argv[++i], "wb");
 			if (!wav) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
@@ -479,6 +602,14 @@ int main(int argc, char **argv) {
 	 * save made with it against GBA_HOST_NO_FPROG=1 (the real loop) */
 	if (!getenv("GBA_HOST_NO_FPROG")) {
 		gba_set_fprog_pc(0x082E212E);
+	}
+	/* SoundMainRAM's entry (SoundMainRAM_Buffer), gba.h mix_pc: in the .pp
+	 * always; the stub runs only with mix_on (--mp2k as on the device, or
+	 * GBA_HOST_MIX=1). GBA_HOST_MIX_CHECK=1 checks it against the real mixer. */
+	if (!getenv("GBA_HOST_NO_MIX")) {
+		gba_set_mix_pc(MIX_PC_EMERALD);
+		if (mp2k_on || getenv("GBA_HOST_MIX")) gba_set_mix_on(1);
+		if (getenv("GBA_HOST_MIX_CHECK") && !g->insn_hook) g->insn_hook = mixchk_hook;
 	}
 	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;
@@ -611,6 +742,12 @@ int main(int argc, char **argv) {
 		printf("ppu: %.1f us/frame on this host (%lu frames)\n", (double) ppu_ns / 1000.0 / (double) frames, frames);
 	if (ppu_skip) fb_flush();   /* the last drawn frame's picture */
 	if (fbhash) fclose(fbhash);
+	if (gba_mix_runs()) printf("mixer stub: %u runs (the game's mixer not run)\n", gba_mix_runs());
+	if (mc_runs)
+		printf("mix check: %llu runs, channels exact in %llu, cycles exact in %llu (worst %+lld), %llu with a "
+		       "compressed sample, %llu reversed\n",
+		       (unsigned long long) mc_runs, (unsigned long long) mc_ch_ok, (unsigned long long) mc_cy_ok,
+		       (long long) mc_cy_worst, (unsigned long long) mc_cmp, (unsigned long long) mc_rev);
 	if (chk_frames)
 		printf("mp2k check: %llu frames, %.2f%% of bytes exact, error %.1f dB, %llu frames over 5%% "
 		       "(%llu with a compressed sample, %llu reversed)\n",

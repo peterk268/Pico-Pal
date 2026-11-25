@@ -3352,3 +3352,81 @@ so the HLE didn't cause it.
    very slightly darker).
 3. Does the trainer-battle transition still stall? It isn't the HLE (run
    30: 376 us in that window).
+
+**Run 31 on hardware:** "seems good". `music` in quiet windows is 1.1–1.3 ms
+(run 30: 1.37–1.52 ms) and 1.6–1.8 ms in battle (run 30: 1.9–2.07 ms),
+about 0.2–0.3 ms less. The steady overworld frame is 8.2 ms (run 30:
+8.6 ms). One busy battle window still had 62 underruns. The transition
+stall is unchanged (max 151 ms, `music` 280 us in that window).
+
+### Run 32 (2026-11-25): the game's own mixer stubbed (`build/gba_run32`, `.pp` v5, `BOARD_REV_6 0`)
+**Why:** with the HLE playing the music, the game's mixer (`SoundMainRAM`,
+copied to IWRAM at `SoundMainRAM_Buffer` = 0x03001AA8) still ran every
+frame. That's about half of all guest instructions, and its output was
+muted.
+
+**How (`cores/gba/gba_mix.c`, gba.h `mix_pc`):**
+- **An interpreter stub at `SoundMainRAM_Buffer`, like `fprog`.** The `.pp`
+  (now **v5**) carries `mix_pc`: the native code exits there, and the
+  interpreter calls `gba_mix_stub`. It acts only while `mix_on` (the HLE
+  allocated: `gba_mp2k_begin`). Otherwise the real code runs, interpreting
+  only a few instructions before it's back to native code.
+- **`gba_mix_model` does what `SoundMainRAM` does to the channels, without
+  mixing:**
+  - the envelope (attack, decay, sustain, release, pseudo-echo) and the
+    status flags;
+  - each channel's `currentPointer`, `count`, `fw` and `xpi`, advanced
+    sample by sample through the same paths (fixed, interpolated,
+    `_Unk1`'s compressed and/or reversed, loops, run-outs). It follows the
+    asm's quirks: a plain one-shot that runs out keeps its old pointer; a
+    compressed one stores `count` 0.
+  - `pcmBuffer` and the DPCM decode buffer are left alone. Only the sound
+    DMA reads them, and DirectSound is muted.
+- **It charges the game the mixer's own time.** The model adds up the
+  interpreter's cost of every instruction the real code would run (the
+  native code charges the same). The stub charges that a slice at a time,
+  with `r6` = 'MIX0' and `r7` = cycles left, so events and IRQs land when
+  they would have and a save state mid-charge is exact. Then it runs the
+  epilogue (`ident` back, registers popped, `bx` to `m4aSoundMain`). The
+  game's timing doesn't move.
+- **Guards:** the IWRAM code must equal the ROM's `SoundMainRAM`
+  (0x082DF0E0, 0x704 B) byte for byte; `maxLines` must be 0 (Emerald's
+  `gMaxLines`, so there are no `VCOUNT` checks); `maxChans` ≤ 12.
+
+**Checked on the PC (`run_tests.sh`, ALL PASS):**
+- **`GBA_HOST_MIX_CHECK=1`:** at every entry the model runs on a copy, then
+  the real mixer runs. Channels and cycles must match exactly.
+  - title 1,654 runs and battle 4,763 runs (13 with a compressed cry):
+    **all exact**;
+  - **fuzzed** (`GBA_HOST_MIX_FUZZ=1`: channels scrambled before each run,
+    reverb flipped between runs), newgame: 17,584 runs, 1,526 with
+    compressed and 16,910 with reversed/special samples, **all exact**.
+- **With the stub on, through the device image:** boot, battle, continue
+  and save are **pixel-identical** to the recorded PPU output on every
+  frame, and an in-game SAVE writes the same save chip. newgame (17,586
+  frames) was also identical, checked by hand.
+- **`--mp2k` WAVs bit-identical to run 31** (title, battle).
+- **Work saved:** interpreter guest instructions per frame in battle fall
+  from 46.4k to 24.6k (−47%). The host's device-image run takes 42% less
+  time.
+- **Sizes:** GBA code slice 44,416 (GB's 44,824 still sets the region);
+  state slice 58,200 of 58,224. The stub and model are core0 flash.
+
+**On hardware (run 32), check:**
+1. **Copy `build/gba_run32/emerald.pp` to the card as `GBA/emerald.pp`**
+   (v5; the old one says "emerald.pp: rebuild it"). The first launch
+   rewrites the flash slot.
+2. The `[GBA]` line: `avg` frame time against run 31's (battle 9.6–12.4 ms),
+   and the underruns in a trainer battle. `stub N` should equal the frames
+   run.
+3. Music, cries, saving and Load State as in run 31.
+
+**Run 32 on hardware:** "seems good". It played through wild battles; the new
+`emerald.pp` flashed (46 of 1,406 sectors rewritten). `stub N` equals the
+frames run in every window, turbo included, so the game's mixer never ran.
+- Overworld `avg` is 8.3 ms (run 31: 8.2). Battle windows are 9.3–10.5 ms
+  (run 31: 9.6–12.4), but the sessions played different content, so the
+  saving isn't measurable from these windows.
+- Battle underruns are 23 / 17 / 6 (run 31: 62 / 11 / 18; run 30: 38–80).
+- The battle-transition stall is unchanged (max 154 ms, `music` 285 us in
+  that window).

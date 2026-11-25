@@ -465,6 +465,20 @@ int  gba_cpu_is_checkpoint(const gba_t *g, uint32_t pc, int thumb);
 void     gba_set_fprog_pc(uint32_t pc);
 uint32_t gba_get_fprog_pc(void);
 uint64_t gba_fprog_bytes(void);               /* bytes it programmed (stats) */
+/* The game's music mixer (gba_mix.c): SoundMainRAM's entry in IWRAM, where
+ * the interpreter, when mix_on, does what the mixer does to the channels
+ * without mixing them (the MP2K HLE plays them instead: gba_mp2k.h), and
+ * charges the game the mixer's exact cycles. mix_pc = 0: off. The .pp image
+ * carries mix_pc (like fprog_pc); mix_on is the session's (the HLE running).
+ * Kept out of gba_t so save states keep their layout. */
+void     gba_set_mix_pc(uint32_t pc);
+uint32_t gba_get_mix_pc(void);
+void     gba_set_mix_on(int on);
+uint32_t gba_mix_runs(void);                   /* frames the stub mixed (stats) */
+int      gba_mix_stub(gba_t *g);               /* the interpreter, at mix_pc: 1 = handled */
+/* what SoundMainRAM does to the channels (chans: si + 0x50, or a copy of it),
+ * and the cycles it costs (tools/gba_host checks both against the real code) */
+uint32_t gba_mix_model(gba_t *g, const uint8_t *si, uint8_t *chans);
 /* the interpreter's load semantics, shared with the recompiler's helpers */
 uint32_t gba_ld32_rot(gba_t *g, uint32_t a);    /* LDR: unaligned rotates */
 uint32_t gba_ld16_rot(gba_t *g, uint32_t a);    /* LDRH: odd address rotates */

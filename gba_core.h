@@ -215,6 +215,10 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	// the flash program loop (an in-game SAVE's bytes, gba.h): a core static
 	// in the state slice, zeroed above, so set here every session
 	gba_set_fprog_pc(pp->fprog_pc);
+	// the music mixer's entry (gba.h mix_pc): its stub runs while the HLE
+	// plays the music (gba_mp2k_begin turns it on)
+	gba_set_mix_pc(pp->mix_pc);
+	gba_set_mix_on(0);
 
 	// 2. the machine, hottest first so it gets the SRAM. gba_t (IWRAM = the
 	// guest stack, palette, OAM, I/O) and the context are in the core's state
@@ -574,6 +578,7 @@ static void gba_audio_out(const gba_t *g)
 static gba_mp2k_t *gba_mp2k GBA_BSS(gba_mp2k);
 #if GBA_TIMING
 static uint32_t gba_t_mp2k GBA_BSS(gba_t_mp2k);   // us this window
+static uint32_t gba_t_mix GBA_BSS(gba_t_mix);     // the mixer stub's runs at the window's start
 #endif
 
 static void gba_mp2k_begin(const gba_t *g)
@@ -588,10 +593,12 @@ static void gba_mp2k_begin(const gba_t *g)
 	m->out_spf = g->apu.spf;
 	m->rev = (int16_t *)(m + 1);
 	gba_mp2k = m;
+	gba_set_mix_on(1);   // the game's own mixer stops mixing (gba_mix.c): the HLE plays the channels
 }
 
 static void gba_mp2k_end(void)
 {
+	gba_set_mix_on(0);
 	if (gba_mp2k) psram_free(gba_mp2k);
 	gba_mp2k = NULL;
 }
@@ -691,6 +698,9 @@ static void gba_core_run_frame(void)
 		       (unsigned long)(gba_defer->skipped - gba_t_skip), (unsigned long)(gba_t_sum / gba_t_frames),
 		       (unsigned long)gba_t_max, (unsigned long)(gba_audio_late - gba_t_late));
 		if (gba_mp2k) printf(" | music %lu us", (unsigned long)(gba_t_mp2k / gba_t_frames));   // the HLE mixer, a frame
+		// frames the game's own mixer was stubbed (gba_mix.c): every frame while the HLE plays
+		if (gba_mp2k) printf(" stub %lu", (unsigned long)(gba_mix_runs() - gba_t_mix));
+		gba_t_mix = gba_mix_runs();
 		gba_t_mp2k = 0;
 #if ENABLE_ESP
 		// over BT the DAC queue's underruns don't apply: the ring's lowest fill does

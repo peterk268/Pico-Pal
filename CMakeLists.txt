@@ -126,6 +126,7 @@ set(RP2350_GBC_APP_SOURCES
     cores/gba/gba_apu.c
     cores/gba/gba_rt.c
     cores/gba/gba_pp.c
+    cores/gba/gba_mix.c
     cores/gba/gba_rt_m33.S
 )
 
