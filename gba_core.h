@@ -592,6 +592,7 @@ static void gba_core_run_frame(void)
 {
 	gba_t *g = gba_g;
 	bool skip = false;
+	gba_video_tint();   // wash-out / night warmth, as set now
 	if (gba_fskip) {
 		gba_fphase = !gba_fphase;
 		skip = !gba_fphase;

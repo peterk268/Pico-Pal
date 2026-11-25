@@ -8,7 +8,9 @@
 #  2. the M33 cost model: instructions per panel refresh in each mode (213
 #     lines; the panel shows each GBA frame twice) and for the row conversion
 #     (once per drawn frame), against run 12's scanout;
-#  3. the M33 build's picture against the host build's, bit for bit.
+#  3. the M33 build's picture against the host build's, bit for bit;
+#  4. the same two for the wash-out / night warmth conversion (TINTS below =
+#     scale_test.c's TINTS[], as gba_scale_tint_word words).
 # Pictures to look at: tools/gba_host/out/scale/<frame>_<mode>.ppm
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -32,17 +34,18 @@ fail=0
 # the M33: one harness build per MODE (m33_harness.c)
 cc -O2 -I"$UC/include" -o "$OUT/runner" "$M33/runner.c" -L"$UC/lib" -lunicorn -Wl,-rpath,"$UC/lib"
 names=([9]="run 12 (nearest, converting as it reads)" [0]="nearest" [1]="area-x" [2]="area")
-sym() { awk -v n="$1" '$NF == n { print $1 }' "$OUT/m33_$2.syms"; }   # NAME MODE -> address
-instr() { # MODE -> average instructions per frame given (one refresh, or the conversion)
-	local elf="$OUT/m33_$1.elf"
+sym() { awk -v n="$1" '$NF == n { print $1 }' "$OUT/m33_$2.syms"; }   # NAME KEY -> address
+instr() { # MODE [TINT] -> average instructions per frame given (one refresh, or the conversion)
+	local k="$1_t${2:-0}"
+	local elf="$OUT/m33_$k.elf"
 	"$ARM_GCC" -mcpu=cortex-m33 -mthumb -O3 -fno-strict-aliasing -ffunction-sections -fdata-sections \
 		-nostartfiles -T "$M33/link.ld" -Wl,--gc-sections -Wl,--no-warn-rwx-segments \
 		-Wl,-u,harness_setup -Wl,-u,harness_frame -Wl,-u,harness_fb -I"$ROOT/cores/gba" -DMODE="$1" \
-		-o "$elf" "$HERE/m33_harness.c"
-	"${ARM_GCC%gcc}objcopy" -O binary "$elf" "$OUT/m33_$1.bin"
-	"${ARM_GCC%gcc}nm" -S "$elf" > "$OUT/m33_$1.syms"
-	PPU_M33_FB=1 PPU_M33_FB_BYTES=$((320 * 213 * 2)) "$OUT/runner" "$OUT/m33_$1.bin" "$OUT/m33_$1.syms" \
-		"$(sym harness_setup "$1")" "$(sym harness_frame "$1")" "$(sym harness_fb "$1")" "${FRAMES[@]}" \
+		-DTINT="${2:-0}" -o "$elf" "$HERE/m33_harness.c"
+	"${ARM_GCC%gcc}objcopy" -O binary "$elf" "$OUT/m33_$k.bin"
+	"${ARM_GCC%gcc}nm" -S "$elf" > "$OUT/m33_$k.syms"
+	PPU_M33_FB=1 PPU_M33_FB_BYTES=$((320 * 213 * 2)) "$OUT/runner" "$OUT/m33_$k.bin" "$OUT/m33_$k.syms" \
+		"$(sym harness_setup "$k")" "$(sym harness_frame "$k")" "$(sym harness_fb "$k")" "${FRAMES[@]}" \
 		| awk '/M instructions/ { s += $2; n++ } END { printf "%.0f", s / n * 1e6 }'
 }
 conv=$(instr -1)
@@ -65,4 +68,22 @@ for m in 0 1 2; do
 	done
 done
 [ $fail = 0 ] && echo "PASS m33: the M33 build's picture is bit-identical to the host's in every mode"
+
+# wash-out / night warmth: warmth 96 alone (the fast path), wash 128 + warmth 96
+TINTS=(196608 196651)
+tint_name=([196608]="warmth only" [196651]="wash-out + warmth")
+tfail=0
+for t in "${TINTS[@]}"; do
+	n=$(instr -1 "$t")
+	printf "  row conversion with %-17s %7d  (%.2f ms, %+.2f vs plain)\n" "${tint_name[$t]}:" "$n" \
+		"$(echo "$n / 340000" | bc -l)" "$(echo "($n - $conv) / 340000" | bc -l)"
+	instr 2 "$t" > /dev/null
+	for f in "${FRAMES[@]}"; do
+		if ! cmp -s "$f.m33.raw" "$OUT/$(basename "${f%.ppm}")_tint$t.565"; then
+			echo "FAIL m33 tint $t: $(basename "$f") differs from the host build"; tfail=1
+		fi
+	done
+done
+[ $tfail = 0 ] && echo "PASS m33 tint: the M33 build's tinted picture is bit-identical to the host's"
+fail=$((fail | tfail))
 exit $fail
