@@ -475,6 +475,14 @@ void     gba_set_mix_pc(uint32_t pc);
 uint32_t gba_get_mix_pc(void);
 void     gba_set_mix_on(int on);
 uint32_t gba_mix_runs(void);                   /* frames the stub mixed (stats) */
+/* The flash read loop (gba_cpu.c, fread): ReadFlash_Core, which Emerald copies
+ * onto the stack to read the save chip a byte at a time (all 128 KB at boot and
+ * on CONTINUE). Exact. Found by its code when native code jumps into it: the
+ * runtime calls gba_fread_probe on a MISS exit into IWRAM. Kept out of gba_t
+ * so save states keep their layout. */
+void     gba_fread_probe(gba_t *g, uint32_t pc);
+void     gba_set_fread_on(int on);              /* host: 0 = the real loop throughout */
+uint64_t gba_fread_bytes(void);                 /* bytes it copied (stats) */
 int      gba_mix_stub(gba_t *g);               /* the interpreter, at mix_pc: 1 = handled */
 /* what SoundMainRAM does to the channels (chans: si + 0x50, or a copy of it),
  * and the cycles it costs (tools/gba_host checks both against the real code) */

@@ -1024,11 +1024,132 @@ static int fprog(gba_t *g) {
 	return did;
 }
 
-/* The interpreter's stubs (twait_pc, fprog_pc). Flash, not GBA_HOT: rare next
- * to the instructions around them. 1 = go back to the checkpoint. */
+/* ---------------------------------------------------------------- flash read loop */
+/* gba.h, fread: Emerald's ReadFlash copies ReadFlash_Core onto the stack and
+ * calls it to read the save chip a byte at a time,
+ *     head: ldrb r0, [r4]; strb r0, [r1]; adds r4, #1; adds r1, #1;
+ *           subs r3, #1; cmp r3, r2; bne head        (r2 = -1, r3 = bytes left - 1)
+ * -- the whole 128 KB chip at boot and again on CONTINUE. Code on the stack is
+ * never translated, so the interpreter ran ~2.6M instructions over ~20 frames:
+ * on the device one frame took 153 ms (run 33's worst-frame split: all
+ * interpreter) and the game dropped to 8 fps.
+ *
+ * Exact, as twait: the loop changes nothing but r0, r1, r3, r4, the flags and
+ * the bytes it copies (through gba_read8 / gba_write8, as the interpreter's
+ * own ldrb/strb). The interpreter's costs are fixed per instruction, so one
+ * lap timed between two arrivals in the same slice is every lap's cost. Laps
+ * are done here only while the budget stays above 0 at the head (so every
+ * check the interpreter would make between them passes), never the last one
+ * (the loop's exit), and only with no IRQ pending (nothing raises one inside a
+ * slice). The stack address varies, so the head is found by the code's bytes
+ * when native code jumps into it (gba_fread_probe, from the runtime's MISS
+ * exit). Plain statics, not GBA_BSS: the state slice is full. */
+static uint32_t fread_pc;                    /* the loop head on the stack (0: none) */
+static uint32_t fread_t, fread_slice;        /* the last arrival: when, in which slice (low 32 bits) */
+static uint32_t fread_r3, fread_key;         /* ...r3 + 1 then (0: no arrival yet), and r3 + r4 (constant along the loop) */
+static uint8_t  fread_off;                   /* host: the real loop throughout */
+static uint32_t fread_lap;                   /* a lap's cycles (0: not timed yet) */
+static uint64_t fread_bytes;                 /* bytes copied here (stats) */
+uint64_t gba_fread_bytes(void) { return fread_bytes; }
+
+static const uint16_t fread_entry_code[7] = { 0xB510, 0x1C04, 0x1E53, 0x2A00, 0xD008, 0x2201, 0x4252 };
+static const uint16_t fread_head_code[7] = { 0x7820, 0x7008, 0x3401, 0x3101, 0x3B01, 0x4293, 0xD1F8 };
+
+void gba_fread_probe(gba_t *g, uint32_t pc) {
+	if ((pc >> 24) != 3u || (pc & 1u)) return;
+	for (int i = 0; i < 7; ++i)
+		if (gba_read16(g, pc + 2u * (uint32_t) i) != fread_entry_code[i]) return;
+	for (int i = 0; i < 7; ++i)
+		if (gba_read16(g, pc + 0xEu + 2u * (uint32_t) i) != fread_head_code[i]) return;
+	if (fread_off) return;
+	fread_pc = pc + 0xEu;
+	fread_r3 = 0;
+	fread_lap = 0;
+}
+
+void gba_set_fread_on(int on) {   /* host: 0 = the real loop throughout (GBA_HOST_NO_FREAD) */
+	fread_off = !on;
+	fread_pc = 0;
+}
+
+/* n bytes from the save chip to dst, as n ldrb/strb pairs would; the last
+ * byte. In read mode into EWRAM: straight from the chip's bank, page by page
+ * (gba_flash_read and the EWRAM write have no side effects there). */
+static uint8_t fread_copy(gba_t *g, uint32_t src, uint32_t dst, uint32_t n) {
+	const uint32_t sr = src >> 24;
+	if ((sr == 0xEu || sr == 0xFu) && (src + n - 1u) >> 24 == sr && (dst >> 24) == 2u &&
+	    (dst + n - 1u) >> 24 == 2u && !g->flash_ctl.id_mode) {
+		const uint8_t *bank = g->flash + (uint32_t) g->flash_ctl.bank * 0x10000u;
+		uint8_t v = 0;
+		while (n) {
+			const uint32_t so = src & 0xFFFFu;   /* the chip's window wraps every 64 KB */
+			uint32_t k = 0x10000u - so, room = GBA_EWRAM_PAGE - (dst & (GBA_EWRAM_PAGE - 1u));
+			if (k > room) k = room;
+			if (k > n) k = n;
+			memcpy(gba_ewram_at(g, dst), bank + so, k);
+			v = bank[so + k - 1u];
+			src += k;
+			dst += k;
+			n -= k;
+		}
+		return v;
+	}
+	uint8_t v = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		v = gba_read8(g, src + i);
+		gba_write8(g, dst + i, v);
+	}
+	return v;
+}
+
+static void fread_loop(gba_t *g) {
+	for (int i = 0; i < 7; ++i) {   /* (the stack copy may have been overwritten since) */
+		if (gba_read16(g, fread_pc + 2u * (uint32_t) i) != fread_head_code[i]) {
+			fread_pc = 0;
+			return;
+		}
+	}
+	const int32_t done = g->slice_len - g->run_budget;
+	uint32_t now = (uint32_t) (g->cycles + (uint64_t) done);
+	if (fread_slice == (uint32_t) g->cycles && R[3] + 2u == fread_r3 && R[3] + R[4] == fread_key)
+		fread_lap = now - fread_t;   /* one real lap, all in this slice */
+	if (fread_lap && R[2] == 0xFFFFFFFFu && R[3] < 0x80000000u && R[3] && g->run_budget > 0 && !gba_irq_pending(g) &&
+	    !g->insn_hook) {
+		uint32_t n = ((uint32_t) g->run_budget - 1u) / fread_lap;   /* the budget stays > 0 at the head */
+		if (n > R[3]) n = R[3];   /* never the last lap: the loop's exit runs for real */
+		if (n) {
+			const uint32_t src = R[4], dst = R[1];
+			R[0] = fread_copy(g, src, dst, n);
+			R[4] = src + n;
+			R[1] = dst + n;
+			const uint32_t r3 = R[3] - n, res = r3 + 1u;   /* the last cmp r3, r2 (r2 = -1) */
+			R[3] = r3;
+			uint32_t f = (res & PSR_N) | (res ? 0 : PSR_Z);   /* C: r3 >= 0xFFFFFFFF never (r3 < 2^31) */
+			if ((r3 ^ 0xFFFFFFFFu) & (r3 ^ res) & 0x80000000u) f |= PSR_V;
+			CPU.cpsr = (CPU.cpsr & ~(PSR_N | PSR_Z | PSR_C | PSR_V)) | f;
+			g->run_budget -= (int32_t) (n * fread_lap);
+			g->instructions += 7ull * n;
+			g->instr_where[1] += 7ull * n;   /* Thumb RAM */
+			fread_bytes += n;
+			now = (uint32_t) (g->cycles + (uint64_t) (g->slice_len - g->run_budget));
+		}
+	}
+	fread_t = now;
+	fread_slice = (uint32_t) g->cycles;
+	fread_r3 = R[3] + 1u;
+	fread_key = R[3] + R[4];
+}
+
+/* The interpreter's stubs (twait_pc, fprog_pc, mix_pc, fread_pc). Flash, not
+ * GBA_HOT: rare next to the instructions around them. 1 = go back to the
+ * checkpoint. */
 static int __attribute__((noinline)) cpu_stub(gba_t *g, uint32_t pc) {
 	if (pc == g->twait_pc) {
 		twait(g);
+		return 0;
+	}
+	if (pc == fread_pc) {
+		fread_loop(g);
 		return 0;
 	}
 	if (pc == mix_pc) return gba_mix_stub(g);   /* the music mixer (gba_mix.c) */
@@ -1059,7 +1180,7 @@ int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 					break;
 				}
 				g->idle_waited = 0;
-			} else if (pc && (pc == g->twait_pc || pc == fprog_pc || pc == mix_pc) && thumb) {
+			} else if (pc && (pc == g->twait_pc || pc == fprog_pc || pc == mix_pc || pc == fread_pc) && thumb) {
 				if (cpu_stub(g, pc)) continue;   /* the loops run here, never native */
 			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
 				g->want_native = 1;

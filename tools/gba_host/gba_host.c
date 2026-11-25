@@ -426,13 +426,95 @@ static void fb_flush(void) {
 	fb_pending = 0;
 }
 
+/* GBA_HOST_FRAME_PROF=1: one line per frame of what it cost -- guest
+ * instructions interpreted, the runtime's exits and slow calls, the M33
+ * instructions Unicorn ran (--pp/--rt), BIOS calls, idle halts, and with
+ * --ppu-defer the worker waits / full VRAM logs. Finds the expensive frames of
+ * a scene (the battle transition's stall on the device). */
+static int frame_prof;
+/* GBA_HOST_PC_HIST=FROM,TO: count the interpreted instructions by pc in frames
+ * FROM..TO (inclusive) and print the busiest at the end (what --pp leaves to
+ * the interpreter). Off the hook outside the range, so twait still skips. */
+static unsigned long pch_from, pch_to;
+#define PCH_N 4096
+static uint32_t pch_pc[PCH_N], pch_n[PCH_N];
+static void pch_hook(struct gba *gg, uint32_t pc_t, int cost) {
+	(void) gg; (void) cost;
+	uint32_t k = (pc_t * 2654435761u) >> 20;
+	for (uint32_t i = 0; i < PCH_N; ++i, k = (k + 1) & (PCH_N - 1)) {
+		if (pch_n[k] && pch_pc[k] != pc_t) continue;
+		pch_pc[k] = pc_t;
+		++pch_n[k];
+		return;
+	}
+}
+static int pch_cmp(const void *a, const void *b) {
+	uint32_t x = pch_n[*(const int *) a], y = pch_n[*(const int *) b];
+	return x < y ? 1 : x > y ? -1 : 0;
+}
+static void pch_report(void) {
+	static int idx[PCH_N];
+	uint64_t total = 0;
+	for (int i = 0; i < PCH_N; ++i) { idx[i] = i; total += pch_n[i]; }
+	qsort(idx, PCH_N, sizeof idx[0], pch_cmp);
+	printf("interpreted pcs, frames %lu-%lu: %llu instructions\n", pch_from, pch_to, (unsigned long long) total);
+	for (int i = 0; i < 60 && pch_n[idx[i]]; ++i) printf("  %08x %c %u\n", pch_pc[idx[i]] & ~1u, (pch_pc[idx[i]] & 1) ? 'T' : 'A', pch_n[idx[i]]);
+}
+static void frame_prof_line(uint64_t instr_before, uint64_t frame_ns) {
+	static gba_rec_uc_counts_t last;
+	static uint32_t swi_last[64];
+	static uint64_t idle_last;
+	static uint32_t waits_last, over_last;
+	gba_rec_uc_counts_t c;
+	gba_rec_uc_counts(&c);
+	/* c_us: this host's time outside Unicorn (the C runtime: interpreter,
+	 * scheduler, slow path, BIOS, DMA, APU, PPU capture) -- a proxy for the
+	 * device's non-native buckets; twait: timer-wait laps charged unrun */
+	static uint64_t tw_last;
+	printf("fp %lu c_us %llu twait %llu", frames, (unsigned long long) ((frame_ns - (c.uc_ns - last.uc_ns)) / 1000u),
+	       (unsigned long long) (g->twait_skipped - tw_last));
+	tw_last = g->twait_skipped;
+	static uint64_t wh_last[4];   /* interpreted: Thumb ROM, Thumb RAM, ARM ROM, ARM RAM/BIOS */
+	printf(" where %llu/%llu/%llu/%llu", (unsigned long long) (g->instr_where[0] - wh_last[0]),
+	       (unsigned long long) (g->instr_where[1] - wh_last[1]), (unsigned long long) (g->instr_where[2] - wh_last[2]),
+	       (unsigned long long) (g->instr_where[3] - wh_last[3]));
+	memcpy(wh_last, g->instr_where, sizeof wh_last);
+	printf(" instr %llu m33 %llu slow %llu interp %llu miss %llu entries %llu idle %llu",
+	       (unsigned long long) (g->instructions - instr_before), (unsigned long long) (c.m33 - last.m33),
+	       (unsigned long long) (c.slow - last.slow), (unsigned long long) (c.interp - last.interp),
+	       (unsigned long long) (c.miss - last.miss), (unsigned long long) (c.entries - last.entries),
+	       (unsigned long long) (g->idle_skips - idle_last));
+	if (g->ppu_defer) {
+		printf(" waits %u over %u", g->ppu_defer->waits - waits_last, g->ppu_defer->overflows - over_last);
+		waits_last = g->ppu_defer->waits;
+		over_last = g->ppu_defer->overflows;
+	}
+	/* the video mode as the frame ended: mosaic / affine / bitmap BGs take the
+	 * PPU's per-pixel renderers (gba_ppu.c), which run from flash on the device */
+	uint16_t dc = gba_io16(g, REG_DISPCNT), mos = gba_io16(g, REG_MOSAIC);
+	printf(" mode %u bg %x mos %04x", dc & 7, (dc >> 8) & 0xF, mos);
+	for (int i = 0; i < 4; ++i) {
+		if (((dc >> (8 + i)) & 1) && (gba_io16(g, REG_BG0CNT + 2u * (uint32_t) i) & 0x40)) printf(" m%d", i);
+	}
+	for (int i = 0; i < 64; ++i) {
+		if (g->swi_count[i] != swi_last[i]) printf(" swi%02x:%u", i, g->swi_count[i] - swi_last[i]);
+		swi_last[i] = g->swi_count[i];
+	}
+	printf("\n");
+	last = c;
+	idle_last = g->idle_skips;
+}
+
 static void run(uint16_t keys, long n) {
 	g->keys = keys;
 	for (long i = 0; i < n; ++i) {
 		uint64_t before = g->instructions;
 		const int skip = ppu_skip && (frames & 1);
 		if (ppu_skip) g->ppu_defer->skip_frame = (uint8_t) skip;
+		if (pch_to) g->insn_hook = (frames + 1 >= pch_from && frames + 1 <= pch_to) ? pch_hook : NULL;
+		const uint32_t fp_t0 = frame_prof ? host_ns() : 0;
 		gba_run_frame(g);
+		const uint64_t fp_ns = frame_prof ? (uint32_t) (host_ns() - fp_t0) : 0;   /* (host_ns wraps: 32-bit) */
 		++frames;
 		const int hash_now = hash_every && frames % (unsigned long) hash_every == 0;
 		if (!ppu_skip) {
@@ -460,6 +542,7 @@ static void run(uint16_t keys, long n) {
 				fb_pending = frames;
 			}
 		}
+		if (frame_prof) frame_prof_line(before, fp_ns);
 		if (g->instructions - before > max_frame_instr) {
 			max_frame_instr = g->instructions - before;
 			max_frame_at = frames;
@@ -600,6 +683,10 @@ int main(int argc, char **argv) {
 	/* ProgramFlashSector_MX's byte loop head (ldrh r0, [r6]), gba.h fprog_pc:
 	 * not exact like twait (gba_cpu.c says how), so run_tests.sh compares a
 	 * save made with it against GBA_HOST_NO_FPROG=1 (the real loop) */
+	/* ReadFlash_Core's loop on the stack (gba_cpu.c fread): exact, so
+	 * GBA_HOST_NO_FREAD=1 must give the same hashes and pictures. Only --pp/--rt
+	 * find it (the runtime's MISS exit into the stack). */
+	gba_set_fread_on(!getenv("GBA_HOST_NO_FREAD"));
 	if (!getenv("GBA_HOST_NO_FPROG")) {
 		gba_set_fprog_pc(0x082E212E);
 	}
@@ -615,6 +702,8 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	if (ppu_time) gba_prof_now = host_ns;
+	frame_prof = getenv("GBA_HOST_FRAME_PROF") != NULL;
+	if (getenv("GBA_HOST_PC_HIST")) sscanf(getenv("GBA_HOST_PC_HIST"), "%lu,%lu", &pch_from, &pch_to);
 	if (wav) wav_header(wav, wav_rate(), 0);  /* rewritten with the length at the end */
 	if (sav) {
 		uint32_t n;
@@ -734,10 +823,12 @@ int main(int argc, char **argv) {
 	       (unsigned long long) g->idle_skips, (unsigned long long) g->twait_skipped);
 	printf("busiest frame: %llu guest instructions (frame %lu)\n", (unsigned long long) max_frame_instr, max_frame_at);
 	printf("flash bytes programmed by the stub (fprog): %llu\n", (unsigned long long) gba_fprog_bytes());
+	printf("flash bytes read by the stub (fread): %llu\n", (unsigned long long) gba_fread_bytes());
 	printf("interpreted per frame: Thumb ROM %.0f, Thumb RAM %.0f, ARM ROM %.0f, ARM RAM/BIOS %.0f\n",
 	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,
 	       (double) g->instr_where[2] / frames, (double) g->instr_where[3] / frames);
 	gba_rec_uc_report();
+	if (pch_to) pch_report();
 	if (ppu_time && frames)
 		printf("ppu: %.1f us/frame on this host (%lu frames)\n", (double) ppu_ns / 1000.0 / (double) frames, frames);
 	if (ppu_skip) fb_flush();   /* the last drawn frame's picture */
