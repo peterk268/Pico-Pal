@@ -251,10 +251,20 @@ typedef struct gba_ppu_defer {
 	uint32_t skipped;                 /* frames not drawn */
 	uint8_t  pal_back[GBA_PAL_SIZE], oam_back[GBA_OAM_SIZE];
 	uint32_t log_n;
-	uint32_t log_a[GBA_PPU_LOG_MAX];  /* VRAM offset, bit 31 = a word (else a halfword) */
+	uint32_t log_a[GBA_PPU_LOG_MAX];  /* VRAM offset, bit 31 = a word (else a halfword); GBA_PPU_LOG_RANGE below */
 	uint32_t log_v[GBA_PPU_LOG_MAX];
 	uint32_t waits, overflows;        /* times core0 waited for the worker; full logs */
+	/* A DMA into VRAM (gba_video_write_block) is one range entry, two slots:
+	 * log_a = offset | GBA_PPU_LOG_RANGE [| GBA_PPU_LOG_FILL] [| bit 31 word],
+	 * log_v = its length in bytes; then log_v = the fill value, or where its
+	 * bytes are in stage. A 96 KB VRAM clear is one entry instead of a full
+	 * log and a wait for the worker. stage: set by the owner (PSRAM on the
+	 * device; NULL = copies go as single writes, as before). Emptied with the log. */
+	uint8_t *stage;
+	uint32_t stage_cap, stage_used;
 } gba_ppu_defer_t;
+#define GBA_PPU_LOG_RANGE 0x40000000u
+#define GBA_PPU_LOG_FILL  0x20000000u
 
 typedef struct gba {
 	gba_cpu_t cpu;
@@ -481,6 +491,21 @@ uint32_t gba_mix_runs(void);                   /* frames the stub mixed (stats) 
  * runtime calls gba_fread_probe on a MISS exit into IWRAM. Kept out of gba_t
  * so save states keep their layout. */
 void     gba_fread_probe(gba_t *g, uint32_t pc);
+/* Resume after an INTERP stub (gba_cpu.c): native code hands one instruction
+ * it can't translate (MRS/MSR, exception returns, ...) to the interpreter.
+ * Without this the interpreter carries on to the next checkpoint -- for
+ * Emerald's IRQ handler (IntrMain: an MRS near its top) that was ~50 ARM
+ * instructions per IRQ, 148 HBlank IRQs a frame in the battle transitions.
+ * The runner sets gba_resume_pc to the instruction after the stub; arriving
+ * there (not a checkpoint), the interpreter asks native_ready and hands over.
+ * The image indexes those points (gba_pp.h v6). Exact: native code charges
+ * the interpreter's costs and checks the budget and IRQs at the same
+ * checkpoints; entering at a block start changes nothing but who runs it. A
+ * stale value is harmless (any indexed point is a valid entry). */
+extern uint32_t gba_resume_pc;
+/* One ARM instruction at pc through the interpreter (its cost): the native
+ * code's MRS/MSR (gba_rec.h SYSREG) */
+int gba_cpu_step_arm(gba_t *g, uint32_t pc);
 void     gba_set_fread_on(int on);              /* host: 0 = the real loop throughout */
 uint64_t gba_fread_bytes(void);                 /* bytes it copied (stats) */
 int      gba_mix_stub(gba_t *g);               /* the interpreter, at mix_pc: 1 = handled */
@@ -516,6 +541,10 @@ extern void (*gba_ppu_wait)(void);
 /* video memory as core0 must see it now (gba_mem.c, deferred PPU) */
 uint8_t *gba_video_read_ptr(gba_t *g, uint32_t region, uint32_t off);
 void gba_video_write(gba_t *g, uint32_t region, uint32_t off, uint32_t v, int size);
+/* len bytes (a multiple of unit, 2 or 4) into VRAM at off, none past a mirror
+ * edge: copied from src, or src NULL = unit-sized fill values. Leaves video
+ * memory as len / unit gba_video_write calls would (gba_io.c; DMA) */
+void gba_video_write_block(gba_t *g, uint32_t off, const uint8_t *src, uint32_t fill, uint32_t len, int unit);
 void gba_ppu_vblank_latch(gba_t *g);
 void gba_ppu_affine_line_step(gba_t *g);
 

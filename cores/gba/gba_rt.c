@@ -97,6 +97,17 @@ static uint32_t GBA_HOT(rt_slow)(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint
 		if ((a >> 24) >= 8 && (a >> 24) <= 0xD) gpio_refresh(rt);
 		check_event(g, c);
 		return 0;
+	case REC_OP_SYSREG:
+		/* an ARM MRS/MSR at guest pc a (IntrMain's mode switches, crt0):
+		 * the interpreter's own step, so the banking, SPSR and cost are its.
+		 * Native ARM code is running: T is 0, whatever g's says (gba.h). A
+		 * cleared I bit lets a pending IRQ in at the next checkpoint. */
+		g_from_ctx(g, c);
+		g->cpu.cpsr &= ~PSR_T;
+		g->run_budget -= gba_cpu_step_arm(g, a);
+		ctx_from_g(c, g);
+		check_event(g, c);
+		return 0;
 	case REC_OP_PUSH: {
 		uint32_t n = (uint32_t) __builtin_popcount(a & 0x1FF), p = c->sp - 4 * n;
 		c->sp = p;
@@ -122,6 +133,10 @@ static uint32_t GBA_HOT(rt_slow)(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint
 		uint32_t next = v & ~1u, flags = c->flags;
 		g_from_ctx(g, c);
 		g->cpu.next_pc = next;
+		/* the state the SWI ran in: the call site's (v = pc | T). g's T bit is
+		 * the one native code was entered with, and an ARM -> Thumb bx since
+		 * (crt0 into AgbMain, IntrMain into a handler) doesn't touch it */
+		g->cpu.cpsr = (g->cpu.cpsr & ~PSR_T) | ((v & 1u) ? PSR_T : 0u);
 		g->run_budget -= gba_bios_swi(g, a, 1);
 		ctx_from_g(c, g);
 		/* IntrWait rewinds to re-run itself, Halt halts, SoftReset jumps to ARM
@@ -171,6 +186,7 @@ static void GBA_HOT(enter_native)(gba_t *g, uint32_t pc_t) {
 	if (c->exit_reason < 5) ++rt->st.exits[c->exit_reason];
 	if (c->exit_reason == REC_EX_INTERP) {
 		g->native_skip_pc = pc;   /* in gba_t so save states stay exact */
+		gba_resume_pc = pc + (thumb ? 2u : 4u);   /* native again from the next one (gba.h) */
 	} else if (c->exit_reason == REC_EX_MISS) {
 		/* a refused target inside translated code = a recipe gap (BIOS etc. is expected) */
 		for (uint32_t i = 0; i < rt->pp->nseg; ++i) {

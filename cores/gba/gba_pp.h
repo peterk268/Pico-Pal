@@ -25,10 +25,12 @@
 #include "gba_rec.h"
 
 #define GBA_PP_MAGIC   0x4D455050u   /* "PPEM" */
-#define GBA_PP_VERSION 5   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
+#define GBA_PP_VERSION 7   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
                             * 3: twait_pc (the timer wait, gba.h);
                             * 4: fprog_pc (the flash program loop, gba.h);
-                            * 5: mix_pc (the music mixer, gba.h) */
+                            * 5: mix_pc (the music mixer, gba.h);
+                            * 6: resume entries after INTERP stubs (gba.h gba_resume_pc);
+                            * 7: MRS/MSR through the SYSREG helper (gba_rec.h) */
 #define GBA_PP_HDR     512u
 #define GBA_PP_CKPT_ONLY 0x80000000u /* dispatch-hash key flag */
 

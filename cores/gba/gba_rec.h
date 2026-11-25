@@ -33,6 +33,9 @@
  *   DISPATCH r12 = guest target, bit 0 = Thumb                     (branched to)
  *   EXIT     r12 = guest PC | T, r11 = guest APSR   budget/event at a checkpoint
  *   INTERP   r12 = guest PC | T     hand this instruction to the interpreter
+ *   SYSREG   r12 = guest PC         an ARM MRS/MSR, run by the interpreter's own
+ *            step through the slow path (mode switches bank SP/LR there; all
+ *            guest registers and the flags come back from the context); returns
  *
  * Timing: every instruction is charged the interpreter's exact cycle cost,
  * flushed into r9 before anything that can observe it (helpers, branches,
@@ -58,7 +61,7 @@ enum {
 	 * = guest r0-r7, 8 = guest SP): REC_H_BASED + kind * 9 + b, kind in
 	 * REC_BK_* order. Last foldable block. */
 	REC_H_BASED,
-	REC_H_CHECK = REC_H_BASED + 6 * 9, REC_H_DISPATCH, REC_H_EXIT, REC_H_INTERP,
+	REC_H_CHECK = REC_H_BASED + 6 * 9, REC_H_DISPATCH, REC_H_EXIT, REC_H_INTERP, REC_H_SYSREG,
 	REC_H_COUNT
 };
 enum { REC_BK_LD8, REC_BK_LD16R, REC_BK_LD32R, REC_BK_ST8, REC_BK_ST16, REC_BK_ST32 };
@@ -123,7 +126,7 @@ enum { REC_EX_NONE, REC_EX_CKPT, REC_EX_MISS, REC_EX_INTERP, REC_EX_SWI };
 
 /* slow-path operations (gba_rt_slow) */
 enum { REC_OP_LD8, REC_OP_LD16R, REC_OP_LDS8, REC_OP_LDS16, REC_OP_LD32R, REC_OP_LD32A,
-       REC_OP_ST8, REC_OP_ST16, REC_OP_ST32, REC_OP_SWI, REC_OP_PUSH, REC_OP_POP, REC_OP_POPPC };
+       REC_OP_ST8, REC_OP_ST16, REC_OP_ST32, REC_OP_SWI, REC_OP_PUSH, REC_OP_POP, REC_OP_POPPC, REC_OP_SYSREG };
 
 #define REC_MAX_SEG 4
 
@@ -134,6 +137,8 @@ typedef struct {
 	uint8_t *ckpt;        /* bit per halfword: 1 = checkpoint or untranslated */
 	uint8_t *allowed;     /* bit per halfword: dispatch may enter here */
 	uint8_t *thumb;       /* bit per halfword: the instruction here is Thumb */
+	uint8_t *resume;      /* bit per halfword: right after an INTERP stub, a block start where the
+	                       * interpreter hands back to native code (not a checkpoint: gba.h gba_resume_pc) */
 } gba_rec_seg_t;
 
 typedef struct {
@@ -155,7 +160,7 @@ typedef struct {
 	int nseg;
 
 	/* stats */
-	uint32_t n_insn, n_arm, n_verbatim, n_blocks, n_ckpt, n_interp, n_stub;
+	uint32_t n_insn, n_arm, n_verbatim, n_blocks, n_ckpt, n_interp, n_stub, n_sysreg;
 } gba_rec_t;
 
 int gba_rec_translate(gba_rec_t *r);                 /* 0 on success */

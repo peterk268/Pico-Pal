@@ -1050,6 +1050,7 @@ static uint32_t fread_r3, fread_key;         /* ...r3 + 1 then (0: no arrival ye
 static uint8_t  fread_off;                   /* host: the real loop throughout */
 static uint32_t fread_lap;                   /* a lap's cycles (0: not timed yet) */
 static uint64_t fread_bytes;                 /* bytes copied here (stats) */
+uint32_t gba_resume_pc;                      /* gba.h */
 uint64_t gba_fread_bytes(void) { return fread_bytes; }
 
 static const uint16_t fread_entry_code[7] = { 0xB510, 0x1C04, 0x1E53, 0x2A00, 0xD008, 0x2201, 0x4252 };
@@ -1140,6 +1141,18 @@ static void fread_loop(gba_t *g) {
 	fread_key = R[3] + R[4];
 }
 
+/* gba.h: the native code's MRS/MSR (the SYSREG helper only sends those): what
+ * step_arm does for them -- its prologue, then arm_psr. Not step_arm itself: a
+ * second caller made the compiler move step_arm's ARM handlers out of the
+ * interpreter's SRAM loop into flash. Flash. */
+int __attribute__((noinline)) gba_cpu_step_arm(gba_t *g, uint32_t pc) {
+	const uint32_t op = gba_read32(g, pc);
+	R[15] = pc + 8;
+	CPU.next_pc = pc + 4;
+	if (!cond_pass(CPU.cpsr, op >> 28)) return 1;
+	return arm_psr(g, op);
+}
+
 /* The interpreter's stubs (twait_pc, fprog_pc, mix_pc, fread_pc). Flash, not
  * GBA_HOT: rare next to the instructions around them. 1 = go back to the
  * checkpoint. */
@@ -1183,6 +1196,12 @@ int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 			} else if (pc && (pc == g->twait_pc || pc == fprog_pc || pc == mix_pc || pc == fread_pc) && thumb) {
 				if (cpu_stub(g, pc)) continue;   /* the loops run here, never native */
 			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
+				g->want_native = 1;
+				break;
+			}
+		} else if (pc == gba_resume_pc) {   /* right after an INTERP stub: back to native code (gba.h) */
+			gba_resume_pc = 0;
+			if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
 				g->want_native = 1;
 				break;
 			}

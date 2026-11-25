@@ -85,6 +85,7 @@ static gba_t *gba_g;                         // the running machine; NULL: none
 // (run 22: EWRAM's 3rd SRAM page cleared its threshold by 60 B). Zeroed by
 // gba_machine_load, set while it places the machine.
 static gba_ppu_defer_t *gba_defer GBA_BSS(gba_defer);   // its deferred PPU (core1 draws)
+#define GBA_DEFER_STAGE (64u * 1024u)                        // its stage for DMAs into VRAM (PSRAM)
 static gba_rt_t gba_rt;                      // the recompiled code's runtime
 static gba_rt_addrs_t gba_rt_addrs;          // kept: switching the PPU between cores rebuilds the region tables
 static gba_rom_map_t gba_map GBA_BSS(gba_map);   // (the state slice's slack: no .bss for other apps)
@@ -129,6 +130,7 @@ static void gba_set_defer(gba_t *g, bool on)
 	if (on) {
 		gba_defer->vblank = 0;
 		gba_defer->log_n = 0;
+		gba_defer->stage_used = 0;
 	}
 	__atomic_store_n(&g->ppu_defer, on ? gba_defer : NULL, __ATOMIC_RELEASE);
 	gba_rt_init(&gba_rt, g, (const uint8_t *)(XIP_BASE + GBA_SLOT_OFF), &gba_ctx_s, &gba_rt_addrs, gba_exec);
@@ -321,6 +323,13 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	// The UI's borrowing (ui_begin) keeps VRAM here meanwhile: the explicit
 	// heap, which the ROM's chunks leave room in (~500 KB)
 	if (!bench) gba_vram_stash = psram_malloc(GBA_VRAM_SIZE);
+	// A DMA into VRAM after VBlank, staged until the next frame instead of
+	// waiting for core1 (gba.h gba_ppu_defer_t.stage): Emerald's tile and map
+	// loads are 4 KB copies, several a frame. None: they go as single writes.
+	if (gba_defer) {
+		gba_defer->stage = (uint8_t *)psram_malloc(GBA_DEFER_STAGE);
+		gba_defer->stage_cap = gba_defer->stage ? GBA_DEFER_STAGE : 0;
+	}
 	if (!gba_vram || !gba_defer || !ew_ok || seen != ~0ull || !gba_save || !gba_bios || !frame_ok ||
 	    (pp->zero_len && !gba_zero) || (need_ff && !gba_ff)) {
 		snprintf(gba_load_msg, sizeof gba_load_msg, "out of memory for the machine%s",
@@ -410,6 +419,7 @@ static void gba_machine_free(void)
 		}
 	}
 	memset(gba_fb_rows, 0, sizeof gba_fb_rows);
+	if (gba_defer && gba_defer->stage) psram_free(gba_defer->stage);
 	free(gba_defer);
 	gba_defer = NULL;
 	free(gba_vram);
@@ -659,7 +669,15 @@ typedef struct {
 	uint32_t cyc[GBA_PROF_N], miss[GBA_PROF_N];
 	uint32_t mp2k_us, waits, overflows;
 	bool skipped;
+	// the window's slow frames (over GBA_SLOW_FRAME_US): their buckets and
+	// the runtime's counts summed, printed as an average -- what a typical
+	// frame of a stretch like a battle transition costs, where the worst
+	// frame is one outlier (run 35: the trainer transition still drops frames)
+	uint64_t slow_cyc[GBA_PROF_N];
+	uint32_t slow_n, slow_us, slow_miss[GBA_PROF_N];
+	uint32_t slow_entries, slow_interp, slow_calls, slow_missx;
 } gba_worst_t;
+#define GBA_SLOW_FRAME_US 16000u
 static gba_worst_t *gba_worst GBA_BSS(gba_worst);   // NULL: no PSRAM for it, no split printed
 
 static void gba_worst_begin(void)
@@ -722,6 +740,8 @@ static void gba_core_run_frame(void)
 	gba_prof_h0 = GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_HIT_OFFSET);
 	gba_prof_c0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
 	const uint32_t waits0 = gba_defer->waits, over0 = gba_defer->overflows, mp0 = gba_t_mp2k;
+	const uint32_t ent0 = (uint32_t)gba_rt.st.entries, int0 = (uint32_t)gba_rt.st.exits[REC_EX_INTERP],
+	               slw0 = (uint32_t)gba_rt.st.slow, mis0 = (uint32_t)gba_rt.st.exits[REC_EX_MISS];
 #endif
 	const uint32_t t0 = time_us_32();
 	gba_run_frame(g);
@@ -747,6 +767,21 @@ static void gba_core_run_frame(void)
 		}
 #endif
 	}
+#if GBA_PROFILE
+	if (dt > GBA_SLOW_FRAME_US && gba_worst) {
+		gba_worst_t *const w = gba_worst;
+		w->slow_n++;
+		w->slow_us += dt;
+		for (int b = 0; b < GBA_PROF_N; b++) {
+			w->slow_cyc[b] += gba_prof[b].cyc;
+			w->slow_miss[b] += gba_prof[b].acc - gba_prof[b].hit;
+		}
+		w->slow_entries += (uint32_t)gba_rt.st.entries - ent0;
+		w->slow_interp += (uint32_t)gba_rt.st.exits[REC_EX_INTERP] - int0;
+		w->slow_calls += (uint32_t)gba_rt.st.slow - slw0;
+		w->slow_missx += (uint32_t)gba_rt.st.exits[REC_EX_MISS] - mis0;
+	}
+#endif
 	gba_t_frames++;
 	const uint32_t now = time_us_32();
 	if (!gba_t_win) gba_t_win = now;
@@ -784,6 +819,25 @@ static void gba_core_run_frame(void)
 				printf(" %s %lu/%lu", nm[b], (unsigned long)(w->cyc[b] / mhz), (unsigned long)w->miss[b]);
 			printf(" (us/misses) | music %lu | waits %lu over %lu%s\n", (unsigned long)w->mp2k_us,
 			       (unsigned long)w->waits, (unsigned long)w->overflows, w->skipped ? " | not drawn" : "");
+		}
+		// the slow frames' average, when there were a few (a stretch, not one hitch)
+		if (gba_worst && gba_worst->slow_n >= 5) {
+			gba_worst_t *const s = gba_worst;
+			static const char *const nm[GBA_PROF_N] = { "sched", "interp", "native", "slow", "bios",
+			                                            "dma", "apu", "ppu", "wait" };
+			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u, n = s->slow_n;
+			printf("[GBA] %lu slow frames, avg %lu us:", (unsigned long)n, (unsigned long)(s->slow_us / n));
+			for (int b = 0; b < GBA_PROF_N; b++)
+				printf(" %s %lu/%lu", nm[b], (unsigned long)(s->slow_cyc[b] / mhz / n), (unsigned long)(s->slow_miss[b] / n));
+			printf(" | each: %lu native entries, %lu interp exits, %lu misses, %lu slow calls\n",
+			       (unsigned long)(s->slow_entries / n), (unsigned long)(s->slow_interp / n),
+			       (unsigned long)(s->slow_missx / n), (unsigned long)(s->slow_calls / n));
+		}
+		if (gba_worst) {
+			gba_worst_t *const s = gba_worst;
+			s->slow_n = s->slow_us = s->slow_entries = s->slow_interp = s->slow_calls = s->slow_missx = 0;
+			memset(s->slow_cyc, 0, sizeof s->slow_cyc);
+			memset(s->slow_miss, 0, sizeof s->slow_miss);
 		}
 #endif
 		gba_t_win = now;

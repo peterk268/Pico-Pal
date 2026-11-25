@@ -22,6 +22,7 @@
 #define F_ALLOWED 8
 #define F_BLSUF   16
 #define F_THUMB   32
+#define F_RESUME  64   /* after an INTERP stub: native code takes over again here */
 
 /* B.W (cond 0xE) or Bcc.W at code offset 'at' to guest target|T */
 typedef struct { uint32_t at, target, cond; } fixup_t;
@@ -907,6 +908,16 @@ static void emit_arm(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 	uint32_t cond = op >> 28;
 	if (in.kind == K_INTERP) {
 		flush(c);
+		/* MRS / MSR (register or immediate): through the SYSREG helper, and
+		 * native code carries on -- IntrMain switches modes this way on
+		 * every IRQ, ~150 a frame in the battle transitions (run 36) */
+		if ((op & 0x0FBF0FFFu) == 0x010F0000u || (op & 0x0FB0FFF0u) == 0x0120F000u ||
+		    (op & 0x0FB0F000u) == 0x0320F000u) {
+			mov32_fixed(r, 12, pc);
+			call_helper(c, REC_H_SYSREG);
+			++r->n_sysreg;
+			return;
+		}
 		interp_stub(r, pc);
 		return;
 	}
@@ -991,7 +1002,7 @@ static void analyse(ctx_t *c, const grange_t *rg, int nrg) {
 				}
 				/* a conditional branch falls through without ending the block */
 				int bcond = (hw >> 12) == 0xD && ((hw >> 8) & 0xF) < 0xE;
-				if (in.kind != K_NORMAL && !bcond) mark(c, pc + (uint32_t) in.size, F_BLOCK);
+				if (in.kind != K_NORMAL && !bcond) mark(c, pc + (uint32_t) in.size, F_BLOCK | (in.kind == K_INTERP ? F_RESUME : 0));
 				pc += (uint32_t) in.size;
 			} else {
 				uint32_t op = g32(c, pc);
@@ -1008,7 +1019,7 @@ static void analyse(ctx_t *c, const grange_t *rg, int nrg) {
 					mark(c, t & ~1u, F_BLOCK | F_CKPT | F_ALLOWED);
 				}
 				if ((op & 0x0FFFFFFF) == 0x01A0E00F) mark(c, pc + 8, F_BLOCK | F_ALLOWED); /* mov lr, pc */
-				if (in.kind != K_NORMAL) mark(c, pc + 4, F_BLOCK);
+				if (in.kind != K_NORMAL) mark(c, pc + 4, F_BLOCK | (in.kind == K_INTERP ? F_RESUME : 0));
 				pc += 4;
 			}
 		}
@@ -1094,6 +1105,7 @@ int gba_rec_translate(gba_rec_t *r) {
 		s->ckpt = calloc((n + 7) / 8, 1);
 		s->allowed = calloc((n + 7) / 8, 1);
 		s->thumb = calloc((n + 7) / 8, 1);
+		s->resume = calloc((n + 7) / 8, 1);
 		analyse(&c, rg, nrg);
 		for (uint32_t k = 0; k < rc->n_entries; ++k) {
 			uint32_t e = rc->entries[k];
@@ -1112,6 +1124,7 @@ int gba_rec_translate(gba_rec_t *r) {
 			if ((!translated && !(f & F_BLSUF)) || (f & F_CKPT)) s->ckpt[i >> 3] |= (uint8_t) (1u << (i & 7));
 			if (translated && (f & F_ALLOWED)) s->allowed[i >> 3] |= (uint8_t) (1u << (i & 7));
 			if (f & F_THUMB) s->thumb[i >> 3] |= (uint8_t) (1u << (i & 7));
+			if (translated && (f & F_RESUME)) s->resume[i >> 3] |= (uint8_t) (1u << (i & 7));
 		}
 		free(c.flags);
 		c.flags = NULL;
@@ -1172,6 +1185,7 @@ void gba_rec_free(gba_rec_t *r) {
 		free(r->seg[i].map);
 		free(r->seg[i].ckpt);
 		free(r->seg[i].allowed);
+		free(r->seg[i].resume);
 		free(r->seg[i].thumb);
 	}
 	memset(r, 0, sizeof(*r));

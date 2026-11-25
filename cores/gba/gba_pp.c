@@ -22,14 +22,16 @@ _Static_assert(sizeof(gba_pp_hdr_t) <= GBA_PP_HDR, "the header fits its 512 byte
 uint32_t gba_pp_code_off(uint32_t blob_len) { return GBA_PP_HDR + ALIGN16(blob_len); }
 
 /* every translated halfword the image indexes: allowed entries (dispatch
- * targets) and checkpoint-only ones (where the interpreter may hand over) */
+ * targets) and checkpoint-only ones (where the interpreter may hand over: its
+ * checkpoints, and the resume points after INTERP stubs) */
 static void each_entry(const gba_rec_t *rec, void (*fn)(void *, uint32_t, uint32_t), void *arg) {
 	for (int si = 0; si < rec->nseg; ++si) {
 		const gba_rec_seg_t *s = &rec->seg[si];
 		uint32_t n = (s->hi - s->lo) >> 1;
 		for (uint32_t i = 0; i < n; ++i) {
 			int allowed = (s->allowed[i >> 3] >> (i & 7)) & 1, ckpt = (s->ckpt[i >> 3] >> (i & 7)) & 1;
-			if (!s->map[i] || !(allowed || ckpt)) continue;
+			int resume = s->resume && ((s->resume[i >> 3] >> (i & 7)) & 1);
+			if (!s->map[i] || !(allowed || ckpt || resume)) continue;
 			uint32_t pc_t = (s->lo + 2 * i) | ((s->thumb[i >> 3] >> (i & 7)) & 1);
 			uint32_t host = gba_rec_lookup(rec, pc_t);   /* 0 for a BL suffix or a misaligned ARM pc */
 			if (host) fn(arg, allowed ? pc_t : pc_t | GBA_PP_CKPT_ONLY, host);
