@@ -3430,3 +3430,117 @@ frames run in every window, turbo included, so the game's mixer never ran.
 - Battle underruns are 23 / 17 / 6 (run 31: 62 / 11 / 18; run 30: 38–80).
 - The battle-transition stall is unchanged (max 154 ms, `music` 285 us in
   that window).
+
+### Run 33 (2026-11-25): finding the battle-transition stall (`build/gba_run33`, same `.pp` v5)
+**The question:** going into a battle, one frame takes 151–154 ms (runs 30–32),
+and in run 30 the display fell to 8 fps. The music isn't it (~280 us).
+
+**On the PC, the stall isn't there.** `gba_host` now has
+`GBA_HOST_FRAME_PROF=1`: one line per frame with the guest instructions
+interpreted, the runtime's exits and slow calls, the M33 instructions Unicorn
+ran (`--pp`/`--rt`), idle halts, BIOS calls, the video mode and mosaic, and with
+`--ppu-defer` core0's waits for the worker and full VRAM logs.
+- `battle.script` with `--pp --mp2k --ppu-defer`: the wild transition (Slice:
+  an HBlank IRQ every line, 147 halts a frame) is frames 1536–1574, at ~0.4M M33
+  instructions, 13.5k interpreted and 1.35k slow calls a frame. The battle's
+  setup (1575–1577) peaks at 1.37M M33 + 12.7k interpreted. Most frames are
+  0.1–0.3M; the worst in the whole run are boot (2.3M) and CONTINUE. Even
+  slowed down several times, that is 10–25 ms, not 150.
+- **Every base transition, tried:** the wild-normal entry of
+  `sBattleTransitionTable_Wild` (ROM 0x54FE88) patched to each of the 12 base
+  effects (Blur … Angled Wipes, the trainer ones included) in a scratch ROM, the
+  same encounter replayed. At most 9–10 extra waits for the worker in a
+  frame, a few full VRAM logs, the same instruction peaks. None use mosaic at
+  the frame's end in this scene. Nothing near a stall.
+
+**So it's something the PC can't model:** XIP misses on cold code (the
+battle's setup runs a lot of the 4.4 MB of translated code in flash, behind a
+16 KB cache, plus ROM data in PSRAM), or core0 really waiting for core1 (a
+mid-frame video write waits for every captured line, and core1 won't start a
+frame while the last one still waits its turn on screen).
+
+**Run 33 = a measurement on the device (`gba_core.h`, `GBA_TIMING` +
+`GBA_PROFILE`):** the core's profile buckets (scheduler, interpreter, native,
+slow path, BIOS, DMA, APU, PPU capture, wait-for-core1), cleared every frame,
+with the XIP counters. The window's worst frame keeps its split; when it's over
+33 ms, the report prints one more line:
+
+    [GBA] worst N us: sched us/misses interp ... native ... slow ... bios ... dma ... apu ... ppu ... wait ... (us/misses) | music N | waits N over N[ | not drawn]
+
+The split lives in PSRAM for the session (a 4-byte pointer in the GBA state
+slice, which had padding for it): `.bss` and both GBA slices are the same size
+as run 32's, so the EWRAM pages land as before. The buckets already ran in every
+device build; the new costs are a 144-byte memset a frame and the line when a
+frame stalls.
+
+**On hardware (run 33), check:**
+1. Flash `build/gba_run33/RP2350_GBC.uf2`. The card's `emerald.pp` (v5) stays.
+2. Walk into a trainer battle (and a wild one). Send the `[GBA] worst` lines
+   and the `[GBA]` line before each.
+3. Reading it: big `native` misses = cold code in flash; big `wait` = core0
+   held by core1; big `bios`/`dma` = the copies/decompression.
+
+**Run 33 on hardware (2026-11-25):** the stall is **not** a battle transition.
+- The 153 ms frame is in the session's **first** window (54 → 8 → 11 fps about
+  4 s after launch): `interp 148300 us / 4704 misses`, everything else small,
+  `wait 0`. That's pure interpreter work, not code fetch from flash, and not
+  core1. The second window's 67 ms frame is the same (interp 56 ms).
+- Battle windows' worst frames are 45–50 ms: `native` 17–26 ms with 20–33k
+  misses (cold code in flash), `dma` 16–24 ms or `bios` 15–25 ms in some, `wait`
+  ~0. The trainer-battle window: 52 fps, 57–64 underruns, worst 48 ms with
+  `interp` 13 ms.
+
+**What the interpreter runs:**
+1. **Boot and CONTINUE: the save chip, read a byte at a time.** The PC
+   (`GBA_HOST_FRAME_PROF`, now with each frame's host C time and where the
+   interpreted instructions were) shows boot frames ~175–195 at ~135k
+   interpreted instructions each, all Thumb at 0x03007D4E–0x03007D84: the
+   stack copy of `ReadFlash_Core` (ROM 0x082E1AB0), a 7-instruction byte loop.
+   The recipe leaves stack code to the interpreter (§9). On the device that is
+   ~1.1 us an instruction: the 148 ms.
+2. **HBlank-IRQ scenes (the battle transitions): IntrMain.** With the user's
+   state at a trainer (`state1.sta`; `tools/gba_host/state_conv` converts a
+   device state for `gba_host`, since a state is the raw `gba_t` and pointers
+   are 4 bytes there, 8 here), the Pokéballs-trail transition runs ~50 frames
+   of 148 HBlank IRQs each. `GBA_HOST_PC_HIST=FROM,TO` (interpreted pcs) shows
+   ~58 ARM instructions interpreted per IRQ: our BIOS IRQ stub (0x18,
+   0x128–0x13C) and IntrMain_Buffer after its first `mrs r0, SPSR`. MRS/MSR
+   are INTERP stubs, and after one the interpreter runs to the next
+   checkpoint: the IRQ scan, FoundIntr, the return path. 13.5k instructions a
+   frame, ~13 ms on the device.
+
+### Run 34 (2026-11-25): the save-chip read in C (`build/gba_run34`, same `.pp` v5)
+**`fread` (gba_cpu.c), exact like `twait`.** At the loop head, once a lap
+has been timed between two arrivals in the same slice, the laps that keep the
+budget above 0 at the head (never the last, never with an IRQ pending) are done
+in C. The interpreter's costs are fixed per instruction, so one timed lap is
+every lap's cost. Bytes go through `gba_read8`/`gba_write8`, or with the chip
+in read mode into EWRAM straight from its bank, page by page. Registers and
+flags are left as the last `cmp r3, r2` would leave them, and the instruction
+counts are charged.
+- **No new `.pp`:** the stack address changes, so the head is found by the
+  code's bytes. The runtime's MISS exit into IWRAM (native `ReadFlash` jumping
+  to the stack copy) calls `gba_fread_probe`, which checks the 14 halfwords
+  of entry + loop.
+- **Gate:** new `PASS fread` line. CONTINUE on the device image with and
+  without it (`GBA_HOST_NO_FREAD=1`): 286,257 bytes by the stub, 127 state
+  hashes and 1,278 frames identical. Every other line still passes.
+- **PC cost:** the worst boot frame's C time is 1,744 → 196 us (a normal
+  frame is ~100–170). Over the boot + CONTINUE reads, 35.3 → 10.7 ms in total.
+- **Sizes:** GBA code slice 44,456 (+40; GB's 44,824 sets the region), state
+  slice unchanged (the stub's statics are plain `.bss`: +32 B, ~60 B left
+  above the SRAM reserve, so EWRAM should stay at 3 SRAM pages).
+
+**On hardware (run 34), check:**
+1. Flash `build/gba_run34/RP2350_GBC.uf2`; `emerald.pp` stays.
+2. Launch and CONTINUE: no 8 fps second, and no `[GBA] worst` line from
+   `interp` in the first windows.
+3. The load line still says `EWRAM 3/64 pages SRAM`.
+
+**Next: the IRQ path (item 2).** Options:
+- native resume right after an INTERP stub (translator: block start + a
+  dispatch entry after each MRS/MSR; the interpreter hands back at that pc
+  without adding a checkpoint, so timing is unchanged; new `.pp`);
+- or MRS/MSR native through a helper (banked SP/LR swap);
+- or an exact IRQ-entry/exit stub for the BIOS stub + IntrMain, like the
+  mixer's.

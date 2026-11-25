@@ -646,6 +646,37 @@ static uint32_t gba_t_win GBA_BSS(gba_t_win), gba_t_frames GBA_BSS(gba_t_frames)
 #if ENABLE_ESP
 static uint32_t gba_t_ring_min GBA_BSS(gba_t_ring_min);   // lowest BT ring fill this window + 1 (0: no reading)
 #endif
+#if GBA_PROFILE
+// The window's worst frame, split into the core's profile buckets (gba.h
+// GBA_PROF_*: cycles and XIP misses, as the bench splits a window), with
+// core0's waits for core1's lines. Printed only when that frame took more
+// than GBA_WORST_PRINT_US: the battle-transition stall (runs 30-32: max
+// 151-154 ms, not the music) that the PC's cost model can't reproduce.
+// In PSRAM for the session (gba_worst_begin/end): SRAM decides how many EWRAM
+// pages are fast, and the state slice has 24 B left -- only the pointer is there.
+#define GBA_WORST_PRINT_US 33000u
+typedef struct {
+	uint32_t cyc[GBA_PROF_N], miss[GBA_PROF_N];
+	uint32_t mp2k_us, waits, overflows;
+	bool skipped;
+} gba_worst_t;
+static gba_worst_t *gba_worst GBA_BSS(gba_worst);   // NULL: no PSRAM for it, no split printed
+
+static void gba_worst_begin(void)
+{
+	gba_worst = (gba_worst_t *)psram_malloc(sizeof(gba_worst_t));
+	if (gba_worst) memset(gba_worst, 0, sizeof(gba_worst_t));
+	// core0's DWT cycle counter (core1 switches on its own in gba_video_core1)
+	GBA_PROF_REG(PPB_BASE + M33_DEMCR_OFFSET) |= M33_DEMCR_TRCENA_BITS;
+	GBA_PROF_REG(PPB_BASE + M33_DWT_CTRL_OFFSET) |= M33_DWT_CTRL_CYCCNTENA_BITS;
+}
+
+static void gba_worst_end(void)
+{
+	if (gba_worst) psram_free(gba_worst);
+	gba_worst = NULL;
+}
+#endif
 #endif
 
 // No L/R buttons on the device: unmapped (Emerald's own "L=A" option covers most uses).
@@ -680,12 +711,42 @@ static void gba_core_run_frame(void)
 	    skip || __atomic_load_n(&gba_defer->cap_seq, __ATOMIC_RELAXED) -
 	                    __atomic_load_n(&gba_defer->done_seq, __ATOMIC_ACQUIRE) > GBA_SKIP_BACKLOG;
 #if GBA_TIMING
+#if GBA_PROFILE
+	// this frame's buckets from zero (the XIP counters stop at 0xFFFFFFFF
+	// instead of wrapping: cleared every frame, as the bench does)
+	memset(gba_prof, 0, sizeof gba_prof);
+	gba_prof_cur = GBA_PROF_SCHED;
+	GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_ACC_OFFSET) = 0;
+	GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_HIT_OFFSET) = 0;
+	gba_prof_a0 = GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_ACC_OFFSET);
+	gba_prof_h0 = GBA_PROF_REG(XIP_CTRL_BASE + XIP_CTR_HIT_OFFSET);
+	gba_prof_c0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
+	const uint32_t waits0 = gba_defer->waits, over0 = gba_defer->overflows, mp0 = gba_t_mp2k;
+#endif
 	const uint32_t t0 = time_us_32();
 	gba_run_frame(g);
+#if GBA_PROFILE
+	(void)gba_prof_switch(GBA_PROF_SCHED);   // the frame's tail
+#endif
 	gba_mp2k_step(g);
 	const uint32_t dt = time_us_32() - t0;
 	gba_t_sum += dt;
-	if (dt > gba_t_max) gba_t_max = dt;
+	if (dt > gba_t_max) {
+		gba_t_max = dt;
+#if GBA_PROFILE
+		gba_worst_t *const w = gba_worst;
+		if (w) {
+			for (int b = 0; b < GBA_PROF_N; b++) {
+				w->cyc[b] = gba_prof[b].cyc;
+				w->miss[b] = gba_prof[b].acc - gba_prof[b].hit;
+			}
+			w->mp2k_us = gba_t_mp2k - mp0;
+			w->waits = gba_defer->waits - waits0;
+			w->overflows = gba_defer->overflows - over0;
+			w->skipped = gba_defer->skip_frame;
+		}
+#endif
+	}
 	gba_t_frames++;
 	const uint32_t now = time_us_32();
 	if (!gba_t_win) gba_t_win = now;
@@ -709,6 +770,22 @@ static void gba_core_run_frame(void)
 		gba_t_ring_min = 0;
 #endif
 		printf("\n");
+#if GBA_PROFILE
+		// the worst frame, when it stalled: us and XIP misses per bucket
+		// (sched = the scheduler and everything not in another bucket;
+		// wait = core0 waiting for core1's lines, filling scanlines meanwhile)
+		const gba_worst_t *const w = gba_worst;
+		if (w && gba_t_max >= GBA_WORST_PRINT_US) {
+			static const char *const nm[GBA_PROF_N] = { "sched", "interp", "native", "slow", "bios",
+			                                            "dma", "apu", "ppu", "wait" };
+			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
+			printf("[GBA] worst %lu us:", (unsigned long)gba_t_max);
+			for (int b = 0; b < GBA_PROF_N; b++)
+				printf(" %s %lu/%lu", nm[b], (unsigned long)(w->cyc[b] / mhz), (unsigned long)w->miss[b]);
+			printf(" (us/misses) | music %lu | waits %lu over %lu%s\n", (unsigned long)w->mp2k_us,
+			       (unsigned long)w->waits, (unsigned long)w->overflows, w->skipped ? " | not drawn" : "");
+		}
+#endif
 		gba_t_win = now;
 		gba_t_frames = gba_t_sum = gba_t_max = 0;
 		gba_t_flips = gba_vid.flips;
@@ -1067,6 +1144,9 @@ static bool gba_session_start(bool restarting)
 	gba_t_rep = gba_vid.repeats;
 	gba_t_skip = gba_defer->skipped;
 	gba_t_late = gba_audio_late;
+#if GBA_PROFILE
+	gba_worst_begin();
+#endif
 #endif
 	return true;
 }
@@ -1083,6 +1163,9 @@ static void gba_core_session_end(void)
 	gba_video_end();
 	gba_audio_stop();
 	gba_mp2k_end();
+#if GBA_TIMING && GBA_PROFILE
+	gba_worst_end();
+#endif
 	gba_machine_free();
 	fb_init();
 	start_lcd(false, true);       // (core1 relaunched if a failed load left it reset)

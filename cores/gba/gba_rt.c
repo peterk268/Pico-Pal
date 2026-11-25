@@ -176,6 +176,7 @@ static void GBA_HOT(enter_native)(gba_t *g, uint32_t pc_t) {
 		for (uint32_t i = 0; i < rt->pp->nseg; ++i) {
 			if (pc >= rt->pp->seg[i].lo && pc < rt->pp->seg[i].hi) note_miss(rt, c->exit_pc);
 		}
+		if ((pc >> 24) == 3u && thumb) gba_fread_probe(g, pc);   /* code on the stack: the flash read loop? */
 	}
 }
 

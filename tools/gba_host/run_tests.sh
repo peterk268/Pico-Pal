@@ -129,6 +129,24 @@ if [ -f "$SAV" ] && [ "$(od -An -tx1 -N1 -j 4084 "$SAV" | tr -d ' ')" != "ff" ];
 		echo "FAIL fprog: stub bytes ${bytes:-?}; save chip same as the real loop's: $(cmp -s "$TMP/chip_stub.bin" "$TMP/chip_real.bin" && echo yes || echo NO); pictures same: $(cmp -s "$TMP/fpfb_stub" "$TMP/fpfb_real" && echo yes || echo NO)"
 		fail=1
 	fi
+	# the flash read loop (gba_cpu.c fread): exact, so the device image's run of
+	# CONTINUE (boot + CONTINUE both read the whole chip) hashes the same with and
+	# without it -- and it must actually have run
+	for v in stub real; do
+		if [ $v = real ]; then
+			GBA_HOST_NO_FREAD=1 "$BIN" "$ROM" "$HERE/continue.script" --pp "$PP" --sav "$SAV" --hash 10 --fbhash "$TMP/frfb_$v" 2> /dev/null > "$TMP/fr_$v.txt"
+		else
+			"$BIN" "$ROM" "$HERE/continue.script" --pp "$PP" --sav "$SAV" --hash 10 --fbhash "$TMP/frfb_$v" 2> /dev/null > "$TMP/fr_$v.txt"
+		fi
+	done
+	bytes=$(sed -n 's/^flash bytes read by the stub (fread): //p' "$TMP/fr_stub.txt")
+	if [ "${bytes:-0}" -gt 200000 ] && cmp -s <(grep ' hash ' "$TMP/fr_stub.txt") <(grep ' hash ' "$TMP/fr_real.txt") &&
+	   cmp -s "$TMP/frfb_stub" "$TMP/frfb_real"; then
+		echo "PASS fread: boot + CONTINUE, $bytes save-chip bytes read by the stub: $(grep -c ' hash ' "$TMP/fr_stub.txt") state hashes and $(wc -l < "$TMP/frfb_stub" | tr -d ' ') frames identical to the real loop"
+	else
+		echo "FAIL fread: stub bytes ${bytes:-?}; hashes same: $(cmp -s <(grep ' hash ' "$TMP/fr_stub.txt") <(grep ' hash ' "$TMP/fr_real.txt") && echo yes || echo NO)"
+		fail=1
+	fi
 else
 	echo "SKIP battle, continue, save (need a real save in the repo root: 'Pokemon - Emerald Version.sav')"
 fi

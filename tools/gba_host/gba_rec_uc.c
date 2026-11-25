@@ -19,6 +19,7 @@
 
 #include <unicorn/unicorn.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -420,8 +421,22 @@ static void slow_hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
 	wr(UC_ARM_REG_R0, gba_rt_slow(rt_ctx, op, a, rd(UC_ARM_REG_R3)));
 }
 
+static uint64_t m33_count;   /* M33 instructions Unicorn ran (GBA_HOST_FRAME_PROF only) */
+static void m33_count_hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
+	(void) u; (void) addr; (void) size; (void) user;
+	++m33_count;
+}
+
+static uint64_t uc_ns;   /* host time inside Unicorn (GBA_HOST_FRAME_PROF: the rest is the C runtime) */
+static uint64_t uc_now_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000u + (uint64_t) ts.tv_nsec;
+}
+
 static void uc_exec(gba_rec_ctx_t *c, uint32_t host_pc) {
 	(void) c;
+	const uint64_t t0 = uc_now_ns();
 	uint32_t stop = gba_rt_entry(rt.pp, rt.img, GBA_RT_STOP);
 	wr(UC_ARM_REG_R0, CTX_ADDR);
 	wr(UC_ARM_REG_R1, host_pc);
@@ -437,6 +452,7 @@ static void uc_exec(gba_rec_ctx_t *c, uint32_t host_pc) {
 		fprintf(stderr, "rt: host stack unbalanced (%08x)\n", rd(UC_ARM_REG_SP));
 		exit(1);
 	}
+	uc_ns += uc_now_ns() - t0;
 }
 
 static void *map_ptr(uint32_t addr, size_t size, void *p) {
@@ -531,7 +547,21 @@ static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const uint8
 	uc_hook hh;
 	uint32_t trap = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP);
 	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) slow_hook, NULL, trap, trap);
+	if (getenv("GBA_HOST_FRAME_PROF")) uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) m33_count_hook, NULL, 1, 0);
 	return 0;
+}
+
+/* GBA_HOST_FRAME_PROF: totals since the start, for per-frame deltas (gba_host.c) */
+void gba_rec_uc_counts(gba_rec_uc_counts_t *c) {
+	memset(c, 0, sizeof *c);
+	if (native_on != 2) return;
+	c->entries = rt.st.entries;
+	c->interp = rt.st.exits[REC_EX_INTERP];
+	c->miss = rt.st.exits[REC_EX_MISS];
+	c->swi = rt.st.exits[REC_EX_SWI];
+	c->slow = rt.st.slow;
+	c->m33 = m33_count;
+	c->uc_ns = uc_ns;
 }
 
 static int open_unicorn(void) {
