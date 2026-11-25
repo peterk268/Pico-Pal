@@ -179,4 +179,14 @@ typedef struct emu_core {
 	// them for its own frames and lends them its VRAM while the game is paused.
 	void (*ui_begin)(void);
 	void (*ui_end)(void);
+	// Optional (NULL = sleep_us): the loop's metronome has nothing for core0 to
+	// do until deadline_us (time_us_32) -- BT streaming (paced by the ESP's
+	// ring) or battery save (the fps cap). GBA fills scanlines meanwhile, as
+	// it does while it waits on its own DAC queue: core1 then has that time
+	// for the picture. ring: the deadline is the BT ring's (gb_bt_audio_push),
+	// called after every send even when it has passed. It jitters by several
+	// ms with the sink's bursty drain, and the core may smooth it (GBA does:
+	// its picture is drawn a frame behind on core1, and two frames started
+	// close together make it drop one).
+	void (*idle_until)(uint32_t deadline_us, bool ring);
 } emu_core_t;
