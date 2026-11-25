@@ -3145,3 +3145,210 @@ is left for later.
 2. Nothing else changed: `[GBA]` line fps and underruns as in run 27.
 3. Turbo stays silent and Battery Saving stays silent. Sound comes back
    after both.
+
+**Run 28 on hardware:** "a bit better". The user asked what other emulators
+do to clean up GBA audio.
+
+### Run 29 (2026-11-25): Emerald's music from an MP2K HLE mixer (`build/gba_run29`, `BOARD_REV_6 1`)
+**What other emulators do** (researched 2026-11-25):
+- NanoBoyAdvance's "MP2K HLE" mixes the engine's channels itself, in
+  float, with sinc or cosine resampling and interpolated envelopes.
+- Some mGBA builds list "MP2k audio mixing, for higher quality sound than
+  hardware".
+- jsgroth's GBA audio post replaces the hardware's nearest-neighbour FIFO
+  playback with cubic or windowed-sinc interpolation.
+- ROM hacks swap in ipatix's HQ mixer.
+
+The user chose the HLE route.
+
+**The real cause, found on the way:** Emerald's mixer (`SoundMainRAM`,
+pokeemerald `src/m4a_1.s`) adds `floor(sample × volume / 256)` per
+channel into a byte that wraps. Emerald's envelope volumes are small
+(1–26 of 255 in the intro), so each instrument gets only a handful of
+levels. That, plus the 13,379 Hz hold, is the "low bitrate" sound on every
+output.
+
+**How it works (`cores/gba/gba_mp2k.h`, shared by device and host):**
+- **The game's own mixer keeps running.** Nothing here writes guest
+  memory. `apu.ds_mute` (in what was padding after `synth`, guarded by a
+  static assert so `gba_t` and states keep their size) leaves DirectSound
+  out of the APU's output. The PSG channels are unchanged.
+- **`gba_mp2k_frame` (after each frame) builds a plan for the frame:** it
+  reads `SoundInfo` through the pointer at 0x03007FF0 and, per channel,
+  what the game mixed this frame.
+  - The mixer advances a channel `divFreq × frequency` (2^23 units) per
+    13 kHz sample, `pcmSamplesPerVBlank` times a frame. A channel that kept
+    playing therefore ends exactly that far from where it ended last frame
+    (loops wrap by their length).
+  - A new note is one that doesn't continue that way.
+  - A one-shot that ran out keeps last frame's pointer.
+  - A channel skipped by `maxLines` hasn't moved.
+- **`gba_mp2k_render` plays the plan at 44,080 Hz:**
+  - cubic Hermite interpolation;
+  - volume ramped from last frame's to this one's;
+  - float sums (no 8-bit wrap);
+  - the engine's reverb rebuilt at the output rate, `(slot P frames old +
+    next slot) × (L+R) × reverb / 512`, in a `pcmDmaPeriod`-slot ring.
+- **Timing:** the hardware plays a frame's mix from the next VBlank plus
+  the FIFO. Measured against the APU's DirectSound: +1 frame + 0.779
+  (`MP2K_LAG_PER_MILLE`), so each plan plays across two output frames.
+  The residual lag is ±0.5 ms.
+- **Not handled:** compressed or reversed samples (Emerald doesn't use
+  them), and a note that starts and ends inside one frame.
+
+**Checked on the PC:**
+- **`GBA_HOST_MP2K_CHECK=1`:** each frame's plan, run through the game's
+  own integer arithmetic (linear interpolation, floor, byte wrap, reverb
+  from a snapshot of the old slot), against the `pcmBuffer` slot the game
+  just mixed. **99.94% of bytes exact** in title.script (1,655 frames) and
+  **99.76%** in battle.script. Now part of `run_tests.sh` (≥ 99.5%).
+- **The float render against the APU's DirectSound, below 4 kHz:**
+  correlation 0.84–0.96 in most seconds. The rest is the game's own
+  quantisation.
+- **`run_tests.sh`: ALL PASS.** States, hashes and sound are unchanged
+  with `ds_mute` in the APU.
+- **The user's pick from A/B renders:** HLE with no low-pass. "4 cut out
+  an instrument … I don't want to alter the music that much." So **run
+  28's 8 kHz low-pass is removed.**
+
+| Render | 6.7–10 kHz | 10–13.4 kHz | 13.4–22 kHz |
+|---|---|---|---|
+| Original | −23.5 dB | −23.4 dB | −24.2 dB |
+| **HLE (chosen)** | **−26.4 dB** | **−33.6 dB** | **−31.7 dB** |
+
+The HLE's remaining top end is the PSG square waves.
+
+**Device (`gba_core.h`, "the music"):**
+- `gba_mp2k_begin` takes ~25 KB of explicit PSRAM: the plans plus 8 frames
+  of reverb history. If that fails, the game's own mix plays.
+- `gba_mp2k_step` runs after `gba_run_frame`. It renders last frame's plan
+  into `apu.buf` (only while `synth`: not in turbo or battery save), then
+  reads this frame's. Both the DAC queue and BT take it from there.
+- `gba_mp2k_forget` on state load and Restart Game; `gba_mp2k_end` at
+  session end.
+- **The render loop:**
+  - sample-outer, so no mix buffer: up to 12 live channels on the stack,
+    ~0.8 KB;
+  - one host pointer per sample per frame (`mp2k_rom_span`);
+  - incremental positions;
+  - no division per sample.
+- **Sizes:** GBA code slice 44,376 (+8 B: the `ds_mute` test), state slice
+  58,176 of 58,224. All the mixer code is core0 flash.
+- **`GBA_TIMING`:** the `[GBA]` line adds `| music N us`, the HLE's
+  average cost per frame.
+
+**On hardware (run 29), check:**
+1. Emerald on the speaker, wired headphones and BT: it should sound like
+   `3_hle.wav`. Music and cries clean, nothing missing, no clicks at note
+   starts.
+2. `music N us` on the `[GBA]` line: expected well under 1 ms. fps and
+   underruns as in run 27/28.
+3. Save State → Load State, and Restart Game: no stray sound from before.
+4. Turbo and Battery Saving: silent, and the music comes back after.
+
+**Run 29 on hardware:** the intro sounds "nice", but **Pokémon cries were
+missing in battle**, and `music` cost **1.3–1.95 ms a frame**. Windows near
+1.8 ms showed 19–25 underruns.
+
+### Run 30 (2026-11-25): cries in the HLE, and a faster render (`build/gba_run30`, `BOARD_REV_6 1`)
+**Why the cries were gone:** every cry is `voice_directsound_compressed`
+(or `_reverse`; pokeemerald `sound/cry_tables.inc`), and run 29 left
+`TONEDATA_TYPE_CMP` / `_REV` channels silent. That rested on a wrong
+assumption that Emerald doesn't use them. DirectSound was muted, so the
+cries vanished.
+
+**Now (`gba_mp2k.h`, from `SoundMainRAM_Unk1` / `_Unk2`):**
+- **Compressed samples** are 33-byte blocks of 64 samples: a raw first
+  byte, then 4-bit deltas from `gDeltaEncodingTable` `{0,1,4,9,16,25,36,49,
+  -64,-49,-36,-25,-16,-9,-4,-1}` summed into a byte that wraps. The
+  second byte's high nibble is unused. They are decoded one block at a
+  time, cached per channel.
+- **Reversed samples** read from the end and never loop.
+- **Position:** for these, `currentPointer` is an index (compressed) or
+  runs backwards, so they are followed by `count` and `fw` (progress =
+  size − count). A compressed one that runs out stores `count` 0.
+- **Checked:** the exact check reads samples the same way. battle.script
+  **99.76% → 99.98%** of bytes exact (error −30 → −46 dB), newgame.script
+  99.99%. Each script has 13 frames of cries; no reversed cries in them,
+  so that path follows the engine's assembly but isn't checked.
+
+**The faster render:**
+- `MP2K_BLOCK` = 64 output samples at a time: the reverb into two stack
+  accumulators, then each channel over the whole block with its state in
+  registers.
+- A straight-from-memory cubic loop for plain forward samples away from
+  their ends. Everything else (edges, loops, compressed, reversed) goes
+  through `mp2k_at`.
+- No division per sample.
+- Output for the intro is unchanged from the A/B pick (≤ 1 LSB).
+
+**`run_tests.sh`: ALL PASS.**
+
+**On hardware (run 30), check:**
+1. A wild battle: the Pokémon's cry when it appears and when it faints.
+   Also a trainer battle.
+2. `music N us` on the `[GBA]` line, against run 29's 1.3–1.95 ms. Do the
+   underruns in busy windows go away?
+3. The music still sounds as in run 29.
+
+**Run 30 on hardware:** cries play in battle. But `music` is **1.4–2.07 ms a
+frame** in a trainer battle, no better than run 29. Those windows show 38–80
+underruns. The transition into a trainer battle stalled the game (max frame
+151 ms, display down to 8 fps), but `music` averaged 376 us in that window,
+so the HLE didn't cause it.
+
+### Run 31 (2026-11-25): HLE audit, smaller reverb, silent channels skipped (`build/gba_run31`, `BOARD_REV_6 0` as in the working tree)
+**Audit of runs 29–30, from run 30's disassembly:**
+- **The fast loop is already tight:** about 45 instructions per channel per
+  output sample, all single-precision FPU, no library calls. So 1.5–2 ms is
+  what the design costs (738 samples × ~10 channels × a cubic), not a
+  compiler problem.
+- **Core0 mixes everything twice.** The game's own m4a mixer still runs.
+  The profile in §"Executed code" puts it at 51% of all guest instructions,
+  and its output is now muted. Stopping it is the big win, but the HLE would
+  then have to advance each channel's `currentPointer`/`count`/`fw` and
+  clear `status` at a one-shot's end, as the mixer does. That writes guest
+  memory, and the host's state hashes would then differ with the HLE on.
+  **Not done; it's the next step if run 31 isn't enough.**
+- **The reverb history was 23.6 KB of floats in PSRAM** (8 frames at the
+  output rate), with 3 accesses per output sample (~9 KB a frame through
+  the XIP cache that the game's flash code also uses).
+- **Silent channels were rendered:** on, but at volume 0 on both sides.
+- `mp2k_part`'s stack frame is **2.3 KB** (each channel carries a 64-byte
+  decode block since run 30), not the ~0.8 KB run 29 wrote down. It fits
+  the 8 KB core0 stack.
+- Channels the HLE can't follow are silent, because DirectSound is muted:
+  samples outside ROM, one-shots shorter than a frame, and reversed samples
+  (that path has still not been played by any script).
+
+**Changed (`gba_mp2k.h`):**
+- **Reverb history at the engine's rate**, as the engine keeps it
+  (`pcmBuffer`):
+  - one int16 per 13 kHz sample (`MP2K_REV_ONE` = 64 units per sample
+    unit), in a ring of `pcmDmaPeriod × pcmSamplesPerVBlank` (Emerald 7 ×
+    224);
+  - **3.1 KB** (`MP2K_REV_CAP` 1584, the `pcmBuffer` length), ~1.3 KB
+    touched a frame;
+  - each history sample is the mean of the output samples within half an
+    engine sample of it. It's stored one sample late, so reads (linear
+    interpolation at `i × spv / out_spf`) only ever see the old contents,
+    as the engine's do.
+  - The whole HLE is now ~5 KB of explicit PSRAM (was ~25 KB).
+- **Channels whose volume is 0 on both sides all frame are skipped.**
+- **Against run 30's render** (`--mp2k`, title and battle): −34 dB overall,
+  **−45 dB below 1 kHz**, −21 to −23 dB above 3 kHz. The difference is the
+  reverb tail now limited to the engine's 6.7 kHz band, as on a real GBA.
+  Per-frame click energy is the same as run 30's (at the plan seam 2.54× vs
+  2.57× the mean: note onsets, in both).
+- A first try that read the history half a sample back was −29 dB below
+  1 kHz: the feedback compounds a half-sample shift every 7 frames.
+
+**`run_tests.sh`: ALL PASS** (mp2k title 99.94%, battle 99.98%).
+
+**On hardware (run 31), check:**
+1. `music N us` in a trainer battle, against run 30's 1.4–2.07 ms, and the
+   underruns in those windows.
+2. The music and cries sound as in run 30, reverb included (it should be
+   very slightly darker).
+3. Does the trainer-battle transition still stall? It isn't the HLE (run
+   30: 376 us in that window).

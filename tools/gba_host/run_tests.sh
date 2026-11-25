@@ -167,6 +167,19 @@ else
 	echo "SKIP sound comparison (build tools/gba_recipe/trace first)"
 fi
 
+# the MP2K HLE mixer (cores/gba/gba_mp2k.h, the device's music): its plan of
+# each frame, run through the game's own integer mixer arithmetic, must
+# reproduce the bytes the game mixed (the intro + Birch, and a battle)
+for s in title battle; do
+	out=$(GBA_HOST_MP2K_CHECK=1 "$BIN" "$ROM" "$HERE/$s.script" 2> /dev/null | grep '^mp2k check')
+	pct=$(echo "$out" | sed -n 's/.* \([0-9.]*\)% of bytes exact.*/\1/p')
+	if awk "BEGIN{exit !(${pct:-0} >= 99.5)}"; then
+		echo "PASS mp2k ($s): ${pct}% of the game's mixed bytes reproduced"
+	else
+		echo "FAIL mp2k ($s): ${out:-no check output}"; fail=1
+	fi
+done
+
 REF="$ROOT/tools/gba_recipe/out"
 if [ -f "$REF/ng_12.ppm" ]; then
 	"$BIN" "$ROM" "$HERE/newgame.script" > /dev/null 2>&1

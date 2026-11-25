@@ -174,8 +174,12 @@ typedef struct {
 	uint32_t acc_t;                   /* cycles integrated into the current sample */
 	int32_t  dc_in[2], dc_out[2];     /* DC blocker state (x16) */
 	uint8_t  synth;                   /* 0: registers still update, output is silence */
+	uint8_t  ds_mute;                 /* 1: DirectSound left out of buf (the MP2K HLE mixer replaces it,
+	                                   * gba_mp2k.h); in what was padding, so gba_t and states keep their size */
 	int16_t  buf[2 * GBA_AUDIO_MAX_SPF];
 } gba_apu_t;
+_Static_assert(__builtin_offsetof(gba_apu_t, buf) - __builtin_offsetof(gba_apu_t, synth) == 2,
+               "ds_mute must sit in synth's padding (save states)");
 
 typedef struct {
 	/* Flash 1M (Macronix MX29L010 IDs) command state machine */

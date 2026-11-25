@@ -65,6 +65,7 @@ static void gba_clock_read(void)
 #if ENABLE_GBA
 #include "gba_load.h"        // the checks, the slot, the cache tag, the image + ROM loaders
 #include "gba_video.h"       // the picture on core1
+#include "cores/gba/gba_mp2k.h"   // Emerald's music mixed at the output rate (MP2K HLE)
 
 // ---------------------------------------------------------------- the machine
 // The game-only RAM region (linker_custom.ld): the core's slices, and the
@@ -508,47 +509,18 @@ static void gba_audio_stop(void)
 	gba_audio_ok = false;
 }
 
-// ---------------------------------------------------------------- the tone
-// Emerald mixes its music at 13,379 Hz, 8-bit, and the hardware holds each
-// sample until the next: every step leaves images of the music from 6.7 kHz
-// up, flat at ~-23.5 dB a band to 22 kHz in the intro (docs/gba-emerald.md,
-// run 28). A real GBA's speaker and output stage softened them; the DAC and
-// headphones played them as a ringing, metallic layer, and they ate SBC's bits
-// over BT. A 4th-order Butterworth low-pass at 8 kHz (the user's pick of four
-// on A/B files: "A just sounds very ringy") takes them out: -0.7 dB at 6.7 kHz
-// (the samples hold nothing higher), -27.5 dB at 13.4 kHz. Output only: the
-// machine, its states and the host checks never see it. Float, two biquads a
-// channel (transposed direct form II), ~0.13 ms of core0 a frame.
-static const float gba_lp_sos[2][5] = {   // b0 b1 b2 a1 a2, fs = GBA_AUDIO_HZ
-	{ 0.034236724f, 0.068473447f, 0.034236724f, -0.453687427f, 0.087197093f },
-	{ 1.000000000f, 2.000000000f, 1.000000000f, -0.619244890f, 0.483931897f },
-};
-static float gba_lp_z[2][2][2] GBA_BSS(gba_lp_z);   // [channel: 0 left, 1 right][stage][z1, z2]
-
-static inline int16_t gba_lp(float x, float (*z)[2])
-{
-	for (int k = 0; k < 2; k++) {
-		const float *c = gba_lp_sos[k];
-		const float y = c[0] * x + z[k][0];
-		z[k][0] = c[1] * x - c[3] * y + z[k][1];
-		z[k][1] = c[2] * x - c[4] * y;
-		x = y;
-	}
-	return (int16_t)(x > 32767.0f ? 32767 : x < -32768.0f ? -32768 : (int32_t)x);
-}
-
 // n stereo samples into a chunk: the APU's pairs are (right, left) (SOUNDCNT
 // bit order), the DAC takes (left, right).
 static void gba_audio_fill(uint32_t *d, const int16_t *s, uint32_t n)
 {
 #if I2S_DMA_WORDS_PER_FRAME == 2
 	for (uint32_t i = 0; i < n; i++) {   // 32-bit I2S: one word per channel
-		d[2 * i] = (uint32_t)((int32_t)gba_lp(s[2 * i + 1], gba_lp_z[0]) << 16);
-		d[2 * i + 1] = (uint32_t)((int32_t)gba_lp(s[2 * i], gba_lp_z[1]) << 16);
+		d[2 * i] = (uint32_t)((int32_t)s[2 * i + 1] << 16);
+		d[2 * i + 1] = (uint32_t)((int32_t)s[2 * i] << 16);
 	}
 #else
 	for (uint32_t i = 0; i < n; i++)     // 16-bit I2S: left in the low half
-		d[i] = (uint16_t)gba_lp(s[2 * i + 1], gba_lp_z[0]) | ((uint32_t)(uint16_t)gba_lp(s[2 * i], gba_lp_z[1]) << 16);
+		d[i] = (uint16_t)s[2 * i + 1] | ((uint32_t)(uint16_t)s[2 * i] << 16);
 #endif
 }
 
@@ -586,6 +558,72 @@ static void gba_audio_out(const gba_t *g)
 		dma_channel_transfer_from_buffer_now(i2s_config.dma_channel, gba_aq[gba_aq_head], GBA_AQ_WORDS);
 	}
 	restore_interrupts(ints);
+}
+
+// ---------------------------------------------------------------- the music
+// Emerald's music and cries: the game mixes them itself (the MP2K engine) at
+// 13,379 Hz into 8-bit bytes, at volumes so low that each instrument gets a
+// handful of levels -- the "low bitrate" sound on every output. gba_mp2k.h
+// reads the engine's channels after each frame and mixes them again at the
+// output rate in float (cubic interpolation, volume ramps, the engine's
+// reverb); the APU leaves its DirectSound out (apu.ds_mute). Output only: the
+// game, its saves and states never see it. All of it in PSRAM (~5 KB: the
+// plans and the reverb's 7 frames of history at 13 kHz); none of it if that fails, and
+// the game's own mix plays. User's pick 2026-11-25 (A/B renders): no low-pass
+// on top ("I don't want to alter the music").
+static gba_mp2k_t *gba_mp2k GBA_BSS(gba_mp2k);
+#if GBA_TIMING
+static uint32_t gba_t_mp2k GBA_BSS(gba_t_mp2k);   // us this window
+#endif
+
+static void gba_mp2k_begin(const gba_t *g)
+{
+	const size_t n = sizeof(gba_mp2k_t) + MP2K_REV_CAP * sizeof(int16_t);
+	gba_mp2k_t *m = (gba_mp2k_t *)psram_malloc(n);
+	if (!m) {
+		printf("W GBA music: no %u B of PSRAM: the game's own mix plays\n", (unsigned)n);
+		return;
+	}
+	memset(m, 0, n);
+	m->out_spf = g->apu.spf;
+	m->rev = (int16_t *)(m + 1);
+	gba_mp2k = m;
+}
+
+static void gba_mp2k_end(void)
+{
+	if (gba_mp2k) psram_free(gba_mp2k);
+	gba_mp2k = NULL;
+}
+
+// A new timeline (state loaded, game restarted): forget the channels and the
+// mix still queued, so nothing from before plays on.
+static void gba_mp2k_forget(void)
+{
+	gba_mp2k_t *m = gba_mp2k;
+	if (!m) return;
+	memset(m->trk, 0, sizeof m->trk);
+	memset(m->plan, 0, sizeof m->plan);
+	memset(m->rev, 0, MP2K_REV_CAP * sizeof(int16_t));
+}
+
+// After each frame: last frame's mix into this frame's sound (not while the
+// sound is off: turbo, battery save), then read this frame's.
+static void gba_mp2k_step(gba_t *g)
+{
+	gba_mp2k_t *m = gba_mp2k;
+	if (!m) {
+		g->apu.ds_mute = 0;   // (a state may carry it)
+		return;
+	}
+#if GBA_TIMING
+	const uint32_t t0 = time_us_32();
+#endif
+	if (g->apu.synth) gba_mp2k_render(m, g, g->apu.buf, g->apu.spf);
+	gba_mp2k_frame(m, g);
+#if GBA_TIMING
+	gba_t_mp2k += time_us_32() - t0;
+#endif
 }
 
 // ---------------------------------------------------------------- the adapter
@@ -637,6 +675,7 @@ static void gba_core_run_frame(void)
 #if GBA_TIMING
 	const uint32_t t0 = time_us_32();
 	gba_run_frame(g);
+	gba_mp2k_step(g);
 	const uint32_t dt = time_us_32() - t0;
 	gba_t_sum += dt;
 	if (dt > gba_t_max) gba_t_max = dt;
@@ -651,6 +690,8 @@ static void gba_core_run_frame(void)
 		       (unsigned long)(fl * 10000u / ms % 10u), (unsigned long)(gba_vid.repeats - gba_t_rep),
 		       (unsigned long)(gba_defer->skipped - gba_t_skip), (unsigned long)(gba_t_sum / gba_t_frames),
 		       (unsigned long)gba_t_max, (unsigned long)(gba_audio_late - gba_t_late));
+		if (gba_mp2k) printf(" | music %lu us", (unsigned long)(gba_t_mp2k / gba_t_frames));   // the HLE mixer, a frame
+		gba_t_mp2k = 0;
 #if ENABLE_ESP
 		// over BT the DAC queue's underruns don't apply: the ring's lowest fill does
 		// (0 ms = the sink ran dry: a pop)
@@ -667,6 +708,7 @@ static void gba_core_run_frame(void)
 	}
 #else
 	gba_run_frame(g);
+	gba_mp2k_step(g);
 #endif
 }
 
@@ -690,9 +732,9 @@ static void gba_core_audio_render(int16_t *stereo)
 	gba_t *g = gba_g;
 	if (!gba_fskip) g->apu.synth = 1;
 	const int16_t *s = g->apu.buf;
-	for (uint32_t i = 0; i < AUDIO_SAMPLES; i++) {   // the same low-pass as the DAC's (gba_lp)
-		stereo[2 * i] = gba_lp(s[2 * i + 1], gba_lp_z[0]);
-		stereo[2 * i + 1] = gba_lp(s[2 * i], gba_lp_z[1]);
+	for (uint32_t i = 0; i < AUDIO_SAMPLES; i++) {
+		stereo[2 * i] = s[2 * i + 1];
+		stereo[2 * i + 1] = s[2 * i];
 	}
 }
 
@@ -899,6 +941,7 @@ static bool gba_core_load_state(int slot, bool hold_sd_busy)
 		printf("%s GBA state %s: %s\n", ok ? "I" : "E", ok ? "loaded" : broken ? "BROKE OFF part way" : "NOT loaded", j.path);
 	}
 	if (ok) {
+		gba_mp2k_forget();
 		g->flash_ctl.dirty = 1;   // the save chip is the state's now, not the .sav's: the next save writes it
 	} else if (broken) {
 		// The machine is half old, half new: start the game again from its .sav
@@ -978,6 +1021,7 @@ static bool gba_session_start(bool restarting)
 	if (restarting && gba_g) {
 		shutdown_lcd(false, false);    // core1 off the picture while the machine resets under it
 		gba_machine_reset();
+		gba_mp2k_forget();
 		gba_core_load_battery(false);  // (starts the LCD again)
 		return true;
 	}
@@ -1003,6 +1047,7 @@ static bool gba_session_start(bool restarting)
 		return false;
 	}
 	gba_audio_start(g);
+	gba_mp2k_begin(g);
 	gba_set_defer(g, true);
 	gba_video_begin(g, gba_defer);
 	start_lcd(false, true);   // panel up; core1 relaunched (the load reset it) into the picture
@@ -1027,6 +1072,7 @@ static void gba_core_session_end(void)
 	fb_ext_end();
 	gba_video_end();
 	gba_audio_stop();
+	gba_mp2k_end();
 	gba_machine_free();
 	fb_init();
 	start_lcd(false, true);       // (core1 relaunched if a failed load left it reset)
