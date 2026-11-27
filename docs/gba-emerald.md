@@ -6,6 +6,8 @@ Parked again after run 12 (§13 = the to-do list); **resumed 2026-11-21** with
 the picture's scale (§14, run 13).
 **Parked again 2026-11-21 after run 15:** start at §13, "Parked 2026-11-21:
 next up".
+**2026-11-27: the on-device translator (§18, run 40).** The first launch
+makes the image from the user's ROM; `GBA/emerald.pp` is no longer needed.
 Companion doc: `docs/gba-dumping.md` (cartridge side, phases P0–P3).
 
 ---
@@ -364,7 +366,7 @@ The emulation track can start any time on a PC. The cartridge track waits for v6
 | E0 | Measure: build pokeemerald-rp2350 and the pret decomp, then record the section sizes and the used ROM extent (where the trailing padding starts) | Real numbers for §2's storage table. **DONE 2026-11-17 (§6)** |
 | E1 | Recipe generator on PC: decomp symbol map to function/mode/jump-table/IWRAM-copy list for the US Emerald SHA1 | Covers every executed PC in a reference-emulator trace. **Built 2026-11-17 (§8); PASS on scripted traces, needs human-played traces (battle etc.)** |
 | E2 | Host prototype `tools/gba_host` (like `tools/gg_host`): recompiler + I/O + PPU + BIOS HLE, headless screenshots/WAV | Title, intro, overworld and a battle match a reference emulator. **Runtime + interpreter (§9) and recompiler (§10) done 2026-11-17, bit-exact to the interpreter on 17.6k frames; audio, states and battle check still to do** |
-| E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware. **Started 2026-11-18 (§11): device helpers in assembly + C runtime + chunked ROM, all bit-exact in the host gate; `.pp` format, firmware app and on-device translator still to do** |
+| E3 | Device recompile-to-flash-slot + `.pp` on SD + PSRAM loader | Boots to the title on hardware. **Started 2026-11-18 (§11): device helpers in assembly + C runtime + chunked ROM, all bit-exact in the host gate. `.pp` format and the firmware app done (§11, §17). On-device translator built 2026-11-27 (§18): byte-identical on the host, hardware check pending** |
 | E4 | Full game on device: saves (flash protocol to SD `.sav`), RTC from our clock, audio. **Front-end integration** per `docs/adding-a-core.md` §7: the `.gba` shows in the ROM picker; a SHA1 check at launch (anything that isn't clean US Emerald gets a clear "not supported" message); a first-launch recompile progress screen, then direct launches; the shared in-game menu through the `g_core` vtable, with system-specific rows hidden; save states taken at the frame boundary (the only point where all guest state is in memory, which is also where the menu opens); Archive; screenshots | Save/reload round-trip; berries grow; state save/load bit-identical |
 | C1 | Play Cartridge integration (needs `gba-dumping.md` P1/P2/P3 done) | Dump to SHA1 match to play to write-back verified on a different-content test |
 
@@ -1160,7 +1162,7 @@ One frame has 16.7 ms. In order:
    - load ROM chunks into PSRAM and flash per the layout;
    - run frames with the PPU on core1;
    - **measure the frame time on hardware** (the user flashes).
-3. **On-device translator.** Today's translator keeps a 4-byte host offset per
+3. **On-device translator** (built 2026-11-27: §18). Today's translator keeps a 4-byte host offset per
    guest halfword (6 MB for segment 0) and the code in RAM. On the device:
    - pass 1 lays out sizes and fills a compact map in PSRAM;
    - pass 2 regenerates and streams code to the flash slot.
@@ -3954,3 +3956,400 @@ still 3/64 SRAM pages (12,332 B free).
   60 fps").
 - The session's first window has the one-time memory clear (worst 75.6 ms:
   `bios` 29.6, `slow` 21.5, `native` 21.1), as since run 34.
+
+---
+
+## 18. The on-device translator (2026-11-27, run 40: `build/gba_run40`)
+
+The user asked to start it ("Emerald: start the on-device translator"). The
+first launch now makes the `.pp` image on the Pico Pal, from the user's own
+ROM and the recipe in the firmware. `GBA/emerald.pp` on the card is no longer
+read. The bytes are the PC's: the host gate checks the device's way against
+`--pp-out`.
+
+### What changed
+- **The translator is bounded (cores/gba/gba_rec.c).** It's one translator
+  for the host and the device, in three passes:
+  - **A** decodes each segment into one flag byte per halfword, as before.
+  - **B** runs the emitter with its bytes thrown away. It records the code
+    offset of every block start in a compact table: a bit per halfword
+    (`bmap`), a running count per 256 halfwords (`brank`) and one word per
+    block (`boff`, 117,317 for Emerald).
+  - **C** emits for real. Direct branches are encoded on the spot from B's
+    offsets, since every branch target is a block start (`analyse` marks
+    them). The dispatch stubs, one per branch to code that wasn't translated
+    (48), come after all the code, in the same order as before.
+
+  No encoding's size depends on a branch target, so B and C agree; this is
+  checked at every block start. The 6 MB per-halfword map and the 3.6 MB
+  fixup list are gone. The code goes to a growing buffer (host tools, which
+  also get the full map they use for debugging) or out in 4 KB pieces
+  through an 8 KB window (`gba_rec_t.out`, the device). Patches only reach
+  back inside the instruction being emitted, which the window always holds.
+  The size statistics are host-only (`GBA_HOST`), so they cost the device no
+  SRAM.
+- **The image is a stream (cores/gba/gba_pp.c).** `gba_pp_translate` writes
+  the blob, the code as it is translated, the dispatch hash and the
+  checkpoint bitmaps in image order. The caller writes the header last.
+  `gba_pp_build` (host) is the same stream into memory. The hash entries and
+  bitmaps come from `gba_rec_bits` (REC_B_*), which works without the full
+  map. The CRC-32 uses a 16-entry table in flash (same values, ~4× the
+  bitwise loop).
+- **The ROM layout is streamed (gba_rt.c `gba_rt_layout_*`).** The header's
+  `rom_len` / `rom_fill` / `zero_len` come from one in-order read, equal to
+  `gba_rt_rom_layout` on the whole ROM.
+- **The Emerald addresses (cores/gba/gba_emerald.h).** The idle loop, timer
+  wait, flash program loop, mixer and IntrMain addresses were literals in
+  `gba_host.c`. They're now shared, so the host and the device make the same
+  image.
+- **The recipe is in the firmware.** CMakeLists.txt embeds
+  `tools/gba_recipe/out/emerald_usa.recipe` (98,430 B) as
+  `build/gba_recipe_data.h` at configure time. If it's missing, an
+  `ENABLE_GBA` build stops with an `#error`. `out/` is still gitignored, so a
+  fresh clone needs `tools/gba_recipe/run_gate.sh --no-run` first. Whether
+  the recipe gets committed is the user's call (the legal note in §2).
+
+### On the device (gba_load.h)
+`gba_load_image(rom_path)`, step 1 of `gba_machine_load`, runs before
+anything else takes PSRAM:
+1. **The slot already holds this firmware's image:** used as it is. The
+   header records every input the image depends on: `GBA_PP_VERSION`, base,
+   the blob's CRC and length, the recipe's CRC, the ROM's SHA-1 and the five
+   addresses. If they match and the slot's bytes match the header's CRC,
+   translating again would write the same bytes. Nothing is read off the
+   card.
+2. **Otherwise `gba_translate`:**
+   - Parse the recipe (from flash).
+   - Read the ROM once, in order, in 32 KB pieces. This gives its SHA-1, its
+     chunk layout, and its code prefix (`gba_rec_rom_need`: 2,984 KB) in
+     PSRAM. If it isn't the clean Emerald, the load fails and flash is
+     untouched.
+   - Translate, streaming into the slot through `gba_stage`, sector by
+     sector, with skip-if-same (`gba_flash_block`).
+   - Sector 0 (the header and the blob's first 3.5 KB) is written last.
+   - Check the CRC from flash.
+   - **PSRAM peak** ~5.7 MB of the 6.4 MB main pool: prefix 2.9 + flags 1.5
+     + block table 0.7 + recipe 0.5 MB. The prefix is freed before the 1 MB
+     hash is allocated. Everything is freed before the machine is placed.
+3. **`GBA_RETRANSLATE` (settings.h, default 0):** 1 translates at every
+   launch even when the slot is valid. Used as the hardware check: an
+   identical image rewrites 0 sectors.
+
+- **The picker:** `gba_launch_check` no longer looks for `GBA/emerald.pp`.
+  The texts "No GBA/emerald.pp", "emerald.pp: rebuild it" and "emerald.pp:
+  other ROM" are gone. No new on-screen text.
+- **Cost:**
+  - Flash: +24 KB of code, +99 KB of rodata (recipe). The firmware still ends
+    at 2.85 MB.
+  - SRAM: `.bss` +4 B (the translator's context pointer). The game slices are
+    unchanged (GBA code 43,472, state 58,216).
+  - Stack: the deepest new path is about +1.3 KB under `gba_machine_load`.
+    The large locals (FIL, SHA-1, header, recipe) are on the heap.
+- **Still dark while it runs,** like the full load (§17, "Parked after
+  phase 2"). The progress screen comes next (below).
+
+### Checked on the PC
+- **Full mode** (`--pp-out`, the refactored translator): byte-identical to
+  the run-39 image (5,621 KB, CRC `09f27a89`, 117,317 blocks, 48 stubs).
+- **The device's way** (`gba_host ROM - --pp-stream RECIPE FILE`):
+  - only the ROM's first 2,984 KB, in a buffer of its own;
+  - the code through the 8 KB window;
+  - the layout fed in pieces of 1 to 262,144 bytes, checked against
+    `gba_rt_rom_layout`;
+  - a file standing in for the slot, the header last.
+
+  The image is byte-identical. It takes 0.11 s on the PC.
+- **Sanitizers:** both modes are clean under ASan and UBSan. UBSan found
+  `sx(..) << 12` / `<< 2` (left shift of a negative value) in the BL and B
+  target arithmetic. That was already in the old code. It's now `* 4096` /
+  `* 4`, the same values.
+- **`run_tests.sh`:** a new line, `PASS stream`, compares the two images.
+
+### On hardware (run 40), check
+1. Flash `build/gba_run40/RP2350_GBC.uf2`. It is built with
+   `GBA_RETRANSLATE 1`. The slot still holds run 39's PC image, so the
+   device translates anyway.
+2. Launch Emerald. Panel dark for longer than a cached launch: ~7 s reading
+   the ROM, plus the translation.
+3. The log (`[GBA] ...`):
+   `image translated (RETRANSLATE): 5621 KB, CRC 09f27a89, 0/1406 sectors rewritten`.
+   **0 rewritten = the device made the PC's bytes.** Note the two times
+   (read+SHA-1, translate+flash) and the PSRAM before.
+4. The game plays as in run 39.
+5. Then `build/gba_run40/normal/RP2350_GBC.uf2` (`GBA_RETRANSLATE 0`): the
+   log says `image: 5621 KB in flash, this firmware's (CRC 09f27a89 ...)`,
+   with no card read for the image.
+
+### Run 40 on hardware (2026-11-27): the device makes the PC's bytes
+**`GBA_RETRANSLATE` build: PASS.** The log line was
+`image translated (RETRANSLATE): 5621 KB, CRC 09f27a89, 0/1406 sectors rewritten`.
+- **Times:** read + SHA-1 10,023 ms for 16 MB (~1.6 MB/s); translate + flash
+  compare 5,983 ms.
+- **Memory:** the allocator's spill log shows the planned buffers:
+  - recipe CODE list 319,980 B, prefix 3,055,616, flags 1,526,424, `bmap`
+    190,808, `boff` 468,236;
+  - the 1 MB hash landed at the prefix's address, so the prefix was freed
+    first;
+  - "PSRAM 3296 KB used before" is the prefix plus the recipe.
+- **After the load:** SRAM after the machine 12,328 B free (run 39: 12,332;
+  −4 B = the context pointer), EWRAM still 3/64 SRAM pages.
+- **Play:** as run 39. The worst frame, 75.6 ms, is the one-time memory clear
+  with the same split as run 39. One window at 46.9 fps with core0 ~8 ms is
+  the known core1-bound one.
+- This launch's ROM load took the full path (`0 from the flash cache … tag
+  written`, 12,764 ms, 0 sectors rewritten), although run 39 should have left
+  a valid tag. The cause is below.
+
+**Normal build (`GBA_RETRANSLATE 0`): the image half passes.** The log line
+was `image: 5621 KB in flash, this firmware's (CRC 09f27a89, checked in 421
+ms)`, with no translation and no card read. The ROM again took the full path
+(`0 from the flash cache`, "checked in 0 ms": the tag's header fields failed
+before any chunk CRC), 12,743 ms.
+
+**Why the tag never survived: flashing firmware erases it.** Every UF2 the
+build makes carries picotool's RP2350-E10 workaround block, an absolute-family
+block (`0xe48bff57`) at **0x10FFFF00**, inside the last flash sector. That
+sector was `GBA_TAG_OFF`. So every firmware flash erased the tag, and the next
+launch re-read and re-hashed the whole ROM (~12.7 s). It had happened after
+every flash since the tag existed. Launches without a reflash in between were
+cached.
+
+### Run 41 (`build/gba_run41`): the tag below the slot
+- `GBA_TAG_OFF` is now `GBA_SLOT_OFF - 4 KB` (0x4BF000), the sector just
+  below the slot. Nothing writes there: the Game Boy loader's flash path is
+  compiled out (`ROM_FLASH 0`), and the firmware ends at 2.85 MB.
+- The last sector stays unused (`GBA_USE_END` = 16 MB − 4 KB). The image and
+  the ROM chunks stop there, as before, so no ROM space is lost.
+- The firmware guard now checks against the tag's sector: a firmware that
+  reaches 0x4BF000 is refused before anything is written.
+
+**On hardware, check:**
+1. Flash `build/gba_run41/RP2350_GBC.uf2` and launch. Expect the full ROM path
+   once (the new tag sector has no tag yet).
+2. Back out and launch again: `6 from the flash cache`, a few seconds.
+3. Reflash the same UF2 and launch: **still `6 from the flash cache`.** The
+   tag survives a firmware flash.
+
+**Run 41 on hardware (2026-11-27): works.**
+- **First launch:** full path once, 12,809 ms. "checked in 53 ms" is the
+  erase of the new tag sector. Tag written.
+- **The next two launches:** `6 from the flash cache, checked in 422 ms;
+  SHA-1 skipped (tag); tag unchanged`, 4,249 ms (was 12.7 s). The image is
+  still `this firmware's` (421 ms).
+- **A cached launch's load is now ~4.7 s:** image check 0.42 s, ROM
+  4.25 s (the PSRAM chunks read off the card plus the CRCs of the flash
+  chunks).
+- **The tag survives a reflash:** the user reflashed the same UF2 right
+  before the third launch, which was cached.
+
+### Next
+- **The first-launch screen** (§17, "Parked after phase 2"): lit, with live
+  progress. It covers reading the ROM, translating, writing the image and
+  writing the ROM chunks. Design (a): core1's scanout from SRAM only, held off
+  flash during each sector write. **Its text goes to the user before it's
+  built.**
+- A first launch reads the ROM twice: the translator, then `gba_load_rom`'s
+  full path, with its own SHA-1. One read could serve both.
+- The five addresses could move into the recipe (an `IDLE`-style section).
+  That means a new recipe and a new `recipe_crc`.
+
+### Run 42 (`build/gba_run42`): the setup screen
+The text is the user's (2026-11-27), chosen from three mockups: the minimal
+layout plus the "once" line, no step names.
+
+```
+    Setting up Emerald          (yellow 0xFFD24A, as the Co-Processor update screen)
+  This happens only once.       (white)
+  [##########..........]        (the cart app's bar, 116 x 6: track 0x404040, fill 0x9AD0FF)
+           48%                  (white)
+     Do not power off.          (white)
+```
+
+- **When it shows:** `gba_setup_needed` (gba_load.h), before anything is
+  placed, finds setup work for the launch: the slot has no image for this
+  firmware (or `GBA_RETRANSLATE`), or the tag doesn't name this ROM file and
+  image (the ROM's full path). A cached launch is unchanged: dark, ~4.7 s. The
+  slot check it does is kept for `gba_load_image`, so the 0.42 s CRC runs
+  once.
+- **One bar for the whole job.** Each step's share is roughly its time on a
+  first launch: ROM read 15%, translation 40%, ROM copy 45%. A ROM-only setup
+  gives the ROM copy 100%.
+  - **ROM read:** bytes read.
+  - **Translation:** passes A and B 10% each (`gba_rec_t.progress`, every
+    512 code ranges), then the image's sectors streamed against the size the
+    slot's last image had.
+  - **ROM copy:** position in the file (`gba_load_rom`'s chunk reads, sector
+    writes and tail checks).
+
+  It redraws when the percentage changes, at most ~10 times a second
+  (`lv_refr_now`).
+- **Lit while flash is written.** The panel and core1 stay up
+  (`gba_setup_live`), and core0 erases and programs with only its own
+  interrupts off. Checked in the disassembly:
+  - `render_loop`, `render_scanline`, `crt_refresh_begin`, the scanline
+    begin/end calls and the three feed IRQs (`isr_irq15`/`16`/`10`, on core1
+    with `SCANVIDEO_FEED_IRQ_ON_CORE1 1`) are in SRAM;
+  - none of them branch into flash, and their two indirect calls go through
+    `_scanline_repeat_count_fn`, which is the SRAM default;
+  - scanvideo copies its timing into RAM at setup.
+
+  The only flash code core1 can enter is the doorbell ISR. `set_sd_busy` and
+  `core1_wake` ring it, and neither runs during setup; `gba_setup_show` waits
+  30 ms after `start_lcd` for the one ring it does. `crt_strobe` reads
+  `phosphor_levels` from flash, but only during gameplay CRT effects
+  (`show_gui` is on here).
+- **The hand-over.** The machine needs the display's SRAM, so before it is
+  placed the screen goes off (`shutdown_lcd(.., true)`) and the display
+  buffers are freed, as before. After placement the screen comes back with
+  LVGL's buffers in VRAM's 96 KB block and VRAM in its PSRAM copy, the
+  in-game menu's borrowing (`gba_core_ui_begin`). Then the ROM copy, then
+  `gba_setup_end` gives the block back. **The panel blinks off once** at the
+  hand-over. Avoiding it would need the GRAM hold (`display_freeze`), which
+  the user rules out.
+- **SRAM:** `.bss` +24 B over run 41 (the hooks' pointers and flags, and the
+  picker's pending reason). SRAM after the machine is ~12,304 B, above the
+  12,288 B reserve; EWRAM still 3 pages. The screen's own state (with LVGL's
+  draw-buffer record) is `psram_malloc`'d, so the machine is placed as
+  without the screen.
+- **Stack:** the deepest redraw is about 5.4 KB from `main` (the
+  translator's emit pass into LVGL's bar drawing), 2.6 KB under the 8 KB
+  core0 stack.
+- **Failure → the picker's bar** (the user's choice): "Not a clean dump"
+  (SHA-1 or a dirty tail), "SD read failed", else "Setup failed"
+  (`gba_fail_short` → `g_rom_session_why`, shown on the picker's row when it
+  comes back, cleared once the cursor moves). Only for a launch that did
+  setup work; others stay log-only, as before.
+- **Toggles (settings.h):**
+  - `GBA_SETUP_SCREEN` 1 (0 = the old dark load);
+  - `GBA_SETUP_TEST` 0. With 1, every launch erases the image's sectors 1–64
+    (256 KB) first, so the screen comes up and the translation really writes
+    those 64 sectors with the panel lit. An identical image otherwise
+    rewrites nothing.
+- **Host:** both image paths are still byte-identical; the progress hook is
+  NULL there. `run_tests.sh`: ALL PASS (65).
+
+**On hardware, check:**
+1. `build/gba_run42/RP2350_GBC.uf2` (`GBA_SETUP_TEST 1`). Launch Emerald:
+   ~3 s dark (the 64 erases, panel off), then the setup screen.
+   - The bar climbs through the ROM read (~10 s) and the translation (~6 s +
+     64 real sector writes), with **no glitches, flicker or white lines**
+     while sectors are written.
+   - One blink, then the screen again for the ROM step (cached, ~4 s), 100%,
+     then the game.
+   - Log: `image translated (new): 5621 KB, CRC 09f27a89, 64/1406 sectors
+     rewritten`, and `6 from the flash cache`.
+2. `build/gba_run42/normal/RP2350_GBC.uf2`: no screen; a cached launch as in
+   run 41.
+
+**Run 42 on hardware (2026-11-27): hung, panel dark.** The log stopped at
+`[GBA] starting`, with none of the translator's allocation lines.
+- **Cause:** `lvgl_flush_cb` (gpu.h) starts with `scanvideo_wait_for_vblank()`.
+  `gba_setup_build` drew the first frame (`lv_refr_now`) before `start_lcd`,
+  while the video engine was stopped and core1 reset. No vblank ever comes,
+  so core0 waits forever.
+- The 64 test erases had already run, so the slot's image is invalid. The
+  next launch translates anyway.
+
+### Run 43 (`build/gba_run43`): the first draw after the panel is up
+`gba_setup_build` only creates the objects; `lvgl_fb` stays black.
+`gba_setup_show` draws the first frame after `start_lcd` and the 30 ms wait,
+with the engine running. Every other draw comes from the progress hook, which
+is set only after that. **Rule: never refresh LVGL while the panel's engine is
+stopped (after `shutdown_lcd`): its flush waits for a vblank.**
+
+On hardware: the run 42 checks, with `build/gba_run43/RP2350_GBC.uf2`
+(`GBA_SETUP_TEST 1`), then `build/gba_run43/normal/RP2350_GBC.uf2`.
+
+**Run 43 on hardware (2026-11-27): works, and looks good (the user).** Test
+build:
+- `image translated (new): 5621 KB, CRC 09f27a89, 64/1406 sectors
+  rewritten`: the PC's bytes again, with the screen lit while 64 sectors
+  were erased and programmed.
+- **Times:** read + SHA-1 10,260 ms; translate + flash 10,120 ms (run 40,
+  nothing written: 5,983). So ~65 ms per rewritten sector, redraws
+  included.
+- **A first-ever install would rewrite all 1,406 image sectors (~90 s) plus
+  ~1,470 sectors of ROM chunks**, so 3–4 minutes in all. Erasing changed runs
+  in 64 KB blocks instead of 4 KB sectors would cut that a lot (not done).
+- **ROM step:** `6 from the flash cache`, 4,292 ms.
+- **SRAM after the machine:** 12,304 B free, as predicted (+24 B `.bss`).
+  The holes before the machine are exactly run 41's (225 + 48 + 19 + 14 + 2
+  KB), and EWRAM still gets 3 pages.
+- **The recipe's lists spill to PSRAM now** (the display buffers are still
+  allocated while it's parsed). "PSRAM 3475 KB used before" (run 40: 3,296).
+  Harmless.
+
+### Run 44 (`build/gba_run44`): 64 KB block erases
+The user asked for it after run 43's ~65 ms per rewritten sector, which put
+a full rewrite at 3–4 minutes.
+- **The block writer (gba_load.h `gba_fw_*`).** The image's sectors and the
+  ROM's flash chunks go through it in address order. Each 64 KB block's
+  sectors are gathered in a PSRAM buffer (`psram_malloc`, 68 KB, asked for at
+  the first write, after the ROM's placement), compared with flash, then
+  written:
+  - **the whole block given and 6 or more sectors changed:** one 64 KB erase
+    (~150 ms), then all 16 sectors programmed, the unchanged ones with their
+    own bytes;
+  - **else:** each changed sector on its own (4 KB erase + program), as
+    `gba_flash_block` always did.
+
+  Break-even: 16 programs (~8 ms each) + one block erase vs ~53 ms per
+  sector, so about 6 sectors.
+- **Every programmed sector is read back and compared** (it wasn't before).
+  For the ROM chunks this matters: their tag CRC is computed from flash and
+  never compared with the card. A bad read-back fails the load before the tag
+  is written.
+- **Safety:** a whole-block erase only covers sectors the stream itself
+  gives.
+  - The slot's first block stays sector by sector, because its sector 0 (the
+    header) is held back and written last.
+  - The ROM chunks start 4 KB-aligned after the image, so their first and
+    last blocks are partial (sector path).
+  - Neither the tag (below the slot) nor flash's last sector is ever part of
+    a whole block.
+- **The ROM's tag CRCs are computed after the last block is out** (a chunk's
+  last block can still be in the buffer when the chunk ends). Read errors on
+  the way to flash now say "ROM read failed" instead of "no room".
+- **The image line** says "(N blocks whole)", and the ROM line "N sectors
+  rewritten, N blocks whole". `gba_load_image`'s "checked in" now reports
+  the slot check's real time (gba_setup_needed ran it; run 43 printed 0 ms).
+- **`GBA_SETUP_TEST 2`:** erases the image's header and the ROM's tag, and
+  makes the block writer rewrite every sector, unchanged ones included: the
+  time of a full rewrite over old data (a new image format), at every launch.
+  `GBA_SETUP_TEST 1` (64 sectors) stays.
+- **SRAM:** `.bss` unchanged from run 43 (47,612).
+
+**Expected for the `GBA_SETUP_TEST 2` launch:**
+- Image: 1,406/1,406 rewritten, 86 blocks whole (blocks 1–86; the first and
+  the last go sector by sector). ~26 s of writes, was ~91 s.
+- ROM: ~1,472 sectors, ~91 blocks whole, ~26 s of writes, was ~95 s, plus the
+  full path's 12.8 s.
+- All in ~80 s, was 3–4 min.
+
+**On hardware, check:**
+1. `build/gba_run44/RP2350_GBC.uf2` (`GBA_SETUP_TEST 2`), one launch: the
+   times and counts above; the panel lit throughout except the one blink;
+   then the game plays.
+2. `build/gba_run44/normal/RP2350_GBC.uf2`: no screen; cached; the image
+   line's "checked in" ~420 ms.
+
+**Run 44 on hardware (2026-11-27): works.** The `GBA_SETUP_TEST 2` launch
+(full rewrite):
+- **Image:** `1406/1406 sectors rewritten (86 blocks whole)`, CRC
+  `09f27a89`. Translate + flash 41,453 ms. Run 40's 5,983 ms was with no
+  writes, so ~35.5 s of writes: ~25 ms per sector, was ~65. A whole block
+  costs ~390 ms (16 sector programs + read-back are about half of it).
+- **ROM:** `1472 sectors rewritten, 91 blocks whole`, full path 48,589 ms
+  (12.8 s without writes), so ~36 s of writes: ~24 ms per sector.
+- **All:** ~100 s (10.2 + 41.5 + 48.6), was ~3.6 min (estimated from run
+  43's 65 ms per sector). Writes are ~2.6× faster. The rest is the flash
+  chip's own erase and program time, plus the ROM read twice. A single read
+  saves only ~8 s: the second read has to stay, to fill the chunks after
+  the machine is placed. Only the translator's full read could go, if the
+  chunk layout were known in advance and the header waited for the second
+  read's SHA-1.
+- **Read-back:** every sector matched. SRAM after the machine 12,304 B, holes
+  as before; the game plays.
+- **Normal build:** `image: 5621 KB in flash, this firmware's (CRC 09f27a89,
+  checked in 404 ms)` (the real time now), ROM from the flash cache 4,248 ms,
+  no screen, a save state loaded, plays.

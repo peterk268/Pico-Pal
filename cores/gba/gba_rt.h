@@ -58,6 +58,20 @@ typedef struct {
  * that tails of 0x00 read from (64 KB, or 0 when no chunk needs it) */
 uint32_t gba_rt_rom_layout(const uint8_t *rom, uint32_t size, uint32_t len[16], uint8_t fill[16]);
 
+/* The same, for a ROM read in pieces (the device reads it from the card once,
+ * for the SHA-1, the translator and this): feed every byte in order, any piece
+ * size, then _end gives what gba_rt_rom_layout gives for the whole. */
+typedef struct {
+	uint32_t pos;            /* bytes fed */
+	uint32_t run_start;      /* within the current chunk: where its trailing run of one byte starts */
+	uint8_t run_byte;
+	uint32_t len[16];
+	uint8_t fill[16];
+} gba_rt_layout_t;
+void gba_rt_layout_init(gba_rt_layout_t *t);
+void gba_rt_layout_feed(gba_rt_layout_t *t, const uint8_t *p, uint32_t n);
+uint32_t gba_rt_layout_end(gba_rt_layout_t *t, uint32_t len[16], uint8_t fill[16]);
+
 /* run address of a gba_rt_table entry (GBA_RT_* or REC_H_*) in the image */
 uint32_t gba_rt_entry(const gba_pp_hdr_t *pp, const uint8_t *img, int idx);
 

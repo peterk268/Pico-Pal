@@ -2,14 +2,25 @@
  * In-house code (GPLv3). See gba_rec.h for the register and helper
  * conventions and docs/gba-emerald.md section 9 for the design.
  *
- * Per segment (ROM code, then each RAM copy):
- *   A  decode every CODE range: instruction starts, block starts (branch
- *      targets, after branches, entries, return sites, adr targets) and
- *      checkpoints (recipe entries, BL targets, loop heads, the idle loop)
- *   B  emit: [checkpoint check] instructions, cycle costs flushed into r9
- *      before anything that can observe the budget
- * Then direct branches are patched across all segments; a target that was not
- * translated gets a stub that goes through the dispatcher (so: interpreter).
+ * Three passes, so the memory needed is bounded (the device translates in
+ * PSRAM and streams the code into flash; docs/gba-emerald.md §18):
+ *   A  per segment (ROM code, then each RAM copy), decode every CODE range:
+ *      instruction starts, block starts (branch targets, after branches,
+ *      entries, return sites, adr targets) and checkpoints (recipe entries,
+ *      BL targets, loop heads, the idle loop) -- one flag byte per halfword
+ *   B  size every segment: the same emitter, its bytes thrown away, giving
+ *      the code offset of every block start (a compact table: a bit per
+ *      halfword + one word per block)
+ *   C  emit every segment for real: [checkpoint check] instructions, cycle
+ *      costs flushed into r9 before anything that can observe the budget.
+ *      Direct branches are encoded on the spot from B's offsets (every branch
+ *      target is a block start); a target that wasn't translated gets a stub
+ *      after all the code that goes through the dispatcher (so: interpreter).
+ * Every encoding's size is independent of the branch targets, so B and C
+ * agree byte for byte (checked at each block start). The code goes into a
+ * growing buffer (the host tools: gba_rec_t.out NULL, plus the full
+ * per-halfword map), or out in 4 KB pieces through an 8 KB window (out set:
+ * the device).
  */
 #include "gba_rec.h"
 #include <stdio.h>
@@ -23,19 +34,27 @@
 #define F_BLSUF   16
 #define F_THUMB   32
 #define F_RESUME  64   /* after an INTERP stub: native code takes over again here */
+#define F_MAPPED  128  /* has native code (set in pass B) */
 
-/* B.W (cond 0xE) or Bcc.W at code offset 'at' to guest target|T */
-typedef struct { uint32_t at, target, cond; } fixup_t;
+enum { PASS_SIZE, PASS_EMIT };
+
+#define WIN_SIZE  8192u   /* the streamed code's window: the instruction being emitted + one unsent page */
+#define OUT_PAGE  4096u   /* bytes handed to gba_rec_t.out at a time (the last piece may be shorter) */
 
 typedef struct {
 	gba_rec_t *r;
 	gba_rec_seg_t *s;
-	uint8_t *flags;      /* per halfword of the current segment */
-	fixup_t *fix;
-	uint32_t nfix, capfix;
+	uint8_t *flags;      /* per halfword of the current segment (= s->flags) */
+	int pass;
+	uint8_t *buf;        /* the code: r->code (growing), or the window */
+	uint32_t mask;       /* offset -> buf index: ~0 (growing) or WIN_SIZE - 1 */
+	uint32_t sent;       /* window: bytes before this are gone (handed to out, or dropped in pass B) */
+	uint32_t main_size;  /* pass C: the code's size without the stubs (from pass B) */
+	uint32_t *stub;      /* pass C: the guest target of each dispatch stub, in order */
+	uint32_t nstub, capstub;
 	int32_t pending;     /* cycles charged by the interpreter but not yet subtracted from r9;
 	                      * negative after a not-taken conditional branch (see thumb_body) */
-	int fail;            /* a branch out of range: translation fails */
+	int fail;            /* a branch out of range, a full window, B and C disagreeing: translation fails */
 } ctx_t;
 
 #define IDX(s, a) (((a) - (s)->lo) >> 1)
@@ -64,23 +83,55 @@ static uint32_t ror32(uint32_t v, unsigned n) {
 static int32_t sx(uint32_t v, int bits) { return (int32_t) (v << (32 - bits)) >> (32 - bits); }
 
 /* ---------------------------------------------------------------- emitter */
+/* code offset -> byte: r->code itself (growing), or the window, which holds
+ * everything from cur->sent on; patches only ever go back inside the
+ * instruction being emitted, which the window always holds */
 static void need(gba_rec_t *r, uint32_t n) {
+	ctx_t *c = cur;
+	if (c->mask != ~0u) {
+		if (r->size + n - c->sent > WIN_SIZE) c->fail = 1;
+		return;
+	}
 	if (r->size + n > r->cap) {
-		uint32_t c = r->cap ? r->cap : (1u << 20);
-		while (r->size + n > c) c *= 2;
-		r->code = realloc(r->code, c);
-		r->cap = c;
+		uint32_t cap = r->cap ? r->cap : (1u << 20);
+		while (r->size + n > cap) cap *= 2;
+		uint8_t *p = realloc(r->code, cap);
+		if (!p) { c->fail = 1; return; }
+		r->code = c->buf = p;
+		r->cap = cap;
 	}
 }
 static void e16(gba_rec_t *r, uint32_t v) {
 	need(r, 2);
-	r->code[r->size++] = (uint8_t) v;
-	r->code[r->size++] = (uint8_t) (v >> 8);
+	if (cur->fail) { r->size += 2; return; }
+	cur->buf[r->size++ & cur->mask] = (uint8_t) v;
+	cur->buf[r->size++ & cur->mask] = (uint8_t) (v >> 8);
 }
 static void e32(gba_rec_t *r, uint32_t a, uint32_t b) { e16(r, a); e16(r, b); }
 static void put16(gba_rec_t *r, uint32_t at, uint32_t v) {
-	r->code[at] = (uint8_t) v;
-	r->code[at + 1] = (uint8_t) (v >> 8);
+	(void) r;
+	if (at < cur->sent || cur->fail) { cur->fail = 1; return; }
+	cur->buf[at & cur->mask] = (uint8_t) v;
+	cur->buf[(at + 1) & cur->mask] = (uint8_t) (v >> 8);
+}
+
+/* after each guest instruction (nothing patches across one): hand the
+ * window's finished pages out (pass C) or drop them (pass B) */
+static void sink_pages(ctx_t *c) {
+	if (c->mask == ~0u) return;
+	gba_rec_t *r = c->r;
+	while (r->size - c->sent >= OUT_PAGE && !c->fail) {
+		if (c->pass == PASS_EMIT && r->out(r->out_arg, c->buf + (c->sent & c->mask), OUT_PAGE)) c->fail = 1;
+		c->sent += OUT_PAGE;
+	}
+}
+/* the end of a pass: the window's last piece (shorter than a page) */
+static void sink_end(ctx_t *c) {
+	sink_pages(c);
+	gba_rec_t *r = c->r;
+	if (c->mask == ~0u || c->fail || r->size == c->sent) return;
+	if (c->pass == PASS_EMIT && r->out(r->out_arg, c->buf + (c->sent & c->mask), r->size - c->sent)) c->fail = 1;
+	c->sent = r->size;
 }
 
 static void movw(gba_rec_t *r, int rd, uint32_t imm) {
@@ -177,16 +228,35 @@ static void bl_helper(gba_rec_t *r, int h) {
 }
 static void b_helper(gba_rec_t *r, int h) { bw_to(r, r->helper[h]); }
 
+static uint32_t resolve(ctx_t *c, uint32_t pc_t);
+
+/* B.W (cond 0xE) or Bcc.W to guest target|T. Pass B: 4 bytes, whatever they
+ * are. Pass C: encoded now, to the target's code from pass B, or to a new
+ * dispatch stub after all the code (one per such branch, in order). */
 static void bw_guest_cond(ctx_t *c, uint32_t guest_target_t, uint32_t cond) {
-	if (c->nfix == c->capfix) {
-		c->capfix = c->capfix ? c->capfix * 2 : 4096;
-		c->fix = realloc(c->fix, c->capfix * sizeof(fixup_t));
+	gba_rec_t *r = c->r;
+	uint32_t at = r->size;
+	e32(r, 0, 0);
+	if (c->pass != PASS_EMIT) return;
+	uint32_t host = resolve(c, guest_target_t);
+	if (!host) {
+		if (c->nstub == c->capstub) {
+			uint32_t cap = c->capstub ? c->capstub * 2 : 64;
+			uint32_t *p = realloc(c->stub, cap * sizeof(uint32_t));
+			if (!p) { c->fail = 1; return; }
+			c->stub = p;
+			c->capstub = cap;
+		}
+		host = r->host_base + c->main_size + 12u * c->nstub;   /* mov32_fixed + B.W */
+		c->stub[c->nstub++] = guest_target_t;
 	}
-	c->fix[c->nfix].at = c->r->size;
-	c->fix[c->nfix].target = guest_target_t;
-	c->fix[c->nfix].cond = cond;
-	++c->nfix;
-	e32(c->r, 0, 0);
+	if (cond == 0xE) {
+		enc_branch(r, at, host, 0);
+	} else {
+		int32_t off = (int32_t) (host - (r->host_base + at + 4));
+		if (off < -(1 << 20) || off >= (1 << 20)) c->fail = 1;   /* Bcc.W reaches +-1 MB */
+		enc_bcc_w(r, at, host - r->host_base, cond);
+	}
 }
 static void bw_guest(ctx_t *c, uint32_t guest_target_t) { bw_guest_cond(c, guest_target_t, 0xE); }
 
@@ -209,14 +279,22 @@ static void emit_check(gba_rec_t *r, uint32_t pc_t) {
  * (timers, DISPSTAT) and SWIs see that running budget. Native code keeps r9
  * exact wherever the outside world can look: costs so far are flushed (SUBW,
  * flag-free) right before every helper call, branch and block end. */
+/* code size by kind (gba_rec_size_report): the host tools only, counted in
+ * pass C (no SRAM on the device) */
+#ifdef GBA_HOST
+#define REC_STATS 1
 static uint32_t flush_bytes, flush_count;
+#define FLUSH_COUNT() (flush_bytes += 4, ++flush_count)
+#else
+#define REC_STATS 0
+#define FLUSH_COUNT() ((void) 0)
+#endif
 static void flush(ctx_t *c) {
 	if (c->pending) {
 		if (c->pending > 0) subw(c->r, 9, 9, (uint32_t) c->pending);
 		else addw(c->r, 9, 9, (uint32_t) -c->pending);
 		c->pending = 0;
-		flush_bytes += 4;
-		++flush_count;
+		FLUSH_COUNT();
 	}
 }
 
@@ -605,7 +683,7 @@ static void thumb_body(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t 
 			return;
 		}
 		{ /* BL pair: BL call (sets the guest LR, cycles folded in); .word lr; B.W target */
-			uint32_t target = (uint32_t) ((int32_t) (pc + 4) + (sx(hw & 0x7FF, 11) << 12)) + ((uint32_t) (hw2 & 0x7FF) << 1);
+			uint32_t target = (uint32_t) ((int32_t) (pc + 4) + (sx(hw & 0x7FF, 11) * 4096)) + ((uint32_t) (hw2 & 0x7FF) << 1);
 			uint32_t lr = (pc + 4) | 1;
 			c->pending += in.cost;
 			call_helper(c, REC_H_CALL);
@@ -829,7 +907,7 @@ static void arm_body(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 		arm_block(c, pc, op, in);
 		return;
 	default: { /* 5: B / BL */
-		uint32_t target = (uint32_t) ((int32_t) (pc + 8) + (sx(op & 0xFFFFFF, 24) << 2));
+		uint32_t target = (uint32_t) ((int32_t) (pc + 8) + (sx(op & 0xFFFFFF, 24) * 4));
 		if (op & 0x01000000) { /* BL call; .word lr; B.W target */
 			c->pending += in.cost;
 			call_helper(c, REC_H_CALL);
@@ -847,11 +925,23 @@ static void arm_body(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 /* code-size accounting by kind (gba_rec_size_report) */
 enum { SZ_VERBATIM, SZ_HIREG, SZ_LDRPC, SZ_LDST, SZ_SPREL, SZ_ADDR, SZ_PUSH, SZ_POP, SZ_LDMSTM,
        SZ_BCOND, SZ_SWI, SZ_B, SZ_BL, SZ_ARM, SZ_INTERP, SZ_CHECK, SZ_FLUSH, SZ_STUB, SZ_N };
+#if REC_STATS
 static const char *const sz_name[SZ_N] = { "thumb verbatim", "hi-reg/bx", "ldr pc-rel", "load/store",
 	"sp-relative", "add pc/sp", "push", "pop", "ldmia/stmia", "b<cond>", "swi", "b", "bl", "arm",
 	"interp stubs", "checkpoints", "cycle flush (in the above)", "dispatch stubs" };
 static uint32_t sz_bytes[SZ_N], sz_count[SZ_N];
+#define SZ_ADD(k, bytes) (sz_bytes[k] += (bytes), ++sz_count[k])
+static void stats_reset(void) {
+	memset(sz_bytes, 0, sizeof sz_bytes);
+	memset(sz_count, 0, sizeof sz_count);
+	flush_bytes = flush_count = 0;
+}
+#else
+#define SZ_ADD(k, bytes) ((void) 0)
+static void stats_reset(void) {}
+#endif
 
+#if REC_STATS
 static int thumb_kind(uint16_t hw) {
 	switch (hw >> 13) {
 	case 0: case 1: return SZ_VERBATIM;
@@ -881,15 +971,21 @@ void gba_rec_size_report(const gba_rec_t *r, void (*out)(const char *line)) {
 		out(line);
 	}
 }
+#else
+void gba_rec_size_report(const gba_rec_t *r, void (*out)(const char *line)) { (void) r; (void) out; }
+#endif
 
 static void emit_thumb_body_counted(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in);
 
 static void emit_thumb(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in) {
+#if REC_STATS
 	uint32_t before = c->r->size;
 	int k = in.kind == K_INTERP ? SZ_INTERP : thumb_kind(hw);
 	emit_thumb_body_counted(c, pc, hw, hw2, in);
-	sz_bytes[k] += c->r->size - before;
-	++sz_count[k];
+	SZ_ADD(k, c->r->size - before);
+#else
+	emit_thumb_body_counted(c, pc, hw, hw2, in);
+#endif
 }
 
 static void emit_thumb_body_counted(ctx_t *c, uint32_t pc, uint16_t hw, uint16_t hw2, info_t in) {
@@ -951,43 +1047,43 @@ static void emit_arm(ctx_t *c, uint32_t pc, uint32_t op, info_t in) {
 /* ---------------------------------------------------------------- segments */
 typedef struct { uint32_t start, end, thumb; } grange_t;
 
-static int seg_ranges(const gba_rec_t *r, int si, grange_t *out, int max) {
+/* recipe CODE range k as it lies in segment si (0 = the ROM code, then each
+ * COPY at its RAM address); 0 if it isn't there */
+static int seg_range(const gba_rec_t *r, int si, uint32_t k, grange_t *out) {
 	const gba_recipe_t *rc = r->rc;
-	int n = 0;
-	for (uint32_t k = 0; k < rc->n_code && n < max; ++k) {
-		const gba_rc_range_t *g = &rc->code[k];
-		if (si == 0) {
-			if (g->start >= 0x08000000u && g->end <= 0x0A000000u) {
-				out[n].start = g->start; out[n].end = g->end; out[n].thumb = g->thumb; ++n;
-			}
-		} else {
-			const gba_rc_copy_t *cp = &rc->copies[si - 1];
-			uint32_t a = g->start > cp->src ? g->start : cp->src;
-			uint32_t b = g->end < cp->src + cp->len ? g->end : cp->src + cp->len;
-			if (a < b) {
-				out[n].start = cp->dst + (a - cp->src); out[n].end = cp->dst + (b - cp->src); out[n].thumb = g->thumb; ++n;
-			}
-		}
+	const gba_rc_range_t *g = &rc->code[k];
+	if (si == 0) {
+		if (g->start < 0x08000000u || g->end > 0x0A000000u) return 0;
+		out->start = g->start; out->end = g->end; out->thumb = g->thumb;
+		return 1;
 	}
-	return n;
+	const gba_rc_copy_t *cp = &rc->copies[si - 1];
+	uint32_t a = g->start > cp->src ? g->start : cp->src;
+	uint32_t b = g->end < cp->src + cp->len ? g->end : cp->src + cp->len;
+	if (a >= b) return 0;
+	out->start = cp->dst + (a - cp->src); out->end = cp->dst + (b - cp->src); out->thumb = g->thumb;
+	return 1;
 }
 
 static void mark(ctx_t *c, uint32_t a, uint8_t f) {
 	if (INR(c->s, a)) c->flags[IDX(c->s, a)] |= f;
 }
 
-static void analyse(ctx_t *c, const grange_t *rg, int nrg) {
+static void analyse(ctx_t *c, int si) {
 	gba_rec_t *r = c->r;
-	for (int k = 0; k < nrg; ++k) {
-		for (uint32_t pc = rg[k].start; pc < rg[k].end;) {
-			c->flags[IDX(c->s, pc)] |= F_INSN | (rg[k].thumb ? F_THUMB : 0);
-			if (rg[k].thumb) {
+	grange_t g;
+	for (uint32_t k = 0; k < r->rc->n_code; ++k) {
+		if (r->progress && !(k & 511)) r->progress(r->progress_arg, 0, k, r->rc->n_code);
+		if (!seg_range(r, si, k, &g)) continue;
+		for (uint32_t pc = g.start; pc < g.end;) {
+			c->flags[IDX(c->s, pc)] |= F_INSN | (g.thumb ? F_THUMB : 0);
+			if (g.thumb) {
 				uint16_t hw = g16(c, pc);
-				int have2 = pc + 2 < rg[k].end;
+				int have2 = pc + 2 < g.end;
 				uint16_t hw2 = have2 ? g16(c, pc + 2) : 0;
 				info_t in = thumb_info(hw, hw2, have2);
 				if ((hw >> 11) == 0x1E && in.size == 4) {
-					uint32_t t = (uint32_t) ((int32_t) (pc + 4) + (sx(hw & 0x7FF, 11) << 12)) + ((uint32_t) (hw2 & 0x7FF) << 1);
+					uint32_t t = (uint32_t) ((int32_t) (pc + 4) + (sx(hw & 0x7FF, 11) * 4096)) + ((uint32_t) (hw2 & 0x7FF) << 1);
 					mark(c, t, F_BLOCK | F_CKPT);
 					mark(c, pc + 4, F_BLOCK | F_ALLOWED);
 					c->flags[IDX(c->s, pc + 2)] |= F_BLSUF;
@@ -1008,7 +1104,7 @@ static void analyse(ctx_t *c, const grange_t *rg, int nrg) {
 				uint32_t op = g32(c, pc);
 				info_t in = arm_info(op);
 				if (((op >> 25) & 7) == 5 && (op >> 28) != 0xF) {
-					uint32_t t = (uint32_t) ((int32_t) (pc + 8) + (sx(op & 0xFFFFFF, 24) << 2));
+					uint32_t t = (uint32_t) ((int32_t) (pc + 8) + (sx(op & 0xFFFFFF, 24) * 4));
 					int bl = (op >> 24) & 1;
 					mark(c, t, F_BLOCK | ((bl || t <= pc) ? F_CKPT : 0));
 					if (bl) mark(c, pc + 4, F_BLOCK | F_ALLOWED);
@@ -1024,19 +1120,95 @@ static void analyse(ctx_t *c, const grange_t *rg, int nrg) {
 			}
 		}
 	}
-	(void) r;
 }
 
-static void emit_segment(ctx_t *c, const grange_t *rg, int nrg) {
+/* ---------------------------------------------------------------- block table */
+/* Every halfword that will start a block (an instruction, not a BL's second
+ * half, flagged a block start) gets a bit in bmap; boff holds their code
+ * offsets in address order (pass B fills it), brank the running count per 256
+ * halfwords, so a block's place in boff is brank + a popcount. */
+static int build_blocks(gba_rec_seg_t *s) {
+	uint32_t n = (s->hi - s->lo) >> 1, nw = (n + 31) / 32, ng = (nw + 7) / 8;
+	s->bmap = calloc(nw + 1, sizeof(uint32_t));
+	s->brank = malloc((ng + 1) * sizeof(uint32_t));
+	if (!s->bmap || !s->brank) return -1;
+	for (uint32_t i = 0; i < n; ++i) {
+		if ((s->flags[i] & (F_INSN | F_BLSUF | F_BLOCK)) == (F_INSN | F_BLOCK)) s->bmap[i >> 5] |= 1u << (i & 31);
+	}
+	uint32_t cnt = 0;
+	for (uint32_t gi = 0; gi < ng; ++gi) {
+		s->brank[gi] = cnt;
+		for (uint32_t k = gi * 8; k < gi * 8 + 8 && k < nw; ++k) cnt += (uint32_t) __builtin_popcount(s->bmap[k]);
+	}
+	s->brank[ng] = cnt;
+	s->nblk = cnt;
+	s->boff = malloc((cnt + 1) * sizeof(uint32_t));
+	return s->boff ? 0 : -1;
+}
+
+static uint32_t rank(const gba_rec_seg_t *s, uint32_t i) {
+	uint32_t w = i >> 5, n = s->brank[i >> 8];
+	for (uint32_t k = (i >> 8) << 3; k < w; ++k) n += (uint32_t) __builtin_popcount(s->bmap[k]);
+	return n + (uint32_t) __builtin_popcount(s->bmap[w] & ((1u << (i & 31)) - 1u));
+}
+
+static int is_block(const gba_rec_seg_t *s, uint32_t i) { return (s->bmap[i >> 5] >> (i & 31)) & 1; }
+
+static const gba_rec_seg_t *find_seg(const gba_rec_t *r, uint32_t pc) {
+	for (int i = 0; i < r->nseg; ++i) {
+		if (INR(&r->seg[i], pc)) return &r->seg[i];
+	}
+	return NULL;
+}
+
+/* guest pc|T -> host address from the block table (0 = no native code in that
+ * mode there); *not_block: it has native code, but isn't a block start, so
+ * only the full map knows where */
+static uint32_t lookup_blk(const gba_rec_t *r, uint32_t pc_t, int *not_block) {
+	uint32_t pc = pc_t & ~1u;
+	const gba_rec_seg_t *s = find_seg(r, pc);
+	if (!s) return 0;
+	uint32_t i = IDX(s, pc);
+	uint8_t f = s->flags[i];
+	if (!(f & F_MAPPED) || ((f & F_THUMB) ? 1u : 0u) != (pc_t & 1)) return 0;
+	if (!(pc_t & 1) && (pc & 3)) return 0;
+	if (!is_block(s, i)) {
+		*not_block = 1;
+		return 0;
+	}
+	return r->host_base + s->boff[rank(s, i)];
+}
+
+/* a direct branch's target in pass C (every one is a block start of its own
+ * segment, marked by analyse) */
+static uint32_t resolve(ctx_t *c, uint32_t pc_t) {
+	int not_block = 0;
+	uint32_t host = lookup_blk(c->r, pc_t, &not_block);
+	if (not_block) c->fail = 1;
+	return host;
+}
+
+/* ---------------------------------------------------------------- emit */
+static void emit_segment(ctx_t *c, int si) {
 	gba_rec_t *r = c->r;
 	gba_rec_seg_t *s = c->s;
-	for (int k = 0; k < nrg; ++k) {
-		for (uint32_t pc = rg[k].start; pc < rg[k].end;) {
+	grange_t g;
+	for (uint32_t k = 0; k < r->rc->n_code; ++k) {
+		if (r->progress && !(k & 511)) r->progress(r->progress_arg, c->pass == PASS_SIZE ? 1 : 2, k, r->rc->n_code);
+		if (!seg_range(r, si, k, &g)) continue;
+		for (uint32_t pc = g.start; pc < g.end;) {
+			sink_pages(c);   /* (the previous instruction is complete) */
 			uint32_t i = IDX(s, pc);
-			uint32_t step = rg[k].thumb ? 2 : 4;
+			uint32_t step = g.thumb ? 2 : 4;
 			if (!(c->flags[i] & F_INSN) || (c->flags[i] & F_BLSUF)) { pc += 2; continue; }
-			uint32_t pc_t = pc | (rg[k].thumb ? 1u : 0u);
-			s->map[i] = r->size + 1;
+			uint32_t pc_t = pc | (g.thumb ? 1u : 0u);
+			if (c->pass == PASS_SIZE) {
+				c->flags[i] |= F_MAPPED;
+				if (c->flags[i] & F_BLOCK) s->boff[rank(s, i)] = r->size;
+			} else {
+				if ((c->flags[i] & F_BLOCK) && s->boff[rank(s, i)] != r->size) c->fail = 1;   /* B and C disagree */
+				if (s->map) s->map[i] = r->size + 1;
+			}
 			++r->n_insn;
 			if (c->flags[i] & F_BLOCK) {
 				++r->n_blocks;
@@ -1047,35 +1219,44 @@ static void emit_segment(ctx_t *c, const grange_t *rg, int nrg) {
 					continue;
 				}
 				if (c->flags[i] & F_CKPT) {
+#if REC_STATS
 					uint32_t b0 = r->size;
 					emit_check(r, pc_t);
-					sz_bytes[SZ_CHECK] += r->size - b0;
-					++sz_count[SZ_CHECK];
+					SZ_ADD(SZ_CHECK, r->size - b0);
+#else
+					emit_check(r, pc_t);
+#endif
 					++r->n_ckpt;
 				}
 			}
-			if (rg[k].thumb) {
+			if (g.thumb) {
 				uint16_t hw = g16(c, pc);
-				int have2 = pc + 2 < rg[k].end;
+				int have2 = pc + 2 < g.end;
 				uint16_t hw2 = have2 ? g16(c, pc + 2) : 0;
 				info_t in = thumb_info(hw, hw2, have2);
 				emit_thumb(c, pc, hw, hw2, in);
 				pc += (uint32_t) in.size;
 			} else {
 				uint32_t op = g32(c, pc);
+#if REC_STATS
 				uint32_t b0 = r->size;
 				emit_arm(c, pc, op, arm_info(op));
-				sz_bytes[SZ_ARM] += r->size - b0;
-				++sz_count[SZ_ARM];
+				SZ_ADD(SZ_ARM, r->size - b0);
+#else
+				emit_arm(c, pc, op, arm_info(op));
+#endif
 				pc += 4;
 			}
-			if (pc >= rg[k].end || (c->flags[IDX(s, pc)] & F_BLOCK)) flush(c);
+			if (pc >= g.end || (c->flags[IDX(s, pc)] & F_BLOCK)) flush(c);
 		}
 		flush(c);
 	}
 }
 
-#define MAX_RANGES 32768
+static void stats_zero(gba_rec_t *r) {
+	r->n_insn = r->n_arm = r->n_verbatim = r->n_blocks = r->n_ckpt = r->n_interp = r->n_stub = r->n_sysreg = 0;
+	stats_reset();
+}
 
 int gba_rec_translate(gba_rec_t *r) {
 	const gba_recipe_t *rc = r->rc;
@@ -1083,30 +1264,35 @@ int gba_rec_translate(gba_rec_t *r) {
 	memset(&c, 0, sizeof(c));
 	c.r = r;
 	cur = &c;
-	grange_t *rg = malloc(MAX_RANGES * sizeof(grange_t));
+	int seg_si[REC_MAX_SEG];
+	uint8_t *win = NULL;
 	r->nseg = 0;
+	r->size = 0;
 	int nseg = 1 + (int) rc->n_copies;
 	if (nseg > REC_MAX_SEG) nseg = REC_MAX_SEG;
+
+	/* A: each segment's extent and flags, then its block table */
 	for (int si = 0; si < nseg; ++si) {
-		int nrg = seg_ranges(r, si, rg, MAX_RANGES);
-		if (!nrg) continue;
-		gba_rec_seg_t *s = &r->seg[r->nseg++];
+		gba_rec_seg_t *s = &r->seg[r->nseg];
+		grange_t g;
+		int any = 0;
 		memset(s, 0, sizeof(*s));
 		s->lo = 0xFFFFFFFFu;
-		for (int k = 0; k < nrg; ++k) {
-			if (rg[k].start < s->lo) s->lo = rg[k].start;
-			if (rg[k].end > s->hi) s->hi = rg[k].end;
+		for (uint32_t k = 0; k < rc->n_code; ++k) {
+			if (!seg_range(r, si, k, &g)) continue;
+			any = 1;
+			if (g.start < s->lo) s->lo = g.start;
+			if (g.end > s->hi) s->hi = g.end;
 		}
+		if (!any) continue;
+		seg_si[r->nseg++] = si;
 		s->src = si == 0 ? s->lo : rc->copies[si - 1].src + (s->lo - rc->copies[si - 1].dst);
 		uint32_t n = (s->hi - s->lo) >> 1;
+		s->flags = calloc(n + 1, 1);
+		if (!s->flags) goto fail;
 		c.s = s;
-		c.flags = calloc(n, 1);
-		s->map = calloc(n, sizeof(uint32_t));
-		s->ckpt = calloc((n + 7) / 8, 1);
-		s->allowed = calloc((n + 7) / 8, 1);
-		s->thumb = calloc((n + 7) / 8, 1);
-		s->resume = calloc((n + 7) / 8, 1);
-		analyse(&c, rg, nrg);
+		c.flags = s->flags;
+		analyse(&c, si);
 		for (uint32_t k = 0; k < rc->n_entries; ++k) {
 			uint32_t e = rc->entries[k];
 			mark(&c, e & ~1u, F_BLOCK | F_CKPT | F_ALLOWED);
@@ -1117,56 +1303,129 @@ int gba_rec_translate(gba_rec_t *r) {
 		if (r->mix_pc) mark(&c, r->mix_pc, F_BLOCK | F_CKPT);
 		/* (already one: a recipe entry; its stub hands the return path to the interpreter's C) */
 		if (r->irq_ret_pc) mark(&c, r->irq_ret_pc, F_BLOCK | F_CKPT);
-		emit_segment(&c, rg, nrg);
+		if (build_blocks(s)) goto fail;
+	}
+	if (!r->nseg) goto fail;
+
+	/* B: sizes, through the window, the bytes dropped */
+	win = malloc(WIN_SIZE);
+	if (!win) goto fail;
+	c.pass = PASS_SIZE;
+	c.buf = win;
+	c.mask = WIN_SIZE - 1;
+	c.sent = 0;
+	for (int j = 0; j < r->nseg; ++j) {
+		c.s = &r->seg[j];
+		c.flags = c.s->flags;
+		emit_segment(&c, seg_si[j]);
+	}
+	sink_end(&c);
+	if (c.fail) goto fail;
+	c.main_size = r->size;
+	for (int j = 0; j < r->nseg; ++j) {   /* every block start was emitted, so its offset is known */
+		const gba_rec_seg_t *s = &r->seg[j];
+		uint32_t n = (s->hi - s->lo) >> 1;
 		for (uint32_t i = 0; i < n; ++i) {
-			uint8_t f = c.flags[i];
-			int translated = (f & F_INSN) && !(f & F_BLSUF) && s->map[i];
-			/* the second half of a Thumb BL is never a stopping point: native
-			 * code runs the pair as one instruction, so the interpreter must too */
-			if ((!translated && !(f & F_BLSUF)) || (f & F_CKPT)) s->ckpt[i >> 3] |= (uint8_t) (1u << (i & 7));
-			if (translated && (f & F_ALLOWED)) s->allowed[i >> 3] |= (uint8_t) (1u << (i & 7));
-			if (f & F_THUMB) s->thumb[i >> 3] |= (uint8_t) (1u << (i & 7));
-			if (translated && (f & F_RESUME)) s->resume[i >> 3] |= (uint8_t) (1u << (i & 7));
-		}
-		free(c.flags);
-		c.flags = NULL;
-	}
-	free(rg);
-	/* direct branches across all segments */
-	for (uint32_t f = 0; f < c.nfix; ++f) {
-		uint32_t t = c.fix[f].target;
-		uint32_t host = gba_rec_lookup(r, t);
-		if (!host) {
-			host = r->host_base + r->size;
-			mov32_fixed(r, 12, t);
-			b_helper(r, REC_H_DISPATCH);
-			++r->n_stub;
-			sz_bytes[SZ_STUB] += 12;
-			++sz_count[SZ_STUB];
-		}
-		if (c.fix[f].cond == 0xE) {
-			enc_branch(r, c.fix[f].at, host, 0);
-		} else {
-			int32_t off = (int32_t) (host - (r->host_base + c.fix[f].at + 4));
-			if (off < -(1 << 20) || off >= (1 << 20)) c.fail = 1;   /* Bcc.W reaches +-1 MB */
-			enc_bcc_w(r, c.fix[f].at, host - r->host_base, c.fix[f].cond);
+			if (is_block(s, i) && !(s->flags[i] & F_MAPPED)) goto fail;
 		}
 	}
-	free(c.fix);
-	return r->nseg && !c.fail ? 0 : -1;
+
+	/* C: the code, into r->code or out through the window */
+	stats_zero(r);
+	r->size = 0;
+	c.pass = PASS_EMIT;
+	c.sent = 0;
+	if (!r->out) {
+		c.buf = r->code;
+		c.mask = ~0u;
+		for (int j = 0; j < r->nseg; ++j) {
+			gba_rec_seg_t *s = &r->seg[j];
+			uint32_t n = (s->hi - s->lo) >> 1;
+			s->map = calloc(n + 1, sizeof(uint32_t));
+			s->ckpt = calloc((n + 7) / 8 + 1, 1);
+			s->allowed = calloc((n + 7) / 8 + 1, 1);
+			s->thumb = calloc((n + 7) / 8 + 1, 1);
+			s->resume = calloc((n + 7) / 8 + 1, 1);
+			if (!s->map || !s->ckpt || !s->allowed || !s->thumb || !s->resume) goto fail;
+		}
+	}
+	for (int j = 0; j < r->nseg; ++j) {
+		c.s = &r->seg[j];
+		c.flags = c.s->flags;
+		emit_segment(&c, seg_si[j]);
+	}
+	if (r->size != c.main_size) c.fail = 1;
+	/* the dispatch stubs, one per branch to code that wasn't translated */
+	for (uint32_t k = 0; k < c.nstub; ++k) {
+		sink_pages(&c);
+		mov32_fixed(r, 12, c.stub[k]);
+		b_helper(r, REC_H_DISPATCH);
+		++r->n_stub;
+		SZ_ADD(SZ_STUB, 12);
+	}
+	sink_end(&c);
+	if (c.fail) goto fail;
+	if (!r->out) {   /* the full map's bitmaps (the host tools) */
+		for (int j = 0; j < r->nseg; ++j) {
+			gba_rec_seg_t *s = &r->seg[j];
+			uint32_t n = (s->hi - s->lo) >> 1;
+			for (uint32_t i = 0; i < n; ++i) {
+				unsigned b = gba_rec_bits(s, i);
+				uint8_t bit = (uint8_t) (1u << (i & 7));
+				if (b & REC_B_CKPT) s->ckpt[i >> 3] |= bit;
+				if (b & REC_B_ALLOWED) s->allowed[i >> 3] |= bit;
+				if (b & REC_B_THUMB) s->thumb[i >> 3] |= bit;
+				if (b & REC_B_RESUME) s->resume[i >> 3] |= bit;
+			}
+		}
+	}
+	free(win);
+	free(c.stub);
+	cur = NULL;
+	return 0;
+
+fail:
+	free(win);
+	free(c.stub);
+	cur = NULL;
+	return -1;
 }
 
-static const gba_rec_seg_t *find_seg(const gba_rec_t *r, uint32_t pc) {
-	for (int i = 0; i < r->nseg; ++i) {
-		if (INR(&r->seg[i], pc)) return &r->seg[i];
+uint32_t gba_rec_rom_need(const gba_recipe_t *rc) {
+	uint32_t end = 0;
+	for (uint32_t k = 0; k < rc->n_code; ++k) {
+		const gba_rc_range_t *g = &rc->code[k];
+		if (g->start >= 0x08000000u && g->end <= 0x0A000000u && g->end > end) end = g->end;
 	}
-	return NULL;
+	for (uint32_t k = 0; k < rc->n_copies; ++k) {   /* (a copy's ranges lie inside its source) */
+		if (rc->copies[k].src + rc->copies[k].len > end) end = rc->copies[k].src + rc->copies[k].len;
+	}
+	if (end < 0x08000000u) return 0;
+	/* a Thumb "ldr rd, [pc, #imm]" reads up to pc + 4 + 1020 + 4 */
+	return (end - 0x08000000u + 1028u + 4095u) & ~4095u;
+}
+
+unsigned gba_rec_bits(const gba_rec_seg_t *s, uint32_t i) {
+	uint8_t f = s->flags[i];
+	int translated = (f & F_MAPPED) != 0;
+	unsigned b = translated ? REC_B_MAPPED : 0;
+	/* the second half of a Thumb BL is never a stopping point: native code
+	 * runs the pair as one instruction, so the interpreter must too */
+	if ((!translated && !(f & F_BLSUF)) || (f & F_CKPT)) b |= REC_B_CKPT;
+	if (translated && (f & F_ALLOWED)) b |= REC_B_ALLOWED;
+	if (f & F_THUMB) b |= REC_B_THUMB;
+	if (translated && (f & F_RESUME)) b |= REC_B_RESUME;
+	return b;
 }
 
 uint32_t gba_rec_lookup(const gba_rec_t *r, uint32_t pc_t) {
 	uint32_t pc = pc_t & ~1u;
 	const gba_rec_seg_t *s = find_seg(r, pc);
 	if (!s) return 0;
+	if (!s->map) {
+		int not_block = 0;
+		return lookup_blk(r, pc_t, &not_block);
+	}
 	uint32_t i = IDX(s, pc);
 	if (!s->map[i] || ((s->thumb[i >> 3] >> (i & 7)) & 1) != (pc_t & 1)) return 0;
 	if (!(pc_t & 1) && (pc & 3)) return 0;
@@ -1177,18 +1436,22 @@ int gba_rec_is_allowed(const gba_rec_t *r, uint32_t pc_t) {
 	uint32_t pc = pc_t & ~1u;
 	const gba_rec_seg_t *s = find_seg(r, pc);
 	if (!s) return 0;
-	uint32_t i = IDX(s, pc);
-	return (s->allowed[i >> 3] >> (i & 7)) & 1 && gba_rec_lookup(r, pc_t) != 0;
+	return (gba_rec_bits(s, IDX(s, pc)) & REC_B_ALLOWED) && gba_rec_lookup(r, pc_t) != 0;
 }
 
 void gba_rec_free(gba_rec_t *r) {
 	free(r->code);
 	for (int i = 0; i < r->nseg; ++i) {
-		free(r->seg[i].map);
-		free(r->seg[i].ckpt);
-		free(r->seg[i].allowed);
-		free(r->seg[i].resume);
-		free(r->seg[i].thumb);
+		gba_rec_seg_t *s = &r->seg[i];
+		free(s->map);
+		free(s->ckpt);
+		free(s->allowed);
+		free(s->resume);
+		free(s->thumb);
+		free(s->flags);
+		free(s->bmap);
+		free(s->brank);
+		free(s->boff);
 	}
 	memset(r, 0, sizeof(*r));
 }

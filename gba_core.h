@@ -152,6 +152,165 @@ static void gba_machine_reset(void)
 
 static void gba_machine_free(void);
 
+// ---- The setup screen (docs/gba-emerald.md §18) ---------------------------
+// Up while a launch does setup work: the image translated from the ROM and/or
+// the ROM copied into flash the full way (gba_setup_needed). A cached launch
+// stays as it was. The text is the user's (2026-11-27): the title, "This
+// happens only once.", the bar and its percentage, "Do not power off."
+// It stays lit while flash is written: core1 keeps scanning lvgl_fb (SRAM)
+// out of render_loop (SRAM, its feed IRQs on core1), and nothing rings its
+// doorbell meanwhile (gba_setup_live). It goes dark for a moment while the
+// machine takes the display's SRAM, then comes back in VRAM's block (as the
+// in-game menu borrows it, gba_core_ui_begin) for the ROM copy.
+typedef struct {
+	bool lent;
+	uint16_t weight[GBA_STEPS], base[GBA_STEPS];   // each step's share of the bar, in thousandths
+	uint16_t shown, drawn;                          // thousandths reached / on the panel
+	uint32_t last_us;
+	lv_obj_t *bar, *pct;
+	lv_disp_draw_buf_t draw_buf;
+} gba_setup_t;
+// In PSRAM (psram_malloc, on purpose): nothing of the screen in SRAM, so the
+// machine is placed exactly as on a launch without it. NULL: no screen.
+static gba_setup_t *gba_su;
+
+static lv_obj_t *gba_setup_label(lv_obj_t *parent, const char *text, uint32_t color, int y)
+{
+	lv_obj_t *l = lv_label_create(parent);
+	lv_obj_set_style_text_font(l, UI_FONT_10, 0);
+	lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+	lv_label_set_text(l, text);
+	lv_obj_align(l, LV_ALIGN_CENTER, 0, y);
+	return l;
+}
+
+static void gba_setup_draw(void)
+{
+	const uint32_t now = time_us_32();
+	lv_bar_set_value(gba_su->bar, gba_su->shown / 10, LV_ANIM_OFF);
+	lv_label_set_text_fmt(gba_su->pct, "%u%%", (unsigned)(gba_su->shown / 10));
+	lv_tick_inc((now - gba_su->last_us) / 1000u);
+	gba_su->last_us = now;
+	gba_su->drawn = gba_su->shown;
+	lv_refr_now(NULL);
+}
+
+// gba_load.h's progress hook: forward only, ~10 redraws a second at most
+static void gba_setup_progress(int step, uint32_t permille)
+{
+	if (step < 0 || step >= GBA_STEPS) return;
+	const uint32_t at = gba_su->base[step] + gba_su->weight[step] * (permille > 1000 ? 1000 : permille) / 1000;
+	if (at > gba_su->shown) gba_su->shown = (uint16_t)at;
+	if (gba_su->shown / 10 != gba_su->drawn / 10 && (gba_su->shown >= 1000 || time_us_32() - gba_su->last_us >= 100000u))
+		gba_setup_draw();
+}
+
+// The screen's objects, on lv_buf1 / lvgl_fb (wherever they are now);
+// lvgl_fb black until the first draw
+static void gba_setup_build(void)
+{
+	lv_deinit();
+	if (lvgl_fb) memset((void *)lvgl_fb, 0, lvgl_fb_bytes);
+	lv_init();
+	lv_disp_draw_buf_init(&gba_su->draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+	lv_disp_drv_init(&disp_drv);
+	disp_drv.hor_res = DISP_HOR_RES;
+	disp_drv.ver_res = DISP_VER_RES;
+	disp_drv.flush_cb = lvgl_flush_cb;
+	disp_drv.draw_buf = &gba_su->draw_buf;
+	lv_disp_drv_register(&disp_drv);
+	lv_obj_t *scr = lv_scr_act();
+	lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+	lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+	gba_setup_label(scr, "Setting up Emerald", 0xFFD24A, -36);   // (the Co-Processor update screen's colours)
+	gba_setup_label(scr, "This happens only once.", 0xFFFFFF, -18);
+	gba_su->bar = lv_bar_create(scr);
+	lv_obj_set_size(gba_su->bar, DISP_HOR_RES - 44, 6);           // (the cart app's bar)
+	lv_obj_align(gba_su->bar, LV_ALIGN_CENTER, 0, 4);
+	lv_bar_set_range(gba_su->bar, 0, 100);
+	lv_obj_set_style_bg_color(gba_su->bar, lv_color_hex(0x404040), LV_PART_MAIN);
+	lv_obj_set_style_bg_color(gba_su->bar, lv_color_hex(0x9AD0FF), LV_PART_INDICATOR);
+	lv_obj_set_style_radius(gba_su->bar, 4, LV_PART_MAIN);
+	lv_obj_set_style_radius(gba_su->bar, 4, LV_PART_INDICATOR);
+	gba_su->pct = gba_setup_label(scr, "", 0xFFFFFF, 18);
+	gba_setup_label(scr, "Do not power off.", 0xFFFFFF, 40);
+	// (no refresh here: lvgl_flush_cb waits for a vblank, which needs the
+	// panel's engine and core1 running -- gba_setup_show draws after start_lcd)
+}
+
+// Panel up on the screen, flash writes allowed with core1 running
+static void gba_setup_show(void)
+{
+	gba_setup_build();
+	__atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);   // render_loop shows lvgl_fb
+	start_lcd(false, true);   // core1 relaunched (shutdown_lcd reset it)
+	// core1 past main_core1 and the doorbell ISR that start_lcd's set_sd_busy(false)
+	// rang (both run from flash) and into render_loop before any flash write
+	sleep_ms(30);
+	gba_setup_draw();         // the first frame (the engine is running now)
+	gba_setup_live = true;
+	gba_progress = gba_setup_progress;
+}
+
+// Panel and core1 off the screen's buffers (the setup isn't over)
+static void gba_setup_hide(void)
+{
+	if (!gba_setup_live) return;
+	gba_progress = NULL;
+	gba_setup_live = false;
+	shutdown_lcd(false, true);
+	lv_deinit();
+	__atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
+}
+
+// translate: the image is to be made too (else only the ROM is copied)
+static void gba_setup_begin(bool translate)
+{
+	gba_su = psram_malloc(sizeof *gba_su);
+	if (!gba_su) return;   // (the setup runs dark)
+	memset(gba_su, 0, sizeof *gba_su);
+	gba_su->last_us = time_us_32();
+	// each step's share of the bar, roughly its time on a first launch
+	if (translate) {
+		gba_su->weight[GBA_STEP_READ] = 150;
+		gba_su->weight[GBA_STEP_TRANSLATE] = 400;
+		gba_su->weight[GBA_STEP_ROM] = 450;
+	} else {
+		gba_su->weight[GBA_STEP_ROM] = 1000;
+	}
+	for (int s = 1; s < GBA_STEPS; s++) gba_su->base[s] = (uint16_t)(gba_su->base[s - 1] + gba_su->weight[s - 1]);
+	gba_setup_show();
+}
+
+// After the machine is placed: the screen again, in VRAM's block (its bytes
+// wait in the PSRAM copy, as for the in-game menu). No copy: the ROM step runs dark.
+static void gba_setup_resume(void)
+{
+	if (!gba_su || !gba_vram || !gba_vram_stash) return;
+	memcpy(gba_vram_stash, gba_vram, GBA_VRAM_SIZE);
+	lvgl_fb = (uint16_t (*)[DISP_HOR_RES])(void *)gba_vram;
+	lv_buf1 = (lv_color_t *)(void *)(gba_vram + lvgl_fb_bytes);
+	black_fb = (uint16_t *)(void *)(gba_vram + lvgl_fb_bytes + LVGL_BUF1_BYTES);
+	memset(black_fb, 0, EMU_FB_W * sizeof(uint16_t));
+	gba_su->lent = true;
+	gba_setup_show();
+}
+
+// The setup is over (done or failed): core1 reset, VRAM's block back
+static void gba_setup_end(void)
+{
+	if (!gba_su) return;
+	gba_setup_hide();
+	if (gba_su->lent) {
+		lvgl_fb = NULL;
+		lv_buf1 = NULL;
+		black_fb = NULL;
+		memcpy(gba_vram, gba_vram_stash, GBA_VRAM_SIZE);
+	}
+	psram_free(gba_su);
+	gba_su = NULL;
+}
+
 // Everything from the SD card (gba_load.h does the image and the ROM), and
 // the machine placed in memory. rom_path: "GBA/<name>.gba", or NULL for the
 // first .gba in GBA/ (the bench's power-on trigger). Shuts the LCD down with
@@ -163,13 +322,28 @@ static void gba_machine_free(void);
 // (what's left past whole EWRAM pages) go to the heap for good. In a games-
 // loop session they stay unused: the heap can't give a region back, and the
 // next session copies its core's slices over them.
+// The display stays off (core1 reset) while the machine is placed, so its
+// buffers -- GB's three frame buffers and LVGL's full-screen + draw buffers,
+// ~288 KB -- go back to the SRAM heap for it.
+static void gba_free_display(void)
+{
+	fb_deinit();
+	black_fb_deinit();
+	lvgl_free_buffers();
+	GBA_INFO("heap after freeing the display buffers: SRAM %lu KB used of %lu, largest free block %lu KB\n",
+	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
+	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024));
+}
+
 static gba_t *gba_machine_load(const char *rom_path, bool bench)
 {
 	static char rom_buf[300];
 	gba_t *g = NULL;
 	const uint8_t *slot = gba_slot();
 	const gba_pp_hdr_t *pp = NULL;
+	bool translate = false, setup = false;
 	gba_load_info[0] = '\0';
+	gba_fail_short = NULL;
 	// The core's state slice: zeroed every session (the core keeps no state
 	// across sessions; the games loop copies it in only on a core switch)
 	memset(__game_bss_gba_start__, 0, (size_t)(__game_bss_gba_end__ - __game_bss_gba_start__));
@@ -183,15 +357,6 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 
 	shutdown_lcd(false, true);   // core1 reset: flash may be written
 	sd_card_t *pSD = sd_get_by_num(0);
-	// The display stays off (core1 stays reset) while loading, so its buffers
-	// -- GB's three frame buffers and LVGL's full-screen + draw buffers, ~288
-	// KB -- go back to the SRAM heap for the machine.
-	fb_deinit();
-	black_fb_deinit();
-	lvgl_free_buffers();
-	GBA_INFO("heap after freeing the display buffers: SRAM %lu KB used of %lu, largest free block %lu KB\n",
-	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
-	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024));
 	if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) {
 		GBA_FAIL("SD mount failed");
 		return NULL;
@@ -209,8 +374,20 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 		f_closedir(&dir);
 	}
 
-	// 1. the image into the flash slot
-	pp = gba_load_image();
+	// Setup work this launch (the image to translate, or the ROM to copy the
+	// full way)? Then the setup screen is up for it (not on the bench).
+	setup = !bench && gba_setup_needed(rom_buf, &translate) && GBA_SETUP_SCREEN;
+	if (setup) gba_setup_begin(translate);
+	else gba_free_display();   // (as before the screen: the image step with the buffers gone)
+
+	// 1. the image in the flash slot: this firmware's, or translated from the
+	// ROM now (first launch; before anything else takes PSRAM, which the
+	// translator needs ~5.7 MB of)
+	pp = gba_load_image(rom_buf);
+	if (setup) {   // the machine needs the display's SRAM: the screen off it first
+		gba_setup_hide();
+		gba_free_display();
+	}
 	if (!pp) goto out;
 	gba_idle_pc = pp->idle_pc;
 	gba_twait_pc = pp->twait_pc;
@@ -345,7 +522,10 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	memset(g, 0, sizeof(gba_t));
 
 	// 3. the ROM, chunk by chunk: PSRAM while it lasts, then flash after the image
-	if (!gba_load_rom(rom_buf, pp, &gba_map)) {
+	gba_setup_resume();   // (the screen again, in VRAM's block)
+	const bool rom_ok = gba_load_rom(rom_buf, pp, &gba_map);
+	gba_setup_end();
+	if (!rom_ok) {
 		g = NULL;
 		goto out;
 	}
@@ -398,6 +578,9 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	gba_g = g;
 
 out:
+	gba_setup_end();   // (a load that failed with the screen up)
+	// a setup that failed says why on the picker's bar (the user's texts)
+	if (!g && setup) g_rom_session_why = gba_fail_short ? gba_fail_short : "Setup failed";
 	f_unmount(pSD->pcName);
 	return g;
 }
@@ -1154,8 +1337,9 @@ static void gba_core_ui_end(void)
 // ---- The session ---------------------------------------------------------
 static void gba_core_session_end(void);
 
-// Fresh ROM: the image, the ROM and the machine (a few seconds; the first
-// launch of a ROM or a new .pp writes flash: ~1 min, dark). Restart Game: a
+// Fresh ROM: the image, the ROM and the machine (~5 s, dark; a launch with
+// setup work -- the image to translate, the ROM to copy into flash -- shows
+// the setup screen meanwhile and can take a minute or two). Restart Game: a
 // console reset, then the .sav the menu just wrote (the reset wipes the save
 // chip). false: back to the picker (the reason is in the log).
 static bool gba_session_start(bool restarting)

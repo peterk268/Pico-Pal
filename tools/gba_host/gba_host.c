@@ -9,6 +9,9 @@
  *           C runtime (gba_rt.c), run from a .pp image (gba_pp.h) at the
  *           device's flash-slot address: only the slow path's C call is a hook
  *   --pp-out FILE  (with --rt) save that image; --pp FILE runs a saved one
+ *   --pp-stream RECIPE FILE  make the image the way the device does (streamed,
+ *           from the ROM's code prefix only; gba_pp_translate) and stop: its
+ *           bytes must equal --pp-out's (run_tests.sh)
  *   --hash  print a hash of all guest state every N frames; --ckpt, --rec and
  *           --rt runs of the same script must print identical lines
  *
@@ -24,6 +27,7 @@
 #include "../../cores/gba/gba.h"
 #include "gba_rec_uc.h"
 #include "../../cores/gba/gba_mp2k.h"
+#include "../../cores/gba/gba_emerald.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -258,7 +262,7 @@ static void mp2k_check(void) {
  * channels; then the real code runs (the interpreter, instruction by
  * instruction: the stub stands aside while a hook is set) and the channels it
  * leaves, and the cycles its instructions cost, must be the model's. */
-#define MIX_PC_EMERALD 0x03001AA8u
+#define MIX_PC_EMERALD GBA_EM_MIX_PC
 #define MIX_LEN_EMERALD 0x704u
 static struct {
 	int active;
@@ -614,7 +618,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "usage: %s ROM SCRIPT [--sav FILE] [--log-pc N]\n", argv[0]);
 		return 2;
 	}
-	const char *sav = NULL, *recipe = NULL, *pp_in = NULL, *pp_out = NULL;
+	const char *sav = NULL, *recipe = NULL, *pp_in = NULL, *pp_out = NULL, *pp_stream = NULL;
 	int native = 0;
 	for (int i = 3; i < argc; ++i) {
 		if (!strcmp(argv[i], "--sav") && i + 1 < argc) sav = argv[++i];
@@ -625,6 +629,7 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "--rt") && i + 1 < argc) { recipe = argv[++i]; native = 2; }
 		else if (!strcmp(argv[i], "--pp") && i + 1 < argc) { pp_in = argv[++i]; native = 2; }
 		else if (!strcmp(argv[i], "--pp-out") && i + 1 < argc) pp_out = argv[++i];
+		else if (!strcmp(argv[i], "--pp-stream") && i + 2 < argc) { recipe = argv[++i]; pp_stream = argv[++i]; }
 		else if (!strcmp(argv[i], "--fbhash") && i + 1 < argc) {
 			fbhash = fopen(argv[++i], "w");
 			if (!fbhash) { fprintf(stderr, "cannot write %s\n", argv[i]); return 1; }
@@ -651,6 +656,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "cannot read %s\n", argv[1]);
 		return 1;
 	}
+	if (pp_stream) return gba_rec_uc_pp_stream(rom, rom_size, recipe, pp_stream) ? 1 : 0;   /* (SCRIPT unused) */
 	/* page aligned: --rt maps the gba_t into Unicorn by pointer */
 	size_t gsz = (sizeof(*g) + 0x3FFF) & ~(size_t) 0x3FFF;
 	if (posix_memalign((void **) &g, 0x4000, gsz)) return 1;
@@ -695,13 +701,13 @@ int main(int argc, char **argv) {
 	/* WaitForVBlank's poll loop head (ldrh r1, [r2, #0x1c]) in US Emerald.
 	 * Moves into the recipe (IDLE) with E3. GBA_HOST_NO_IDLE=1 disables it. */
 	if (!getenv("GBA_HOST_NO_IDLE")) {
-		g->idle_pc = 0x080008C6;
+		g->idle_pc = GBA_EM_IDLE_PC;
 	}
 	/* AgbRFU_checkID's timer wait (three instructions that branch back to themselves), gba.h
 	 * twait_pc: exact, so GBA_HOST_NO_TWAIT=1 must give the same hashes and
 	 * pictures (only slower) */
 	if (!getenv("GBA_HOST_NO_TWAIT")) {
-		g->twait_pc = 0x082E6DCC;
+		g->twait_pc = GBA_EM_TWAIT_PC;
 	}
 	/* ProgramFlashSector_MX's byte loop head (ldrh r0, [r6]), gba.h fprog_pc:
 	 * not exact like twait (gba_cpu.c says how), so run_tests.sh compares a
@@ -711,7 +717,7 @@ int main(int argc, char **argv) {
 	 * find it (the runtime's MISS exit into the stack). */
 	gba_set_fread_on(!getenv("GBA_HOST_NO_FREAD"));
 	if (!getenv("GBA_HOST_NO_FPROG")) {
-		gba_set_fprog_pc(0x082E212E);
+		gba_set_fprog_pc(GBA_EM_FPROG_PC);
 	}
 	/* SoundMainRAM's entry (SoundMainRAM_Buffer), gba.h mix_pc: in the .pp
 	 * always; the stub runs only with mix_on (--mp2k as on the device, or
@@ -726,7 +732,7 @@ int main(int argc, char **argv) {
 	 * GBA_HOST_NO_IRQ=1 (the real BIOS stub and IntrMain) and
 	 * GBA_HOST_NO_IDLELAP=1 (the idle loop's lap after a wake, interpreted) must
 	 * give the same hashes and pictures */
-	gba_set_irq_pc(0x03002750u);
+	gba_set_irq_pc(GBA_EM_IRQ_PC);
 	gba_set_irq_on((getenv("GBA_HOST_NO_IRQ") ? 0 : 1) | (getenv("GBA_HOST_NO_IDLELAP") ? 0 : 2));
 	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;

@@ -3248,6 +3248,9 @@ static bool g_rom_load_missing = false;
 // Set by load_cart_rom_file() when it turned the file down on purpose (not a
 // read error): a short reason for the picker's bottom bar. NULL otherwise.
 static const char *g_rom_load_why = NULL;
+// A launch that failed after the picker let it go (GBA's first-launch setup:
+// "Not a clean dump", ...): the picker shows it on that row when it's back.
+static const char *g_rom_session_why = NULL;
 
 #if ENABLE_GBA
 // gba_load.h (included later, from gba_bench.h): the GBA launch checks.
@@ -6779,6 +6782,12 @@ void rom_file_selector() {
     int32_t hint_err_row = -1;
     ui_page_dots_t *page_dots = ui_page_dots_create(hint_bar, rom_pages);
     ui_page_dots_update(page_dots, dots_page, !show_settings);
+    if (g_rom_session_why) {   // the game just turned away (see g_rom_session_why)
+        lv_label_set_text(hint_left,  g_rom_session_why);
+        lv_label_set_text(hint_right, "");
+        hint_err_row = (int32_t)num_page * MAX_FILES + selected;
+        g_rom_session_why = NULL;
+    }
 
 
 	// input loop

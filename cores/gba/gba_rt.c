@@ -277,6 +277,49 @@ uint32_t gba_rt_rom_layout(const uint8_t *rom, uint32_t size, uint32_t len[16], 
 	return zero;
 }
 
+void gba_rt_layout_init(gba_rt_layout_t *t) { memset(t, 0, sizeof(*t)); }
+
+void gba_rt_layout_feed(gba_rt_layout_t *t, const uint8_t *p, uint32_t n) {
+	while (n) {
+		uint32_t c = t->pos / GBA_ROM_CHUNK, off = t->pos & (GBA_ROM_CHUNK - 1);
+		uint32_t m = GBA_ROM_CHUNK - off < n ? GBA_ROM_CHUNK - off : n;
+		if (c < 16) {
+			/* the trailing run of this piece: p[j..m) all equal its last byte */
+			uint8_t b = p[m - 1];
+			uint32_t j = m - 1;
+			while (j && p[j - 1] == b) --j;
+			if (j) {
+				t->run_start = off + j;
+				t->run_byte = b;
+			} else if (!off || b != t->run_byte) {
+				t->run_start = off;
+				t->run_byte = b;
+			}   /* else the run goes on from the piece before */
+			if (off + m == GBA_ROM_CHUNK) {   /* a whole chunk: gba_rt_rom_layout's trim and pages */
+				t->len[c] = (t->run_start + GBA_RT_ROM_PAGE - 1) & ~(GBA_RT_ROM_PAGE - 1);
+				t->fill[c] = t->run_byte;
+			}
+		}
+		t->pos += m;
+		p += m;
+		n -= m;
+	}
+}
+
+uint32_t gba_rt_layout_end(gba_rt_layout_t *t, uint32_t len[16], uint8_t fill[16]) {
+	uint32_t c = t->pos / GBA_ROM_CHUNK, off = t->pos & (GBA_ROM_CHUNK - 1), zero = 0;
+	if (c < 16 && off) {   /* a short last chunk: past the ROM is open bus, never via the map */
+		t->len[c] = off;
+		t->fill[c] = 0;
+	}
+	for (c = 0; c < 16; ++c) {
+		len[c] = t->len[c];
+		fill[c] = t->fill[c];
+		if (len[c] < GBA_ROM_CHUNK && fill[c] == 0) zero = GBA_RT_ROM_PAGE;
+	}
+	return zero;
+}
+
 uint32_t gba_rt_entry(const gba_pp_hdr_t *pp, const uint8_t *img, int idx) {
 	uint32_t off;
 	memcpy(&off, img + pp->blob_off + 4u * (uint32_t) idx, 4);

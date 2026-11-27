@@ -15,6 +15,7 @@
 #include "../../cores/gba/gba_recipe.h"
 #include "../../cores/gba/gba_rt.h"
 #include "../../cores/gba/gba_pp.h"
+#include "../../cores/gba/gba_emerald.h"
 #include "out/gba_rt_blob.h"   /* gba_rt_m33.S assembled by build.sh */
 
 #include <unicorn/unicorn.h>
@@ -586,6 +587,86 @@ static int open_unicorn(void) {
 	uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M33);
 	uc_mem_map(uc, HSTACK, 0x10000, UC_PROT_ALL);
 	wr(UC_ARM_REG_SP, HSTACK + 0x8000);
+	return 0;
+}
+
+/* --pp-stream: the device's way (gba_load.h gba_translate), with a file for
+ * the flash slot */
+static int file_write(void *arg, uint32_t at, const uint8_t *p, uint32_t n) {
+	FILE *f = arg;
+	return fseek(f, (long) at, SEEK_SET) || fwrite(p, 1, n, f) != n;
+}
+static void free_prefix(void *arg) { free(arg); }
+
+int gba_rec_uc_pp_stream(const uint8_t *rom, uint32_t rom_size, const char *recipe_path, const char *out_path) {
+	uint32_t n;
+	uint8_t *blob = read_all(recipe_path, &n);
+	gba_recipe_t rc;
+	if (!blob || gba_recipe_parse(&rc, blob, n)) {
+		fprintf(stderr, "bad recipe %s\n", recipe_path);
+		return -1;
+	}
+	gba_pp_in_t in;
+	memset(&in, 0, sizeof in);
+	in.base = GBA_PP_BASE;
+	in.blob = gba_rt_blob_bin;
+	in.blob_len = gba_rt_blob_bin_len;
+	memcpy(in.rom_sha1, rc.sha1, 20);   /* (the device: the file's own, checked equal to it) */
+	in.recipe_crc = gba_pp_crc32(0, blob, n);
+	free(blob);
+	in.idle_pc = GBA_EM_IDLE_PC;
+	in.twait_pc = GBA_EM_TWAIT_PC;
+	in.fprog_pc = GBA_EM_FPROG_PC;
+	in.mix_pc = GBA_EM_MIX_PC;
+	in.irq_pc = GBA_EM_IRQ_PC;
+	/* the layout from pieces of changing sizes (the device's are its reads),
+	 * which must give gba_rt_rom_layout's answer */
+	gba_rt_layout_t lt;
+	gba_rt_layout_init(&lt);
+	for (uint32_t at = 0, k = 0; at < rom_size; ++k) {
+		static const uint32_t sizes[] = { 1, 4095, 4096, 65537, 3, 262144, 77777 };
+		uint32_t m = sizes[k % 7] < rom_size - at ? sizes[k % 7] : rom_size - at;
+		gba_rt_layout_feed(&lt, rom + at, m);
+		at += m;
+	}
+	uint32_t zl_ref[16];
+	uint8_t fl_ref[16];
+	uint32_t zero_ref = gba_rt_rom_layout(rom, rom_size, zl_ref, fl_ref);
+	in.zero_len = gba_rt_layout_end(&lt, in.rom_len, in.rom_fill);
+	if (in.zero_len != zero_ref || memcmp(in.rom_len, zl_ref, sizeof zl_ref) || memcmp(in.rom_fill, fl_ref, sizeof fl_ref)) {
+		fprintf(stderr, "pp-stream: the streamed ROM layout differs from gba_rt_rom_layout\n");
+		return -1;
+	}
+	/* only the prefix the translator reads, in a buffer of its own: a read
+	 * past it gives 0, which the image comparison would show */
+	uint32_t need = gba_rec_rom_need(&rc);
+	if (need > rom_size) need = rom_size;
+	uint8_t *prefix = malloc(need);
+	if (!prefix) return -1;
+	memcpy(prefix, rom, need);
+	FILE *f = fopen(out_path, "wb");
+	if (!f) {
+		fprintf(stderr, "cannot write %s\n", out_path);
+		free(prefix);
+		return -1;
+	}
+	gba_pp_out_t o = { .write = file_write, .arg = f };
+	gba_pp_hdr_t h;
+	uint8_t head[GBA_PP_HDR];
+	int r = gba_pp_translate(&rc, prefix, need, &in, &o, free_prefix, prefix, &h);
+	if (!r) {
+		memset(head, 0, sizeof head);
+		memcpy(head, &h, sizeof h);
+		r = file_write(f, 0, head, sizeof head);
+	}
+	r |= fclose(f) != 0;
+	gba_recipe_free(&rc);
+	if (r) {
+		fprintf(stderr, "pp-stream: translation failed\n");
+		return -1;
+	}
+	fprintf(stderr, "pp-stream: wrote %s (%u KB, CRC %08x) from the ROM's first %u KB\n", out_path,
+	        (unsigned) (h.total_size / 1024), (unsigned) h.crc, (unsigned) (need / 1024));
 	return 0;
 }
 

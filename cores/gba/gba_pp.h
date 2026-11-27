@@ -15,8 +15,9 @@
  * hash's absolute host addresses and the code's link address, so it is
  * rebuilt when the slot moves, the recipe changes or the helper blob changes
  * (header fields), never because the firmware around it was rebuilt.
- * Made by the host tool from the user's own ROM today (gba_host --pp-out);
- * by the on-device translator later, which must produce the same bytes.
+ * Made on the device from the user's own ROM (gba_pp_translate, streamed into
+ * the flash slot: gba_load.h), and by the host tools (gba_host --pp-out, the
+ * same bytes: run_tests.sh compares the two ways).
  */
 #ifndef GBA_PP_H
 #define GBA_PP_H
@@ -69,6 +70,44 @@ uint32_t gba_pp_crc32(uint32_t crc, const void *p, uint32_t len);
 /* where the code starts for a given blob size (the translator links the code
  * at base + this and the helpers at base + GBA_PP_HDR + table offsets) */
 uint32_t gba_pp_code_off(uint32_t blob_len);
+
+/* What an image is made from, besides the recipe and the ROM's code */
+typedef struct {
+	uint32_t base;                 /* the address it runs at */
+	const uint8_t *blob;           /* the helpers (gba_rt_m33.S), starting with their table */
+	uint32_t blob_len;
+	uint8_t rom_sha1[20];
+	uint32_t recipe_crc;           /* of the recipe file */
+	uint32_t rom_len[16];          /* the ROM's chunks (gba_rt_rom_layout) */
+	uint8_t rom_fill[16];
+	uint32_t zero_len;
+	/* the code the interpreter's C runs instead (gba.h), 0 = none */
+	uint32_t idle_pc, twait_pc, fprog_pc, mix_pc, irq_pc;
+} gba_pp_in_t;
+
+/* An image written as a stream: every byte from GBA_PP_HDR on, in order, to
+ * write(arg, image offset, bytes); the header (the first GBA_PP_HDR bytes:
+ * gba_pp_hdr_t, then zeros) is the caller's to write last. The device writes
+ * it straight into its flash slot. */
+typedef struct {
+	int (*write)(void *arg, uint32_t at, const uint8_t *p, uint32_t n);   /* nonzero: failed */
+	void *arg;
+	uint32_t at;    /* image offset of the next byte */
+	uint32_t crc;   /* of everything written so far (the header's crc) */
+	int fail;
+	/* optional: the translator's passes (gba_rec_t.progress) */
+	void (*progress)(void *arg, int pass, uint32_t done, uint32_t total);
+	void *progress_arg;
+} gba_pp_out_t;
+
+/* The whole image from the user's ROM, streamed: the helper blob, the code
+ * as it's translated (gba_rec.c, streamed), the dispatch hash, the
+ * checkpoint bitmaps. rom = the ROM's first rom_len bytes (at least
+ * gba_rec_rom_need). free_rom (may be NULL) runs once the code is out, before
+ * the dispatch hash (slots x 8 bytes, 1 MB for Emerald) is allocated. Fills
+ * *hdr for the caller to write at offset 0. 0 on success. */
+int gba_pp_translate(const gba_recipe_t *rc, const uint8_t *rom, uint32_t rom_len, const gba_pp_in_t *in,
+                     gba_pp_out_t *o, void (*free_rom)(void *arg), void *free_arg, gba_pp_hdr_t *hdr);
 
 /* build an image from a finished translation (rec->host_base must be base +
  * gba_pp_code_off(blob_len)). Returns a malloc'd image, NULL on failure. */
