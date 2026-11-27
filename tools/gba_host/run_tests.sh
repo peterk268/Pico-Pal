@@ -30,8 +30,7 @@ sh "$HERE/build.sh" > /dev/null || { echo "BUILD FAILED"; exit 1; }
 cd "$ROOT"   # scripts write screenshots relative to the repo root
 mkdir -p "$HERE/out"
 
-# the device image (.pp): built twice it must be byte-identical (the future
-# on-device translator is checked against it the same way), then the "pp"
+# the device image (.pp): built twice it must be byte-identical, then the "pp"
 # runs below execute that saved image with no recipe and no translator
 PP="$HERE/out/emerald.pp"
 "$BIN" "$ROM" "$HERE/boot.script" --rt "$RECIPE" --pp-out "$PP" > /dev/null 2>&1
@@ -40,6 +39,14 @@ if [ -s "$PP" ] && cmp -s "$PP" "$TMP/again.pp"; then
 	echo "PASS image: $(($(wc -c < "$PP") / 1024)) KB .pp, deterministic"
 else
 	echo "FAIL image: .pp missing or not deterministic"; fail=1
+fi
+# the on-device translator's way (gba_pp_translate: the ROM's code prefix
+# only, the code streamed through its window, the ROM layout fed in pieces,
+# the header last): the same bytes as the image above
+if "$BIN" "$ROM" - --pp-stream "$RECIPE" "$TMP/stream.pp" > /dev/null 2>&1 && cmp -s "$PP" "$TMP/stream.pp"; then
+	echo "PASS stream: the on-device translator's image is byte-identical"
+else
+	echo "FAIL stream: the on-device translator's image differs (gba_host --pp-stream)"; fail=1
 fi
 
 check() { # name script hash_every [extra args]

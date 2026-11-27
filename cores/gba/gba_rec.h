@@ -133,6 +133,13 @@ enum { REC_OP_LD8, REC_OP_LD16R, REC_OP_LDS8, REC_OP_LDS16, REC_OP_LD32R, REC_OP
 typedef struct {
 	uint32_t lo, hi;      /* guest address range */
 	uint32_t src;         /* ROM address of the bytes at guest 'lo' */
+	/* always (read them through gba_rec_bits / gba_rec_lookup): */
+	uint8_t *flags;       /* per halfword: the translator's own flags */
+	uint32_t *bmap;       /* bit per halfword: a block start (every branch target and image entry is one) */
+	uint32_t *brank;      /* per 256 halfwords: block starts before them */
+	uint32_t *boff;       /* each block start's code offset, in address order */
+	uint32_t nblk;
+	/* only when the code is kept (gba_rec_t.out NULL: the host tools), else NULL: */
 	uint32_t *map;        /* per halfword: host offset + 1, 0 = none */
 	uint8_t *ckpt;        /* bit per halfword: 1 = checkpoint or untranslated */
 	uint8_t *allowed;     /* bit per halfword: dispatch may enter here */
@@ -140,6 +147,15 @@ typedef struct {
 	uint8_t *resume;      /* bit per halfword: right after an INTERP stub, a block start where the
 	                       * interpreter hands back to native code (not a checkpoint: gba.h gba_resume_pc) */
 } gba_rec_seg_t;
+
+/* what a halfword is, for the image (gba_rec_bits) */
+enum {
+	REC_B_CKPT    = 1,   /* the interpreter stops here: a checkpoint, or no native code */
+	REC_B_ALLOWED = 2,   /* the dispatcher may enter here */
+	REC_B_THUMB   = 4,   /* a Thumb instruction */
+	REC_B_RESUME  = 8,   /* native code takes over again here after an INTERP stub */
+	REC_B_MAPPED  = 16,  /* has native code */
+};
 
 typedef struct {
 	/* inputs */
@@ -153,6 +169,15 @@ typedef struct {
 	uint32_t fprog_pc;               /* handed to the interpreter (flash program loop, gba.h) */
 	uint32_t mix_pc;                 /* handed to the interpreter (the music mixer, gba.h) */
 	uint32_t irq_ret_pc;             /* handed to the interpreter (IntrMain_RetAddr: gba.h irq_pc) */
+	/* NULL: keep the code in 'code' (and the full per-halfword map). Else the
+	 * code is streamed: each finished piece in order (4 KB, the last one
+	 * shorter), nothing kept; nonzero from out stops the translation */
+	int (*out)(void *arg, const uint8_t *p, uint32_t n);
+	void *out_arg;
+	/* optional: how far each pass is (0 = decode, 1 = size, 2 = emit), in code
+	 * ranges of the recipe; every 512 ranges and at each pass's start */
+	void (*progress)(void *arg, int pass, uint32_t done, uint32_t total);
+	void *progress_arg;
 
 	/* outputs */
 	uint8_t *code;
@@ -164,9 +189,17 @@ typedef struct {
 	uint32_t n_insn, n_arm, n_verbatim, n_blocks, n_ckpt, n_interp, n_stub, n_sysreg;
 } gba_rec_t;
 
-int gba_rec_translate(gba_rec_t *r);                 /* 0 on success */
-/* host address of guest pc|T (bit 0 = Thumb), 0 = not translated in that mode */
+/* 0 on success; gba_rec_free afterwards either way. ROM bytes are read only
+ * below rom_size (reads past it give 0): gba_rec_rom_need() is enough. */
+int gba_rec_translate(gba_rec_t *r);
+/* how much of the ROM (from 0x08000000) the translation reads: the code
+ * ranges plus the reach of a PC-relative literal past their end */
+uint32_t gba_rec_rom_need(const gba_recipe_t *rc);
+/* host address of guest pc|T (bit 0 = Thumb), 0 = not translated in that mode.
+ * Streamed (no full map): block starts only, 0 for any other instruction. */
 uint32_t gba_rec_lookup(const gba_rec_t *r, uint32_t pc_t);
+/* REC_B_* of halfword i of a segment */
+unsigned gba_rec_bits(const gba_rec_seg_t *s, uint32_t i);
 /* run address of foldable helper h's entry that first subtracts k cycles */
 uint32_t gba_rec_helper_entry(const gba_rec_t *r, int h, int32_t k);
 int gba_rec_is_allowed(const gba_rec_t *r, uint32_t pc_t);

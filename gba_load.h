@@ -3,21 +3,25 @@
 // needs from the SD card before the machine runs. Shared by the games loop
 // (a .gba picked in the ROM picker) and the bench (LEFT held at power-on).
 //
-//   gba_launch_check()  picker side, cheap (two small reads): is this the one
-//                       game we run, and is its recompiled image on the card?
-//   gba_load_image()    the image (GBA/emerald.pp) into the flash slot
+//   gba_launch_check()  picker side, cheap (one small read): is this the one
+//                       game we run?
+//   gba_load_image()    the recompiled image in the flash slot: already there
+//                       for this firmware, or translated from the ROM now
 //   gba_load_rom()      the ROM's 1 MB chunks into PSRAM, then flash
 //
 // Supported: Pokemon Emerald (US), the clean dump only (SHA-1 f3ae0881...).
 // The image is translated from exactly that ROM, so any other bytes would run
-// code that doesn't match them. The picker checks the header and the image;
-// the first (full) load hashes the whole file and refuses anything else. The
-// flash cache tag is written only after that check passed, so later launches
-// -- which read only the PSRAM chunks -- trust the tag: same file name, size
-// and FAT date/time as the file that was checked.
+// code that doesn't match them. The picker checks the header; the translator
+// and the first (full) ROM load each hash the whole file and refuse anything
+// else. The image's header and the flash cache tag are written only after
+// that check passed, so later launches -- which read only the PSRAM chunks --
+// trust the tag: same file name, size and FAT date/time as the file that was
+// checked.
 //
-// The image comes from the PC for now (tools/gba_host --pp-out, see
-// gba_bench.h) until the on-device translator exists.
+// The image is made here, from the user's ROM and the recipe in the firmware
+// (gba_translate, docs/gba-emerald.md §18): the same bytes as the PC's
+// tools/gba_host --pp-out (tools/gba_host/run_tests.sh checks the device's
+// way against it).
 //
 // Flash is written only while core1 is reset (shutdown_lcd(.., true)), with
 // nothing else running from flash; the panel is dark meanwhile.
@@ -28,14 +32,28 @@
 #include "cores/gba/gba.h"
 #include "cores/gba/gba_rt.h"
 #include "cores/gba/gba_pp.h"
+#include "cores/gba/gba_rec.h"
+#include "cores/gba/gba_recipe.h"
+#include "cores/gba/gba_emerald.h"
 #include "hardware/flash.h"
+#include "gba_recipe_data.h"   // build dir: the recipe, embedded by CMakeLists.txt (GBA_RECIPE_LEN 0 if missing)
+#if GBA_RECIPE_LEN == 0
+#error "ENABLE_GBA needs Emerald's recipe, tools/gba_recipe/out/emerald_usa.recipe (tools/gba_recipe/run_gate.sh --no-run makes it); then re-run cmake"
+#endif
+#ifndef GBA_RETRANSLATE   // (settings.h)
+#define GBA_RETRANSLATE 0
+#endif
 
 #define GBA_SLOT_OFF  0x4C0000u                 // = the image's base - XIP_BASE (gba_rec_uc.c GBA_PP_BASE)
 #define GBA_FLASH_END (16u << 20)
 #define GBA_BLK       0x1000u                   // flash sector (4 KB): erased + programmed at once
-#define GBA_TAG_OFF   (GBA_FLASH_END - GBA_BLK) // the flash cache tag: the last sector; ROM chunks stop before it
+// The last sector is never ours: every UF2 the build makes carries picotool's
+// RP2350-E10 workaround block at 0x10FFFF00, so flashing firmware erases that
+// sector. (The tag lived there until run 40: every firmware flash threw the
+// flash cache away, and the next launch re-read and re-hashed the whole ROM.)
+#define GBA_USE_END   (GBA_FLASH_END - GBA_BLK) // the image and the ROM chunks stop before it
+#define GBA_TAG_OFF   (GBA_SLOT_OFF - GBA_BLK)  // the flash cache tag: the sector just below the slot
 #define GBA_ROM_FILE  (16u << 20)               // Emerald is a 16 MB cart
-#define GBA_PP_PATH   "GBA/emerald.pp"
 
 extern const uint32_t gba_rt_table[];           // cores/gba/gba_rt_m33.S: the helper blob
 extern const uint8_t gba_rt_end[];
@@ -78,6 +96,25 @@ static char gba_load_msg[200] = "starting";
 static char gba_load_info[1024];
 #define GBA_INFO(...) snprintf(gba_load_info + strlen(gba_load_info), sizeof gba_load_info - strlen(gba_load_info), __VA_ARGS__)
 #define GBA_FAIL(...) snprintf(gba_load_msg, sizeof gba_load_msg, __VA_ARGS__)
+// A failed setup's reason for the picker's bottom bar (the user's texts,
+// 2026-11-27); NULL = "Setup failed". The log keeps gba_load_msg.
+static const char *gba_fail_short;
+#define GBA_WHY_DIRTY "Not a clean dump"
+#define GBA_WHY_SD    "SD read failed"
+
+// The setup screen (gba_core.h, docs/gba-emerald.md §18): the long steps of a
+// first launch report how far they are, in thousandths of the step. NULL while
+// no screen is up (a cached launch, the bench).
+enum { GBA_STEP_READ, GBA_STEP_TRANSLATE, GBA_STEP_ROM, GBA_STEPS };
+static void (*gba_progress)(int step, uint32_t permille);
+static void gba_progress_at(int step, uint64_t done, uint64_t total)
+{
+	if (gba_progress && total) gba_progress(step, (uint32_t)(done >= total ? 1000 : done * 1000 / total));
+}
+// True while the setup screen is up: core1 runs render_loop, which is all
+// SRAM (its feed IRQs too, on core1), and nothing rings its doorbell -- so
+// core0 may write flash without resetting it (the panel stays lit).
+static bool gba_setup_live;
 
 // Where the ROM went (gba_load_rom), for the summary line
 typedef struct {
@@ -203,12 +240,123 @@ static bool gba_flash_block(uint32_t off, const uint8_t *stage, uint32_t len)
 	return true;
 }
 
-// Copy len bytes of the open file at pos into flash at off (sector aligned),
-// hashing them on the way when sha is given. Returns sectors rewritten, or -1
-// on a read error.
-static int gba_flash_from_file(FIL *fil, uint32_t pos, uint32_t off, uint32_t len, gba_sha1_t *sha)
+// A stream of sectors into flash, written 64 KB block by 64 KB block (run 44).
+// The sectors of a block are gathered in a PSRAM buffer, compared with what
+// flash holds, and then written either way that's faster:
+//  - the whole block given and GBA_FW_WHOLE_MIN or more sectors changed: one
+//    64 KB erase (~150 ms) and all 16 sectors programmed (the unchanged ones
+//    with their own bytes);
+//  - else each changed sector on its own (4 KB erase ~45 ms + program), as
+//    gba_flash_block always did.
+// A sector rewrote ~65 ms before (run 43); a whole block is ~4x faster. Every
+// programmed sector is read back. Sectors must come in address order (a
+// block is written when its last sector comes, or at gba_fw_end), each from
+// gba_stage, the rest of the sector past its bytes 0xFF. No buffer (no
+// PSRAM): sector by sector, as before.
+#define GBA_FW_BLOCK     (64u * 1024)
+#define GBA_FW_SECTORS   (GBA_FW_BLOCK / GBA_BLK)
+#define GBA_FW_WHOLE_MIN 6
+typedef struct {
+	uint8_t *buf;          // GBA_FW_BLOCK + one sector (the incoming one, while a block is flushed); PSRAM
+	bool tried;            // the buffer was asked for
+	uint32_t block;        // flash offset of the block gathered; ~0u = none
+	uint16_t have;         // bit per sector: given
+	uint16_t len[GBA_FW_SECTORS];   // bytes given per sector (the rest of it reads 0xFF)
+	int rewritten;         // sectors whose bytes changed
+	int whole;             // blocks erased whole
+	bool fail;             // a sector read back wrong
+} gba_fw_t;
+
+// Sector i of the gathered block from the buffer into flash (erased), checked
+static void gba_fw_program(gba_fw_t *w, int i)
 {
-	int written = 0;
+	const uint32_t off = w->block + (uint32_t)i * GBA_BLK;
+	memcpy(gba_stage, w->buf + (uint32_t)i * GBA_BLK, GBA_BLK);   // (programmed from SRAM: the QMI is busy)
+	uint32_t ints = save_and_disable_interrupts();
+	flash_range_program(off, gba_stage, (w->len[i] + FLASH_PAGE_SIZE - 1) & ~(FLASH_PAGE_SIZE - 1));
+	restore_interrupts(ints);
+	if (memcmp((const void *)(XIP_BASE + off), gba_stage, w->len[i]) != 0) w->fail = true;
+}
+
+static void gba_fw_flush(gba_fw_t *w)
+{
+	if (w->block == ~0u) return;
+	uint16_t changed = 0;
+	for (int i = 0; i < (int)GBA_FW_SECTORS; i++) {
+		if ((w->have >> i & 1) &&
+		    memcmp((const void *)(XIP_BASE + w->block + (uint32_t)i * GBA_BLK), w->buf + (uint32_t)i * GBA_BLK, w->len[i]) != 0)
+			changed |= (uint16_t)(1u << i);
+	}
+#if GBA_SETUP_TEST == 2   // (settings.h) every sector rewritten, as when the image's format changes
+	changed = w->have;
+#endif
+	const int n = __builtin_popcount(changed);
+	if (w->have == 0xFFFFu && n >= GBA_FW_WHOLE_MIN) {
+		uint32_t ints = save_and_disable_interrupts();
+		flash_range_erase(w->block, GBA_FW_BLOCK);   // (64 KB aligned: one block erase)
+		restore_interrupts(ints);
+		for (int i = 0; i < (int)GBA_FW_SECTORS; i++) gba_fw_program(w, i);
+		w->whole++;
+	} else {
+		for (int i = 0; i < (int)GBA_FW_SECTORS; i++) {
+			if (!(changed >> i & 1)) continue;
+			uint32_t ints = save_and_disable_interrupts();
+			flash_range_erase(w->block + (uint32_t)i * GBA_BLK, GBA_BLK);
+			restore_interrupts(ints);
+			gba_fw_program(w, i);
+		}
+	}
+	w->rewritten += n;
+	w->block = ~0u;
+	w->have = 0;
+}
+
+static void gba_fw_begin(gba_fw_t *w)
+{
+	memset(w, 0, sizeof *w);
+	w->block = ~0u;
+}
+
+// The sector at off (sector aligned): len bytes in gba_stage
+static void gba_fw_sector(gba_fw_t *w, uint32_t off, uint32_t len)
+{
+	if (!w->tried) {   // (asked for at the first write: the ROM's placement has taken its PSRAM by then)
+		w->tried = true;
+		w->buf = psram_malloc(GBA_FW_BLOCK + GBA_BLK);
+	}
+	if (!w->buf) {
+		w->rewritten += gba_flash_block(off, gba_stage, len);
+		return;
+	}
+	const uint32_t block = off & ~(GBA_FW_BLOCK - 1);
+	const int i = (int)((off - block) / GBA_BLK);
+	if (block != w->block && w->block != ~0u) {   // out of order, or a block left unfinished: write it first
+		uint8_t *in = w->buf + GBA_FW_BLOCK;
+		memcpy(in, gba_stage, GBA_BLK);
+		gba_fw_flush(w);   // (uses gba_stage)
+		memcpy(gba_stage, in, GBA_BLK);
+	}
+	w->block = block;
+	memcpy(w->buf + (uint32_t)i * GBA_BLK, gba_stage, GBA_BLK);   // (its tail past len is 0xFF: the callers' rule)
+	w->len[i] = (uint16_t)len;
+	w->have |= (uint16_t)(1u << i);
+	if (i == (int)GBA_FW_SECTORS - 1) gba_fw_flush(w);   // the block's last sector: write it now
+}
+
+// Everything given written; false if a sector read back wrong
+static bool gba_fw_end(gba_fw_t *w)
+{
+	gba_fw_flush(w);
+	if (w->buf) psram_free(w->buf);
+	w->buf = NULL;
+	return !w->fail;
+}
+
+// Copy len bytes of the open file at pos into flash at off (sector aligned),
+// through the block writer, hashing them on the way when sha is given. 0, or
+// -1 on a read error.
+static int gba_flash_from_file(FIL *fil, uint32_t pos, uint32_t off, uint32_t len, gba_sha1_t *sha, gba_fw_t *fw)
+{
 	if (f_lseek(fil, pos) != FR_OK) return -1;
 	for (uint32_t done = 0; done < len; done += GBA_BLK) {
 		uint32_t n = len - done < GBA_BLK ? len - done : GBA_BLK;
@@ -216,9 +364,10 @@ static int gba_flash_from_file(FIL *fil, uint32_t pos, uint32_t off, uint32_t le
 		memset(gba_stage, 0xFF, GBA_BLK);
 		if (f_read(fil, gba_stage, n, &br) != FR_OK || br != n) return -1;
 		if (sha) gba_sha1_update(sha, gba_stage, n);
-		written += gba_flash_block(off + done, gba_stage, n);
+		gba_fw_sector(fw, off + done, n);
+		gba_progress_at(GBA_STEP_ROM, pos + done + n, GBA_ROM_FILE);   // (the ROM file's chunks, in order)
 	}
-	return written;
+	return 0;
 }
 
 // ---------------------------------------------------------------- the picker
@@ -241,94 +390,277 @@ bool gba_launch_check(FIL *rom, const char **why)
 		*why = "Emerald (US) only";
 		return false;
 	}
-	if ((uintptr_t)&__flash_binary_end > XIP_BASE + GBA_SLOT_OFF) {   // never write over the firmware
+	if ((uintptr_t)&__flash_binary_end > XIP_BASE + GBA_TAG_OFF) {   // never write over the firmware
 		*why = "Firmware too big for GBA";
 		return false;
 	}
-	FIL pf;
-	if (f_open(&pf, GBA_PP_PATH, FA_READ) != FR_OK) {
-		*why = "No GBA/emerald.pp";
-		return false;
-	}
-	gba_pp_hdr_t p;
-	br = 0;
-	const bool read_ok = f_read(&pf, &p, sizeof p, &br) == FR_OK && br == sizeof p;
-	const uint32_t size = (uint32_t)f_size(&pf);
-	f_close(&pf);
-	const uint32_t blob_crc = gba_pp_crc32(0, gba_rt_table, (uint32_t)(gba_rt_end - (const uint8_t *)gba_rt_table));
-	if (!read_ok || p.magic != GBA_PP_MAGIC || p.version != GBA_PP_VERSION || p.base != XIP_BASE + GBA_SLOT_OFF ||
-	    p.total_size != size || GBA_SLOT_OFF + p.total_size > GBA_TAG_OFF || p.blob_crc != blob_crc) {
-		*why = "emerald.pp: rebuild it";
-		return false;
-	}
-	if (memcmp(p.rom_sha1, gba_emerald_sha1, sizeof gba_emerald_sha1) != 0) {
-		*why = "emerald.pp: other ROM";
-		return false;
-	}
-	return true;
+	return true;   // (the image: in the slot already, or translated at the launch)
 }
 
 // ---------------------------------------------------------------- the image
-// GBA/emerald.pp into the flash slot. The card is mounted and core1 is reset.
-// Already there (the same header -- it carries the CRC of the rest -- and the
-// slot's bytes match that CRC): nothing is read off the card. Else read it all
-// and rewrite the sectors that differ. NULL + gba_load_msg on failure.
-static const gba_pp_hdr_t *gba_load_image(void)
+// The recompiled image (cores/gba/gba_pp.h) runs from the flash slot. It is a
+// function of: the translator (GBA_PP_VERSION), the slot's address, the helper
+// blob in this firmware, the recipe in this firmware, the ROM (only the clean
+// Emerald is ever translated) and the addresses the runtime's C takes over
+// (gba_emerald.h). The header records each, so a slot image whose record
+// matches -- and whose bytes still match its CRC -- is exactly what translating
+// again would write: it's used as it is.
+
+// What this firmware makes an image from (the ROM's fields come from the ROM)
+static void gba_image_inputs(gba_pp_in_t *in)
+{
+	memset(in, 0, sizeof *in);
+	in->base = XIP_BASE + GBA_SLOT_OFF;
+	in->blob = (const uint8_t *)gba_rt_table;
+	in->blob_len = (uint32_t)(gba_rt_end - (const uint8_t *)gba_rt_table);
+	memcpy(in->rom_sha1, gba_emerald_sha1, sizeof in->rom_sha1);
+	in->recipe_crc = gba_pp_crc32(0, gba_recipe_bin, GBA_RECIPE_LEN);
+	in->idle_pc = GBA_EM_IDLE_PC;
+	in->twait_pc = GBA_EM_TWAIT_PC;
+	in->fprog_pc = GBA_EM_FPROG_PC;
+	in->mix_pc = GBA_EM_MIX_PC;
+	in->irq_pc = GBA_EM_IRQ_PC;
+}
+
+// The slot's image if it is this firmware's and intact, else NULL
+static const gba_pp_hdr_t *gba_slot_image(const gba_pp_in_t *in)
 {
 	const uint8_t *slot = gba_slot();
-	if ((uintptr_t)&__flash_binary_end > XIP_BASE + GBA_SLOT_OFF) {   // never write over the firmware
-		GBA_FAIL("firmware (%lu KB) reaches the slot at %lu KB: move GBA_SLOT_OFF",
-		         (unsigned long)(((uintptr_t)&__flash_binary_end - XIP_BASE) / 1024), (unsigned long)(GBA_SLOT_OFF / 1024));
+	const gba_pp_hdr_t *h = (const gba_pp_hdr_t *)slot;
+	if (h->magic != GBA_PP_MAGIC || h->version != GBA_PP_VERSION || h->base != in->base ||
+	    h->total_size > GBA_USE_END - GBA_SLOT_OFF || h->blob_len != in->blob_len ||
+	    h->blob_crc != gba_pp_crc32(0, in->blob, in->blob_len) || h->recipe_crc != in->recipe_crc ||
+	    memcmp(h->rom_sha1, in->rom_sha1, sizeof h->rom_sha1) != 0 || h->idle_pc != in->idle_pc ||
+	    h->twait_pc != in->twait_pc || h->fprog_pc != in->fprog_pc || h->mix_pc != in->mix_pc || h->irq_pc != in->irq_pc)
+		return NULL;
+	if (!gba_pp_check(slot, h->total_size, 0) ||
+	    gba_load_crc32(0, slot + GBA_PP_HDR, h->total_size - GBA_PP_HDR) != h->crc)
+		return NULL;
+	return h;
+}
+
+// The image's bytes, in order, into the slot's sectors through gba_stage and
+// the block writer. Sector 0 (the header + the blob's start) is kept aside
+// and written last, by gba_translate, once everything after it is in flash
+// (so the slot's first block goes sector by sector).
+typedef struct {
+	uint32_t sector;    // image offset of the sector being filled
+	uint32_t fill;      // its bytes so far
+	uint8_t *head;      // sector 0
+	int sectors;
+	uint32_t est;       // the image's expected size, for the setup screen's bar
+	gba_fw_t fw;
+} gba_slot_writer_t;
+
+static void gba_slot_sector_out(gba_slot_writer_t *w)
+{
+	if (w->sector) {
+		memset(gba_stage + w->fill, 0xFF, GBA_BLK - w->fill);   // (the last one's tail: as erased)
+		gba_fw_sector(&w->fw, GBA_SLOT_OFF + w->sector, w->fill);
+		w->sectors++;
+	}
+	w->sector += GBA_BLK;
+	w->fill = 0;
+	// the code streamed out is 80% of the step (the passes before it: 20%)
+	if (gba_progress && w->est) gba_progress(GBA_STEP_TRANSLATE, 200 + (uint32_t)(800ull * (w->sector < w->est ? w->sector : w->est) / w->est));
+}
+
+// gba_pp_out_t.progress: the translator's first two passes write nothing, 10% each
+static void gba_tr_progress(void *arg, int pass, uint32_t done, uint32_t total)
+{
+	(void)arg;
+	if (pass < 2 && total) gba_progress_at(GBA_STEP_TRANSLATE, (uint64_t)pass * total + done, 10ull * total);
+}
+
+static int gba_slot_write(void *arg, uint32_t at, const uint8_t *p, uint32_t n)
+{
+	gba_slot_writer_t *w = arg;
+	if (at != w->sector + w->fill || at + n > GBA_USE_END - GBA_SLOT_OFF) return -1;   // in order, inside the area
+	while (n) {
+		const uint32_t m = GBA_BLK - w->fill < n ? GBA_BLK - w->fill : n;
+		memcpy((w->sector ? gba_stage : w->head) + w->fill, p, m);
+		w->fill += m;
+		p += m;
+		n -= m;
+		if (w->fill == GBA_BLK) gba_slot_sector_out(w);
+	}
+	return 0;
+}
+
+static void gba_free_arg(void *p) { free(p); }
+
+// gba_setup_needed's slot check, kept for gba_load_image (the CRC takes ~0.4 s):
+// 0 = none this launch, else the microseconds it took + 1
+static uint32_t gba_slot_checked;
+static const gba_pp_hdr_t *gba_slot_checked_pp;
+
+// Translate the image from the ROM at rom_path into the slot. The ROM is read
+// once, in order: its SHA-1 (nothing is written unless it's the clean
+// Emerald), its chunk layout (for the header) and its code prefix (what the
+// translator reads, ~2.9 MB) into PSRAM. Peak PSRAM ~5.7 MB: the prefix + the
+// recipe + the translator's tables (a flag byte per code halfword, the block
+// table); the prefix is freed before the 1 MB dispatch hash.
+static const gba_pp_hdr_t *gba_translate(const char *rom_path, const gba_pp_in_t *in_base, bool had_image)
+{
+	const uint32_t t0 = time_us_32();
+	// the big locals on the heap, not the 8 KB stack
+	struct gba_tr_work {
+		FIL fil;
+		gba_sha1_t sha;
+		gba_rt_layout_t lt;
+		gba_pp_hdr_t h;
+		gba_pp_in_t in;
+		gba_recipe_t rc;
+	} *tw = calloc(1, sizeof *tw);
+	if (!tw) {
+		GBA_FAIL("no memory for the translator");
 		return NULL;
 	}
-	if (!__atomic_load_n(&core1_needs_launch, __ATOMIC_ACQUIRE)) {   // core1 never parked: still running from flash
+	const gba_pp_hdr_t *pp = NULL;
+	uint8_t *prefix = NULL, *piece = NULL;
+	// (the image in the slot now is the size this one will be, nearly always)
+	const gba_pp_hdr_t *prev = (const gba_pp_hdr_t *)gba_slot();
+	gba_slot_writer_t w = { .sector = 0, .fill = GBA_PP_HDR,
+	                        .est = prev->magic == GBA_PP_MAGIC && prev->total_size <= GBA_USE_END - GBA_SLOT_OFF
+	                                   ? prev->total_size : 5756896u };
+	gba_fw_begin(&w.fw);
+	tw->in = *in_base;
+	if (gba_recipe_parse(&tw->rc, gba_recipe_bin, GBA_RECIPE_LEN) ||
+	    memcmp(tw->rc.sha1, gba_emerald_sha1, sizeof tw->rc.sha1) != 0) {
+		GBA_FAIL("the recipe in this firmware is broken");
+		goto out;
+	}
+	const uint32_t need = gba_rec_rom_need(&tw->rc);
+	if (f_open(&tw->fil, rom_path, FA_READ) != FR_OK) {
+		GBA_FAIL("%s: can't open it", rom_path);
+		goto out;
+	}
+	const uint32_t size = (uint32_t)f_size(&tw->fil);
+	if (size != GBA_ROM_FILE || !need || need > size) {
+		GBA_FAIL("%s: not a 16 MB ROM", gba_basename(rom_path));
+		f_close(&tw->fil);
+		goto out;
+	}
+	enum { PIECE = 32 * 1024 };
+	prefix = malloc(need);
+	piece = prefix ? malloc(PIECE) : NULL;
+	if (!piece) {
+		GBA_FAIL("no PSRAM for the ROM's code (%lu KB; PSRAM %lu of %lu KB used)", (unsigned long)(need / 1024),
+		         (unsigned long)(sfe_mem_psram_used() / 1024), (unsigned long)(sfe_mem_psram_size() / 1024));
+		f_close(&tw->fil);
+		goto out;
+	}
+	// the ROM, once, in order
+	gba_sha1_init(&tw->sha);
+	gba_rt_layout_init(&tw->lt);
+	bool read_ok = true;
+	for (uint32_t pos = 0; pos < size && read_ok;) {
+		uint8_t *dst = pos < need ? prefix + pos : piece;
+		const uint32_t lim = pos < need ? need - pos : size - pos;
+		const uint32_t n = lim < PIECE ? lim : PIECE;
+		UINT br = 0;
+		read_ok = f_read(&tw->fil, dst, n, &br) == FR_OK && br == n;
+		gba_sha1_update(&tw->sha, dst, n);
+		gba_rt_layout_feed(&tw->lt, dst, n);
+		pos += n;
+		gba_progress_at(GBA_STEP_READ, pos, size);
+	}
+	f_close(&tw->fil);
+	free(piece);
+	piece = NULL;
+	uint8_t d[20];
+	gba_sha1_final(&tw->sha, d);
+	tw->in.zero_len = gba_rt_layout_end(&tw->lt, tw->in.rom_len, tw->in.rom_fill);
+	const uint32_t t_read = time_us_32() - t0;
+	if (!read_ok) {
+		gba_fail_short = GBA_WHY_SD;
+		GBA_FAIL("ROM read failed");
+		goto out;
+	}
+	if (memcmp(d, gba_emerald_sha1, sizeof d) != 0) {   // nothing written: the slot is as it was
+		gba_fail_short = GBA_WHY_DIRTY;
+		GBA_FAIL("%s is not a clean Pokemon Emerald (US) dump (SHA-1 %02x%02x%02x%02x...)", gba_basename(rom_path), d[0],
+		         d[1], d[2], d[3]);
+		goto out;
+	}
+
+	// translate: everything after sector 0 goes into flash as it's made
+	w.head = malloc(GBA_BLK);
+	if (!w.head) {
+		GBA_FAIL("no memory for the translator");
+		goto out;
+	}
+	gba_pp_out_t o = { .write = gba_slot_write, .arg = &w, .progress = gba_tr_progress };
+	const uint32_t t1 = time_us_32();
+	const size_t psram0 = sfe_mem_psram_used();
+	const int r = gba_pp_translate(&tw->rc, prefix, need, &tw->in, &o, gba_free_arg, prefix, &tw->h);
+	prefix = NULL;   // (freed by gba_pp_translate once the code was out)
+	gba_recipe_free(&tw->rc);
+	if (!r && w.fill) gba_slot_sector_out(&w);   // the last, short sector
+	const bool fw_ok = gba_fw_end(&w.fw);        // (the last block; the buffer back)
+	const uint32_t t_tr = time_us_32() - t1;
+	if (r || !fw_ok) {
+		GBA_FAIL("translating the image failed (%s; PSRAM %lu of %lu KB used)",
+		         !fw_ok ? "a sector read back wrong" : o.fail ? "flash write" : "out of memory?",
+		         (unsigned long)(sfe_mem_psram_used() / 1024), (unsigned long)(sfe_mem_psram_size() / 1024));
+		goto out;
+	}
+	// sector 0 last: the header, then the blob's start
+	memcpy(gba_stage, w.head, GBA_BLK);
+	memset(gba_stage, 0, GBA_PP_HDR);
+	memcpy(gba_stage, &tw->h, sizeof tw->h);
+	const int rewritten = w.fw.rewritten + gba_flash_block(GBA_SLOT_OFF, gba_stage, GBA_BLK);
+	w.sectors++;
+	const uint8_t *slot = gba_slot();
+	pp = gba_pp_check(slot, tw->h.total_size, 0);
+	if (pp && gba_load_crc32(0, slot + GBA_PP_HDR, tw->h.total_size - GBA_PP_HDR) != tw->h.crc) pp = NULL;
+	if (!pp) {
+		GBA_FAIL("writing the image failed (CRC)");
+		goto out;
+	}
+	GBA_INFO("image translated (%s): %u KB, CRC %08lx, %d/%d sectors rewritten (%d blocks whole) | read+SHA-1 %lu ms, "
+	         "translate+flash %lu ms | PSRAM %lu KB used before\n",
+	         had_image ? "RETRANSLATE" : "new", (unsigned)(tw->h.total_size / 1024), (unsigned long)tw->h.crc, rewritten,
+	         w.sectors, w.fw.whole, (unsigned long)(t_read / 1000), (unsigned long)(t_tr / 1000),
+	         (unsigned long)(psram0 / 1024));
+out:
+	free(w.head);
+	free(piece);
+	free(prefix);
+	gba_recipe_free(&tw->rc);
+	free(tw);
+	return pp;
+}
+
+// The image for this session into the flash slot (the card is mounted and
+// core1 is reset): this firmware's image already there (CRC checked, nothing
+// read off the card), else translated from the ROM. NULL + gba_load_msg on
+// failure.
+static const gba_pp_hdr_t *gba_load_image(const char *rom_path)
+{
+	if ((uintptr_t)&__flash_binary_end > XIP_BASE + GBA_TAG_OFF) {   // never write over the firmware
+		GBA_FAIL("firmware (%lu KB) reaches the GBA area at %lu KB: move GBA_SLOT_OFF",
+		         (unsigned long)(((uintptr_t)&__flash_binary_end - XIP_BASE) / 1024), (unsigned long)(GBA_TAG_OFF / 1024));
+		return NULL;
+	}
+	gba_pp_in_t in;
+	gba_image_inputs(&in);
+	const uint32_t t0 = time_us_32();
+	// (gba_setup_needed may have checked the slot already this launch)
+	const uint32_t checked = gba_slot_checked;
+	const gba_pp_hdr_t *pp = checked ? gba_slot_checked_pp : gba_slot_image(&in);
+	gba_slot_checked = 0;
+	if (pp && !GBA_RETRANSLATE) {
+		GBA_INFO("image: %u KB in flash, this firmware's (CRC %08lx, checked in %lu ms)\n", (unsigned)(pp->total_size / 1024),
+		         (unsigned long)pp->crc, (unsigned long)((checked ? checked - 1 : time_us_32() - t0) / 1000));
+		return pp;
+	}
+	// core1 must be off flash: reset, or in the setup screen's render_loop
+	if (!__atomic_load_n(&core1_needs_launch, __ATOMIC_ACQUIRE) && !gba_setup_live) {
 		GBA_FAIL("core1 did not stop, so flash can't be written: power-cycle and retry");
 		return NULL;
 	}
-	FIL fil;
-	if (f_open(&fil, GBA_PP_PATH, FA_READ) != FR_OK) {
-		GBA_FAIL("no %s on the SD card (see gba_bench.h)", GBA_PP_PATH);
-		return NULL;
-	}
-	gba_pp_hdr_t h;
-	UINT br = 0;
-	const uint32_t blob_crc = gba_pp_crc32(0, gba_rt_table, (uint32_t)(gba_rt_end - (const uint8_t *)gba_rt_table));
-	if (f_read(&fil, &h, sizeof h, &br) != FR_OK || br != sizeof h || h.magic != GBA_PP_MAGIC ||
-	    h.version != GBA_PP_VERSION || h.base != XIP_BASE + GBA_SLOT_OFF || h.total_size != f_size(&fil) ||
-	    GBA_SLOT_OFF + h.total_size > GBA_TAG_OFF) {
-		GBA_FAIL("%s is not an image for this slot", GBA_PP_PATH);
-		f_close(&fil);
-		return NULL;
-	}
-	if (h.blob_crc != blob_crc) {
-		GBA_FAIL("%s was made with other helpers: rebuild it", GBA_PP_PATH);
-		f_close(&fil);
-		return NULL;
-	}
-	if (memcmp(h.rom_sha1, gba_emerald_sha1, sizeof h.rom_sha1) != 0) {
-		GBA_FAIL("%s was made from another ROM", GBA_PP_PATH);
-		f_close(&fil);
-		return NULL;
-	}
-	const uint32_t t0 = time_us_32();
-	const bool cached = memcmp(slot, &h, sizeof h) == 0 && gba_pp_check(slot, h.total_size, 0) &&
-	                    gba_load_crc32(0, slot + GBA_PP_HDR, h.total_size - GBA_PP_HDR) == h.crc;
-	int blocks = 0;
-	if (!cached) blocks = gba_flash_from_file(&fil, 0, GBA_SLOT_OFF, h.total_size, NULL);
-	f_close(&fil);
-	const gba_pp_hdr_t *pp = blocks < 0 ? NULL : gba_pp_check(slot, h.total_size, 0);
-	if (pp && !cached && gba_load_crc32(0, slot + GBA_PP_HDR, h.total_size - GBA_PP_HDR) != pp->crc) pp = NULL;
-	if (!pp) {
-		GBA_FAIL("writing the image failed (%s)", blocks < 0 ? "SD read" : "CRC");
-		return NULL;
-	}
-	if (cached)
-		GBA_INFO("image: %u KB, cached in flash (CRC checked, no SD read) in %lu ms\n", (unsigned)(h.total_size / 1024),
-		         (unsigned long)((time_us_32() - t0) / 1000));
-	else
-		GBA_INFO("image: %u KB, %d of %u sectors rewritten in %lu ms\n", (unsigned)(h.total_size / 1024), blocks,
-		         (unsigned)((h.total_size + GBA_BLK - 1) / GBA_BLK), (unsigned long)((time_us_32() - t0) / 1000));
-	return pp;
+	return gba_translate(rom_path, &in, pp != NULL);
 }
 
 // ---------------------------------------------------------------- the ROM
@@ -359,6 +691,62 @@ static void gba_rom_free(void)
 	}
 }
 
+// Where the ROM's flash chunks start: the first sector after the image
+static uint32_t gba_rom_flash_start(const gba_pp_hdr_t *pp)
+{
+	return (GBA_SLOT_OFF + pp->total_size + GBA_BLK - 1) & ~(GBA_BLK - 1);
+}
+
+static const gba_cache_tag_t *gba_tag(void) { return (const gba_cache_tag_t *)(XIP_BASE + GBA_TAG_OFF); }
+
+// The tag's own fields say it was made for this image and this ROM file (name,
+// size, FAT date + time). gba_load_rom then CRC-checks each chunk it names.
+static bool gba_tag_matches(const gba_pp_hdr_t *pp, const FILINFO *fno, const char *name)
+{
+	const gba_cache_tag_t *old = gba_tag();
+	const uint32_t flash_at = gba_rom_flash_start(pp);
+	return old->magic == GBA_TAG_MAGIC && old->version == GBA_TAG_VERSION &&
+	       old->self_crc == gba_load_crc32(0, old, offsetof(gba_cache_tag_t, self_crc)) && old->pp_crc == pp->crc &&
+	       old->pp_size == pp->total_size && old->rom_size == fno->fsize && old->rom_date == fno->fdate &&
+	       old->rom_time == fno->ftime && strncmp(old->rom_name, name, sizeof old->rom_name) == 0 &&
+	       old->flash_end >= flash_at && old->flash_end <= GBA_USE_END;
+}
+
+// Before the load (card mounted, nothing placed yet): will this launch do
+// setup work -- translate the image, or copy the ROM into flash the full way
+// (no tag for this file and image)? Then the setup screen goes up for it.
+// *translate: the image is to be made (the slot has none for this firmware).
+static bool gba_setup_needed(const char *rom_path, bool *translate)
+{
+#if GBA_SETUP_TEST == 1   // (settings.h) 64 of the image's sectors gone: it is translated again, they're rewritten
+	if (__atomic_load_n(&core1_needs_launch, __ATOMIC_ACQUIRE)) {
+		for (uint32_t s = 1; s <= 64; s++) {
+			uint32_t ints = save_and_disable_interrupts();
+			flash_range_erase(GBA_SLOT_OFF + s * GBA_BLK, GBA_BLK);
+			restore_interrupts(ints);
+		}
+	}
+#elif GBA_SETUP_TEST == 2   // a full rewrite: no header, no tag -- and gba_fw_flush rewrites every sector
+	if (__atomic_load_n(&core1_needs_launch, __ATOMIC_ACQUIRE)) {
+		uint32_t ints = save_and_disable_interrupts();
+		flash_range_erase(GBA_TAG_OFF, GBA_BLK);
+		flash_range_erase(GBA_SLOT_OFF, GBA_BLK);
+		restore_interrupts(ints);
+	}
+#endif
+	gba_pp_in_t in;
+	gba_image_inputs(&in);
+	const uint32_t t0 = time_us_32();
+	const gba_pp_hdr_t *pp = gba_slot_image(&in);
+	gba_slot_checked = time_us_32() - t0 + 1;
+	gba_slot_checked_pp = pp;
+	*translate = !pp || GBA_RETRANSLATE;
+	if (*translate) return true;
+	FILINFO fno;
+	if (f_stat(rom_path, &fno) != FR_OK) return false;   // (the load itself says why)
+	return !gba_tag_matches(pp, &fno, gba_basename(rom_path));
+}
+
 static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t *map)
 {
 	FIL fil;
@@ -374,18 +762,15 @@ static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t
 		f_close(&fil);
 		return false;
 	}
-	uint32_t flash_at = (GBA_SLOT_OFF + pp->total_size + GBA_BLK - 1) & ~(GBA_BLK - 1);
+	uint32_t flash_at = gba_rom_flash_start(pp);
 	const uint32_t t0 = time_us_32();
+	gba_fw_t fw;   // the flash chunks' sectors, 64 KB block by block
+	gba_fw_begin(&fw);
 	// The flash cache tag: if it was made for this image and this ROM file and
 	// every chunk it names still checks out in flash, those chunks are used
 	// where they are, unread. Else it is erased before anything is written.
-	const gba_cache_tag_t *old = (const gba_cache_tag_t *)(XIP_BASE + GBA_TAG_OFF);
-	bool cached = old->magic == GBA_TAG_MAGIC && old->version == GBA_TAG_VERSION &&
-	              old->self_crc == gba_load_crc32(0, old, offsetof(gba_cache_tag_t, self_crc)) &&
-	              old->pp_crc == pp->crc && old->pp_size == pp->total_size && old->rom_size == fno.fsize &&
-	              old->rom_date == fno.fdate && old->rom_time == fno.ftime &&
-	              strncmp(old->rom_name, name, sizeof old->rom_name) == 0 && old->flash_end >= flash_at &&
-	              old->flash_end <= GBA_TAG_OFF;
+	const gba_cache_tag_t *old = gba_tag();
+	bool cached = gba_tag_matches(pp, &fno, name);
 	int n_cached = 0;
 	for (uint32_t c = 0; cached && c < 16; c++) {
 		if (!old->off[c]) continue;
@@ -466,27 +851,30 @@ static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t
 		if (buf[c]) {
 			UINT br = 0;
 			if (f_lseek(&fil, c * GBA_ROM_CHUNK) != FR_OK || f_read(&fil, buf[c], len, &br) != FR_OK || br != len) {
+				gba_fail_short = GBA_WHY_SD;
 				GBA_FAIL("ROM read failed (chunk %lu)", (unsigned long)c);
 				goto fail;
 			}
 			if (!cached) gba_sha1_update(&sha, buf[c], len);
 			map->ptr[c] = buf[c];
+			gba_progress_at(GBA_STEP_ROM, (uint64_t)c * GBA_ROM_CHUNK + len, GBA_ROM_FILE);
 			st->n_psram++;
 			st->kb_psram += len / 1024;
 		} else if (len) {
 			const uint32_t span = (len + GBA_BLK - 1) & ~(GBA_BLK - 1);
-			const int w = flash_at + span > GBA_TAG_OFF ? -1
-			            : gba_flash_from_file(&fil, c * GBA_ROM_CHUNK, flash_at, len, cached ? NULL : &sha);
-			if (w < 0) {
+			if (flash_at + span > GBA_USE_END) {
 				GBA_FAIL("no room for ROM chunk %lu (%lu KB; flash free %lu KB; chunks 0-F: %s)", (unsigned long)c,
-				         (unsigned long)(len / 1024), (unsigned long)((GBA_TAG_OFF - flash_at) / 1024), where);
+				         (unsigned long)(len / 1024), (unsigned long)((GBA_USE_END - flash_at) / 1024), where);
 				goto fail;
 			}
-			rom_blocks += w;
+			if (gba_flash_from_file(&fil, c * GBA_ROM_CHUNK, flash_at, len, cached ? NULL : &sha, &fw) < 0) {
+				gba_fail_short = GBA_WHY_SD;
+				GBA_FAIL("ROM read failed (chunk %lu, to flash)", (unsigned long)c);
+				goto fail;
+			}
 			map->ptr[c] = (const uint8_t *)(XIP_BASE + flash_at);
 			tag.off[c] = flash_at;
-			tag.len[c] = len;
-			tag.crc[c] = gba_load_crc32(0, map->ptr[c], len);   // from flash: also checks the write
+			tag.len[c] = len;   // (its CRC once every block is written, below)
 			flash_at += span;
 			st->n_flash++;
 			st->kb_flash += len / 1024;
@@ -497,24 +885,38 @@ static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t
 			const uint32_t n = GBA_ROM_CHUNK - pos < GBA_BLK ? GBA_ROM_CHUNK - pos : GBA_BLK;
 			UINT br = 0;
 			if (f_lseek(&fil, c * GBA_ROM_CHUNK + pos) != FR_OK || f_read(&fil, gba_stage, n, &br) != FR_OK || br != n) {
+				gba_fail_short = GBA_WHY_SD;
 				GBA_FAIL("ROM read failed (chunk %lu tail)", (unsigned long)c);
 				goto fail;
 			}
 			for (uint32_t i = 0; i < n; i++) {
 				if (gba_stage[i] != map->fill[c]) {
+					gba_fail_short = GBA_WHY_DIRTY;
 					GBA_FAIL("%s is not a clean Pokemon Emerald (US) dump (chunk %lu)", name, (unsigned long)c);
 					goto fail;
 				}
 			}
 			gba_sha1_update(&sha, gba_stage, n);
+			gba_progress_at(GBA_STEP_ROM, (uint64_t)c * GBA_ROM_CHUNK + pos + n, GBA_ROM_FILE);
 		}
 	}
 	f_close(&fil);
+	// the last block out, then each chunk written this time CRC'd from flash
+	// (what the tag vouches for from now on)
+	if (!gba_fw_end(&fw)) {
+		GBA_FAIL("writing the ROM to flash failed (a sector read back wrong)");
+		return false;   // (the tag was erased before anything was written)
+	}
+	rom_blocks = fw.rewritten;
+	for (uint32_t c = 0; c < 16; c++) {
+		if (where[c] == 'F' && tag.off[c]) tag.crc[c] = gba_load_crc32(0, (const void *)(XIP_BASE + tag.off[c]), tag.len[c]);
+	}
 	const bool hashed = !cached;
 	if (hashed) {
 		uint8_t d[20];
 		gba_sha1_final(&sha, d);
 		if (memcmp(d, gba_emerald_sha1, sizeof d) != 0) {
+			gba_fail_short = GBA_WHY_DIRTY;
 			GBA_FAIL("%s is not a clean Pokemon Emerald (US) dump (SHA-1 %02x%02x%02x%02x...)", name, d[0], d[1], d[2], d[3]);
 			return false;   // (no tag: the next launch checks again)
 		}
@@ -536,19 +938,20 @@ static bool gba_load_rom(const char *path, const gba_pp_hdr_t *pp, gba_rom_map_t
 	memcpy(gba_stage, &tag, sizeof tag);
 	const bool tag_written = gba_flash_block(GBA_TAG_OFF, gba_stage, GBA_BLK);
 	GBA_INFO("ROM %s: %d chunks (%lu KB) in PSRAM, %d (%lu KB) in flash (%d from the flash cache, checked in %lu ms; "
-	         "%d sectors rewritten; SHA-1 %s; tag %s), %lu ms\n"
+	         "%d sectors rewritten, %d blocks whole; SHA-1 %s; tag %s), %lu ms\n"
 	         "chunks 0-F: %s (P PSRAM, X explicit heap, F flash written, C flash cache) | PSRAM after: %lu of %lu KB, "
 	         "explicit %lu of %lu KB, flash free %lu KB\n",
 	         name, st->n_psram, (unsigned long)st->kb_psram, st->n_flash, (unsigned long)st->kb_flash, n_cached,
-	         (unsigned long)(t_check / 1000), rom_blocks, hashed ? "checked: clean Emerald (US)" : "skipped (tag)",
+	         (unsigned long)(t_check / 1000), rom_blocks, fw.whole, hashed ? "checked: clean Emerald (US)" : "skipped (tag)",
 	         tag_written ? "written" : "unchanged", (unsigned long)((time_us_32() - t0) / 1000), where,
 	         (unsigned long)(sfe_mem_psram_used() / 1024), (unsigned long)(sfe_mem_psram_size() / 1024),
 	         (unsigned long)(psram_explicit_used() / 1024), (unsigned long)(psram_explicit_size() / 1024),
-	         (unsigned long)((GBA_TAG_OFF - flash_at) / 1024));
+	         (unsigned long)((GBA_USE_END - flash_at) / 1024));
 	return true;
 
 fail:
 	f_close(&fil);
+	gba_fw_end(&fw);   // (its buffer back; the tag was erased before anything was written)
 	return false;
 }
 

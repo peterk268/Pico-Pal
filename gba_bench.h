@@ -3,10 +3,8 @@
 //
 // GBA_BENCH (settings.h) = 1, then HOLD LEFT while powering on (RIGHT is the
 // GG bench; never SELECT: that enters the bootloader). It needs on the SD card:
-//   GBA/emerald.pp   the recompiled image, made on the PC from your own ROM:
-//                    tools/gba_host/gba_host ROM tools/gba_host/boot.script \
-//                        --rt tools/gba_recipe/out/emerald_usa.recipe --pp-out emerald.pp
-//   GBA/<name>.gba   your Pokemon Emerald (US) ROM
+//   GBA/<name>.gba   your Pokemon Emerald (US) ROM (the first launch translates
+//                    the recompiled image from it into flash: gba_load.h)
 //   GBA/*.sav        optional: the first one is loaded (read only) so CONTINUE works
 // It plays the first .gba in GBA/ outside the games loop, on the same code as
 // a games-loop session (gba_core.h: the machine's memory, the sound's queue;
