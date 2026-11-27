@@ -633,6 +633,7 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 	rec.twait_pc = g->twait_pc;
 	rec.fprog_pc = gba_get_fprog_pc();
 	rec.mix_pc = gba_get_mix_pc();
+	rec.irq_ret_pc = gba_get_irq_pc() ? gba_get_irq_pc() + GBA_IRQ_RET_OFF : 0;
 	if (gba_rec_translate(&rec)) {
 		fprintf(stderr, "translation failed\n");
 		return -1;
@@ -695,10 +696,12 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 void gba_rec_uc_report(void) {
 	if (!native_on) return;
 	if (native_on == 2) {
-		printf("native (rt): %llu entries, exits: checkpoint %llu, interp %llu, miss %llu, swi %llu; %llu slow calls\n",
+		printf("native (rt): %llu entries, exits: checkpoint %llu, interp %llu, miss %llu, swi %llu; %llu slow calls "
+		       "(+ %llu I/O on gba_rt_slow's fast paths)\n",
 		       (unsigned long long) rt.st.entries, (unsigned long long) rt.st.exits[REC_EX_CKPT],
 		       (unsigned long long) rt.st.exits[REC_EX_INTERP], (unsigned long long) rt.st.exits[REC_EX_MISS],
-		       (unsigned long long) rt.st.exits[REC_EX_SWI], (unsigned long long) rt.st.slow);
+		       (unsigned long long) rt.st.exits[REC_EX_SWI], (unsigned long long) rt.st.slow,
+		       (unsigned long long) rt.st.tpeek);
 		for (int i = 0; i < rt.n_miss; ++i) printf("  recipe miss %08x x%u\n", rt.miss_pc[i], rt.miss_n[i]);
 		if (getenv("GBA_RT_SLOW_HIST")) {
 			static const char *ops[] = { "ld8", "ld16r", "lds8", "lds16", "ld32r", "ld32a", "st8", "st16", "st32",

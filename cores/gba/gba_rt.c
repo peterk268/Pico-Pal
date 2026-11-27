@@ -61,6 +61,35 @@ uint32_t GBA_HOT(gba_rt_slow)(gba_rec_ctx_t *c, uint32_t op, uint32_t a, uint32_
 			return t;
 		}
 	}
+	/* The PPU's registers that are plain memory (gba_io_write16's default
+	 * case: no side effect, no clock), and VCOUNT: exactly what the full path
+	 * does, minus its calls (the store front end and gba_io_write16 in flash,
+	 * the profiler). Scanline effects write these from the HBlank IRQ on
+	 * every line -- the swirl's BG1-3HOFS, after a VCOUNT read. The deferred
+	 * PPU only reads them at its line captures. Not DISPSTAT / VCOUNT
+	 * (stores) or the BG2/3 reference points (they reload the internal ones). */
+	{
+		const uint32_t off = a - 0x04000000u;
+		if (off < GBA_PPU_IO_BYTES) {
+			gba_t *g = rt->g;
+			const uint64_t plain = 0x00000FFF0F0FFFF3ull;   /* bit n: the halfword at 2n */
+			uint32_t r = 0;
+			if (op == REC_OP_ST16 && ((plain >> (off >> 1)) & 1u)) {
+				gba_io16_set(g, off & ~1u, (uint16_t) v);
+			} else if (op == REC_OP_ST32 && ((plain >> ((off >> 1) & ~1u)) & 3u) == 3u) {
+				gba_io16_set(g, off & ~3u, (uint16_t) v);
+				gba_io16_set(g, (off & ~3u) + 2u, (uint16_t) (v >> 16));
+			} else if (op == REC_OP_LD16R && off == REG_VCOUNT) {
+				r = g->vcount;
+			} else {
+				goto full;
+			}
+			++rt->st.tpeek;
+			check_event(g, c);
+			return r;
+		}
+	}
+full:;
 	GBA_PROF_BEGIN(GBA_PROF_SLOW);
 	uint32_t r = rt_slow(c, op, a, v);
 	GBA_PROF_END();

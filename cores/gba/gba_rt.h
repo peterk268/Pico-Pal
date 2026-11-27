@@ -47,7 +47,7 @@ typedef struct {
 	uint16_t gpio_orig[3];       /* ROM halfwords at 0xC4/C6/C8 */
 	struct {
 		uint64_t entries, exits[5], slow;
-		uint64_t tpeek;      /* timer counts read on the fast path (gba_rt_slow) */
+		uint64_t tpeek;      /* I/O on gba_rt_slow's fast paths: timer counts, VCOUNT, plain PPU registers */
 	} st;
 	uint32_t miss_pc[64], miss_n[64];
 	int n_miss;

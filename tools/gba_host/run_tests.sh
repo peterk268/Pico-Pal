@@ -96,6 +96,24 @@ check() { # name script hash_every [extra args]
 		echo "FAIL $1 (ppu-skip): $odd of $drawn drawn frames differ"; fail=1
 	fi
 }
+# irqcheck name script [extra args]: the device image with the IRQ path and
+# the idle lap in C against the checkpoint interpreter with neither (the
+# reference), every frame's state hash and picture
+irqcheck() {
+	local runs
+	GBA_HOST_NO_IRQ=1 GBA_HOST_NO_IDLELAP=1 "$BIN" "$ROM" "$2" --ckpt "$RECIPE" --hash 1 --fbhash "$TMP/irq_$1.rfb" "${@:3}" \
+		2> /dev/null > "$TMP/irq_$1.ref"
+	"$BIN" "$ROM" "$2" --pp "$PP" --ppu-defer --hash 1 --fbhash "$TMP/irq_$1.ofb" "${@:3}" 2> /dev/null > "$TMP/irq_$1.on"
+	runs=$(sed -n 's/^IRQs through the C path: \([0-9]*\), idle laps in C: \([0-9]*\)/\1 IRQs, \2 idle laps/p' "$TMP/irq_$1.on")
+	if [ "$(grep -c ' hash ' "$TMP/irq_$1.ref")" -gt 0 ] && cmp -s <(grep ' hash ' "$TMP/irq_$1.ref") <(grep ' hash ' "$TMP/irq_$1.on") &&
+	   cmp -s "$TMP/irq_$1.rfb" "$TMP/irq_$1.ofb" && [ "${runs%% *}" -gt 1000 ]; then
+		echo "PASS irq ($1): $(grep -c ' hash ' "$TMP/irq_$1.on") frames, state hashes and pictures identical to the real code ($runs in C)"
+	else
+		echo "FAIL irq ($1): ${runs:-no counts}; first difference:"
+		diff <(grep ' hash ' "$TMP/irq_$1.ref") <(grep ' hash ' "$TMP/irq_$1.on") | head -4
+		fail=1
+	fi
+}
 check boot "$HERE/boot.script" 1
 check newgame "$HERE/newgame.script" 60
 SAV="$ROOT/Pokemon - Emerald Version.sav"
@@ -147,8 +165,23 @@ if [ -f "$SAV" ] && [ "$(od -An -tx1 -N1 -j 4084 "$SAV" | tr -d ' ')" != "ff" ];
 		echo "FAIL fread: stub bytes ${bytes:-?}; hashes same: $(cmp -s <(grep ' hash ' "$TMP/fr_stub.txt") <(grep ' hash ' "$TMP/fr_real.txt") && echo yes || echo NO)"
 		fail=1
 	fi
+	# the IRQ path in C (gba.h irq_pc) and the idle loop's lap after a wake
+	# (gba_cpu.c): exact, so the device image hashes every frame and draws the
+	# same with them as with the real code -- and they must have run. battle
+	# has the wild Slice transition (an HBlank IRQ on every line).
+	for s in battle continue; do
+		irqcheck "$s" "$HERE/$s.script" --sav "$SAV"
+	done
 else
 	echo "SKIP battle, continue, save (need a real save in the repo root: 'Pokemon - Emerald Version.sav')"
+fi
+# ...and the user's trainer battle (state1.sta from the device, in the repo
+# root): the Swirl transition the IRQ path was written for
+if [ -f "$ROOT/state1.sta" ] && sh "$HERE/state_conv/run.sh" "$ROOT/state1.sta" "$TMP/trainer.state" > /dev/null 2>&1; then
+	sed "s#tools/gba_host/out/trainer.state#$TMP/trainer.state#" "$HERE/trainer.script" > "$TMP/trainer.script"
+	irqcheck trainer "$TMP/trainer.script" --mp2k
+else
+	echo "SKIP irq (trainer): needs state1.sta (a device save state at the swimmer) in the repo root"
 fi
 
 # save states: save, play, load, replay must be bit-identical (picture, RAM, sound)

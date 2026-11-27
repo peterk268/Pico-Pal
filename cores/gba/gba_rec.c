@@ -1041,7 +1041,7 @@ static void emit_segment(ctx_t *c, const grange_t *rg, int nrg) {
 			if (c->flags[i] & F_BLOCK) {
 				++r->n_blocks;
 				if (pc == r->idle_pc || (r->twait_pc && pc == r->twait_pc) || (r->fprog_pc && pc == r->fprog_pc) ||
-				    (r->mix_pc && pc == r->mix_pc)) {
+				    (r->mix_pc && pc == r->mix_pc) || (r->irq_ret_pc && pc == r->irq_ret_pc)) {
 					interp_stub(r, pc_t);
 					pc += step;
 					continue;
@@ -1115,6 +1115,8 @@ int gba_rec_translate(gba_rec_t *r) {
 		if (r->twait_pc) mark(&c, r->twait_pc, F_BLOCK | F_CKPT);
 		if (r->fprog_pc) mark(&c, r->fprog_pc, F_BLOCK | F_CKPT);
 		if (r->mix_pc) mark(&c, r->mix_pc, F_BLOCK | F_CKPT);
+		/* (already one: a recipe entry; its stub hands the return path to the interpreter's C) */
+		if (r->irq_ret_pc) mark(&c, r->irq_ret_pc, F_BLOCK | F_CKPT);
 		emit_segment(&c, rg, nrg);
 		for (uint32_t i = 0; i < n; ++i) {
 			uint8_t f = c.flags[i];

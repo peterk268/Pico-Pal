@@ -23,7 +23,8 @@ void gba_irq_raise(gba_t *g, uint16_t bits) {
 	gba_io16_set(g, REG_IF, gba_io16(g, REG_IF) | bits);
 }
 
-int gba_irq_pending(gba_t *g) {
+/* SRAM: the interpreter asks at every checkpoint, the runtime after every slow call */
+int GBA_HOT(gba_irq_pending)(gba_t *g) {
 	return (gba_io16(g, REG_IME) & 1) && (gba_io16(g, REG_IE) & gba_io16(g, REG_IF) & 0x3FFF);
 }
 

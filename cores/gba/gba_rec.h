@@ -152,6 +152,7 @@ typedef struct {
 	uint32_t twait_pc;               /* handed to the interpreter (timer wait, gba.h) */
 	uint32_t fprog_pc;               /* handed to the interpreter (flash program loop, gba.h) */
 	uint32_t mix_pc;                 /* handed to the interpreter (the music mixer, gba.h) */
+	uint32_t irq_ret_pc;             /* handed to the interpreter (IntrMain_RetAddr: gba.h irq_pc) */
 
 	/* outputs */
 	uint8_t *code;

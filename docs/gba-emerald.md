@@ -3689,3 +3689,268 @@ as run 35.
 line's `interp`, `sched`, entries and exits should drop. What's left is
 `native` misses + `apu` + music, and the BIOS stub (next if needed: translate
 it, or HLE the IRQ entry/return).
+
+**Run 37 on hardware (2026-11-25):** works. The trainer transition's slow frames
+are **24.7 ms** (run 36: 26.7): `native` 9.0 (20.7k misses), `interp` 3.9, `apu` 3.4,
+`slow` 3.4, `sched` 1.6, `bios` 0.9, `wait` 0.5, music ~1.7. Each frame: 359 native
+entries, **2** interpreter exits, 3,737 slow calls. Still 48 fps and 57 underruns
+for ~1 s. Device costs read off runs 36 → 37: a native ↔ interpreter round trip
+≈ 4.5 µs, a slow call ≈ 1.3 µs (~440 cycles). The profiler's own bucket switches
+(DWT + two XIP counter reads each, ~4,000 a frame here) are part of that.
+
+### Parked 2026-11-25 (after run 37): next up
+Runs 33–37 were committed by the user in 45e3a15. All host-gated: the gate
+on run 37's final code is ALL PASS (62).
+1. **Measure without the profiler:** `build/gba_run38` = run 37 with
+   `GBA_PROFILE 0` (no worst / slow-frame lines, only the `[GBA]` line; same
+   `.pp` v7). Same trainer test. If the transition is near 60 fps, the profiler
+   was the gap. gba.h's default is back to 1.
+2. **The rest of the IRQ path,** if still needed: per HBlank IRQ our BIOS stub
+   (7 interpreted instructions, one entry and one MISS exit) and ~25 slow calls
+   (5 SYSREG, I/O). An exact C fast path for the BIOS entry/return, and/or
+   cheaper slow calls (the profiler, slow_call's full spill for SYSREG).
+3. `native` misses (~20k a transition frame, ~9 ms): ~~cold code~~. See
+   "Diagnosis 2026-11-27" below: the helper blob runs from flash and the IRQ
+   path thrashes the cache.
+4. Older items: intro to 60 fps (core1 PPU), on-device translation, recipe
+   miss log, Play Cartridge (v6).
+
+**User decision (2026-11-25): the C fast path for the IRQ (item 2) is the fix
+to do next**, ahead of run 38's profiler-off check. Parked for usage, not
+started.
+
+### Diagnosis 2026-11-27: the trainer transition is IRQ dispatch overhead (host, no code changed)
+The "cold code" reading above (item 3) was wrong. A transition runs the same
+code for ~64 frames, so it would be warm after the first. **The drop is the cost
+of taking an interrupt on every scanline:** on the device, ~60 µs per interrupt
+((24.7 − ~11 ms) / 229). A real GBA scanline is 73 µs.
+
+**The scene.** The user's swimmer battle (`state1.sta`) uses **Swirl**. It
+turns on the HBlank IRQ, which fires on all 228 lines (VBlank lines included).
+With the VBlank IRQ that's **229 interrupts a frame**, not 148 as written
+above. The transition is frames 16386–16442 of the run below (56 frames at
+~4,100 slow calls each; a normal frame has ~70).
+
+**Guest instructions a frame, transition vs normal overworld** (plain
+interpreter, PC histogram, the mixer at `SoundMainRAM_Buffer` left out since
+the device stubs it): 50.2k vs 24.9k. The extra:
+
+| Guest code | Extra instr/frame | Per IRQ |
+|---|---|---|
+| `IntrMain` (ARM, IWRAM 0x03002750) | 12,276 | ~54 |
+| `HBlankIntr` | 4,319 | ~19 |
+| our BIOS IRQ stub (interpreted) | 1,591 | ~7 |
+| `HBlankCB_Swirl` (the effect itself) | 3,637 | ~16 |
+| `SetSinWave` + `Sin` (main loop, once a frame) | 5,678 | — |
+
+~72% of the extra work is **dispatching** the interrupt. The effect is 16
+instructions a line.
+
+**Slow calls per IRQ: ~18** (`GBA_RT_SLOW_HIST`, the transition's range
+minus the frames before it): IE stored twice, IF once, IME three times, IE /
+IME / VCOUNT loaded, BG1/2/3HOFS (0x014/0x018/0x01C) stored by the swirl
+callback, and `IntrMain`'s 5 MRS/MSR (SYSREG).
+
+**M33 instructions a frame** (`--rt`, every Unicorn instruction attributed to
+its host address, then to a guest pc or a helper):
+
+| | Normal | Transition |
+|---|---|---|
+| Total | 162k | 599k |
+| Helper blob | 125k | **500k (83%)** |
+| Translated game code | 37k | 99k |
+
+The helpers' extra: `slow_call` (spill + reload of all guest state) **+114k**,
+the I/O load/store helpers ~+140k (`h_st16` +36k, `h_st32` +20k, `h_ld32a`
++20k, `h_ld32r` +18k, `h_ld16r` +15k, ...), `h_dispatch` (indirect jumps)
++31k, `h_sysreg` +14k, `h_check` +10k. Not counted: the C each slow call runs
+on the device.
+
+**Where that code lives on the device:**
+- **The helper blob runs from flash:** the image slot (translated code calls
+  `pp->base + blob_off + ...`; the firmware's own copy, `gba_rt_table` at
+  0x1020C068, is in flash too). 17 KB, bigger than the whole 16 KB XIP cache
+  it shares with translated code and the PSRAM data (61 of 64 EWRAM pages).
+  This is where the ~20k misses a transition frame come from.
+- Part of the slow-call C is in flash too: `gba_io_write16` (1.9 KB),
+  `gba_io_read16`, `gba_io_write8`, `gba_irq_pending` (runs in `check_event`
+  after **every** slow call, and at every interpreter checkpoint),
+  `gba_cpu_set_mode` (IRQ entry, mode-switching MSR), `gba_cpu_step_arm` +
+  `arm_psr` (SYSREG). Only `gba_cpu_run`, `gba_rt_slow`/`rt_slow` and the
+  `gba_read*/write*` front ends are SRAM.
+- The interpreted BIOS stub has no checkpoint bits, so each of its
+  instructions asks `native_ready` → `gba_pp_lookup`, which probes the 1 MB
+  dispatch table in flash. That's several probes per IRQ, plus a native entry
+  and a MISS exit.
+
+**What the fix has to cover** (user's choice: the C fast path):
+1. **C HLE of the BIOS stub + `IntrMain`:** IRQ entry, the IE/IF scan, IME
+   handling, the mode switches, the call to the handler, the return. Charge
+   `IntrMain`'s exact cycles, like `gba_mix_model` does for the mixer (host
+   check: model vs real, state hashes identical). This removes the
+   interpreter round trip, the 5 SYSREG calls and ~9 I/O slow calls per IRQ:
+   most of the ~60 µs. Its C must be in SRAM (GBA_HOT), and the code slice has
+   144 B left, so something has to move out.
+2. **Stores to side-effect-free I/O registers without a slow call** (BG
+   scroll, blend, window...): a fast path in the store helpers. This helps
+   every scene, not just transitions. Check the deferred PPU's capture rules
+   first (line captures read the registers).
+3. Structural, later: the helpers in SRAM. Translated code reaches them with
+   direct branches, which can't reach SRAM from the flash slot, so it needs
+   another call form and a new `.pp`.
+
+**How it was measured** (reproducible, no project change):
+- Host state: `sh tools/gba_host/state_conv/run.sh state1.sta OUT.state`.
+  Script: `load OUT.state` / `hold - 20` / `tap B 4 40` (one B isn't enough: a
+  "DAD's advice" box) / `hold LEFT 150` / `hold - 100` / `tap A 1 50`
+  (the swimmer's line; the transition starts at frame 16386) / `hold - 56`.
+- Per-frame counts: `GBA_HOST_FRAME_PROF=1 ... --pp tools/gba_host/out/emerald.pp
+  --mp2k --ppu-defer`. Slow calls by op/register: `GBA_RT_SLOW_HIST=1`
+  (it doesn't list SYSREG).
+- Guest functions: `GBA_HOST_PC_HIST=from,to` with the plain interpreter.
+  The stock tool prints only the top 60 pcs, all mixer here; a scratch copy
+  printed them all, symbolised with `GBA/ref/pokeemerald/pokeemerald.elf`.
+- M33 by guest pc / helper: a scratch copy of `gba_rec_uc.c` whose
+  `m33_count_hook` counts per host address in a frame range of its own (`M33P`),
+  with `--rt tools/gba_recipe/out/emerald_usa.recipe`, mapped back through
+  `rec.seg[].map` and the `gba_rt_m33.o` symbols. **Don't take M33 counts in
+  frames where `PC_HIST` is on:** its `insn_hook` turns fast paths off
+  (frame 16320: 136k → 293k).
+
+Tools added in runs 33–37: `GBA_HOST_FRAME_PROF`, `GBA_HOST_PC_HIST`,
+`tools/gba_host/state_conv` (device `.sta` → host state; the user's trainer
+state is `state1.sta` in the repo root: load, B to dismiss, walk LEFT),
+`GBA_HOST_NO_FREAD` / `NO_STAGE` / `NO_RESUME`, `GBA_REC_TRACE_ENTRY`.
+
+### Run 39 (2026-11-27): the IRQ path in C (`build/gba_run39`, **`.pp` v8**)
+The fix the diagnosis above lists as item 1 (the user's choice), plus two
+cheaper parts of the same per-IRQ cost.
+
+**1. The BIOS stub and IntrMain in C (gba_cpu.c `irq_fast`, gba.h `irq_pc`).**
+- It sits in the interpreter's checkpoint branch, for the BIOS stub's pcs
+  (0x18, 0x128–0x13C), IntrMain's entry (`irq_pc` = IntrMain_Buffer,
+  0x03002750) and IntrMain_RetAddr (`irq_pc` + 0x12C). After `take_irq` the
+  next checkpoint is 0x18, so every IRQ goes through it.
+- **Exact by construction.** Only a checkpoint can stop the real code: each
+  BIOS instruction (outside the translated code), IntrMain's entry, the
+  handler's entry, RetAddr, and the code returned to. Between two of them the C
+  does what the instructions do, in one go:
+  - the registers, the banked SP/LR/SPSR and the CPSR, flags included (the last
+    `ands` leaves C cleared from the DMA 0 test on);
+  - the words pushed on the IRQ and SYS stacks;
+  - IME, IF and IE, each as `gba_io_write16` would write it.
+
+  Each instruction is charged its interpreter cost, which is what native code
+  charges too: BIOS entry 18 cycles, IntrMain 62 (VCount) or 65 + 3k (k = the
+  bit's place in its order), RetAddr 22, BIOS return 11. At each checkpoint it
+  stops where the interpreter would, out of budget or with an IRQ pending. The
+  next slice carries on from that checkpoint, in C again.
+- **Checks:** IntrMain's code and literal pool in IWRAM must equal the ROM's
+  (0x08000248, 0x15C bytes), checked once a frame. Only its entry and RetAddr
+  may be checkpoints on that path, so the plain interpreter, where every
+  instruction is one, runs the real code. The real code also runs when there's:
+  - a debugging hook;
+  - the vector pointing elsewhere;
+  - a stack outside IWRAM;
+  - nothing or only the game pak pending (IntrMain spins);
+  - RetAddr reached in a mode other than SYS.
+- **The handler still runs native,** as before.
+- **`.pp` v8:** the translator makes IntrMain_RetAddr an interpreter stub, so
+  the handler's return exits there into the C, instead of running IntrMain's
+  tail natively (5 slow calls) and missing at 0x138. RetAddr was already a
+  checkpoint, so no checkpoint moved. Header field `irq_pc`; `gba_core.h` sets
+  it each session.
+
+**2. The idle loop's lap after each wake (gba_cpu.c `idle_lap`).**
+WaitForVBlank runs its 5-instruction lap once after every wake before halting
+again. In the swirl that's after ~148 HBlank IRQs a frame, each time
+interpreted. When the lap loops back (`r3 & gMain.intrCheck` = 0), the C now
+sets r0, r1 and the flags and charges 9 cycles. No checkpoint is inside the
+lap, so this is exact too.
+
+**3. Plain PPU registers and VCOUNT without the slow path's C (gba_rt.c).**
+This is the diagnosis's item 2 in a cheap form. The access still goes through
+the helper's `slow_call` (skipping that needs a new helper blob). At its top,
+`gba_rt_slow` now handles these two cases itself, without the profiler,
+`rt_slow` or the I/O functions in flash:
+- a 16/32-bit store to a PPU register that is plain memory: 0x000–0x057 except
+  DISPSTAT, VCOUNT and the BG2/BG3 reference points;
+- a VCOUNT read.
+
+The swirl callback does both on every line: it reads VCOUNT and writes
+BG1–3HOFS. They're counted with the fast timer reads (`tpeek`, the bench's
+"fast I/O").
+
+**SRAM:**
+- The ARM half of the interpreter (`step_arm` and its handlers, `shifter`:
+  3.5 KB) moved to flash. With the IRQ path in C, Emerald interprets almost no
+  ARM code: the BIOS stub was ~1,600 ARM instructions a frame in the swirl, and
+  now none. The Thumb interpreter stays in `gba_cpu_run` (SRAM).
+- `gba_cpu_set_mode` (4 mode switches per IRQ) and `gba_irq_pending` (after
+  every slow call) moved into SRAM.
+- **GBA code slice 44,680 → 43,472** (1,352 B under GB's 44,824).
+- State slice 58,216 (+16 for the statics; 8 B left).
+- `.bss` and the heap's start are unchanged from run 37, so EWRAM should still
+  get 3 SRAM pages.
+
+**Checked on the PC:**
+- **The trainer swirl** (`state1.sta`, new `tools/gba_host/trainer.script`):
+  551 frames through the device image. Every frame's state hash matches the
+  checkpoint interpreter running the real code (`GBA_HOST_NO_IRQ=1
+  GBA_HOST_NO_IDLELAP=1`). 13,904 IRQs and 8,310 laps went through the C.
+- **Per transition frame** (frames 16387–16441, `--pp --mp2k --ppu-defer`):
+
+  | | Run 37 | Run 39 |
+  |---|---|---|
+  | M33 instructions | 598k | **337k** |
+  | Slow calls | 4,140 | **21** (+ ~890 on the fast I/O path) |
+  | Interpreted instructions | 2,329 | **13** |
+  | MISS exits (BIOS return) | 229 | **0** |
+  | Interpreter exits | 3 | 232 (the RetAddr hand-over) |
+  | Native entries | 367 | 342 |
+
+  The interpreter exits replace the MISS exits one for one, so the round trips
+  per IRQ are as before.
+- **Gate:** ALL PASS (64). New `irq` lines: battle (4,765 frames, 18,645 IRQs
+  in C), continue (1,278 frames) and trainer (551 frames, when `state1.sta` is
+  in the repo root). Each matches the checkpoint interpreter running the real
+  code, frame by frame, in state hashes and pictures.
+
+**On hardware (run 39), check:**
+1. **Copy `build/gba_run39/emerald.pp` to the card as `GBA/emerald.pp` (v8)**
+   and flash `build/gba_run39/RP2350_GBC.uf2`. The old image is refused
+   ("emerald.pp: rebuild it"). The first launch rewrites the flash slot (~1 min
+   dark).
+2. The load line: still `EWRAM 3/64 pages SRAM`.
+3. The trainer battle from `state1.sta`: the `[GBA]` line's fps and underruns
+   while the swirl runs (run 37: 48 fps, 57 underruns), and the slow-frame
+   line, if any frame is still over 16 ms (run 37: 24.7 ms average; `interp`
+   3.9, `slow` 3.4, `native` 9.0 with 20.7k misses).
+4. Any other IRQ-heavy scene (the wild battle's Slice transition, menus): it
+   plays as before. Save, Load State and CONTINUE work as in run 37.
+
+**Run 39 on hardware (2026-11-27):** works. The trainer battle's Swirl
+transition is smooth: the panel counter dipped to 58 once (run 37: 48 fps for
+~1 s). The new `emerald.pp` flashed: 293 of 1,406 sectors rewritten. EWRAM is
+still 3/64 SRAM pages (12,332 B free).
+- **The swirl's frames no longer reach the slow-frame line** (>16 ms). In
+  run 37 every transition frame did, at 24.7 ms average with ~2 interpreter
+  exits each. Now the battle's window lists 8 slow frames, avg 26.6 ms, and
+  each has 34 interpreter exits and 42 slow calls. A swirl frame would show
+  ~230 exits (the RetAddr hand-overs), so these are the battle's setup after
+  it:
+  - `native` 6.3 ms with 9.3k misses;
+  - `wait` (on core1) 7.6;
+  - `bios` 4.9;
+  - `apu` 3.3.
+
+  The window's worst frame is 35.9 ms: `native` 25.2 ms with 30.8k misses,
+  cold code at the battle's start (run 35: 30 ms / 44.6k). That window shows
+  53.0 fps, 31 frames not drawn, 3 underruns.
+- **Two early windows show 48.7 and 53.3 fps,** with 53 and 31 frames not
+  drawn, while core0 averages 7.8–8.1 ms (max 10.2 / 18.9). Those frames are
+  lost on core1 (PPU / scanout), not in the game. The scene isn't in the log;
+  probably the intro, which has been ~50–55 fps since run 15 (§13, "intro to
+  60 fps").
+- The session's first window has the one-time memory clear (worst 75.6 ms:
+  `bios` 29.6, `slow` 21.5, `native` 21.1), as since run 34.
