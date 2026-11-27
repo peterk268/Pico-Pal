@@ -38,7 +38,7 @@
 #include "hardware/flash.h"
 #include "gba_recipe_data.h"   // build dir: the recipe, embedded by CMakeLists.txt (GBA_RECIPE_LEN 0 if missing)
 #if GBA_RECIPE_LEN == 0
-#error "ENABLE_GBA needs Emerald's recipe, tools/gba_recipe/out/emerald_usa.recipe (tools/gba_recipe/run_gate.sh --no-run makes it); then re-run cmake"
+#error "ENABLE_GBA needs Emerald's recipe, cores/gba/emerald_usa.recipe (committed; tools/gba_recipe/run_gate.sh --no-run remakes it); then re-run cmake"
 #endif
 #ifndef GBA_RETRANSLATE   // (settings.h)
 #define GBA_RETRANSLATE 0

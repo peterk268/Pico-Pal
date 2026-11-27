@@ -27,9 +27,11 @@ BL are derived on the device from the code itself and are not listed.
 Inputs: the ROM (SHA1-checked) and pokeemerald.elf from GBA/ref/pokeemerald,
 relinked with --emit-relocs (see docs/gba-emerald.md section 6).
 
-Usage: gen_recipe.py --rom ROM.gba --elf pokeemerald.elf --out DIR
-Writes DIR/emerald_usa.recipe (binary, shippable) and DIR/emerald_usa.txt
-(human report with symbol names; dev only, never shipped).
+Usage: gen_recipe.py --rom ROM.gba --elf pokeemerald.elf --out DIR [--recipe PATH]
+Writes the recipe (binary, shippable: addresses and flags only) to PATH,
+default DIR/emerald_usa.recipe -- the shipped one is cores/gba/emerald_usa.recipe
+(run_gate.sh writes it there; the firmware embeds it) -- and DIR/emerald_usa.txt
+(human report with symbol names; dev only, never shipped or committed).
 """
 import argparse
 import hashlib
@@ -384,6 +386,7 @@ def main():
     ap.add_argument("--rom", required=True)
     ap.add_argument("--elf", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--recipe", help="where the recipe goes (default OUT/emerald_usa.recipe)")
     ap.add_argument("--no-audit", action="store_true")
     args = ap.parse_args()
 
@@ -395,7 +398,7 @@ def main():
     r = build(rom, elf)
     blob = encode(r)
     os.makedirs(args.out, exist_ok=True)
-    rpath = os.path.join(args.out, "emerald_usa.recipe")
+    rpath = args.recipe or os.path.join(args.out, "emerald_usa.recipe")
     with open(rpath, "wb") as f:
         f.write(blob)
     r["report"].append(f"recipe: {len(blob)} bytes -> {rpath}")

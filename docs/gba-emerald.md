@@ -468,7 +468,7 @@ Everything is in `tools/gba_recipe/` and uses the Python standard library only.
 
 | File | What it does |
 |---|---|
-| `gen_recipe.py` | ROM (SHA1-checked) + pret ELF → `out/emerald_usa.recipe` (shippable, 98 KB) + `out/emerald_usa.txt` (report with names, dev only). Also runs the audit. |
+| `gen_recipe.py` | ROM (SHA1-checked) + pret ELF → the recipe (shippable, 98 KB; `run_gate.sh` writes it to `cores/gba/emerald_usa.recipe`, committed) + `out/emerald_usa.txt` (report with names, dev only). Also runs the audit. |
 | `check_trace.py` | The gate: checks merged mGBA traces against the recipe. |
 | `armv4t.py`, `elf32.py` | ARMv4T control-flow classifier; minimal ELF32 reader. |
 | `run_gate.sh` | One command: regenerate, rerun the scripted traces, check every trace in `out/traces/`. |
@@ -918,7 +918,7 @@ RIGHT is the GG bench, and UP/DOWN/A/B/START are fast-boot shortcuts.
 **How to run it:**
 1. Copy `tools/gba_host/out/emerald.pp` to `GBA/emerald.pp` on the SD card.
    `run_tests.sh` makes it, or: `gba_host ROM tools/gba_host/boot.script --rt
-   tools/gba_recipe/out/emerald_usa.recipe --pp-out emerald.pp`.
+   cores/gba/emerald_usa.recipe --pp-out emerald.pp`.
 2. Copy the ROM into `GBA/` too.
 3. Set `GBA_BENCH 1`, build, flash, and hold LEFT while switching on.
 4. Read the USB serial; it reprints every 5 s.
@@ -3814,7 +3814,7 @@ on the device.
   printed them all, symbolised with `GBA/ref/pokeemerald/pokeemerald.elf`.
 - M33 by guest pc / helper: a scratch copy of `gba_rec_uc.c` whose
   `m33_count_hook` counts per host address in a frame range of its own (`M33P`),
-  with `--rt tools/gba_recipe/out/emerald_usa.recipe`, mapped back through
+  with `--rt cores/gba/emerald_usa.recipe`, mapped back through
   `rec.seg[].map` and the `gba_rt_m33.o` symbols. **Don't take M33 counts in
   frames where `PC_HIST` is on:** its `insn_hook` turns fast paths off
   (frame 16320: 136k → 293k).
@@ -4003,11 +4003,12 @@ read. The bytes are the PC's: the host gate checks the device's way against
   `gba_host.c`. They're now shared, so the host and the device make the same
   image.
 - **The recipe is in the firmware.** CMakeLists.txt embeds
-  `tools/gba_recipe/out/emerald_usa.recipe` (98,430 B) as
-  `build/gba_recipe_data.h` at configure time. If it's missing, an
-  `ENABLE_GBA` build stops with an `#error`. `out/` is still gitignored, so a
-  fresh clone needs `tools/gba_recipe/run_gate.sh --no-run` first. Whether
-  the recipe gets committed is the user's call (the legal note in §2).
+  `cores/gba/emerald_usa.recipe` (98,430 B) as `build/gba_recipe_data.h` at
+  configure time. If it's missing, an `ENABLE_GBA` build stops with an
+  `#error`. **Committed since 2026-11-27** (the user's decision, after legal
+  research: addresses and flags only, no game bytes), so any clone builds
+  Emerald. `tools/gba_recipe/run_gate.sh` regenerates it in place; the dev
+  report with the decomp's names (`out/emerald_usa.txt`) stays gitignored.
 
 ### On the device (gba_load.h)
 `gba_load_image(rom_path)`, step 1 of `gba_machine_load`, runs before
