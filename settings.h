@@ -182,11 +182,48 @@
 #define GG_BENCH 0
 #endif
 // Emerald benchmark (gba_bench.h, docs/gba-emerald.md section 11): with 1,
-// holding LEFT at power-on loads GBA/emerald.pp into the flash slot and
-// GBA/*.gba into PSRAM/flash, then runs the game blind and prints frame timing
-// every 5 s. Writes flash from 4.75 MB up. Debug only -- 0 in normal builds.
+// holding LEFT at power-on puts the recompiled image in the flash slot and
+// GBA/*.gba into PSRAM/flash, then plays the game outside the games loop and
+// prints frame timing every 5 s. Writes flash from 4.75 MB up. Debug only --
+// 0 in normal builds.
 #ifndef GBA_BENCH
-#define GBA_BENCH 0
+#define GBA_BENCH 1
+#endif
+// Pokemon Emerald (US) in the games loop (gba_core.h, docs/gba-emerald.md
+// §17): .gba files in GBA/ show in the ROM picker. The first launch
+// translates the recompiled image from the ROM (§18) and writes it, and the
+// ROM chunks PSRAM can't hold, to flash from 4.75 MB up. The recipe it
+// needs is cores/gba/emerald_usa.recipe (committed). Follows GBA_BENCH
+// until GBA ships.
+#ifndef ENABLE_GBA
+#define ENABLE_GBA GBA_BENCH
+#endif
+// GBA image check (gba_load.h): 1 translates the image again at every
+// launch, even when the slot already holds this firmware's; an identical
+// image rewrites 0 sectors (the log line says). Debug only -- 0 normally.
+#ifndef GBA_RETRANSLATE
+#define GBA_RETRANSLATE 0
+#endif
+// GBA setup screen (gba_core.h, docs/gba-emerald.md §18): a launch that
+// translates the image or copies the ROM into flash shows "Setting up
+// Emerald" with a bar, lit while flash is written. 0 = the old dark load.
+#ifndef GBA_SETUP_SCREEN
+#define GBA_SETUP_SCREEN 1
+#endif
+// Setup screen test (gba_load.h): 1 erases 64 sectors (256 KB) of the image
+// at every launch, so the setup screen comes up and really rewrites them
+// with the panel lit (an identical image otherwise rewrites nothing). 2
+// erases the image's header and the ROM's tag and rewrites every sector of
+// both, even unchanged ones: the time of a full rewrite (a new image
+// format), every launch. Debug only -- 0 normally.
+#ifndef GBA_SETUP_TEST
+#define GBA_SETUP_TEST 0
+#endif
+// GBA timing (gba_core.h): 1 prints the frames shown, late and not drawn, the
+// emulated-frame time and the sound's underruns every 5 s while Emerald runs
+// in the games loop. Debug only; follows GBA_BENCH.
+#ifndef GBA_TIMING
+#define GBA_TIMING GBA_BENCH
 #endif
 // NES frame timing (nes_core.h): 1 prints the emulated-frame time, avg and max
 // in us out of the 16 735 us a frame has, every 300 frames while a NES game

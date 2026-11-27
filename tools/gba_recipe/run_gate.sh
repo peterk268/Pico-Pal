@@ -15,10 +15,11 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 ROM="$ROOT/Pokemon - Emerald Version.gba"
 ELF="$ROOT/GBA/ref/pokeemerald/pokeemerald.elf"
 OUT="$HERE/out"
+RECIPE="$ROOT/cores/gba/emerald_usa.recipe"   # the shipped recipe (committed; the firmware embeds it)
 TRACES="$OUT/traces"
 mkdir -p "$TRACES"
 
-python3 -I "$HERE/gen_recipe.py" --rom "$ROM" --elf "$ELF" --out "$OUT"
+python3 -I "$HERE/gen_recipe.py" --rom "$ROM" --elf "$ELF" --out "$OUT" --recipe "$RECIPE"
 
 if [ "${1:-}" != "--no-run" ]; then
   rm -f "$TRACES"/scripted-*.bin
@@ -32,4 +33,4 @@ if [ "${1:-}" != "--no-run" ]; then
   done
 fi
 
-python3 -I "$HERE/check_trace.py" --rom "$ROM" --recipe "$OUT/emerald_usa.recipe" --elf "$ELF" "$TRACES"/*.bin
+python3 -I "$HERE/check_trace.py" --rom "$ROM" --recipe "$RECIPE" --elf "$ELF" "$TRACES"/*.bin

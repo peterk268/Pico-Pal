@@ -1,7 +1,7 @@
 #!/bin/bash
 # Test gate for cores/gba (runtime + recompiler). Run after ANY change to
-# cores/gba or tools/gba_host. Needs the ROM in the repo root, the recipe
-# (tools/gba_recipe/run_gate.sh --no-run makes it) and Homebrew's unicorn.
+# cores/gba or tools/gba_host. Needs the ROM in the repo root and Homebrew's
+# unicorn (the recipe is committed: cores/gba/emerald_usa.recipe).
 #
 #  1. bit-exactness: the recompiled Thumb-2 (Unicorn Cortex-M33; --rec with
 #     hooked helpers, --pp: the device's .pp image with its assembly helpers +
@@ -21,7 +21,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 ROM="$ROOT/Pokemon - Emerald Version.gba"
-RECIPE="$ROOT/tools/gba_recipe/out/emerald_usa.recipe"
+RECIPE="$ROOT/cores/gba/emerald_usa.recipe"   # (committed; tools/gba_recipe/run_gate.sh regenerates it)
 BIN="$HERE/gba_host"
 TMP="$(mktemp -d)"
 fail=0
