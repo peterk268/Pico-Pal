@@ -25,12 +25,13 @@
 #include "gba_rec.h"
 
 #define GBA_PP_MAGIC   0x4D455050u   /* "PPEM" */
-#define GBA_PP_VERSION 7   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
+#define GBA_PP_VERSION 8   /* 2: ROM chunks stored in whole 64 KB pages, zero_len = one zero page;
                             * 3: twait_pc (the timer wait, gba.h);
                             * 4: fprog_pc (the flash program loop, gba.h);
                             * 5: mix_pc (the music mixer, gba.h);
                             * 6: resume entries after INTERP stubs (gba.h gba_resume_pc);
-                            * 7: MRS/MSR through the SYSREG helper (gba_rec.h) */
+                            * 7: MRS/MSR through the SYSREG helper (gba_rec.h);
+                            * 8: irq_pc (the IRQ path in C, gba.h): IntrMain_RetAddr an interpreter stub */
 #define GBA_PP_HDR     512u
 #define GBA_PP_CKPT_ONLY 0x80000000u /* dispatch-hash key flag */
 
@@ -60,6 +61,7 @@ typedef struct {
 	uint32_t zero_len;      /* the zero page 0x00 tails read from: 64 KB, or 0 = none
 	                         * (0xFF tails read from a page of 0xFF: gba_rt_rom_needs_fill) */
 	uint32_t n_allowed, n_ckpt_only;
+	uint32_t irq_pc;        /* IntrMain in IWRAM (gba.h): RetAddr (+ GBA_IRQ_RET_OFF) an interpreter stub, 0 = none */
 } gba_pp_hdr_t;
 
 uint32_t gba_pp_crc32(uint32_t crc, const void *p, uint32_t len);

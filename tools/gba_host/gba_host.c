@@ -721,6 +721,13 @@ int main(int argc, char **argv) {
 		if (mp2k_on || getenv("GBA_HOST_MIX")) gba_set_mix_on(1);
 		if (getenv("GBA_HOST_MIX_CHECK") && !g->insn_hook) g->insn_hook = mixchk_hook;
 	}
+	/* IntrMain in IWRAM (IntrMain_Buffer), gba.h irq_pc: the IRQ path in C. In
+	 * the .pp always (IntrMain_RetAddr an interpreter stub). Exact, so
+	 * GBA_HOST_NO_IRQ=1 (the real BIOS stub and IntrMain) and
+	 * GBA_HOST_NO_IDLELAP=1 (the idle loop's lap after a wake, interpreted) must
+	 * give the same hashes and pictures */
+	gba_set_irq_pc(0x03002750u);
+	gba_set_irq_on((getenv("GBA_HOST_NO_IRQ") ? 0 : 1) | (getenv("GBA_HOST_NO_IDLELAP") ? 0 : 2));
 	if ((recipe || pp_in) && gba_rec_uc_setup(g, rom, rom_size, recipe, native, pp_in, pp_out)) {
 		return 1;
 	}
@@ -847,6 +854,7 @@ int main(int argc, char **argv) {
 	printf("busiest frame: %llu guest instructions (frame %lu)\n", (unsigned long long) max_frame_instr, max_frame_at);
 	printf("flash bytes programmed by the stub (fprog): %llu\n", (unsigned long long) gba_fprog_bytes());
 	printf("flash bytes read by the stub (fread): %llu\n", (unsigned long long) gba_fread_bytes());
+	printf("IRQs through the C path: %u, idle laps in C: %u\n", gba_irq_fast_n(), gba_idle_laps());
 	printf("interpreted per frame: Thumb ROM %.0f, Thumb RAM %.0f, ARM ROM %.0f, ARM RAM/BIOS %.0f\n",
 	       (double) g->instr_where[0] / frames, (double) g->instr_where[1] / frames,
 	       (double) g->instr_where[2] / frames, (double) g->instr_where[3] / frames);

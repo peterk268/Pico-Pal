@@ -229,7 +229,7 @@ static void gba_bench_run(void)
 		const uint32_t avg = sum / frames;
 		const bool on1 = g->ppu_defer != NULL;
 		printf("[GBA bench] === PPU on %s === frame avg %lu us max %lu us of 16735 (%lu%%) -> ~%lu fps uncapped | "
-		       "PPU %lu us, game %lu us | per frame: %lu native entries, %lu slow calls, %lu fast timer reads, %lu "
+		       "PPU %lu us, game %lu us | per frame: %lu native entries, %lu slow calls, %lu fast I/O, %lu "
 		       "timer-wait laps skipped | %s\n",
 		       on1 ? "core1" : "core0", (unsigned long)avg, (unsigned long)max, (unsigned long)(avg * 100u / 16735u),
 		       (unsigned long)(avg ? 1000000u / avg : 0), (unsigned long)(ppu / frames),

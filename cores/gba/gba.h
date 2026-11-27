@@ -323,7 +323,9 @@ typedef struct gba {
 
 	/* Idle loop: a busy-wait whose only exit is an IRQ (Emerald's WaitForVBlank
 	 * polls gMain.intrCheck). Reaching idle_pc with no IRQ pending is treated
-	 * as Halt. 0 = off. Supplied by the recipe (IDLE) on the device. */
+	 * as Halt. 0 = off. Supplied by the recipe (IDLE) on the device. The lap
+	 * after each wake (5 instructions) is done in C when it loops back
+	 * (gba_cpu.c idle_lap; exact). */
 	uint32_t idle_pc;
 	uint8_t  idle_waited;         /* halted at idle_pc; next arrival runs the loop once */
 
@@ -506,6 +508,24 @@ extern uint32_t gba_resume_pc;
 /* One ARM instruction at pc through the interpreter (its cost): the native
  * code's MRS/MSR (gba_rec.h SYSREG) */
 int gba_cpu_step_arm(gba_t *g, uint32_t pc);
+/* The IRQ path in C (gba_cpu.c, irq_fast): our BIOS stub (entry at 0x18,
+ * return at 0x138) and Emerald's IntrMain (IWRAM irq_pc, ARM) from the IRQ
+ * up to the call into the game's handler, and from the handler's return
+ * (irq_pc + GBA_IRQ_RET_OFF, IntrMain_RetAddr) back to the code the IRQ
+ * stopped. Exact: what each instruction does and costs, stopping at the same
+ * checkpoints with the same state. The battle transitions take an HBlank
+ * IRQ on every line (229 a frame); the path was ~18 slow calls, an
+ * interpreter round trip and the BIOS stub interpreted, every IRQ, and the
+ * frame took ~25 ms on the device (docs/gba-emerald.md, "Diagnosis
+ * 2026-11-27"). The handler itself stays native. irq_pc = 0: off. The .pp
+ * image carries irq_pc (v8): the translator makes the return point an
+ * interpreter stub, so native code hands it over. Kept out of gba_t. */
+#define GBA_IRQ_RET_OFF 0x12Cu
+void     gba_set_irq_pc(uint32_t pc);
+uint32_t gba_get_irq_pc(void);
+void     gba_set_irq_on(int on);                 /* host: 0 = the real code throughout */
+uint32_t gba_irq_fast_n(void);                   /* IRQs it took (stats) */
+uint32_t gba_idle_laps(void);                    /* idle-loop laps done in C (stats) */
 void     gba_set_fread_on(int on);              /* host: 0 = the real loop throughout */
 uint64_t gba_fread_bytes(void);                 /* bytes it copied (stats) */
 int      gba_mix_stub(gba_t *g);               /* the interpreter, at mix_pc: 1 = handled */

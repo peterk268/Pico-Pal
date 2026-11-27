@@ -102,6 +102,7 @@ uint8_t *gba_pp_build(const gba_rec_t *rec, const uint8_t *blob, uint32_t blob_l
 	h.twait_pc = rec->twait_pc;
 	h.fprog_pc = rec->fprog_pc;
 	h.mix_pc = rec->mix_pc;
+	h.irq_pc = rec->irq_ret_pc ? rec->irq_ret_pc - GBA_IRQ_RET_OFF : 0;
 	h.nseg = (uint32_t) rec->nseg;
 	for (int i = 0; i < rec->nseg; ++i) {
 		h.seg[i].lo = rec->seg[i].lo;

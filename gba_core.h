@@ -221,6 +221,9 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	// plays the music (gba_mp2k_begin turns it on)
 	gba_set_mix_pc(pp->mix_pc);
 	gba_set_mix_on(0);
+	// the IRQ path in C (gba.h irq_pc): the BIOS stub and IntrMain around
+	// every IRQ handler; the image makes IntrMain_RetAddr hand over to it
+	gba_set_irq_pc(pp->irq_pc);
 
 	// 2. the machine, hottest first so it gets the SRAM. gba_t (IWRAM = the
 	// guest stack, palette, OAM, I/O) and the context are in the core's state

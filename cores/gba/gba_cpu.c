@@ -30,7 +30,7 @@ static int bank_of(uint32_t mode) {
 	}
 }
 
-void gba_cpu_set_mode(gba_t *g, uint32_t mode) {
+void GBA_HOT(gba_cpu_set_mode)(gba_t *g, uint32_t mode) {
 	int ob = bank_of(CPU.cpsr), nb = bank_of(mode);
 	if (ob != nb) {
 		CPU.bank_r13[ob] = R[13];
@@ -150,7 +150,7 @@ static inline uint32_t ld16_signed(gba_t *g, uint32_t a) {
 }
 
 /* ---------------------------------------------------------------- ARM */
-static uint32_t GBA_HOT(shifter)(gba_t *g, uint32_t op, int *carry) {
+static uint32_t shifter(gba_t *g, uint32_t op, int *carry) {
 	int c = !!(CPU.cpsr & PSR_C);
 	if (op & 0x02000000) { /* immediate */
 		uint32_t rot = ((op >> 8) & 0xF) * 2;
@@ -421,7 +421,12 @@ static int arm_block(gba_t *g, uint32_t op) {
 	return n + 2;
 }
 
-static int step_arm(gba_t *g, uint32_t pc) {
+/* Flash, not inlined into gba_cpu_run's SRAM copy: with the IRQ path in C
+ * (irq_fast below) Emerald interprets almost no ARM code (the BIOS stub was
+ * ~1,600 interpreted ARM instructions a frame in the battle transitions, now
+ * ~0), and its ~3.5 KB (with shifter) pay for irq_fast in SRAM. The Thumb
+ * interpreter stays in gba_cpu_run. */
+static int __attribute__((noinline)) step_arm(gba_t *g, uint32_t pc) {
 	uint32_t op = gba_read32(g, pc);
 	if (pc < GBA_BIOS_SIZE) {
 		CPU.last_bios_fetch = op;
@@ -1153,6 +1158,282 @@ int __attribute__((noinline)) gba_cpu_step_arm(gba_t *g, uint32_t pc) {
 	return arm_psr(g, op);
 }
 
+/* ---------------------------------------------------------------- the IRQ path */
+/* gba.h, irq_pc. Per IRQ the real path is our BIOS stub (gba_bios.c: push
+ * r0-r3, r12, lr; call [0x03007FFC]; pop; subs pc, lr, #4) and Emerald's
+ * IntrMain (src/crt0.s):
+ *   read IE|IF and IME, push SPSR, IME, IE|IF, r3, lr; IME = 0; find the
+ *   first pending bit in its priority order (IME = 1 again unless it's
+ *   VCount); IF = that bit; IE = what may nest (serial, timer 3, VCount,
+ *   HBlank, the RFU's timer, the game pak) and isn't it; SYS mode with IRQs
+ *   on; push lr; call gIntrTable[k] with lr = IntrMain_RetAddr.
+ *   At RetAddr: pop lr; IRQ mode with IRQs off; pop; IE and IME back; SPSR
+ *   back; return into the BIOS stub.
+ * Here each part is done in C: the same registers, banks, CPSR (flags too),
+ * stack words and I/O writes, and each instruction charged the interpreter's
+ * cost (which native code charges too). Only a checkpoint can stop a run
+ * (budget spent, an IRQ): every BIOS instruction (outside the translated
+ * code), IntrMain's entry, the handler's entry, RetAddr, and the code
+ * returned to. Between two of them it's done in one go; at each it stops
+ * when the interpreter would, the machine as the real code leaves it there,
+ * and the next slice carries on from that checkpoint, here again. The
+ * handler runs as before (native). IntrMain's code is checked against the
+ * ROM once a frame. The real code runs instead with a debugging hook, the
+ * vector or IntrMain not as expected, a stack outside IWRAM, nothing pending
+ * but the game pak (IntrMain spins), or RetAddr in another mode.
+ * tools/gba_host/run_tests.sh checks it against the real code
+ * (GBA_HOST_NO_IRQ=1): the same state hashes and pictures every frame. */
+static uint32_t irq_pc GBA_BSS(irq_pc);     /* IntrMain_Buffer (0: off) */
+static uint32_t irq_ok GBA_BSS(irq_ok);     /* g->frame + 1 when IntrMain was last found intact */
+static uint32_t irq_n GBA_BSS(irq_n);       /* IRQs taken here (stats) */
+static uint32_t idle_ok GBA_BSS(idle_ok);   /* the idle_pc whose lap is the expected one */
+static uint32_t idle_n GBA_BSS(idle_n);     /* idle laps done here (stats) */
+#ifdef GBA_HOST
+static uint8_t fast_off;                    /* bit 0: the IRQ path, bit 1: the idle lap (the real code) */
+void gba_set_irq_on(int on) { fast_off = (uint8_t) (~on & 3); }
+#else
+#define fast_off 0
+void gba_set_irq_on(int on) { (void) on; }
+#endif
+void gba_set_irq_pc(uint32_t pc) {
+	irq_pc = pc & ~3u;
+	irq_ok = 0;
+}
+uint32_t gba_get_irq_pc(void) { return irq_pc; }
+uint32_t gba_irq_fast_n(void) { return irq_n; }
+uint32_t gba_idle_laps(void) { return idle_n; }
+
+#define IRQ_ROM 0x08000248u   /* IntrMain in US Emerald's ROM (copied to irq_pc) */
+#define IRQ_LEN 0x15Cu        /* its code and literal pool */
+
+static inline uint32_t iw32(const gba_t *g, uint32_t a) {
+	uint32_t v;
+	memcpy(&v, g->iwram + (a & 0x7FFCu), 4);
+	return v;
+}
+static inline void iw32_set(gba_t *g, uint32_t a, uint32_t v) { memcpy(g->iwram + (a & 0x7FFCu), &v, 4); }
+
+/* none of the n instructions from pc is a checkpoint (in checkpoint mode;
+ * the plain interpreter stops at every instruction, so it runs the real code) */
+static int no_ckpt(const gba_t *g, uint32_t pc, uint32_t n, int thumb) {
+	if (!g->n_ckpt_seg) return 0;
+	for (uint32_t i = 0; i < n; ++i)
+		if (gba_cpu_is_checkpoint(g, pc + (thumb ? 2u : 4u) * i, thumb)) return 0;
+	return 1;
+}
+
+/* IntrMain in IWRAM is the ROM's, and only its entry and RetAddr are
+ * checkpoints on the path taken here: up to the VCount test, then the tests
+ * and FoundIntr (the game pak's spin, a checkpoint, is never reached), and
+ * RetAddr's instructions (flash: once a frame) */
+static int __attribute__((noinline)) irq_code_ok(gba_t *g) {
+	const gba_rom_map_t *m = g->rom_map;
+	const uint32_t off = irq_pc & 0x7FFFu;
+	if ((fast_off & 1) || (irq_pc >> 24) != 3u || off + IRQ_LEN > GBA_IWRAM_SIZE ||
+	    m->len[0] < IRQ_ROM - 0x08000000u + IRQ_LEN || memcmp(g->iwram + off, m->ptr[0] + (IRQ_ROM - 0x08000000u), IRQ_LEN) ||
+	    !no_ckpt(g, irq_pc + 4u, 0x34u, 0) || !no_ckpt(g, irq_pc + 0xD8u, 0x15u, 0) ||
+	    !no_ckpt(g, irq_pc + GBA_IRQ_RET_OFF + 4u, 9u, 0))
+		return 0;
+	irq_ok = g->frame + 1u;
+	return 1;
+}
+
+/* IntrMain from its entry to the call into the handler (no checkpoint in
+ * between). 0: not taken here (nothing changed) */
+static inline __attribute__((always_inline)) int intr_main(gba_t *g, uint32_t *pc) {
+	const uint32_t sp = R[13] - 20u, ssp = CPU.bank_r13[0] - 4u;   /* IRQ stack, SYS stack */
+	const uint32_t ie = gba_io16(g, REG_IE), iff = gba_io16(g, REG_IF), hit = ie & iff;
+	const uint32_t stw = ld32_rot(g, ld32_rot(g, irq_pc + 0x154u)) + 10u;   /* &gSTWIStatus->timer */
+	if ((CPU.cpsr & 0x1Fu) != MODE_IRQ || (sp >> 24) != 3u || (ssp >> 24) != 3u || ((stw >> 24) & ~3u) ||
+	    (stw >> 24) == 1u)
+		return 0;   /* (that byte from BIOS, EWRAM or IWRAM only: no I/O read) */
+	/* the first pending bit in its order: VCount, serial, timer 3, HBlank,
+	 * VBlank, timers 0-2, DMA 0-3, keypad (4 bits each) */
+	uint32_t ord_lo = 0x54301672u, ord_hi = 0xCBA98u, k = 0;
+	while (!((hit >> (ord_lo & 15u)) & 1u)) {
+		if (++k == 13) return 0;   /* nothing, or only the game pak: IntrMain spins */
+		ord_lo = (ord_lo >> 4) | (ord_hi << 28);
+		ord_hi >>= 4;
+	}
+	const uint32_t bit = 1u << (ord_lo & 15u), r2 = ie | iff << 16;
+	/* ldr r2, [r3] (IE|IF); ldrh r1, [r3, #8] (IME); mrs r0, spsr; stmfd sp!, {r0-r3, lr} */
+	iw32_set(g, sp, CPU.spsr);
+	iw32_set(g, sp + 4u, gba_io16(g, REG_IME));
+	iw32_set(g, sp + 8u, r2);
+	iw32_set(g, sp + 12u, 0x04000200u);
+	iw32_set(g, sp + 16u, R[14]);
+	R[13] = sp;
+	/* IME = 0, = 1 again past the VCount test; IF = the bit (acknowledged) */
+	gba_io16_set(g, REG_IME, k ? 1u : 0u);
+	gba_io16_set(g, REG_IF, (uint16_t) (iff & ~bit));
+	/* IE = (8 << the RFU's timer | game pak | serial, timer 3, VCount, HBlank) & IE without the bit */
+	const uint32_t t = gba_read8(g, stw), r2n = r2 & ~bit;
+	const uint32_t r1 = ((t < 32u ? 8u << t : 0u) | 0x20C6u) & r2n;
+	gba_io16_set(g, REG_IE, (uint16_t) r1);
+	/* the last ANDS: N, Z clear; C cleared by the tests with a rotated immediate (DMA 0 on) */
+	uint32_t cpsr = CPU.cpsr & ~(PSR_N | PSR_Z);
+	if (k >= 8u) cpsr &= ~PSR_C;
+	const uint32_t r3 = (cpsr & ~0xDFu) | MODE_SYS;
+	CPU.cpsr = cpsr;
+	write_cpsr(g, r3);   /* mrs r3, cpsr; bic; orr; msr cpsr_fc, r3: SYS mode, IRQs on */
+	/* ldr r1, =gIntrTable; add r1, r12; ldr r0, [r1]; stmfd sp!, {lr}; adr lr, RetAddr; bx r0 */
+	const uint32_t tab = ld32_rot(g, irq_pc + 0x158u) + 4u * k, h = ld32_rot(g, tab);
+	iw32_set(g, ssp, R[14]);
+	R[13] = ssp;
+	R[14] = irq_pc + GBA_IRQ_RET_OFF;
+	R[0] = h;
+	R[1] = tab;
+	R[2] = r2n;
+	R[3] = r3;
+	R[12] = 4u * k;
+	if (h & 1u) {
+		CPU.cpsr |= PSR_T;
+		*pc = h & ~1u;
+	} else {
+		*pc = h & ~3u;
+	}
+	g->run_budget -= (int32_t) (k ? 65u + 3u * k : 62u);
+	return 1;
+}
+
+/* IntrMain_RetAddr to its return into the BIOS stub (no checkpoint in
+ * between). 0: not taken here (nothing changed) */
+static inline __attribute__((always_inline)) int intr_ret(gba_t *g, uint32_t *pc) {
+	const uint32_t ssp = R[13], isp = CPU.bank_r13[2];   /* SYS stack, IRQ stack */
+	if ((CPU.cpsr & 0x1Fu) != MODE_SYS || (ssp >> 24) != 3u || (isp >> 24) != 3u || iw32(g, isp + 12u) != 0x04000200u)
+		return 0;
+	R[14] = iw32(g, ssp);   /* ldmfd sp!, {lr} */
+	R[13] = ssp + 4u;
+	write_cpsr(g, (CPU.cpsr & ~0xDFu) | PSR_I | MODE_IRQ);   /* mrs r3, cpsr; bic; orr; msr: IRQ mode, IRQs off */
+	R[0] = iw32(g, isp);    /* ldmia sp!, {r0-r3, lr} */
+	R[1] = iw32(g, isp + 4u);
+	R[2] = iw32(g, isp + 8u);
+	R[3] = 0x04000200u;
+	R[14] = iw32(g, isp + 16u);
+	R[13] = isp + 20u;
+	gba_io16_set(g, REG_IE, (uint16_t) R[2]);    /* strh r2, [r3] */
+	gba_io16_set(g, REG_IME, (uint16_t) R[1]);   /* strh r1, [r3, #8] */
+	CPU.spsr = (CPU.spsr & 0x00FFFF00u) | (R[0] & 0xFF0000FFu);   /* msr spsr_fc, r0 */
+	if (R[14] & 1u) {   /* bx lr */
+		CPU.cpsr |= PSR_T;
+		*pc = R[14] & ~1u;
+	} else {
+		*pc = R[14] & ~3u;
+	}
+	if (g->native_skip_pc == irq_pc + GBA_IRQ_RET_OFF) g->native_skip_pc = 0;   /* (native code handed it over) */
+	g->run_budget -= 22;
+	return 1;
+}
+
+/* the IRQ path from pc, one of its checkpoints (the interpreter's budget and
+ * IRQ checks there passed), to its next stop. 0: not taken here */
+static int GBA_HOT(irq_fast)(gba_t *g, uint32_t pc) {
+	if (g->insn_hook || (irq_ok != g->frame + 1u && !irq_code_ok(g))) return 0;
+	const uint32_t pc0 = pc;
+	for (;;) {
+		switch (pc) {
+		case 0x18u:   /* b 0x128 */
+			CPU.last_bios_fetch = 0xEA000042u;
+			g->run_budget -= 3;
+			pc = 0x128u;
+			break;
+		case 0x128u: {   /* stmfd sp!, {r0-r3, r12, lr} */
+			const uint32_t sp = R[13] - 24u;
+			if ((sp >> 24) != 3u) goto out;
+			iw32_set(g, sp, R[0]);
+			iw32_set(g, sp + 4u, R[1]);
+			iw32_set(g, sp + 8u, R[2]);
+			iw32_set(g, sp + 12u, R[3]);
+			iw32_set(g, sp + 16u, R[12]);
+			iw32_set(g, sp + 20u, R[14]);
+			R[13] = sp;
+			CPU.last_bios_fetch = 0xE92D500Fu;
+			g->run_budget -= 8;
+			pc = 0x12Cu;
+			break;
+		}
+		case 0x12Cu:   /* mov r0, #0x04000000 */
+			R[0] = 0x04000000u;
+			CPU.last_bios_fetch = 0xE3A00301u;
+			g->run_budget -= 1;
+			pc = 0x130u;
+			break;
+		case 0x130u:   /* add lr, pc, #0 */
+			R[14] = 0x138u;
+			CPU.last_bios_fetch = 0xE28FE000u;
+			g->run_budget -= 1;
+			pc = 0x134u;
+			break;
+		case 0x134u:   /* ldr pc, [r0, #-4]: the game's vector */
+			pc = ld32_rot(g, R[0] - 4u) & ~3u;
+			CPU.last_bios_fetch = 0xE510F004u;
+			g->run_budget -= 5;
+			if (pc != irq_pc) goto out;   /* elsewhere: the real code there */
+			break;
+		case 0x138u: {   /* ldmfd sp!, {r0-r3, r12, lr} */
+			const uint32_t sp = R[13];
+			if ((sp >> 24) != 3u) goto out;
+			R[0] = iw32(g, sp);
+			R[1] = iw32(g, sp + 4u);
+			R[2] = iw32(g, sp + 8u);
+			R[3] = iw32(g, sp + 12u);
+			R[12] = iw32(g, sp + 16u);
+			R[14] = iw32(g, sp + 20u);
+			R[13] = sp + 24u;
+			CPU.last_bios_fetch = 0xE8BD500Fu;
+			g->run_budget -= 8;
+			pc = 0x13Cu;
+			break;
+		}
+		case 0x13Cu: {   /* subs pc, lr, #4: back where the IRQ stopped */
+			const uint32_t r = R[14] - 4u;
+			write_cpsr(g, CPU.spsr);
+			pc = r & ((CPU.cpsr & PSR_T) ? ~1u : ~3u);
+			CPU.last_bios_fetch = 0xE25EF004u;
+			g->run_budget -= 3;
+			goto out;
+		}
+		default:
+			if (pc == irq_pc) {
+				if (intr_main(g, &pc)) ++irq_n;
+				goto out;   /* at the handler (or IntrMain's own code) */
+			}
+			if (pc == irq_pc + GBA_IRQ_RET_OFF && intr_ret(g, &pc)) break;
+			goto out;
+		}
+		if (g->run_budget <= 0 || !(CPU.cpsr & PSR_I)) goto out;   /* a checkpoint: stop as the interpreter would */
+	}
+out:
+	CPU.next_pc = pc;
+	return pc != pc0;
+}
+
+/* gba.h idle_pc: the lap after a wake, which Emerald's WaitForVBlank runs
+ * before it halts again (after every HBlank IRQ in a battle transition):
+ *   ldrh r1, [r2, #28]; adds r0, r3, #0; ands r0, r1; cmp r0, #0; beq <head>
+ * When it loops back (r3 & gMain.intrCheck == 0), here: its registers,
+ * flags and cost (no checkpoint inside it). Else the real code runs. */
+static int __attribute__((noinline)) idle_code_ok(gba_t *g, uint32_t pc) {
+	static const uint16_t lap[5] = { 0x8B91, 0x1C18, 0x4008, 0x2800, 0xD0FA };
+	if ((fast_off & 2) || !no_ckpt(g, pc + 2u, 4u, 1)) return 0;
+	for (uint32_t i = 0; i < 5; ++i)
+		if (gba_read16(g, pc + 2u * i) != lap[i]) return 0;
+	idle_ok = pc;
+	return 1;
+}
+
+static int GBA_HOT(idle_lap)(gba_t *g, uint32_t pc) {
+	if (g->insn_hook || (idle_ok != pc && !idle_code_ok(g, pc))) return 0;
+	const uint32_t v = ld16_rot(g, R[2] + 28u);
+	if (R[3] & v) return 0;
+	R[0] = 0;
+	R[1] = v;
+	CPU.cpsr = (CPU.cpsr & 0x0FFFFFFFu) | PSR_Z | PSR_C;
+	g->run_budget -= 9;   /* 3 + 1 + 1 + 1 + 3 */
+	++idle_n;
+	return 1;
+}
+
 /* The interpreter's stubs (twait_pc, fprog_pc, mix_pc, fread_pc). Flash, not
  * GBA_HOT: rare next to the instructions around them. 1 = go back to the
  * checkpoint. */
@@ -1193,8 +1474,12 @@ int32_t GBA_HOT(gba_cpu_run)(gba_t *g, int32_t cycles) {
 					break;
 				}
 				g->idle_waited = 0;
+				if (idle_lap(g, pc)) continue;   /* that lap, back at the head */
 			} else if (pc && (pc == g->twait_pc || pc == fprog_pc || pc == mix_pc || pc == fread_pc) && thumb) {
 				if (cpu_stub(g, pc)) continue;   /* the loops run here, never native */
+			} else if (!thumb && irq_pc && (pc - 0x18u < 0x128u || pc == irq_pc || pc == irq_pc + GBA_IRQ_RET_OFF) &&
+			           irq_fast(g, pc)) {
+				continue;   /* the IRQ path, to its next checkpoint */
 			} else if (g->native_ready && g->native_ready(g, pc | (thumb ? 1u : 0u))) {
 				g->want_native = 1;
 				break;
