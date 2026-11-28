@@ -960,6 +960,9 @@ typedef struct
         drwav_bool8 isLE;   /* Will be set to true if the audio data is little-endian encoded. */
         drwav_bool8 isUnsigned; /* Only used for 8-bit samples. When set to true, will be treated as unsigned. */
     } aiff;
+
+    /* Pico Pal: this reader holds a share of the shared conversion buffer (g_drwav_conv_buf) */
+    drwav_bool8 convUser;
 } drwav;
 
 
@@ -3064,6 +3067,37 @@ DRWAV_PRIVATE drwav_bool32 drwav_preinit(drwav* pWav, drwav_read_proc onRead, dr
     return DRWAV_TRUE;
 }
 
+/* Pico Pal: the shared conversion buffer -- single-threaded use only (not
+   re-entrant); it replaced per-function 4KB stack arrays that overflowed on
+   RP2350. Heap, not a static: taken at the first conversion that needs it (the
+   16-bit PCM fast paths never do) and given back when the last reader that was
+   open closes (drwav_uninit), so 4 KB of SRAM is back for every app while no
+   WAV is open (docs/gba-emerald.md, run 45). NULL: out of memory, the
+   conversion reads 0 frames. */
+#define DRWAV_CONV_BUF_SIZE 4096
+static drwav_uint8 *g_drwav_conv_buf;
+static int g_drwav_conv_users;   /* readers open (convUser set) */
+
+static drwav_uint8 *drwav__conv_buf(void)
+{
+    if (g_drwav_conv_buf == NULL && g_drwav_conv_users > 0) {
+        g_drwav_conv_buf = (drwav_uint8 *)DRWAV_MALLOC(DRWAV_CONV_BUF_SIZE);
+    }
+    return g_drwav_conv_buf;
+}
+
+static void drwav__conv_release(drwav* pWav)
+{
+    if (!pWav->convUser) {
+        return;
+    }
+    pWav->convUser = DRWAV_FALSE;
+    if (--g_drwav_conv_users == 0 && g_drwav_conv_buf != NULL) {
+        DRWAV_FREE(g_drwav_conv_buf);
+        g_drwav_conv_buf = NULL;
+    }
+}
+
 DRWAV_PRIVATE drwav_bool32 drwav_init__internal(drwav* pWav, drwav_chunk_proc onChunk, void* pChunkUserData, drwav_uint32 flags)
 {
     /* This function assumes drwav_preinit() has been called beforehand. */
@@ -3886,6 +3920,8 @@ DRWAV_PRIVATE drwav_bool32 drwav_init__internal(drwav* pWav, drwav_chunk_proc on
     }
 #endif
 
+    pWav->convUser = DRWAV_TRUE;   /* (Pico Pal: drwav_uninit gives it back) */
+    g_drwav_conv_users += 1;
     return DRWAV_TRUE;
 }
 
@@ -5716,6 +5752,8 @@ DRWAV_API drwav_result drwav_uninit(drwav* pWav)
         return DRWAV_INVALID_ARGS;
     }
 
+    drwav__conv_release(pWav);   /* (Pico Pal: the last reader frees the conversion buffer) */
+
     /*
     If the drwav object was opened in write mode we'll need to finalize a few things:
       - Make sure the "data" chunk is aligned to 16-bits for RIFF containers, or 64 bits for W64 containers.
@@ -6745,14 +6783,12 @@ DRWAV_PRIVATE void drwav__ieee_to_s16(drwav_int16* pOut, const drwav_uint8* pIn,
     }
 }
 
-/* Shared conversion buffer — single-threaded use only (not re-entrant).
-   Replaces per-function 4KB stack arrays that overflow on RP2350. */
-static drwav_uint8 g_drwav_conv_buf[4096];
+/* (The shared conversion buffer, g_drwav_conv_buf: heap, see drwav__conv_buf.) */
 
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__pcm(drwav* pWav, drwav_uint64 framesToRead, drwav_int16* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -6773,6 +6809,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__pcm(drwav* pWav, drwav_uin
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -6803,7 +6844,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__pcm(drwav* pWav, drwav_uin
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__ieee(drwav* pWav, drwav_uint64 framesToRead, drwav_int16* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -6823,6 +6864,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__ieee(drwav* pWav, drwav_ui
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -6853,7 +6899,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__ieee(drwav* pWav, drwav_ui
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__alaw(drwav* pWav, drwav_uint64 framesToRead, drwav_int16* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -6873,6 +6919,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__alaw(drwav* pWav, drwav_ui
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -6920,7 +6971,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__alaw(drwav* pWav, drwav_ui
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__mulaw(drwav* pWav, drwav_uint64 framesToRead, drwav_int16* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -6940,6 +6991,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s16__mulaw(drwav* pWav, drwav_u
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7197,7 +7253,7 @@ DRWAV_PRIVATE void drwav__ieee_to_f32(float* pOut, const drwav_uint8* pIn, size_
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__pcm(drwav* pWav, drwav_uint64 framesToRead, float* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7213,6 +7269,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__pcm(drwav* pWav, drwav_uin
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7273,7 +7334,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__msadpcm_ima(drwav* pWav, d
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__ieee(drwav* pWav, drwav_uint64 framesToRead, float* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7294,6 +7355,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__ieee(drwav* pWav, drwav_ui
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7324,7 +7390,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__ieee(drwav* pWav, drwav_ui
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__alaw(drwav* pWav, drwav_uint64 framesToRead, float* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7340,6 +7406,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__alaw(drwav* pWav, drwav_ui
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7381,7 +7452,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__alaw(drwav* pWav, drwav_ui
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__mulaw(drwav* pWav, drwav_uint64 framesToRead, float* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7397,6 +7468,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_f32__mulaw(drwav* pWav, drwav_u
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7678,7 +7754,7 @@ DRWAV_PRIVATE void drwav__ieee_to_s32(drwav_int32* pOut, const drwav_uint8* pIn,
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__pcm(drwav* pWav, drwav_uint64 framesToRead, drwav_int32* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7699,6 +7775,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__pcm(drwav* pWav, drwav_uin
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7757,7 +7838,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__msadpcm_ima(drwav* pWav, d
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__ieee(drwav* pWav, drwav_uint64 framesToRead, drwav_int32* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7773,6 +7854,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__ieee(drwav* pWav, drwav_ui
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7803,7 +7889,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__ieee(drwav* pWav, drwav_ui
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__alaw(drwav* pWav, drwav_uint64 framesToRead, drwav_int32* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7819,6 +7905,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__alaw(drwav* pWav, drwav_ui
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);
@@ -7860,7 +7951,7 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__alaw(drwav* pWav, drwav_ui
 DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__mulaw(drwav* pWav, drwav_uint64 framesToRead, drwav_int32* pBufferOut)
 {
     drwav_uint64 totalFramesRead;
-    drwav_uint8 *sampleData = g_drwav_conv_buf;
+    drwav_uint8 *sampleData;
     drwav_uint32 bytesPerFrame;
     drwav_uint32 bytesPerSample;
     drwav_uint64 samplesRead;
@@ -7876,6 +7967,11 @@ DRWAV_PRIVATE drwav_uint64 drwav_read_pcm_frames_s32__mulaw(drwav* pWav, drwav_u
     }
 
     totalFramesRead = 0;
+
+    sampleData = drwav__conv_buf();   /* (Pico Pal: only here, past the fast path) */
+    if (sampleData == NULL) {
+        return 0;
+    }
 
     while (framesToRead > 0) {
         drwav_uint64 framesToReadThisIteration = drwav_min(framesToRead, 4096/bytesPerFrame);

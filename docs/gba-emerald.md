@@ -2117,6 +2117,9 @@ speed and some tearing for the view.
 deferred-PPU buffers once the PPU is fast enough that core0 rarely waits, or
 other statics moved out. Or the user accepting the shared-band compromise.
 
+**2026-11-28: the plan to un-hold it is §19** (statics out of SRAM, and a
+band pool that needs +15 to +28 KB instead of +53).
+
 ---
 
 ## 16. Run 16 (2026-11-23): EWRAM's fourth SRAM page back
@@ -4354,3 +4357,82 @@ a full rewrite at 3–4 minutes.
 - **Normal build:** `image: 5621 KB in flash, this firmware's (CRC 09f27a89,
   checked in 404 ms)` (the real time now), ROM from the flash cache 4,248 ms,
   no screen, a save state loaded, plays.
+
+---
+
+## 19. Room for the taller view (2026-11-28)
+The user asked for SRAM work to un-hold §15's taller overworld (240×216,
+scaled to 320×288). Two parts: free SRAM no GBA session needs, and need less
+of it for the frames.
+
+### Where SRAM could come from (survey of the run 44 build)
+| Where | Size | Decision |
+|---|---|---|
+| Scratch X + Y banks (`0x20080000`, 8 KB, empty since HDMI was shelved) | 8 KB | **No: HDMI is coming back** and `pico_hdmi` puts its ISR code there |
+| Helix AAC trig tables (`.time_critical.data`, every app) | 12.7 KB | **Yes:** run 45 |
+| dr_wav's `g_drwav_conv_buf` (`.bss`, every app) | 4 KB | **Yes:** run 45 |
+| `gba_stage` (`gba_load.h`) as an EWRAM page | 4 KB | **Dropped:** it isn't idle in a session. It's the audio queue's 4th chunk (`gba_audio_start`, 2,952 B at 32-bit). The survey missed that |
+| LVGL pool (`lv_conf.h`, peak 6.8 KB in the in-game menu) | 16 → 10 KB | **Kept at 16 KB** as a lever for later (user: 10 KB if it's needed) |
+
+Not worth it: EWRAM pages to PSRAM (2–3× more native XIP misses, run 9), a
+smaller deferred-PPU log or line ring (more core0 waits), VRAM in PSRAM.
+
+### Needing less: one band pool instead of two frames (planned, not built)
+Rows 160–215 of the taller picture are drawn from line 159's registers, so
+by the time core1 reaches them every capture of the frame is in. The next
+frame's bottom rows can therefore go into the shown frame's top rows once
+the last pass of it has scanned them: rows 0–53 are free ~72 lines into
+that pass (~2 ms). core1 then has ~10 ms to draw ~54 rows that take ~3 ms.
+- Frames today: 2 × 160 rows = 153,600 B. Two full 216-row frames: +53.8 KB.
+- Pool with all 162 rows of the next frame spare (14 bands of 27): +27.8 KB.
+- Pool with 135 spare (13 bands): +14.9 KB; core1 draws 81 rows late, not 54.
+- Tear-free if core1 takes a shown row only when it can still finish before
+  the next pass reaches it; otherwise that refresh repeats the frame, as a
+  late frame does today. The spare count can follow the SRAM free at session
+  start.
+
+### Run 45 (`build/gba_run45`): the AAC tables and the WAV buffer to the heap
+- **AAC (`ext/aac`):** `cos4sin4tab`, `cos1sin1tab`, `twidTabOdd` and
+  `twidTabEven` are in flash. `aac_shim.c` copies them into one SRAM block
+  while any decoder is open (`AACTrigTabsUse`, a count of open decoders) and
+  `dct4.c`/`fft.c` read them through `*P` pointers. Not SRAM (or none):
+  they're read from flash, and `[AAC] no 12712 B SRAM block` is printed.
+  The small tables (offsets, `bitrevtab`) stay in SRAM.
+- **WAV (`inc/dr_wav.h`):** the 4 KB conversion buffer is taken at the first
+  conversion that needs it (the 16-bit PCM fast paths never do) and freed
+  when the last reader closes (`convUser` in `drwav`, a reader count).
+  Out of memory: the conversion reads 0 frames.
+- **Sizes:** `.data` −12,472 B, `.bss` −4,300 B; the heap starts 16,772 B
+  lower (vs run 44, which also lacks the photos commit). The GBA runtime
+  blob is byte-identical, so the cached image stays valid (no setup screen).
+- **Expected in a GBA session:** the freed SRAM goes to EWRAM pages for now
+  (the frames don't grow yet), so ~7/64 instead of 3/64, ~12 KB free after.
+
+**On hardware, check:**
+1. GBA launch: the "SRAM holes before the machine" and "SRAM after the
+   machine" lines, and the EWRAM page count. Plays as before.
+2. Music: an AAC `.m4a`, decode time as before, no `[AAC] no ... SRAM
+   block` line; an ALAC `.m4a` unaffected.
+3. Music: a 16-bit `.wav` (fast path, no buffer) and a 24-bit `.wav` (takes
+   the buffer); an alarm sound if one is a WAV.
+
+**Run 45 on hardware (2026-11-28): works as predicted.**
+- **GBA:** SRAM holes before the machine 225 + 48 + **36** + 14 + 2 + 2 KB
+  (run 43: 225 + 48 + 19 + 14 + 2): the freed 16.4 KB joined the 19 KB hole.
+  After the machine 12,676 B free, **EWRAM 7/64** (was 3/64: 1 region page +
+  6 heap pages now), next page 3,708 B short. Frame bands 12/12 SRAM, tear-free.
+  Image cached (406 ms), ROM from the flash cache (4,249 ms). Windows: 59.7,
+  49.1 (52 undrawn with core0 at avg 7.8 / max 10.7 ms = core1-bound, like
+  run 39's intro windows), 59.5, 57.0 fps.
+- **AAC `.m4a`** (44.1 kHz stereo): no `[AAC] no ... SRAM block` line, so
+  the tables got SRAM; max decode 7.4–19.1 ms of a 70 ms budget.
+- **WAV:** the file played was 16-bit stereo (27,553,870 B / 6,888,448
+  frames = 4 B a frame), the fast path that never takes the buffer. **The
+  buffer path (24-bit / float / ADPCM WAV) is still untested.**
+- MP3 unaffected (pData, pcmA, pcmB all SRAM).
+
+**For run 46 (the band pool):** the 6 heap EWRAM pages (24,576 B) plus 388 B
+above the reserve = ~24.9 KB the frames can take first. The 13-band pool
+(+14,880 B) fits and leaves 2 heap pages, i.e. EWRAM back at 3/64 as in runs
+21–44. The 14-band pool (+27,840 B) doesn't fit without the LVGL lever, and
+would leave EWRAM at 1/64.

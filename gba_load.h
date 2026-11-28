@@ -126,7 +126,8 @@ static gba_load_stats_t gba_load_st;
 
 // The flash staging buffer must be SRAM (flash is programmed while the QMI,
 // which PSRAM also sits behind, is busy) and the heap can't be trusted to have
-// it: a static. The bench reuses it as an audio chunk once the card is read.
+// it: a static. While the game runs (the card read) it is the audio queue's
+// 4th chunk (gba_core.h gba_audio_start), so it is never idle in a session.
 static uint8_t gba_stage[GBA_BLK] __attribute__((aligned(4)));
 
 static const uint8_t *gba_slot(void) { return (const uint8_t *)(XIP_BASE + GBA_SLOT_OFF); }

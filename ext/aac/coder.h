@@ -153,6 +153,10 @@
 #define uniqueIDTab                                     STATNAME(uniqueIDTab)
 #define twidTabEven                                     STATNAME(twidTabEven)
 #define twidTabOdd                                      STATNAME(twidTabOdd)
+#define cos4sin4tabP                                    STATNAME(cos4sin4tabP)
+#define cos1sin1tabP                                    STATNAME(cos1sin1tabP)
+#define twidTabEvenP                                    STATNAME(twidTabEvenP)
+#define twidTabOddP                                     STATNAME(twidTabOddP)
 
 typedef struct _HuffInfo {
     int maxBits;                                                    /* number of bits in longest codeword */
@@ -368,6 +372,10 @@ extern const int kbdWindow[128 + 1024];
 extern const int twidTabEven[4 * 6 + 16 * 6 + 64 * 6];
 extern const int twidTabOdd[8 * 6 + 32 * 6 + 128 * 6];
 #endif
+
+/* Pico Pal: what the decoder reads the four big tables through: flash, or
+ * their SRAM copy while a decoder is open (trigtabs.c AACTrigTabsUse) */
+extern const int *cos4sin4tabP, *cos1sin1tabP, *twidTabEvenP, *twidTabOddP;
 
 #endif  /* _CODER_H */
 

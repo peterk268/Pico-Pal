@@ -163,6 +163,12 @@ void AACGetLastFrameInfo(HAACDecoder hAACDecoder, AACFrameInfo *aacFrameInfo);
 int AACSetRawBlockParams(HAACDecoder hAACDecoder, int copyLast, AACFrameInfo *aacFrameInfo);
 int AACFlushCodec(HAACDecoder hAACDecoder);
 
+/* Pico Pal: the four big IMDCT/FFT tables are in flash; AACTrigTabsUse(mem)
+ * copies them into mem (AACTrigTabsBytes() bytes, int-aligned) and decodes
+ * read them there until AACTrigTabsUse(NULL) (trigtabs.c) */
+int AACTrigTabsBytes(void);
+void AACTrigTabsUse(void *mem);
+
 #ifdef HELIX_CONFIG_AAC_GENERATE_TRIGTABS_FLOAT
 int AACInitTrigtabsFloat(void);
 void AACFreeTrigtabsFloat(void);

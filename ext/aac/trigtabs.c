@@ -43,11 +43,18 @@
     trigtabs.c - tables of sin, cos, etc. for IMDCT
  **************************************************************************************/
 
+#include <string.h>
 #include "coder.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnarrowing"
 
+/* Pico Pal: only the small tables stay in SRAM (DPROGMEM). The four big ones
+ * (cos4sin4tab, cos1sin1tab, twidTabOdd, twidTabEven: 12.7 KB) are in flash;
+ * while a decoder is open aac_shim.c copies them into one SRAM block
+ * (AACTrigTabsUse, end of file) and the decoder reads them through the *P
+ * pointers. So only Music pays for them, not every app (they were
+ * .time_critical.data: docs/gba-emerald.md, run 45). */
 #if defined(PICO_RP2040) || defined(PICO_RP2350)
 #define DPROGMEM __attribute__(( section(".time_critical.data") ))
 #else
@@ -71,7 +78,7 @@ const int cos4sin4tabOffset[NUM_IMDCT_SIZES] DPROGMEM = {0, 128};
      x = invM * sin(angle);
     }
 */
-const int cos4sin4tab[128 + 1024] DPROGMEM = {
+const int cos4sin4tab[128 + 1024] PROGMEM = {
     /* 128 - format = Q30 * 2^-7 */
     0xbf9bc731, 0xff9b783c, 0xbed5332c, 0xc002c697, 0xbe112251, 0xfe096c8d, 0xbd4f9c30, 0xc00f1c4a,
     0xbc90a83f, 0xfc77ae5e, 0xbbd44dd9, 0xc0254e27, 0xbb1a9443, 0xfae67ba2, 0xba6382a6, 0xc04558c0,
@@ -231,7 +238,7 @@ const int cos4sin4tab[128 + 1024] DPROGMEM = {
      x = sin(angle);
     }
 */
-const int cos1sin1tab[514] DPROGMEM = {
+const int cos1sin1tab[514] PROGMEM = {
     /* format = Q30 */
     0x40000000, 0x00000000, 0x40323034, 0x003243f1, 0x406438cf, 0x006487c4, 0x409619b2, 0x0096cb58,
     0x40c7d2bd, 0x00c90e90, 0x40f963d3, 0x00fb514b, 0x412accd4, 0x012d936c, 0x415c0da3, 0x015fd4d2,
@@ -691,7 +698,7 @@ const unsigned char uniqueIDTab[8] DPROGMEM = {0x5f, 0x4b, 0x43, 0x5f, 0x5f, 0x4
      }
     }
 */
-const int twidTabOdd[8 * 6 + 32 * 6 + 128 * 6] DPROGMEM = {
+const int twidTabOdd[8 * 6 + 32 * 6 + 128 * 6] PROGMEM = {
     0x40000000, 0x00000000, 0x40000000, 0x00000000, 0x40000000, 0x00000000, 0x539eba45, 0xe7821d59,
     0x4b418bbe, 0xf383a3e2, 0x58c542c5, 0xdc71898d, 0x5a82799a, 0xd2bec333, 0x539eba45, 0xe7821d59,
     0x539eba45, 0xc4df2862, 0x539eba45, 0xc4df2862, 0x58c542c5, 0xdc71898d, 0x3248d382, 0xc13ad060,
@@ -822,7 +829,7 @@ const int twidTabOdd[8 * 6 + 32 * 6 + 128 * 6] DPROGMEM = {
     0xbb771c81, 0x3fd39b5a, 0xc197049e, 0xfe6deaa1, 0x40c7d2bd, 0xc0013bd3, 0xbdb00d71, 0x3ff4e5e0,
 };
 
-const int twidTabEven[4 * 6 + 16 * 6 + 64 * 6] DPROGMEM = {
+const int twidTabEven[4 * 6 + 16 * 6 + 64 * 6] PROGMEM = {
     0x40000000, 0x00000000, 0x40000000, 0x00000000, 0x40000000, 0x00000000, 0x5a82799a, 0xd2bec333,
     0x539eba45, 0xe7821d59, 0x539eba45, 0xc4df2862, 0x40000000, 0xc0000000, 0x5a82799a, 0xd2bec333,
     0x00000000, 0xd2bec333, 0x00000000, 0xd2bec333, 0x539eba45, 0xc4df2862, 0xac6145bb, 0x187de2a7,
@@ -1007,4 +1014,40 @@ const int twidTabEven[4 * 6 + 16 * 6 + 64 * 6] DPROGMEM = {
 	return;
     }
 */
+
+/* Pico Pal: where the decoder reads the four big tables (top of file). */
+const int *cos4sin4tabP = cos4sin4tab;
+const int *cos1sin1tabP = cos1sin1tab;
+const int *twidTabOddP = twidTabOdd;
+const int *twidTabEvenP = twidTabEven;
+
+int AACTrigTabsBytes(void)
+{
+	return (int)(sizeof cos4sin4tab + sizeof cos1sin1tab + sizeof twidTabOdd + sizeof twidTabEven);
+}
+
+/* mem: AACTrigTabsBytes() bytes, int-aligned, kept until the next call: the
+ * tables are copied there and read from there. NULL: read from flash again. */
+void AACTrigTabsUse(void *mem)
+{
+	if (!mem) {
+		cos4sin4tabP = cos4sin4tab;
+		cos1sin1tabP = cos1sin1tab;
+		twidTabOddP = twidTabOdd;
+		twidTabEvenP = twidTabEven;
+		return;
+	}
+	int *p = (int *)mem;
+	memcpy(p, cos4sin4tab, sizeof cos4sin4tab);
+	cos4sin4tabP = p;
+	p += sizeof cos4sin4tab / sizeof *p;
+	memcpy(p, cos1sin1tab, sizeof cos1sin1tab);
+	cos1sin1tabP = p;
+	p += sizeof cos1sin1tab / sizeof *p;
+	memcpy(p, twidTabOdd, sizeof twidTabOdd);
+	twidTabOddP = p;
+	p += sizeof twidTabOdd / sizeof *p;
+	memcpy(p, twidTabEven, sizeof twidTabEven);
+	twidTabEvenP = p;
+}
 #pragma GCC diagnostic pop
