@@ -4995,3 +4995,163 @@ No new allocations: the session's heap is run 49-51's.
 **Still to do:** the message box (now 28 rows of map below it, not 56), the
 battle transitions' rows above/below (per-line effects reuse line 0's /
 159's registers), weather sprites (rain/snow cover 160 rows).
+
+### Run 52 on hardware (2026-11-28)
+- The overworld at 59 fps with `tears 0` most of the time; the view centred
+  ("cool"); "a bit cleaner".
+- **A hang leaving the Pokédex for the overworld** (boot log `HANG
+  stage=DISPATCH`, the watchdog).
+- **Bars flipping between blur and solid:** the intro's bike scene (its sky
+  at line 0), the Pokédex (its bobbing ▲/▼ arrows cross lines 0 / 159).
+- "some dma glitch lines" (colour not said). Windows at 37-38 fps in tall
+  frames (`draw` ~18 ms) with `shown unfinished` 99-168 and `tears` 56-85.
+
+### The host simulator (`tools/gba_host/video_sim`, `video_sim.sh`)
+The user asked for this kind of thing to be tested on the host first.
+`video_sim.c` compiles `gba_video.h` unchanged with stubs for the shell and
+Pico pieces, and runs core1's real loop against a virtual clock:
+- The panel: 351 lines × 23.85 µs, 8 scanline buffers; a line not filled in
+  time counts as red.
+- core0: frames on the audio clock with a 0.1% drift, so each run sweeps every
+  phase between the two clocks; the frame-start drain (`gba_ppu_sync`);
+  optional mid-frame drains; scanlines filled while it waits.
+- Costs: each PPU row (split by three yields), each scanline, each empty poll,
+  and the flash helpers (`GBA_VIDEO_SIM_COST`, nothing on the device).
+- Every drawn row carries a marker (frame id, row). So stale content (a tear
+  showing another frame), repeated rows, red lines, fps and hangs are checked
+  independently of `gba_video.h`'s own counters.
+- Scenarios: light / heavy overworld, mid-frame writes, Pokédex ↔ overworld,
+  a stall (3 frames at 700 µs a row), the intro.
+- `--ambient PREFIX` runs host shots through the bars' logic and counts how
+  often each bar changes its look.
+
+### What it found
+1. **The hang:** core0 waits at every frame start until core1 has drawn the
+   previous frame. Run 52's commit time check (`gba_pool_in_time`) could
+   refuse forever: a few slow frames pushed `row_us` past every window, so no
+   frame finished to bring it back down. `spike` reproduced it ("core0 has
+   waited 0.5 s", the front shown 65 times). **Fix:** the check only
+   delays, it never blocks. After the front's 3rd showing (one repeat) it
+   commits regardless, and one frame's average counts for at most 250 µs.
+2. **A race since run 46-47, the "other content at the bottom":** core1
+   tests `on_front` without the lock, then takes it in
+   `gba_pool_shared_ok`. A flip by the other core's scanout in between clears
+   `committed`, and `shared_ok` set it again. The NEXT frame then inherited
+   it and was flipped before any of its rows were drawn. Run 51 showed the
+   previous picture's top there; run 52 its repeated rows ("tears"). `heavy`
+   had 141 repeated rows in 20 s. **Fix:** an already-shown frame writes but
+   never commits. Since then every realistic scenario has 0 tears, 0 stale
+   lines and 0 red lines (`spike` too, apart from red lines from its own 700 µs
+   rows).
+3. With the race fixed, the time check matters little: without it, the same
+   fps and tears 0 except a few at Pokédex→overworld hidden under the reveal.
+   Kept (bounded); `GBA_POOL_TIME_CHECK 0` turns it off.
+4. **Bars:** the run 52 rule (the edge line exactly one colour, that frame)
+   changed look 10 / 18 times in 45 s of intro and 31 / 83 times in a
+   Pokédex session (top / bottom). Now it is solid if one colour covers ≥ 7/8 of the line
+   (`GBA_SOLID_COVER` 210/240), after 8 such frames in a row, back to the blur
+   after 30 without, with each change a 16-frame cross-fade
+   (`gba_video_bar` blends the 40 columns toward the solid colour). Result:
+   3 / 5 and 7 / 7 changes, all at scene cuts. Inside the Pokédex and the
+   bike scene the bars hold steady (both solid).
+
+### Run 53 (`build/gba_run53`)
+Run 52 plus the three fixes. Code slice 44,776 B (48 under GB's), state slice
+57,608 B. `video_sim.sh` PASS; host gate ALL PASS (cores/gba unchanged since
+run 52's).
+
+**On hardware, check:** Pokédex → overworld and back (no hang); battles, bag
+and menus in and out; the bike scene and the Pokédex (bars steady); the
+title's top bar (now solid too, its line is mostly one colour); `tears` in the
+heavy windows (expected 0); any red lines left (their colour and where).
+
+### Run 53 on hardware (2026-11-28)
+- No hang. Bars steady.
+- Overworld mostly 59 fps with `tears 0`. The heavy overworld scene stays
+  core1-bound at 37-39.5 fps (`draw` ~18 ms).
+- **Red lines "mostly in the overworld", sometimes white tearing lines.** The
+  user also asked: solid only if BOTH bars can be ("looks weird if top is
+  solid and bottom is blur").
+
+### Why red and white: flash code with the scan lock held
+- `spin_lock_blocking` masks interrupts on the calling core, and scanvideo's
+  feed IRQ is on core1 (`SCANVIDEO_FEED_IRQ_ON_CORE1 1`). Code under
+  `gba_scan_lock` that runs from flash can wait on an XIP cache miss behind
+  core0's flash (native code) and PSRAM (EWRAM, ROM) traffic, with the feed
+  IRQ held off. The scanline DMA then runs dry (white), or the line is
+  skipped (red).
+- Which code: `gba_video_frame_done` (moved to flash in run 51, the run the
+  red flashes started) and run 52's commit check (`gba_pool_shared_ok` +
+  `gba_pool_in_time`, called for each late row). Only tall frames have late
+  rows, so the overworld was hit most.
+- Everything else under the lock was already RAM (`crt_*`, `gba_pic_edge`,
+  scanvideo's begin/end, the audio ISR).
+- scanvideo hands out the line the panel needs next (`next_scanline_id`), so a
+  gap in the line numbers the scanout takes is a red line. Lines started but
+  finished late aren't counted.
+
+### Run 54 (`build/gba_run54`)
+- The locked parts in SRAM: `gba_pool_commit` (the commit, with the
+  on_front guard) and `gba_frame_done_locked`. The time check now runs before
+  the lock: unlocked reads, so the estimate may be a few lines off.
+- Room: `gba_apu_end_frame` (836 B: core0, once a frame) moved to flash.
+  Code slice 44,328 B, 496 under GB's.
+- `missed lines M` in the 5 s report: the red lines that window.
+- Bars: one state for both. Solid only while BOTH edge lines are one colour;
+  each bar keeps its own colour.
+- video_sim: a flash helper (`GBA_VIDEO_SIM_COST`) running with the scan lock
+  held now stops the run (exit 4), so this class of bug fails on the host.
+  The simulator and `gba_video.h` agree on missed lines (97 = 97 in `spike`).
+
+**On hardware, check:** red lines in the overworld (`missed lines` should be
+0 or near it); white lines (not counted: say if they're still there); the
+bars switch together; the heavy overworld scene's fps (unchanged; core1's
+PPU time is the next lever).
+
+**Room left for next:** 496 B. Candidates: `gba_video_rows` + the
+shared-band check (420 B, the late-row loop, unlocked) and the PPU's per-row
+`memset` calls (flash veneers, ~10 a row).
+
+## Parked 2026-11-28 (after run 54): read this first
+The user: "park but still getting glitch lines esp when exiting rooms".
+**Run 52 is committed (`eb2380d`, "10:9 pokemerald patches"). Runs 53-54 are
+staged, not committed:** `gba_video.h`, `gba_core.h`, `cores/gba/gba_apu.c`,
+`tools/gba_host/video_sim.c` / `video_sim.sh`, this doc. `GBA_TALL_VIEW 0` in
+`settings.h` still turns the taller picture and the game patches off.
+
+### Run 54 on hardware (2026-11-28)
+- Normal overworld: 59 fps, `missed lines` 0-3 a window, `tears` 0.
+- **Red lines are left at map loads** ("esp when exiting rooms"). The
+  windows that hold one: `missed lines` 74, 105, 119, 123, 224. The same
+  windows have slow frames (avg 20-24 ms, a worst of 34 ms), 2-6 sound
+  underruns, the VRAM log at 700-968/1024, and native/bios/dma time up
+  (map data decompressed and copied).
+- The heavy overworld scene: still 36-39 fps, `draw` ~18 ms (core1-bound).
+  Sometimes `tears` 2-61 there.
+- White lines: not mentioned separately this time.
+
+### Leads for the map-load red lines, most likely first
+1. **core1 in flash while core0 hammers flash/PSRAM.** A map load is
+   core0's heaviest QMI traffic: decompression, big copies, a full log.
+   core1 still runs flash code then, with interrupts on but slow on cache
+   misses: `gba_pool_frame_begin` (594 B), `gba_video_ambient` (728 B), the
+   late-row loop `gba_video_rows` + `gba_pool_shared_ok` (420 B), and ~10
+   flash `memset` calls a PPU row (the `__memset_veneer` in
+   `gba_ppu_draw_line` / `build_windows`). Room in the code slice: 496 B.
+   Before moving more to SRAM, **measure:** a byte core1 sets per phase
+   (flash helper / PPU row / idle), with `missed` broken down by it in the
+   report. That says which one it is.
+2. **The picture's geometry changes at a warp.** CB2 leaves CB2_Overworld for
+   the load (plain), then comes back (tall, with the reveal). Check the
+   plain↔tall flips and the reveal on the device and in `video_sim` (add a
+   "warp" scenario: tall → plain behind a fade with core0's mid-frame drains
+   → tall).
+3. **core0's own scanline filling during the load.** core0 fills lines only
+   while it waits; during the load it mostly doesn't wait, so core1 carries
+   the scanout alone.
+
+### Still to do after that
+The heavy overworld scene's PPU time (`tools/gba_host/ppu_m33` on a save
+there: what is 85 µs a row?), the message box (28 rows of map below it),
+battle transitions' rows above / below, weather sprites, the reveal's fade
+option.

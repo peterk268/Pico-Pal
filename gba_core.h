@@ -859,7 +859,7 @@ static uint32_t gba_t_win GBA_BSS(gba_t_win), gba_t_frames GBA_BSS(gba_t_frames)
                 gba_t_skip GBA_BSS(gba_t_skip), gba_t_late GBA_BSS(gba_t_late);
 // the frame pool (gba_video.h): late flips and tears at the window's start;
 // core1's drawing cycles then, and core0's waits for core1 this window
-static uint32_t gba_t_lflip GBA_BSS(gba_t_lflip), gba_t_tears GBA_BSS(gba_t_tears),
+static uint32_t gba_t_lflip GBA_BSS(gba_t_lflip), gba_t_tears GBA_BSS(gba_t_tears), gba_t_missed GBA_BSS(gba_t_missed),
                 gba_t_draw GBA_BSS(gba_t_draw), gba_t_wait GBA_BSS(gba_t_wait);
 // Run 48's measurements (docs/gba-emerald.md §19): the VRAM log's fullest
 // (entries, taken as each frame starts: what the last VBlank logged) and its
@@ -1021,9 +1021,10 @@ static void gba_core_run_frame(void)
 			// meanwhile), core0's wait for it a frame, and the pool's late flips / tears
 			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
 			const uint32_t draw = gba_vid.core1_cyc + gba_vid.conv_cyc - gba_vid.scan_cyc_in;
-			printf(" | draw %lu wait %lu us | shown unfinished %lu, tears %lu", (unsigned long)((draw - gba_t_draw) / mhz / (fl ? fl : 1u)),
+			printf(" | draw %lu wait %lu us | shown unfinished %lu, tears %lu, missed lines %lu", (unsigned long)((draw - gba_t_draw) / mhz / (fl ? fl : 1u)),
 			       (unsigned long)(gba_t_wait / mhz / gba_t_frames), (unsigned long)(gba_vid.late_flips - gba_t_lflip),
-			       (unsigned long)(gba_vid.tears - gba_t_tears));
+			       (unsigned long)(gba_vid.tears - gba_t_tears), (unsigned long)(gba_vid.missed - gba_t_missed));
+			gba_t_missed = gba_vid.missed;
 			gba_t_draw = draw;
 			gba_t_wait = 0;
 		}
@@ -1445,6 +1446,7 @@ static bool gba_session_start(bool restarting)
 	gba_t_late = gba_audio_late;
 	gba_t_lflip = gba_vid.late_flips;
 	gba_t_tears = gba_vid.tears;
+	gba_t_missed = gba_vid.missed;
 	gba_t_draw = gba_vid.core1_cyc + gba_vid.conv_cyc - gba_vid.scan_cyc_in;
 	gba_t_wait = 0;
 	gba_t_logmax = 0;

@@ -234,7 +234,10 @@ void GBA_HOT(gba_apu_sync)(gba_t *g) {
 	}
 }
 
-void GBA_HOT(gba_apu_end_frame)(gba_t *g) {
+/* (flash, not the code slice: core0, once a frame -- its loop stays in the XIP
+ * cache once it runs. The slice's room went to core1's code that runs with the
+ * scan lock held, which must never touch flash: gba_video.h, run 54) */
+void gba_apu_end_frame(gba_t *g) {
 	GBA_PROF_BEGIN(GBA_PROF_APU);
 	advance(g, GBA_FRAME_CYCLES);
 	while (A.out_pos < A.spf) emit(g);  /* rounding guard */
