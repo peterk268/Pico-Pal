@@ -241,6 +241,33 @@ static inline tlsf_t sfe_owning_heap(void *ptr)
     return _mem_heap;
 }
 
+// LOCAL CHANGE RP2350-GBC: SRAM bytes in use (block sizes, what
+// sfe_mem_sram_used() sums with its O(blocks) walk), kept as blocks come and
+// go, and the most since sfe_mem_sram_peak_reset(): how far a session really
+// dips into the SRAM it leaves free (the GBA core's GBA_SRAM_RESERVE). Only
+// what goes through sfe_mem_malloc/realloc/free. Same thread rules as TLSF.
+static size_t _sram_in_use, _sram_peak;
+static inline bool sfe_is_sram(const void *p)
+{
+    return p && (((uintptr_t)p) & 0xFF000000u) == 0x20000000u;
+}
+static inline void sfe_sram_count_in(void *p)
+{
+    if (!sfe_is_sram(p))
+        return;
+    _sram_in_use += tlsf_block_size(p);
+    if (_sram_in_use > _sram_peak)
+        _sram_peak = _sram_in_use;
+}
+static inline void sfe_sram_count_out(void *p)
+{
+    if (sfe_is_sram(p))
+        _sram_in_use -= tlsf_block_size(p);
+}
+size_t sfe_mem_sram_in_use(void) { return _sram_in_use; }
+size_t sfe_mem_sram_peak(void) { return _sram_peak; }
+void sfe_mem_sram_peak_reset(void) { _sram_peak = _sram_in_use; }
+
 // SRAM first, PSRAM only once SRAM genuinely cannot satisfy the request. With
 // one shared TLSF this was NOT what happened -- see the _mem_psram_heap comment.
 void *sfe_mem_malloc(size_t size)
@@ -248,7 +275,9 @@ void *sfe_mem_malloc(size_t size)
     if (!sfe_pico_alloc_init() || !_mem_heap)
         return NULL;
     void *ptr = tlsf_malloc(_mem_heap, size);
-    if (!ptr && _mem_psram_heap)
+    if (ptr)
+        sfe_sram_count_in(ptr);
+    else if (_mem_psram_heap)
         ptr = tlsf_malloc(_mem_psram_heap, size);
     return ptr;
 }
@@ -268,6 +297,7 @@ void sfe_mem_free(void *ptr)
 {
     if (!sfe_pico_alloc_init() || !_mem_heap || !ptr)
         return;
+    sfe_sram_count_out(ptr);
     tlsf_free(sfe_owning_heap(ptr), ptr);
 }
 
@@ -284,9 +314,14 @@ void *sfe_mem_realloc(void *ptr, size_t size)
     }
 
     tlsf_t owner = sfe_owning_heap(ptr);
+    const size_t was = sfe_is_sram(ptr) ? tlsf_block_size(ptr) : 0;
     void *p = tlsf_realloc(owner, ptr, size);
     if (p)
+    {
+        _sram_in_use -= was;   // (the block as it was, then as it is: in place or moved within SRAM)
+        sfe_sram_count_in(p);
         return p;
+    }
 
     // The owning instance can't grow it in place and has no block big enough.
     // Fall back to the OTHER instance by hand -- tlsf_realloc() cannot move a

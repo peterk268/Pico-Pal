@@ -75,6 +75,8 @@ extern char __game_code_start__[], __game_code_end__[], __game_code_source__[];
 extern char __game_core_start__[], __game_core_end__[], __game_bss_end__[];
 extern char __game_core_gba_start__[], __game_core_gba_end__[], __game_core_gba_source__[];
 extern char __game_bss_gba_start__[], __game_bss_gba_end__[];
+// The scratch banks' linked contents end here (empty today: their pages go to EWRAM)
+extern char __scratch_x_end__[], __scratch_y_end__[];
 
 // The machine's two biggest hot structs, in the core's state slice (GBA_BSS)
 static gba_t gba_gs GBA_BSS(gba_gs);
@@ -111,7 +113,10 @@ static const uint8_t gba_ewram_hot[GBA_EWRAM_PAGES] = {
 	46, 45, 44, 43, 42, 41, 49, 51, 12, 11, 17, 22, 18, 13, 54, 53,
 	52, 20, 19, 21, 29, 35, 63, 62, 61, 31, 30, 27, 26, 25, 24, 23,
 };
-#define GBA_SRAM_RESERVE (12u * 1024u)   // left free for the firmware (printf, USB, saves...)
+// Left free for the firmware (printf, USB, saves...). Was 12 KB; run 48
+// measured what a session takes on top of its set-up use: +1,584 B playing,
+// +4,040 B after an in-game save, a screenshot and a save state. 6 KB = 1.5x.
+#define GBA_SRAM_RESERVE (6u * 1024u)
 
 // The main PSRAM pool (never SRAM), else whatever malloc finds.
 static void *gba_psram_alloc(size_t n)
@@ -440,28 +445,33 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	}
 	gba_defer = calloc(1, sizeof(gba_ppu_defer_t));   // core1's line captures + core0's back copies / log
 	if (gba_defer) gba_defer->external = 1;
-	const bool frame_ok = gba_frame_alloc(0, false);
-	// The second frame (tear-free picture) before EWRAM: it must be SRAM (the
-	// scanout reads a frame ~2.7 times over), and EWRAM barely notices the
-	// pages it costs (90% of EWRAM accesses are in its 4 hottest pages). No
-	// room in SRAM: one frame, and the picture tears.
-	if (!gba_frame_alloc(1, true)) memcpy(gba_fb_rows[1], gba_fb_rows[0], sizeof gba_fb_rows[0]);
+	// The frames' band pool (gba_video.h, the frames) before EWRAM: it must be
+	// SRAM (the scanout reads a frame ~2.7 times over), and EWRAM barely
+	// notices the pages it costs (90% of EWRAM accesses are in its 4 hottest
+	// pages, which the scratch banks now give it anyway).
+	const bool frame_ok = gba_pool_alloc(GBA_SRAM_RESERVE);
 	gba_memory_t mem;
 	memset(&mem, 0, sizeof mem);
 	uint64_t seen = 0;
 	bool ew_ok = true;
 	// The game region's parts no GBA slice uses: the games path's shared code
 	// (the ROM loader: gba_machine_free copies it back in), and what the other
-	// cores' bigger slices leave after GBA's code and state. Whole pages from
-	// each take the hottest pages first.
-	struct { uint8_t *lo, *hi; } span[3] = {
+	// cores' bigger slices leave after GBA's code and state. Then the two
+	// scratch banks (SRAM8/9, 4 KB each: one page each), past whatever the
+	// linker put in them -- nothing today; HDMI's ISR code (~2 KB, scratch X)
+	// when it is back, and that bank then has no whole page to give. Whole
+	// pages from each take the hottest pages first; none of it is heap.
+	enum { GBA_SPAN_SCRATCH = 3, GBA_SPANS = 5 };
+	struct { uint8_t *lo, *hi; } span[GBA_SPANS] = {
 		{ (uint8_t *)__game_ram_start__, (uint8_t *)__game_core_start__ },
 		{ (uint8_t *)__game_core_gba_end__, (uint8_t *)__game_core_end__ },
 		{ (uint8_t *)__game_bss_gba_end__, (uint8_t *)__game_bss_end__ },
+		{ (uint8_t *)__scratch_x_end__, (uint8_t *)SRAM_SCRATCH_Y_BASE },
+		{ (uint8_t *)__scratch_y_end__, (uint8_t *)SRAM_END },
 	};
 	uint32_t scrap_len = 0, ew_short = 0;   // ew_short: bytes the first page that missed SRAM was short of
-	int region_pages = 0;
-	for (int s = 0; s < 3; s++) {
+	int region_pages = 0, scratch_pages = 0;
+	for (int s = 0; s < GBA_SPANS; s++) {
 		span[s].lo = (uint8_t *)(((uintptr_t)span[s].lo + 31u) & ~(uintptr_t)31u);
 		if (span[s].lo >= span[s].hi) {
 			span[s].hi = span[s].lo;
@@ -469,7 +479,9 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 		}
 		const uint32_t len = (uint32_t)(span[s].hi - span[s].lo), rest = len % GBA_EWRAM_PAGE;
 		span[s].hi -= rest;   // whole pages only
-		if (bench && rest >= 256u && sfe_mem_sram_add_region(span[s].hi, rest)) scrap_len += rest;
+		// (a scratch bank's scrap never goes to the heap: that would be for good)
+		if (bench && s < GBA_SPAN_SCRATCH && rest >= 256u && sfe_mem_sram_add_region(span[s].hi, rest))
+			scrap_len += rest;
 	}
 	gba_used_shared_code = span[0].hi > span[0].lo;
 	gba_ew_sram = 0;
@@ -480,11 +492,12 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 		uint8_t *p = NULL;
 		const uint32_t sram_free = (uint32_t)(sfe_mem_sram_size() - sfe_mem_sram_used());
 		int s = 0;
-		while (s < 3 && span[s].lo == span[s].hi) s++;
-		if (s < 3) {
+		while (s < GBA_SPANS && span[s].lo == span[s].hi) s++;
+		if (s < GBA_SPANS) {
 			p = span[s].lo;
 			span[s].lo += GBA_EWRAM_PAGE;
-			region_pages++;
+			if (s < GBA_SPAN_SCRATCH) region_pages++;
+			else scratch_pages++;
 		} else {
 			if (sram_free >= GBA_EWRAM_PAGE + GBA_SRAM_RESERVE) p = malloc(GBA_EWRAM_PAGE);
 			else if (!ew_short) ew_short = GBA_EWRAM_PAGE + GBA_SRAM_RESERVE - sram_free;
@@ -534,7 +547,7 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 	mem.flash = gba_save;
 	mem.vram = gba_vram;
 	mem.bios = gba_bios;
-	mem.frame_rows = gba_fb_rows[0];
+	mem.frame_rows = gba_vid.rows[0];
 	gba_set_memory(g, &mem);
 	gba_set_rom_map(g, &gba_map);
 	gba_reset(g, NULL, 16u << 20);
@@ -554,26 +567,24 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 		gba_enter = (void (*)(gba_rec_ctx_t *, uint32_t))(gba_rt_entry(pp, slot, GBA_RT_ENTER) | 1);
 		gba_rt_init(&gba_rt, g, slot, &gba_ctx_s, a, gba_exec);
 	}
-	int bands_sram = 0;   // of both frames' 2 x GBA_FB_BANDS; one frame: the second's are the first's, not counted again
-	const int n_frames = gba_fb_rows[1][0] != gba_fb_rows[0][0] ? 2 : 1;
-	for (int f = 0; f < n_frames; f++)
-		for (uint32_t b = 0; b < GBA_FB_BANDS; b++) bands_sram += gba_in_sram(gba_fb_rows[f][b * GBA_FB_BAND]);
-	GBA_INFO("SRAM holes before the machine: %s KB | deferred PPU (%u B) in %s, VRAM in %s, frame bands in SRAM %d/%u\n",
+	GBA_INFO("SRAM holes before the machine: %s KB | deferred PPU (%u B) in %s, VRAM in %s, frame pool %u bands"
+	         " (%u spare rows, %u drawn after line 159 is in) in SRAM\n",
 	         holes, (unsigned)sizeof(gba_ppu_defer_t), gba_in_sram(gba_defer) ? "SRAM" : "PSRAM",
-	         gba_in_sram(g->vram) ? "SRAM" : "PSRAM", bands_sram, (unsigned)(2 * GBA_FB_BANDS));
+	         gba_in_sram(g->vram) ? "SRAM" : "PSRAM", (unsigned)gba_vid.nbands, (unsigned)(gba_vid.spare * GBA_FB_BAND),
+	         (unsigned)(GBA_FB_H - gba_vid.spare * GBA_FB_BAND));
 	GBA_INFO("SRAM after the machine: %lu KB used of %lu, %lu B free (reserve %lu), largest free block %lu KB | "
-	         "EWRAM pages in unused game-region space %d, its scraps to the heap %lu B | next EWRAM page %lu B short"
+	         "EWRAM pages in unused game-region space %d + scratch banks %d, scraps to the heap %lu B | next EWRAM page %lu B short"
 	         " | VRAM stash for the UI %s\n",
 	         (unsigned long)(sfe_mem_sram_used() / 1024), (unsigned long)(sfe_mem_sram_size() / 1024),
 	         (unsigned long)(sfe_mem_sram_size() - sfe_mem_sram_used()), (unsigned long)GBA_SRAM_RESERVE,
-	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024), region_pages, (unsigned long)scrap_len,
+	         (unsigned long)(sfe_mem_sram_max_free_size() / 1024), region_pages, scratch_pages, (unsigned long)scrap_len,
 	         (unsigned long)ew_short, bench ? "(bench: none)" : gba_vram_stash ? "in PSRAM" : "MISSING");
 	snprintf(gba_load_msg, sizeof gba_load_msg,
-	         "%s | gba_t %s (%u B), ctx %s, EWRAM %d/64 pages SRAM (hottest first), %s %s | ROM %d chunks PSRAM (%lu KB) + %d flash (%lu KB)",
+	         "%s | gba_t %s (%u B), ctx %s, EWRAM %d/64 pages SRAM (hottest first), frames %ux%u in %u bands SRAM"
+	         " | ROM %d chunks PSRAM (%lu KB) + %d flash (%lu KB)",
 	         gba_load_st.rom_name, gba_in_sram(g) ? "SRAM" : "PSRAM", (unsigned)sizeof(gba_t),
-	         gba_in_sram(&gba_ctx_s) ? "SRAM" : "PSRAM", gba_ew_sram,
-	         n_frames == 2 ? "2 frames (tear-free)" : "1 frame (no SRAM for a 2nd: it tears)",
-	         gba_in_sram(gba_fb_rows[0][0]) ? "SRAM" : "PSRAM", gba_load_st.n_psram,
+	         gba_in_sram(&gba_ctx_s) ? "SRAM" : "PSRAM", gba_ew_sram, (unsigned)GBA_W, (unsigned)GBA_FB_H,
+	         (unsigned)gba_vid.nbands, gba_load_st.n_psram,
 	         (unsigned long)gba_load_st.kb_psram, gba_load_st.n_flash, (unsigned long)gba_load_st.kb_flash);
 	gba_g = g;
 
@@ -596,15 +607,7 @@ static void gba_machine_free(void)
 		gba_ew_page[i] = NULL;
 	}
 	gba_ew_malloced = 0;
-	uint16_t *band0[GBA_FB_BANDS];   // a frame's bands; one frame: [1] is [0]
-	for (uint32_t b = 0; b < GBA_FB_BANDS; b++) band0[b] = gba_fb_rows[0][b * GBA_FB_BAND];
-	for (int f = 1; f >= 0; f--) {
-		for (uint32_t b = 0; b < GBA_FB_BANDS; b++) {
-			uint16_t *band = gba_fb_rows[f][b * GBA_FB_BAND];
-			if (band && (f == 0 || band != band0[b])) free(band);
-		}
-	}
-	memset(gba_fb_rows, 0, sizeof gba_fb_rows);
+	gba_pool_free();
 	if (gba_defer && gba_defer->stage) psram_free(gba_defer->stage);
 	free(gba_defer);
 	gba_defer = NULL;
@@ -839,6 +842,16 @@ static bool gba_session_on;     // a session started (and isn't over): session_e
 static uint32_t gba_t_win GBA_BSS(gba_t_win), gba_t_frames GBA_BSS(gba_t_frames), gba_t_sum GBA_BSS(gba_t_sum),
                 gba_t_max GBA_BSS(gba_t_max), gba_t_flips GBA_BSS(gba_t_flips), gba_t_rep GBA_BSS(gba_t_rep),
                 gba_t_skip GBA_BSS(gba_t_skip), gba_t_late GBA_BSS(gba_t_late);
+// the frame pool (gba_video.h): late flips and tears at the window's start;
+// core1's drawing cycles then, and core0's waits for core1 this window
+static uint32_t gba_t_lflip GBA_BSS(gba_t_lflip), gba_t_tears GBA_BSS(gba_t_tears),
+                gba_t_draw GBA_BSS(gba_t_draw), gba_t_wait GBA_BSS(gba_t_wait);
+// Run 48's measurements (docs/gba-emerald.md §19): the VRAM log's fullest
+// (entries, taken as each frame starts: what the last VBlank logged) and its
+// overflows at the window's start; SRAM in use once the session was set up
+// (its peak since then = what GBA_SRAM_RESERVE really has to cover)
+static uint32_t gba_t_logmax GBA_BSS(gba_t_logmax), gba_t_over GBA_BSS(gba_t_over),
+                gba_t_sram0 GBA_BSS(gba_t_sram0);
 #if ENABLE_ESP
 static uint32_t gba_t_ring_min GBA_BSS(gba_t_ring_min);   // lowest BT ring fill this window + 1 (0: no reading)
 #endif
@@ -929,10 +942,12 @@ static void gba_core_run_frame(void)
 	const uint32_t ent0 = (uint32_t)gba_rt.st.entries, int0 = (uint32_t)gba_rt.st.exits[REC_EX_INTERP],
 	               slw0 = (uint32_t)gba_rt.st.slow, mis0 = (uint32_t)gba_rt.st.exits[REC_EX_MISS];
 #endif
+	if (gba_defer->log_n > gba_t_logmax) gba_t_logmax = gba_defer->log_n;   // (applied at this frame's line 0)
 	const uint32_t t0 = time_us_32();
 	gba_run_frame(g);
 #if GBA_PROFILE
 	(void)gba_prof_switch(GBA_PROF_SCHED);   // the frame's tail
+	gba_t_wait += gba_prof[GBA_PROF_WAIT].cyc;   // core0 waiting for core1's lines (drawn meanwhile: scanlines)
 #endif
 	gba_mp2k_step(g);
 	const uint32_t dt = time_us_32() - t0;
@@ -979,6 +994,27 @@ static void gba_core_run_frame(void)
 		       (unsigned long)(fl * 10000u / ms % 10u), (unsigned long)(gba_vid.repeats - gba_t_rep),
 		       (unsigned long)(gba_defer->skipped - gba_t_skip), (unsigned long)(gba_t_sum / gba_t_frames),
 		       (unsigned long)gba_t_max, (unsigned long)(gba_audio_late - gba_t_late));
+#if GBA_PROFILE
+		{
+			// core1 drawing a shown frame (rows + RGB565, minus the scanlines it fed
+			// meanwhile), core0's wait for it a frame, and the pool's late flips / tears
+			const uint32_t mhz = clock_get_hz(clk_sys) / 1000000u;
+			const uint32_t draw = gba_vid.core1_cyc + gba_vid.conv_cyc - gba_vid.scan_cyc_in;
+			printf(" | draw %lu wait %lu us | shown unfinished %lu, tears %lu", (unsigned long)((draw - gba_t_draw) / mhz / (fl ? fl : 1u)),
+			       (unsigned long)(gba_t_wait / mhz / gba_t_frames), (unsigned long)(gba_vid.late_flips - gba_t_lflip),
+			       (unsigned long)(gba_vid.tears - gba_t_tears));
+			gba_t_draw = draw;
+			gba_t_wait = 0;
+		}
+#endif
+		gba_t_lflip = gba_vid.late_flips;
+		gba_t_tears = gba_vid.tears;
+		// the VRAM log's fullest and overflows this window; the session's SRAM peak over its set-up use
+		printf(" | log %lu/%u over %lu | sram +%lu", (unsigned long)gba_t_logmax, (unsigned)GBA_PPU_LOG_MAX,
+		       (unsigned long)(gba_defer->overflows - gba_t_over),
+		       (unsigned long)(sfe_mem_sram_peak() - gba_t_sram0));
+		gba_t_logmax = 0;
+		gba_t_over = gba_defer->overflows;
 		if (gba_mp2k) printf(" | music %lu us", (unsigned long)(gba_t_mp2k / gba_t_frames));   // the HLE mixer, a frame
 		// frames the game's own mixer was stubbed (gba_mix.c): every frame while the HLE plays
 		if (gba_mp2k) printf(" stub %lu", (unsigned long)(gba_mix_runs() - gba_t_mix));
@@ -1385,9 +1421,19 @@ static bool gba_session_start(bool restarting)
 	gba_t_rep = gba_vid.repeats;
 	gba_t_skip = gba_defer->skipped;
 	gba_t_late = gba_audio_late;
+	gba_t_lflip = gba_vid.late_flips;
+	gba_t_tears = gba_vid.tears;
+	gba_t_draw = gba_vid.core1_cyc + gba_vid.conv_cyc - gba_vid.scan_cyc_in;
+	gba_t_wait = 0;
+	gba_t_logmax = 0;
+	gba_t_over = gba_defer->overflows;
 #if GBA_PROFILE
 	gba_worst_begin();
 #endif
+	// (last: SRAM taken from here on is what the reserve covers -- the menu,
+	// saves, screenshots, the clock...)
+	gba_t_sram0 = (uint32_t)sfe_mem_sram_in_use();
+	sfe_mem_sram_peak_reset();
 #endif
 	return true;
 }
@@ -1397,6 +1443,10 @@ static bool gba_session_start(bool restarting)
 static void gba_core_session_end(void)
 {
 	if (!gba_session_on) return;
+#if GBA_TIMING
+	printf("[GBA] session: SRAM peak +%lu B over its set-up use (reserve %lu)\n",
+	       (unsigned long)(sfe_mem_sram_peak() - gba_t_sram0), (unsigned long)GBA_SRAM_RESERVE);
+#endif
 	gba_session_on = false;
 	shutdown_lcd(false, false);   // core1 parked: off the frames before they go
 	if (gba_ui_lent) gba_core_ui_end();

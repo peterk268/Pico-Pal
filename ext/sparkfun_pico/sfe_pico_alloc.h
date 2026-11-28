@@ -48,6 +48,10 @@ extern "C"
     // Per-pool breakdown: on-chip SRAM vs external PSRAM.
     size_t sfe_mem_sram_size(void);
     size_t sfe_mem_sram_used(void);
+    // LOCAL CHANGE RP2350-GBC: SRAM in use without a walk, and its peak since a reset
+    size_t sfe_mem_sram_in_use(void);
+    size_t sfe_mem_sram_peak(void);
+    void sfe_mem_sram_peak_reset(void);
     // Add an on-chip SRAM region to the SRAM heap for the rest of the boot.
     bool sfe_mem_sram_add_region(void *mem, size_t bytes);
     size_t sfe_mem_psram_size(void);

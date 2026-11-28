@@ -4436,3 +4436,223 @@ above the reserve = ~24.9 KB the frames can take first. The 13-band pool
 (+14,880 B) fits and leaves 2 heap pages, i.e. EWRAM back at 3/64 as in runs
 21–44. The 14-band pool (+27,840 B) doesn't fit without the LVGL lever, and
 would leave EWRAM at 1/64.
+
+### Run 46 (`build/gba_run46`): the band pool, 216-row frames
+The user picked 13 bands (2026-11-28: "ok lets do it"). The picture still
+shows rows 0–159; rows 160–215 are drawn but not shown, so this run tests the
+pool's flips and core1's cost of the taller frame, not the view.
+- **The pool (`gba_video.h`, "the frames"):** frames of 216 rows (8 bands of
+  27) share 13 bands (14 only if 2 EWRAM heap pages still fit after it). The
+  frame being drawn takes the 5 bands the shown one doesn't hold (rows
+  0–134), then the shown one's top 3 bands (its rows 0–80) for its rows
+  135–215. Those it writes only (a) once every line of the frame is
+  captured, and (b) in the shown frame's last pass once the scanout is 8
+  lines past the band (36 lines a band), or between pictures after that
+  pass, or once it is itself on screen. The first such write commits: the
+  next picture edge flips to it, finished or not. Core1 then draws the rest
+  ahead of the scanout; a line that reads an undrawn row counts as a tear.
+- **Rows 160–215:** drawn from line 159's capture (affine reference points
+  stepped by PB/PD a row) before line 159 is marked drawn, so core0 can't
+  apply the next frame's video writes under them. `cores/gba` is untouched
+  (host gate unaffected); the front end calls `gba_ppu_draw_line` itself.
+- **The cost to expect:** core0's next frame waits for those late rows, and
+  they can't start before the shown frame's last pass reaches ~oy 44. So
+  core0's next frame starts ≥ ~14 ms after a flip instead of ~7–10. Heavy
+  frames have less room before a repeat (lines 0–159 within ~15 ms of core0
+  work instead of ~26). The overworld (7–11 ms) should be fine.
+- **Memory:** row tables (2 × 216 pointers) moved from the state slice to
+  the heap: state slice 57,048 B (1,176 free, was 8). Code slice 44,424 B
+  (400 under GB's budget; -O3 fully unrolled the band loops, now kept
+  rolled). Every new core1 function calls only SRAM code (checked in the
+  disassembly). Runtime blob byte-identical: no setup screen.
+- **For the taller view later:** sprites with y ≥ 160 are treated as
+  wrapped (`render_objs`: `sy - 256`, and the candidate filter drops them),
+  and the window tests wrap at 160 (`in_range(..., 160)`). Both need a tall
+  mode before rows 160–215 can show NPCs and windows correctly.
+- **Report (5 s line):** `| draw D wait W us | shown unfinished U, tears T`:
+  core1's drawing per shown frame (rows + RGB565, minus the scanlines it fed
+  meanwhile), core0's wait for core1 per frame, frames flipped before their
+  last rows were drawn, picture lines that showed an undrawn row.
+- **A/B:** `build/gba_run46/below0` = the same with rows 160–215 not drawn
+  (`GBA_DRAW_BELOW 0`): the difference in `draw` is their core1 cost.
+
+**On hardware, check:**
+1. Launch log: `frame pool 13 bands (135 spare rows, 81 drawn after line 159
+   is in)`, EWRAM 3/64, `frames 240x216 in 13 bands`.
+2. Overworld, intro, a battle: fps vs run 45 (59.5–59.7 overworld), `tears
+   0`, no glitches in the picture's bottom ~25 rows (rows 135–159 are the
+   late ones).
+3. `draw` and `wait` with run 46 vs `below0`.
+4. In-game menu open/close, an in-game save, Restart Game: picture comes
+   back clean (core0 draws while core1 is away, then core1 flips at its
+   first picture edge).
+
+**Run 46 on hardware (2026-11-28): rebooted after a wild Pokémon's Roar
+ended the battle.** Before that it played: tears 0 in every window,
+overworld 59.3–59.5 fps with `draw` 10.4–11.3 ms and `wait` 3–33 us, intro and
+battle windows 45.9–48.6 fps with `draw` 12.7–15.6 ms, and "shown unfinished"
+46–216 frames a window. The launch log was as predicted: 13 bands, 135 spare
+rows, EWRAM 3/64, 12,456 B free.
+
+**Cause (from the code; the boot log's reason not seen yet): a deadlock.**
+core1 holds rows 135–159 until line 159 is captured. A write to video
+memory mid-frame makes core0 wait (`gba_video_write`'s `ppu_drain`) until
+every line captured so far is drawn. A write while core0 is between lines
+135 and 158 means each core waits for the other; the watchdog then resets.
+Emerald "hardly ever" writes mid-frame, but map loads (leaving a battle)
+decompress into VRAM from the main loop, which runs into the visible lines.
+
+### Run 47 (`build/gba_run47`, `/below0`): the deadlock fix
+- `gba_video_c0_wait` (core0's wait hook, only `ppu_drain` calls it) stores
+  the `cap_seq` it waits on in `gba_vid.c0_wait_cap`. core1 treats
+  `c0_wait_cap == cap` like "line 159 is in" and draws on (the beam rule
+  still applies, and that wait is bounded). The rest of such a frame may come
+  late; that shows as tears.
+- Sizes: code slice 44,448 B (376 under GB), state slice 57,056 B.
+- `build/gba_run46/RP2350_GBC.uf2` was overwritten with this build by
+  mistake; `gba_run46/below0` is still run 46's.
+
+**On hardware, check:** run 46's list, plus leaving battles (Roar, running,
+winning) and doors/warps, which load maps. `/settings/boot_log.txt` would say
+whether run 46's reset was the watchdog (this deadlock) or a FAULT.
+
+**Run 46's reset was the watchdog:** the boot log has `2026-11-28 13:18:04
+HANG stage=DISPATCH (21)`, not a FAULT. That fits the deadlock.
+
+### 13 or 14 bands (2026-11-28)
+The user asked whether to rethink the 13 bands after the deadlock, and
+offered the LVGL pool down to 9 KB for 14 bands plus EWRAM's pages.
+- **14 bands are the sounder design.** With 162 spare rows every real line
+  (0–159) lands in a spare band and is drawn the moment it is captured, as
+  before run 46. Only the 54 rows below wait for the scanout, and they are
+  drawn after line 159 is in by definition, so core1 never waits on core0:
+  the deadlock class can't happen, and heavy frames lose less (54 late rows,
+  not 81, and no real line held back). 13 bands work with run 47's fix, but
+  depend on it.
+- **The 14th band costs 12,960 B.** Run 46 left 168 B above the 12 KB reserve
+  and 2 EWRAM heap pages (8 KB). LVGL 16 → 9 KB gives 7,168 B: 14 bands fit,
+  but EWRAM falls to 1/64. Keeping 3/64 needs ~5.6 KB more: the VRAM log
+  halved (4 KB) plus the reserve 12 → 10 KB (2 KB), 520 B to spare.
+- **None of the three cuts has a current number.** The 6.8 KB LVGL peak is
+  from 2026-06-10 (before Photos, the Settings app, the Music library); 16 KB
+  also covered two screens fading together, and running out halts
+  (`LV_ASSERT_HANDLER while(1)`, then the watchdog). VRAM-log overflows were
+  27–188 a window before run 35 and aren't printed since; with the pool,
+  core1 finishes a frame later, so more VBlank writes are logged. What the
+  12 KB reserve really covers was never measured.
+- **Decided ("lets do it"): measure first (run 48), then 14 bands (run 49).**
+
+### Run 48 (`build/gba_run48`): measurements on run 47
+- **LVGL pool:** `LV_MEM_PEAK_DEBUG 1` (gpu.h), now printing each new LOW of
+  free memory: `[lvmem] low: F of 16384 B free = needs N | biggest free B,
+  max_used M, K blocks, frag P%`. N includes TLSF's control block and every
+  header, unlike `max_used`: a smaller pool must hold N plus a margin.
+- **VRAM log:** `| log L/1024 over O`: the fullest the log got this window
+  (taken as each frame starts, i.e. what the last VBlank logged) and its
+  overflows.
+- **The reserve:** `sfe_pico_alloc.c` now counts SRAM in use as blocks come
+  and go (`sfe_mem_sram_in_use`, `sfe_mem_sram_peak`, `_peak_reset`; no
+  walk). The session resets the peak once set up; `| sram +S` and a
+  `[GBA] session: SRAM peak +S B` line at the end show how far the session
+  dipped into the 12 KB it leaves free.
+- Otherwise run 47 (13 bands, the deadlock fix, rows 160–215 drawn).
+
+**On hardware:** keep the serial log open from boot. Walk every screen
+(home with wallpaper + idle fade, Music lists and Now Playing, Photos, every
+Settings page, alarm, steps, cart apps, ROM picker), with the screen fades
+between them. Then play Emerald: walk, doors, a battle and leave it, open
+the in-game menu, save in game, take a screenshot, a save state, then quit
+to the picker. The last `[lvmem] low` line is the LVGL number; `log`, `over`
+and `sram +` come from the GBA windows and the session line.
+
+**Run 48 on hardware (2026-11-28): the numbers.**
+- **LVGL pool: stays 16 KB.** `needs` (16,384 minus the lowest free) per
+  screen: home ~6.4–6.5 KB, two other screens ~9.0–9.2 KB, G-meter 10.4 KB
+  (frag 14%), **Music Now Playing 12.9 KB (303 blocks)**. 9 KB would halt. The
+  user dropped the idea ("some went as high as 12KB").
+- **VRAM log: stays 1,024.** Fullest per window: 200–714, and **1024/1024
+  once** (a battle window). Overflows: 2 in the boot window, 2 in one other.
+  Halving it would overflow often, and each overflow waits for core1.
+- **The 12 KB reserve is 3× what's used:** session peak **+4,040 B** over the
+  set-up use (an in-game save, a screenshot and a save state); play alone
+  +1,584 B.
+- **Run 47's fix held:** no hang through battles. The escape hatch fired once:
+  **39 tears in the boot window** (CONTINUE: core0 waited on core1
+  mid-frame). Every other window had 0.
+- `draw` (216 rows): overworld 8.9–9.4 ms, battle windows 13.8–15.2 ms at
+  48–56 fps (core1-bound). The taller view needs rows 160–215 only in the
+  overworld, so battles can skip them.
+- Separately, one window had 15 underruns at 55.8 fps: 43 slow frames
+  averaging 27 ms, worst 52.7 ms with **36 ms in the interpreter**. That's a
+  scene running uncached/untranslated code, not the pool. Not looked into yet.
+
+**What that leaves for the 14th band (12,960 B):** the reserve cut to 6 KB
+gives 6,144 B. The rest comes out of EWRAM's 2 heap pages, so EWRAM goes to
+1/64 (7,672 B free after 14 bands, under 6 KB + a page). **Packing:** with
+27-row bands the 14th finds no 13 KB hole (the leftovers are ~11, 10 and 9
+KB), so bands must be smaller: 9 rows (4,320 B, 42 of them) for the same
+total.
+
+### The scratch banks (2026-11-28)
+The user asked why 8 KB of scratch was kept for HDMI and whether it still
+had to be.
+- pico-sdk puts the cores' stacks there by default; this firmware moved them
+  into main SRAM (8 KB each, `linker_custom.ld`), so SRAM8/SRAM9 were left
+  empty. `pico_hdmi` marks its HSTX DMA/IRQ handlers `__scratch_x` (off the
+  striped banks the HSTX DMA streams from).
+- **What HDMI actually puts there:** the stashed HDMI sources
+  (`stash@{13}`, compiled with this build's flags) have **2,004 B of
+  `.scratch_x`** (868 + 1,012 + 124) and nothing in scratch Y. Today both
+  sections are 0 B and nothing touches the banks at runtime.
+- **Decided: the GBA session uses them** as two EWRAM pages (one per bank),
+  past whatever the linker put there. With HDMI's ~2 KB back in scratch X,
+  that bank has no whole page left and gives none, automatically. HDMI's
+  code could also move to main SRAM (`__not_in_flash_func`, as the DPI
+  scanout's is) if the page is wanted.
+
+### Run 49 (`build/gba_run49`): 14 bands' worth, scratch EWRAM, 6 KB reserve
+- **Pool:** bands of 9 rows (4,320 B); 42 of them = 24 for the shown frame +
+  18 spare (162 rows). Every real line goes into a spare band; only rows
+  162–215 (drawn from line 159 once it's in) wait for the scanout. The
+  14th-band EWRAM rule is gone. Masks are 64-bit (checked: no libgcc call in
+  the hot code).
+- **EWRAM:** spans 4 and 5 are the scratch banks: 1 region page + 2 scratch
+  pages = 3/64 with no heap page. Scratch scraps never go to the heap.
+- **`GBA_SRAM_RESERVE` 12 → 6 KB** (run 48: +4,040 B at most).
+- `LV_MEM_PEAK_DEBUG` back to 0. Run 48's `log`/`over`/`sram +` stay in the
+  report.
+- Sizes: code slice 44,624 B (200 under GB), state slice 57,216 B. Runtime
+  blob unchanged (no setup screen).
+- **Expected:** `frame pool 42 bands (162 spare rows, 54 drawn after line
+  159 is in)`, `EWRAM pages in unused game-region space 1 + scratch banks
+  2`, EWRAM 3/64, ~7.4 KB free after the machine. Packing (from run 48's
+  holes): 23 bands next to VRAM and the deferred PPU, 11 in the 48 KB hole,
+  8 in the 36 KB one.
+
+**On hardware, check:** the launch lines above; tears 0 everywhere
+(including the boot window, where run 48 had 39); `wait` and fps vs run 48
+in the same scenes; leaving battles, doors, the in-game menu, a save, a
+screenshot, a save state; `sram +` under 6 KB.
+
+**Run 49 on hardware (2026-11-28): works.**
+- Launch as predicted: `frame pool 42 bands (162 spare rows, 54 drawn after
+  line 159 is in)`, EWRAM pages 1 region + 2 scratch = 3/64, **7,572 B free**
+  after the machine (reserve 6,144; predicted ~7.4 KB), holes as run 48.
+- **Tears 0 in every window**, the boot window included (run 48: 39). No hang.
+  In-game save, save state write + load, screenshot: fine.
+- `sram +4,040 B` peak, as run 48: under the 6 KB reserve.
+- VRAM log: 0 in the first windows (run 48: 330–386 there): frames finish
+  sooner now that no real line waits. Later 512–714, 1 overflow at boot.
+- fps: overworld 59.1–59.5 (`wait` 0–1.3 ms); the intro window 48.8 with
+  `draw` 14.6 ms (core1-bound, as in runs 39–48); one 53.6 fps window (15
+  slow frames, `wait` 4.2 ms in them).
+- Back in the picker: SRAM free 84 KB, largest hole 45 KB, the same as run
+  45's. The session leaks nothing.
+- The GBC game played afterwards: its save state's 83 KB buffer spilling to
+  PSRAM is the GB path as always (plain malloc, never fits a GB session's SRAM).
+
+**Memory side of the taller view: done.** Left for the view itself: the
+picture at 288 lines in the overworld (letterboxed elsewhere, and rows
+160–215 skipped there, which also gives battles their core1 time back), the
+PPU's tall mode for sprites and windows (y ≥ 160 wraps today), and the
+recipe patches (NPC cull 232, player centring, message box).

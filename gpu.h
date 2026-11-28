@@ -1769,19 +1769,25 @@ static inline uint16_t rgb565_to_bgr565(uint16_t rgb) {
 // Walk through all screens (launcher w/ background, now-playing, settings,
 // alarm, g-meter), note the final peak, set LV_MEM_SIZE to peak + ~30%, then
 // set this to 0 / delete this block.
-#define LV_MEM_PEAK_DEBUG 0
+//
+// Run 48 (docs/gba-emerald.md §19): ON, to size the pool for the GBA frames'
+// 14th band. It prints the pool's LOWEST free: what a smaller LV_MEM_SIZE must
+// still hold is LV_MEM_SIZE minus that (TLSF's control block and every block
+// header included, unlike max_used), plus a margin for the worst fragmentation.
+#define LV_MEM_PEAK_DEBUG 0   // (run 48: peak needs 12.9 KB, Music Now Playing: the pool stays 16 KB)
 
 static void lvgl_flush_cb(struct _lv_disp_drv_t * disp_drv, const lv_area_t * area, lv_color_t * color_p) {
 #if LV_MEM_PEAK_DEBUG
     {
-        static uint32_t s_lv_peak = 0;
+        static uint32_t s_lv_min_free = UINT32_MAX;
         lv_mem_monitor_t mon;
         lv_mem_monitor(&mon);
-        if (mon.max_used > s_lv_peak) {
-            s_lv_peak = mon.max_used;
-            printf("[lvmem] peak=%lu / %lu bytes  (used %u%%, frag %u%%)\n",
-                   (unsigned long)mon.max_used, (unsigned long)LV_MEM_SIZE,
-                   mon.used_pct, mon.frag_pct);
+        if (mon.free_size < s_lv_min_free) {
+            s_lv_min_free = mon.free_size;
+            printf("[lvmem] low: %lu of %lu B free = needs %lu | biggest free %lu, max_used %lu, %lu blocks, frag %u%%\n",
+                   (unsigned long)mon.free_size, (unsigned long)LV_MEM_SIZE,
+                   (unsigned long)(LV_MEM_SIZE - mon.free_size), (unsigned long)mon.free_biggest_size,
+                   (unsigned long)mon.max_used, (unsigned long)mon.used_cnt, mon.frag_pct);
         }
     }
 #endif
