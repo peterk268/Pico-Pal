@@ -4656,3 +4656,83 @@ picture at 288 lines in the overworld (letterboxed elsewhere, and rows
 160–215 skipped there, which also gives battles their core1 time back), the
 PPU's tall mode for sprites and windows (y ≥ 160 wraps today), and the
 recipe patches (NPC cull 232, player centring, message box).
+
+## 20. The taller picture itself (run 50, 2026-11-28)
+The user: "lets do it, could u also do the title screen and the screen with
+continue and new game?"
+
+### Which screens (host renders: `gba_host --tall`)
+`gMain.callback2` (`0x030022C4`) says which screen is up. Rendered on the PC
+with each screen's extra rows:
+- **Overworld (`CB2_Overworld` `0x08085E5C`):** the 56 rows below show real
+  map (the game's 256 px ring is kept current below the view). All 56 below:
+  the ring holds only 8 px above the view, so rows above would show the map's
+  far side. The player sits ~1/3 down (centring needs the ring's origin moved:
+  a patch). The field message box floats with 56 rows of map under it.
+- **Battle transitions (`CB2_OverworldBasic` `0x08085E50`, set only by
+  `battle_transition.c`):** must stay tall, or the picture would drop to 160
+  while the field is still up (the wild-battle flash starts under it). Palette
+  flashes and fades cover all rows; the slice / swirl effects (per-line, over
+  lines 0-159) don't reach rows 160-215, which copy line 159 for ~1 s.
+- **Main menu (`CB2_MainMenu` `0x0802F6B0`):** backdrop colour around the
+  boxes. 27 rows above + 29 below centres them; the rows above are drawn from
+  line 0's registers.
+- **Title screen (MainCB2 `0x080AAB2C`): stays 160, letterboxed.** Its art
+  ends at line 160: below it there's black with stray cloud tiles, and with
+  rows above, grey cloud bands. Nothing to extend into.
+- Everything else (battles, bag, party, intro) stays 160, letterboxed. The
+  picture changes height across fades to black (title ↔ menu ↔ field ↔
+  battle).
+
+### The core (`cores/gba`, host gate ALL PASS)
+- `gba_ppu_line_t.y` is now `int16_t` plus `tall_top` / `tall_bot` (the
+  frame's extent; same 108 B). `gba_ppu_tall` (set by the caller between
+  frames) is copied into every capture, so core1 draws a frame as it was set.
+- `gba_ppu_draw_extra(g, c, r)`: row r outside 0-159 from capture c, affine
+  reference points stepped `r - c->y` lines. Immediate mode and
+  `gba_ppu_defer_step` draw a tall frame's extras themselves (host).
+- Sprites: candidate rule `sy < bot || sy - 256 + bh > top` (plain frames: as
+  before), so sprites stand in rows 160+. Windows: `in_range_v` stretches a
+  window reaching the bottom (b ≥ 160) to `tall_bot` and one from the top
+  (a == 0) up to `tall_top`. `gba_frame_row` takes a signed row.
+- `gba_emerald.h`: the callback addresses and `gba_em_tall(g)` (shared by the
+  device and `gba_host --tall`).
+- `tools/gba_host`: `--tall` (per-frame extent, 216-row shots),
+  `GBA_HOST_SHOT_EVERY=N:prefix`, `GBA_HOST_CB2=1` (logs callback2 changes).
+
+### The device (`gba_video.h`, `gba_core.h`)
+- core0 sets `gba_ppu_tall = gba_em_tall(g)` before each frame
+  (`GBA_TALL_VIEW` 0 = plain everywhere).
+- Each frame slot keeps its extent: rows above, picture height and offset
+  (216 rows: 288 lines from the window's top; 160: 213 lines, 37 down).
+- **Pool layout per frame:** the bands holding real lines take the 18 spare
+  bands; the rest ("late": rows above, then below) take the front's bands top
+  first (the order the scanout frees them). `late_j[k]` records which front
+  band each reuses; `gba_pool_may_write` checks that band's end (12 (j+1) +
+  8 picture lines, in the front's own picture) in its last pass. Plain frames
+  never touch theirs.
+- **Late rows:** after line 159, the rows above (from line 0's capture,
+  still in the ring: core0 can't capture the next frame's line 0 first) then
+  the rows below. `rows_done` counts in drawing order (`gba_row_order`) for
+  the tear check.
+- **Scanout:** the picture window is the game window's 288 lines; the front's
+  own geometry decides where its picture is (a plain one letterboxed). At a
+  begin-edge flip between geometries the new front takes over from that line
+  (plain→tall at a screen change: its top 37 lines stay black for one
+  refresh, under a fade).
+- `gba_pool_frame_begin` moved to flash (once a frame): the slice was 352 B
+  over GB's budget. Code slice 44,480 B (344 under), state slice 57,248 B.
+  `gba_ppu_draw_extra` copies the capture word by word with a barrier (-O3
+  had turned the loop back into a flash `memcpy` call); every new core1
+  call is SRAM. Runtime blob unchanged: no setup screen.
+
+### Run 50 (`build/gba_run50`)
+**On hardware, check:** the overworld fills the screen (and the start menu,
+message box, NPCs); the main menu fills it with its boxes centred; the title
+stays letterboxed; screen changes (title → menu → field → battle and back);
+tears 0; fps in the overworld vs run 49 (the scanout now draws 288 lines for
+tall frames, not 213: ~35% more scanout work); screenshots stay 240×160.
+
+**Not done yet (next):** the player's centring and NPC culling at y ≥ 176
+(patches to the game), the message box's place, the transitions' bottom rows,
+and weather sprites (rain/snow cover 160 rows).

@@ -918,6 +918,9 @@ static void gba_core_run_frame(void)
 	gba_t *g = gba_g;
 	bool skip = false;
 	gba_video_tint();   // wash-out / night warmth, as set now
+	// this frame's extent (gba_emerald.h): 240x216 on the screens with more to
+	// show, the GBA's 160 elsewhere; its captures carry it to core1
+	gba_ppu_tall = GBA_TALL_VIEW ? gba_em_tall(g) : (gba_ppu_tall_t){ 0, GBA_H };
 	if (gba_fskip) {
 		gba_fphase = !gba_fphase;
 		skip = !gba_fphase;
@@ -1413,6 +1416,7 @@ static bool gba_session_start(bool restarting)
 	gba_audio_start(g);
 	gba_mp2k_begin(g);
 	gba_set_defer(g, true);
+	gba_ppu_tall = (gba_ppu_tall_t){ 0, GBA_H };   // (each frame sets its own: gba_core_run_frame)
 	gba_video_begin(g, gba_defer);
 	start_lcd(false, true);   // panel up; core1 relaunched (the load reset it) into the picture
 #if GBA_TIMING
@@ -1443,6 +1447,7 @@ static bool gba_session_start(bool restarting)
 static void gba_core_session_end(void)
 {
 	if (!gba_session_on) return;
+	gba_ppu_tall = (gba_ppu_tall_t){ 0, GBA_H };   // (the bench and the next session start plain)
 #if GBA_TIMING
 	printf("[GBA] session: SRAM peak +%lu B over its set-up use (reserve %lu)\n",
 	       (unsigned long)(sfe_mem_sram_peak() - gba_t_sram0), (unsigned long)GBA_SRAM_RESERVE);

@@ -217,8 +217,23 @@ typedef struct gba_rom_map {
 typedef struct {
 	uint8_t  io[GBA_PPU_IO_BYTES];
 	int32_t  ref_x[2], ref_y[2];      /* BG2/BG3 internal affine reference points */
-	uint32_t y;
+	int16_t  y;                       /* the line (a tall frame's extra row: that row, gba_ppu_draw_extra) */
+	int8_t   tall_top;                /* the frame's extent, gba_ppu_tall as this line was captured */
+	uint8_t  tall_bot;
 } gba_ppu_line_t;
+
+/* Tall frames (docs/gba-emerald.md §19): rows above line 0 (tall_top < 0:
+ * -tall_top of them, drawn from line 0's registers) and below line 159
+ * (tall_bot > 160: rows 160 .. tall_bot - 1, from line 159's), for a picture
+ * taller than the GBA's. The caller sets gba_ppu_tall between frames; every
+ * capture carries it, so a frame is drawn the way it was set when its lines
+ * were captured. The PPU then also lets sprites stand in those rows (a
+ * sprite at y 160 .. tall_bot - 1 counts as on screen, not wrapped) and
+ * stretches a window that reaches the screen's top or bottom over them.
+ * { 0, 160 }: a plain frame, drawn exactly as before. The frame's rows must
+ * exist for every y in [tall_top, tall_bot) (gba_frame_row). */
+typedef struct { int8_t top; uint8_t bot; } gba_ppu_tall_t;
+extern gba_ppu_tall_t gba_ppu_tall;
 
 /* Deferred PPU: another core draws the lines (docs/gba-emerald.md, "PPU on
  * core1"). core0 captures each visible line and carries on; the worker draws
@@ -437,7 +452,7 @@ typedef struct {
 	uint16_t **frame_rows;             /* GBA_H row pointers (gba_t.frame_rows) */
 } gba_memory_t;
 /* row y of the frame; always inlined: SRAM code calls it */
-static inline __attribute__((always_inline)) uint16_t *gba_frame_row(const struct gba *g, uint32_t y) {
+static inline __attribute__((always_inline)) uint16_t *gba_frame_row(const struct gba *g, int32_t y) {   /* (y < 0: a tall frame's rows above) */
 	return g->frame_rows[y];
 }
 void gba_set_memory(gba_t *g, const gba_memory_t *m);
@@ -546,9 +561,14 @@ void gba_ppu_reset(void);                     /* gba_reset: the PPU's own state 
 void gba_ppu_render_line(gba_t *g, int y);    /* capture + draw at once */
 void gba_ppu_capture_line(const gba_t *g, gba_ppu_line_t *ln, int y);
 void gba_ppu_draw_line(gba_t *g, const gba_ppu_line_t *ln);
+/* Row r of a tall frame outside lines 0-159, from capture c (line 0's for a
+ * row above, line 159's for one below): c's registers, the affine BGs'
+ * reference points stepped r - c->y lines. */
+void gba_ppu_draw_extra(gba_t *g, const gba_ppu_line_t *c, int r);
 /* deferred PPU (gba_io.c): the worker's step (draw the next captured line;
  * 0 = none waiting), and everything drawn + applied (frame boundary, states) */
 int  gba_ppu_defer_step(gba_t *g);
+void gba_ppu_defer_extras(gba_t *g, const gba_ppu_line_t *ln);   /* (the step's: a tall frame's extra rows) */
 void gba_ppu_sync(gba_t *g);
 /* called between the parts of drawing a line (each a few thousand cycles):
  * the core that draws also feeds the display, which can't wait a whole line.

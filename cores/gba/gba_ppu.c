@@ -41,6 +41,8 @@ static int      obj_lo = 0, obj_hi = GBA_W;
 static uint32_t obj_shadow[128] GBA_BSS(obj_shadow);   /* OAM attributes 0-1 the candidate list was built from */
 static uint8_t  obj_cand[128] GBA_BSS(obj_cand);       /* entries that can appear on some line, in OAM order */
 static int      obj_ncand = -1;          /* -1: build on first use */
+static int8_t   obj_top;                 /* the frame extent it was built for (gba_ppu_tall) */
+static uint8_t  obj_bot;
 static uint8_t  win_mask[GBA_W] GBA_BSS(win_mask);
 
 /* The compose stack. BGs paint into it back to front; the top colour is the
@@ -386,7 +388,9 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 	 * shadow -- so a mid-frame OAM write is still seen on the next line --
 	 * and rebuilds the candidate list only when one changed. */
 	const uint8_t *oam = g->oam;
-	int same = obj_ncand >= 0;
+	/* the frame's extent (gba_ppu_tall): which entries can show depends on it too */
+	const int top = ppl->tall_top, bot = ppl->tall_bot;
+	int same = obj_ncand >= 0 && obj_top == top && obj_bot == bot;
 	for (int i = 0; same && i < 128; ++i) {
 		uint32_t w01;
 		memcpy(&w01, oam + i * 8, 4);
@@ -394,6 +398,8 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 	}
 	if (!same) {
 		obj_ncand = 0;
+		obj_top = (int8_t) top;
+		obj_bot = (uint8_t) bot;
 		for (int i = 0; i < 128; ++i) {
 			uint32_t w01;
 			memcpy(&w01, oam + i * 8, 4);
@@ -402,11 +408,11 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 			if ((s0 & 0x300) == 0x200) continue;   /* disabled */
 			int hh = obj_hs[((s0 >> 12) & 0xC) | (s1 >> 14)];
 			if (!hh) continue;                     /* shape 3 */
-			int ssy = s0 & 0xFF;
-			if (ssy >= 160) ssy -= 256;
-			/* the row tests below can pass on some line 0-159 iff sy + bh > 0
-			 * (sy < 160 always; the "wrapped" sy + 256 >= 160 never can) */
-			if (ssy + ((s0 & 0x300) == 0x300 ? hh * 2 : hh) > 0) obj_cand[obj_ncand++] = (uint8_t) i;
+			const int sy = s0 & 0xFF, bh = (s0 & 0x300) == 0x300 ? hh * 2 : hh;
+			/* the row tests below can pass on some row top .. bot-1 iff the
+			 * entry starts above bot, or wraps (sy - 256) to below top. A
+			 * plain frame (0, 160): sy < 160, or sy - 256 + bh > 0, as ever. */
+			if (sy < bot || sy - 256 + bh > top) obj_cand[obj_ncand++] = (uint8_t) i;
 		}
 	}
 	for (int k = 0; k < obj_ncand; ++k) {
@@ -579,11 +585,16 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 }
 
 /* ---------------------------------------------------------------- windows */
-static int GBA_HOT(in_range)(int v, int a, int b, int max) {
-	if (b > max || a > b) {
-		b = max;  /* hardware rule for out-of-range / inverted limits */
+/* A window's rows [a, b) against row v: the hardware rule (b past 160 or
+ * under a: to the bottom), with a tall frame's extent (gba_ppu_tall):
+ * a window reaching the bottom (b >= 160) runs on to its last row, one from
+ * the top (a == 0) up through its rows above. A plain frame: as before. */
+static int GBA_HOT(in_range_v)(int v, int a, int b) {
+	if (b >= 160 || a > b) {
+		b = ppl->tall_bot;
 		if (a > b) return 0;
 	}
+	if (a == 0) a = ppl->tall_top;
 	return v >= a && v < b;
 }
 
@@ -600,11 +611,11 @@ static __attribute__((noinline)) int GBA_HOT(build_windows)(gba_t *g, int y) {
 	int in0 = 0, in1 = 0;
 	if (dc & 0x2000) {
 		uint16_t v = lio16(REG_WIN0V);
-		in0 = in_range(y, v >> 8, v & 0xFF, 160);
+		in0 = in_range_v(y, v >> 8, v & 0xFF);
 	}
 	if (dc & 0x4000) {
 		uint16_t v = lio16(REG_WIN1V);
-		in1 = in_range(y, v >> 8, v & 0xFF, 160);
+		in1 = in_range_v(y, v >> 8, v & 0xFF);
 	}
 	uint16_t h0 = lio16(REG_WIN0H), h1 = lio16(REG_WIN1H);
 	/* outside, then the OBJ window, then WIN1, then WIN0 on top: in_range()
@@ -733,19 +744,61 @@ void gba_ppu_capture_line(const gba_t *g, gba_ppu_line_t *ln, int y) {
 	ln->ref_x[1] = g->bg_ref_x[1];
 	ln->ref_y[0] = g->bg_ref_y[0];
 	ln->ref_y[1] = g->bg_ref_y[1];
-	ln->y = (uint32_t) y;
+	ln->y = (int16_t) y;
+	ln->tall_top = gba_ppu_tall.top;
+	ln->tall_bot = gba_ppu_tall.bot;
+}
+
+gba_ppu_tall_t gba_ppu_tall = { 0, 160 };
+
+void GBA_HOT(gba_ppu_draw_extra)(gba_t *g, const gba_ppu_line_t *c, int r) {
+	gba_ppu_line_t e;
+	/* word by word: a struct copy -- or a plain copy loop, which -O3 turns
+	 * back into one -- becomes a call to memcpy, which is in flash on the
+	 * device (core1 draws the extra rows); the empty asm stops that */
+	_Static_assert(sizeof e % 4 == 0, "capture copy by words");
+	const uint32_t *src = (const uint32_t *) c;
+	uint32_t *dst = (uint32_t *) &e;
+	for (unsigned i = 0; i < sizeof e / 4; ++i) {
+		dst[i] = src[i];
+		__asm__ volatile("" ::: "memory");
+	}
+	const int32_t n = r - c->y;
+	int16_t pb, pd;
+	for (int i = 0; i < 2; ++i) {   /* BG2PB/PD at 0x22/0x26, BG3's at 0x32/0x36 */
+		memcpy(&pb, e.io + 0x22 + 0x10 * i, 2);
+		memcpy(&pd, e.io + 0x26 + 0x10 * i, 2);
+		e.ref_x[i] += pb * n;
+		e.ref_y[i] += pd * n;
+	}
+	e.y = (int16_t) r;
+	gba_ppu_draw_line(g, &e);
+}
+
+/* a tall frame's rows above (with line 0) or below (with line 159) */
+static void ppu_draw_extras(gba_t *g, const gba_ppu_line_t *ln) {
+	if (ln->y == 0)
+		for (int r = ln->tall_top; r < 0; ++r) gba_ppu_draw_extra(g, ln, r);
+	else if (ln->y == 159)
+		for (int r = 160; r < ln->tall_bot; ++r) gba_ppu_draw_extra(g, ln, r);
 }
 
 void GBA_HOT(gba_ppu_render_line)(gba_t *g, int y) {
 	gba_ppu_line_t ln;
 	gba_ppu_capture_line(g, &ln, y);
 	gba_ppu_draw_line(g, &ln);
+	if ((y == 0 && ln.tall_top < 0) || (y == 159 && ln.tall_bot > 160)) ppu_draw_extras(g, &ln);
+}
+
+/* gba_ppu_defer_step's: a captured line's tall extras, if any (gba_io.c) */
+void gba_ppu_defer_extras(gba_t *g, const gba_ppu_line_t *ln) {
+	if ((ln->y == 0 && ln->tall_top < 0) || (ln->y == 159 && ln->tall_bot > 160)) ppu_draw_extras(g, ln);
 }
 
 void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 	ppl = ln;
 	const int y = (int) ln->y;
-	uint16_t *out = gba_frame_row(g, (uint32_t) y);
+	uint16_t *out = gba_frame_row(g, y);
 	uint16_t dc = lio16(REG_DISPCNT);
 	if (dc & 0x80) { /* forced blank */
 		for (int x = 0; x < GBA_W; ++x) out[x] = 0x7FFF;
