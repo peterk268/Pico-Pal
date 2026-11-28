@@ -31,22 +31,28 @@
  * addresses, like the recipe. The image's key includes them
  * (gba_em_patch_crc), so a change retranslates once.
  *
- * The culling: on a 160-line GBA an object or field effect is hidden once
- * it is past y 176 below or its bottom is above y -16; a sprite's 8-bit OAM
- * y 160-255 then always means "above, wrapped". The taller picture draws
- * OAM y 160-215 below line 160 (gba_ppu.c's candidate rule), so the game
- * must keep things visible down to y 216 and hide them once their bottom is
- * above y -8 (a 32-tall sprite's top above -40, OAM y 216): otherwise a
- * sprite just above the screen showed again at its bottom (run 50). */
+ * The culling: on a 160-line GBA an object is hidden once it is past y 176
+ * below or above the screen by about its height; a sprite's 8-bit OAM y
+ * 160-255 then always means "above, wrapped". The taller overworld shows
+ * GBA y -28 .. 187 (gba_em_tall), and the PPU reads OAM y below 180
+ * (= 188 - GBA_PPU_TALL_SLACK) as below line 160, the rest as above
+ * (gba_ppu.c). So the game must hide a sprite once its top is at y 180 or
+ * lower, and only once it is past y -28 above (a 32-tall sprite: bottom
+ * above -36, top above -68 = OAM y 188, so every sprite still shown above
+ * reads OAM y 180+). Otherwise a sprite just above the screen showed again
+ * at its bottom (run 50), or one above the old -16 limit vanished early.
+ * Each function tests its own point of the sprite: Offscreen the bottom
+ * (y + height < -36), SpriteInvisibility the top + height/4 (< -60: a
+ * 32-tall sprite's bottom above -36, the same line). */
 typedef struct {
 	uint32_t addr;
 	uint16_t from, to;
 } gba_em_patch_t;
 static const gba_em_patch_t gba_em_patches[] = {
-	{ 0x080965F0u, 0x0000u, 0x28D7u },   /* UpdateObjectEventOffscreen: cmp r0, #215 (y >= 216: off) */
-	{ 0x080965F8u, 0x0000u, 0x2108u },   /* ...: movs r1, #8 (bottom < -8: off) */
-	{ 0x08097AA6u, 0x0000u, 0x28D7u },   /* UpdateObjectEventSpriteInvisibility (field effects): the same */
-	{ 0x08097AAEu, 0x0000u, 0x2108u },
+	{ 0x080965F0u, 0x0000u, 0x28B3u },   /* UpdateObjectEventOffscreen: cmp r0, #179 (y >= 180: off) */
+	{ 0x080965F8u, 0x0000u, 0x2124u },   /* ...: movs r1, #36 (bottom < -36: off) */
+	{ 0x08097AA6u, 0x0000u, 0x28B3u },   /* UpdateObjectEventSpriteInvisibility: y >= 180: off */
+	{ 0x08097AAEu, 0x0000u, 0x213Cu },   /* ...: movs r1, #60 (top + height/4 < -60: off) */
 };
 #define GBA_EM_PATCHES (sizeof gba_em_patches / sizeof gba_em_patches[0])
 
@@ -76,22 +82,27 @@ static inline int gba_em_patch_apply(uint8_t *buf, uint32_t base, uint32_t len) 
 
 #ifdef GBA_CORE_H   /* (gba.h first: gba_t, gba_ppu_tall_t) */
 #include <string.h>
-#define GBA_EM_TALL_ABOVE_MENU 27   /* the main menu's rows above line 0: its boxes centred (a multiple of 9) */
+#define GBA_EM_TALL_ABOVE_FIELD 28  /* the overworld's rows above line 0: the player centred (28 + 160 + 28) */
 /* The extent of the next frame: 240x216 on the screens that have more to
- * show, the GBA's 160 elsewhere (letterboxed). The overworld's 56 rows are
- * all below (the game's map ring holds only 8 px above the view); the main
- * menu's are backdrop, 27 above and 29 below. The title screen stays at 160:
- * its art ends there (below it: black and stray cloud tiles; host renders,
- * docs §19). */
+ * show, the GBA's 160 elsewhere (letterboxed). The overworld: 28 rows above
+ * and 28 below, the player in the middle as on the GBA. The game's map ring
+ * (16 metatile rows, 256 px) is always current 40 px or more above AND below
+ * the 160-line view: the camera pans 32 px down (sVerticalCameraPan), so
+ * the view starts 40 px into the ring, and the 96 spare px split 40/56 by
+ * the last step's direction (docs §21; run 50's 56 rows all below showed the
+ * ring's stale 16th row after a step down). The main menu (CONTINUE / NEW
+ * GAME) is 160 rows again (run 52): its rows past the 160 were all backdrop,
+ * as are its lines 0 and 159, so the letterbox's bars continue that colour
+ * (gba_video.h, solid bars) and it looks the same, with a quarter less for
+ * core1 to draw (run 50-51: 39 fps there). The title screen stays at 160: its
+ * art ends there (below it: black and stray cloud tiles; host renders, §19). */
 static inline gba_ppu_tall_t gba_em_tall(const gba_t *g) {
 	uint32_t cb2;
 	memcpy(&cb2, g->iwram + (GBA_EM_MAIN_CB2_ADDR & 0x7FFF), 4);
 	gba_ppu_tall_t t = { 0, 160 };
 	if (cb2 == GBA_EM_CB2_OVERWORLD || cb2 == GBA_EM_CB2_OW_BASIC) {
-		t.bot = 216;
-	} else if (cb2 == GBA_EM_CB2_MAIN_MENU) {
-		t.top = (int8_t) -GBA_EM_TALL_ABOVE_MENU;
-		t.bot = (uint8_t) (216 - GBA_EM_TALL_ABOVE_MENU);
+		t.top = (int8_t) -GBA_EM_TALL_ABOVE_FIELD;
+		t.bot = (uint8_t) (216 - GBA_EM_TALL_ABOVE_FIELD);
 	}
 	return t;
 }
