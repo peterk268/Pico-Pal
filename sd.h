@@ -4847,10 +4847,18 @@ static void status_flash_timer_cb(lv_timer_t *t) {
     last_opa = opa; last_steps = steps; last_lbl = label;
 }
 
-lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
+// `s` = 1: the 160x144 bar every screen has. `s` = 2: the same bar at exactly
+// twice the size for the 320x288 home screen (UI_HIRES) -- its parent must be a
+// 2x container too (ui_hr_card_fix), since the -15 is measured from the
+// parent's content area.
+static lv_obj_t *create_top_bar_ex(lv_obj_t *parent, lv_obj_t **status_label_out, int s) {
+    const lv_font_t *font = (s > 1) ? UI_HR_FONT : UI_FONT_10;
     lv_obj_t *top_bar = lv_obj_create(parent);
-    lv_obj_set_size(top_bar, DISP_HOR_RES, 20);
-    lv_obj_align(top_bar, LV_ALIGN_TOP_MID, 0, -15);
+#if UI_HIRES
+    if (s > 1) ui_hr_card_fix(top_bar);
+#endif
+    lv_obj_set_size(top_bar, DISP_HOR_RES * s, 20 * s);
+    lv_obj_align(top_bar, LV_ALIGN_TOP_MID, 0, -15 * s);
     lv_obj_set_style_bg_color(top_bar, lv_color_hex(0xE0E0E0), 0);
 #if SHOW_PICS_IN_MENU
     lv_obj_set_style_bg_opa(top_bar, LV_OPA_80, 0);
@@ -4863,7 +4871,7 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     lv_obj_set_scrollbar_mode(top_bar, LV_SCROLLBAR_MODE_OFF);
 
     // Bottom border line
-    lv_obj_set_style_border_width(top_bar, 1, 0);
+    lv_obj_set_style_border_width(top_bar, 1 * s, 0);
     lv_obj_set_style_border_side(top_bar, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_color(top_bar,
         g_rom_selector_has_bg ? lv_color_hex(ROM_SELECTOR_FG_HEX) : lv_color_hex(0x000000), 0);
@@ -4873,17 +4881,17 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
     // Left label (title)
     lv_obj_t *title_label = lv_label_create(top_bar);
     lv_label_set_text(title_label, "Pico Pal");
-    lv_obj_set_style_text_font(title_label, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(title_label, font, 0);
     lv_obj_set_style_text_color(title_label, bar_text, 0);
-    lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 5, 0);
+    lv_obj_align(title_label, LV_ALIGN_LEFT_MID, 5 * s, 0);
 
     // Right label (time + battery, with the step count fading in periodically).
     // Rendered/animated entirely by status_flash_timer_cb; update_status_label
     // only refreshes the cached strings it draws from.
     lv_obj_t *status_label = lv_label_create(top_bar);
-    lv_obj_set_style_text_font(status_label, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(status_label, font, 0);
     lv_obj_set_style_text_color(status_label, bar_text, 0);
-    lv_obj_align(status_label, LV_ALIGN_RIGHT_MID, -5, 0);
+    lv_obj_align(status_label, LV_ALIGN_RIGHT_MID, -5 * s, 0);
 #if ENABLE_ESP
     // Lets status_flash_timer_cb grey JUST the BT glyph with #808080 ...# markup
     // while a connect is in flight, without touching the label-wide text colour
@@ -4898,6 +4906,10 @@ lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
 
     if (status_label_out) *status_label_out = status_label;
     return top_bar;
+}
+
+lv_obj_t *create_top_bar(lv_obj_t *parent, lv_obj_t **status_label_out) {
+    return create_top_bar_ex(parent, status_label_out, 1);
 }
 
 // Refresh the strings the status bar draws from. Does NOT touch the label — the
@@ -6087,10 +6099,75 @@ static bool img_fit_to(uint16_t **pix, int *w, int *h, int max_w, int max_h) {
     return true;
 }
 
-// The common case: fit a picture to the panel, on the ordinary heap.
+// The common case: fit a picture to the panel, on the ordinary heap. Its only
+// user is the home screen's wallpaper decode, so "the panel" is the home
+// screen's (HOME_PIC_*: 160x144 unless HOME_HIRES). Photos fits to its own.
 static bool img_fit_to_panel(uint16_t **pix, int *w, int *h) {
-    return img_fit_to(pix, w, h, DISP_HOR_RES, DISP_VER_RES);
+    return img_fit_to(pix, w, h, HOME_PIC_W, HOME_PIC_H);
 }
+
+#if HOME_HIRES
+
+// A fit that comes within this much (percent) of filling the panel on its
+// short side is stretched to fill it: a NES frame (256x240 -> 307x288) then
+// shows at 320x288 exactly like in game (core1's 5:4 x 6:5) instead of with two
+// 6px slivers of the white backdrop down its sides.
+#ifndef IMG_FILL_SLACK_PCT
+#define IMG_FILL_SLACK_PCT 5
+#endif
+
+// The size a w x h picture is ENLARGED to so it fits max_w x max_h: aspect kept,
+// IMG_FILL_SLACK_PCT stretched away. Returns false when it already reaches the
+// box on one side (nothing to enlarge).
+static bool img_fit_up_size(int w, int h, int max_w, int max_h, int *ow, int *oh) {
+    if (w <= 0 || h <= 0 || w >= max_w || h >= max_h) return false;
+    int fw, fh;
+    if ((int64_t)w * max_h >= (int64_t)h * max_w) {            // width-limited
+        fw = max_w; fh = (int)(((int64_t)h * max_w + w / 2) / w);
+    } else {                                                    // height-limited
+        fh = max_h; fw = (int)(((int64_t)w * max_h + h / 2) / h);
+    }
+    if (fw > max_w) fw = max_w;
+    if (fh > max_h) fh = max_h;
+    if (fw * 100 >= max_w * (100 - IMG_FILL_SLACK_PCT)) fw = max_w;
+    if (fh * 100 >= max_h * (100 - IMG_FILL_SLACK_PCT)) fh = max_h;
+    *ow = fw; *oh = fh;
+    return true;
+}
+
+// Enlarge a picture smaller than the panel to fit it, NEAREST neighbour: a
+// screenshot's pixels stay sharp blocks, exactly what the 2x scan-out made of
+// them before (160x144 -> 320x288 is a pure 2x). The new buffer is plain
+// malloc -- at 320x288 that is 184KB, which normally lands in PSRAM. No-op (and
+// true) for a picture that already fills the panel one way; false only on OOM,
+// leaving *pix as it was.
+static bool img_fit_up(uint16_t **pix, int *w, int *h, int max_w, int max_h) {
+    if (!pix || !*pix || !w || !h) return false;
+    int sw = *w, sh = *h, ow, oh;
+    if (!img_fit_up_size(sw, sh, max_w, max_h, &ow, &oh)) return true;
+    uint16_t *dst = (uint16_t *)malloc((size_t)ow * oh * sizeof(uint16_t));
+    if (!dst) {
+        printf("E img fit-up OOM: %dx%d -> %dx%d\n", sw, sh, ow, oh);
+        return false;
+    }
+    // Source column per output column, worked out once (640 B at 320 wide:
+    // heap, per the big-buffers rule -- 8KB core stacks).
+    uint16_t *colx = (uint16_t *)malloc((size_t)ow * sizeof(uint16_t));
+    if (!colx) { free(dst); printf("E img fit-up OOM (columns)\n"); return false; }
+    for (int x = 0; x < ow; x++) colx[x] = (uint16_t)(((int64_t)x * sw) / ow);
+    const uint16_t *src = *pix;
+    for (int y = 0; y < oh; y++) {
+        const uint16_t *srow = src + (size_t)(((int64_t)y * sh) / oh) * sw;
+        uint16_t *drow = dst + (size_t)y * ow;
+        for (int x = 0; x < ow; x++) drow[x] = srow[colx[x]];
+    }
+    free(colx);
+    free(*pix);
+    *pix = dst; *w = ow; *h = oh;
+    printf("[img] enlarged %dx%d -> %dx%d\n", sw, sh, ow, oh);
+    return true;
+}
+#endif // HOME_HIRES
 
 // ---------------------------------------------------------------------------
 // Load any picture the device understands into a fresh RGB565 buffer, scaled to
@@ -6134,8 +6211,20 @@ static bool img_load_rgb565(const char *path,
 // cache is re-decoded from its .png/.jpg; one written by "Set as Wallpaper"
 // has no source to rebuild from, so that wallpaper needs setting again.
 //
+// "PPB3" = fitted to the 320x288 home screen (HOME_HIRES), "PPB2" = to the
+// 160x144 one. Both are read, whichever the build: a cache made from a
+// .png/.jpg in the OTHER format is redone once at this build's size; one
+// written by "Set as Wallpaper" has no source, so it is kept -- a smaller one
+// is enlarged on the way in (img_fit_up, HOME_HIRES), a bigger one is fitted
+// down and rewritten in this build's format (launcher_try_bg), so the next
+// boot reads the small file again.
+//
+// The cache is never ENLARGED on the way in: a 160x144 screenshot stays a 46KB
+// file and the launcher enlarges it after the read, so only a wallpaper that
+// really has the detail pays for a bigger read.
+//
 // Layout (little-endian, native RGB565 -- this file never leaves the device):
-//   0  magic "PPB2"      8  flags (bit0 = LV_COLOR_16_SWAP)
+//   0  magic "PPB2/3"    8  flags (bit0 = LV_COLOR_16_SWAP)
 //   4  u16 w             9  u8  src_kind
 //   6  u16 h            10  u32 src_size      14  u32 src_mtime (fdate<<16|ftime)
 //   18 .. w*h*2 pixels
@@ -6144,6 +6233,14 @@ static bool img_load_rgb565(const char *path,
 #define BG_SRC_NONE  0
 #define BG_SRC_PNG   1
 #define BG_SRC_JPG   2
+#if HOME_HIRES
+#define BG_CACHE_MAGIC  "PPB3"
+#else
+#define BG_CACHE_MAGIC  "PPB2"
+#endif
+// The biggest cache either format can hold (PPB3), which every build reads.
+#define BG_CACHE_MAX_W  UI_HR_W
+#define BG_CACHE_MAX_H  UI_HR_H
 
 #if defined(LV_COLOR_16_SWAP) && LV_COLOR_16_SWAP
 #define BG_CACHE_FLAGS 0x01
@@ -6156,21 +6253,33 @@ static inline void bg_put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = 
 static inline uint16_t bg_get16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static inline uint32_t bg_get32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 
-// Write `pix` (w x h) as a wallpaper cache, point-sampled down to the panel if
-// it is bigger. The sampling is done a row at a time straight into the file, so
-// this never allocates a second copy of the picture -- only a 320-byte row.
+// Write `pix` (w x h) as a wallpaper cache, fitted down to the home screen
+// (HOME_PIC_*) if it is bigger -- area-averaged into a temporary copy at the
+// wallpaper's size when there is heap for it (Photos' 320x288 picture -> a
+// 160x144 wallpaper, like its own fitted view), else point-sampled a row at a
+// time straight into the file. The row buffer is all it needs either way.
 static bool bg_cache_write(const char *path, const uint16_t *pix, int w, int h,
                            uint8_t src_kind, uint32_t src_size, uint32_t src_mtime) {
     if (!pix || w <= 0 || h <= 0) return false;
 
     int ow = w, oh = h;
-    if (ow > DISP_HOR_RES) { oh = (int)(((int64_t)oh * DISP_HOR_RES + ow / 2) / ow); ow = DISP_HOR_RES; }
-    if (oh > DISP_VER_RES) { ow = (int)(((int64_t)ow * DISP_VER_RES + oh / 2) / oh); oh = DISP_VER_RES; }
+    if (ow > HOME_PIC_W) { oh = (int)(((int64_t)oh * HOME_PIC_W + ow / 2) / ow); ow = HOME_PIC_W; }
+    if (oh > HOME_PIC_H) { ow = (int)(((int64_t)ow * HOME_PIC_H + oh / 2) / oh); oh = HOME_PIC_H; }
     if (ow < 1) ow = 1;
     if (oh < 1) oh = 1;
 
+    uint16_t *fitted = NULL;
+    if (ow != w || oh != h) {
+        fitted = (uint16_t *)malloc((size_t)ow * oh * sizeof(uint16_t));
+        if (fitted && img_resample_rgb565(pix, w, 0, 0, w, h, fitted, ow, oh)) {
+            pix = fitted; w = ow; h = oh;    // written 1:1 below
+        } else {
+            free(fitted); fitted = NULL;     // point-sample instead
+        }
+    }
+
     uint8_t hdr[BG_CACHE_HDR_BYTES];
-    memcpy(hdr, "PPB2", 4);
+    memcpy(hdr, BG_CACHE_MAGIC, 4);
     bg_put16(hdr + 4, (uint16_t)ow);
     bg_put16(hdr + 6, (uint16_t)oh);
     hdr[8] = BG_CACHE_FLAGS;
@@ -6181,9 +6290,9 @@ static bool bg_cache_write(const char *path, const uint16_t *pix, int w, int h,
     FIL      *fp  = (FIL *)malloc(sizeof(FIL));
     uint16_t *row = (uint16_t *)malloc((size_t)ow * sizeof(uint16_t));
     bool ok = false;
-    if (!fp || !row) { free(fp); free(row); return false; }
+    if (!fp || !row) { free(fp); free(row); free(fitted); return false; }
 
-    if (f_open(fp, path, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) { free(fp); free(row); return false; }
+    if (f_open(fp, path, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK) { free(fp); free(row); free(fitted); return false; }
     UINT bw = 0;
     ok = (f_write(fp, hdr, BG_CACHE_HDR_BYTES, &bw) == FR_OK && bw == BG_CACHE_HDR_BYTES);
     for (int y = 0; ok && y < oh; y++) {
@@ -6193,7 +6302,7 @@ static bool bg_cache_write(const char *path, const uint16_t *pix, int w, int h,
         watchdog_update();
     }
     if (f_close(fp) != FR_OK) ok = false;
-    free(fp); free(row);
+    free(fp); free(row); free(fitted);
     if (!ok) {
         printf("[bg] cache write FAILED %s -- removing partial\n", path);
         f_unlink(path);      // a short file would just fail validation next boot
@@ -6204,11 +6313,17 @@ static bool bg_cache_write(const char *path, const uint16_t *pix, int w, int h,
 // Load a cache, but only if it still describes the source it was made from --
 // the header is checked BEFORE the pixels are read, so a stale cache costs one
 // open and 18 bytes, not a whole picture.
+// `out_read_err` (optional) is set when the cache was there, fresh and
+// allocated for, but the PIXEL read failed -- a bus error worth a re-mount and
+// one more try, unlike "absent" or "stale". (At 320x288 the read is ~360
+// blocks in one stream, 4x the old exposure to the SD RX overrun.)
 static bool bg_cache_load_if_fresh(const char *path,
                                    uint8_t want_kind, uint32_t want_size, uint32_t want_mtime,
-                                   uint16_t **out_pixels, int *out_w, int *out_h) {
+                                   uint16_t **out_pixels, int *out_w, int *out_h,
+                                   bool *out_read_err) {
     if (!out_pixels || !out_w || !out_h) return false;
     *out_pixels = NULL; *out_w = *out_h = 0;
+    if (out_read_err) *out_read_err = false;
 
     FIL *fp = (FIL *)malloc(sizeof(FIL));
     if (!fp) return false;
@@ -6217,10 +6332,17 @@ static bool bg_cache_load_if_fresh(const char *path,
     uint8_t hdr[BG_CACHE_HDR_BYTES];
     UINT br = 0;
     bool ok = (f_read(fp, hdr, BG_CACHE_HDR_BYTES, &br) == FR_OK && br == BG_CACHE_HDR_BYTES &&
-               memcmp(hdr, "PPB2", 4) == 0 && hdr[8] == BG_CACHE_FLAGS);
+               hdr[8] == BG_CACHE_FLAGS &&
+               (memcmp(hdr, "PPB2", 4) == 0 || memcmp(hdr, "PPB3", 4) == 0));
+    // The other format, made from a .png/.jpg: redo it at this build's size.
+    // ("Set as Wallpaper" caches have no source and are kept either way.)
+    if (ok && memcmp(hdr, BG_CACHE_MAGIC, 4) != 0 && hdr[9] != BG_SRC_NONE) {
+        printf("[bg] cache %s was made for the other home screen size -- re-decoding\n", path);
+        ok = false;
+    }
     int w = ok ? (int)bg_get16(hdr + 4) : 0;
     int h = ok ? (int)bg_get16(hdr + 6) : 0;
-    if (ok && (w < 1 || h < 1 || w > DISP_HOR_RES || h > DISP_VER_RES)) ok = false;
+    if (ok && (w < 1 || h < 1 || w > BG_CACHE_MAX_W || h > BG_CACHE_MAX_H)) ok = false;
     if (ok && f_size(fp) != (FSIZE_t)BG_CACHE_HDR_BYTES + (FSIZE_t)w * h * 2) ok = false;
     if (ok && (hdr[9] != want_kind ||
                bg_get32(hdr + 10) != want_size || bg_get32(hdr + 14) != want_mtime)) {
@@ -6234,6 +6356,7 @@ static bool bg_cache_load_if_fresh(const char *path,
         pix = (uint16_t *)malloc(bytes);
         ok = pix && (f_read(fp, pix, (UINT)bytes, &br) == FR_OK && br == bytes);
         if (!ok) printf("[bg] cache %s read failed\n", path);
+        if (!ok && pix && out_read_err) *out_read_err = true;
     }
     f_close(fp);
     free(fp);
@@ -8003,6 +8126,27 @@ typedef struct {
 #define LAUNCHER_NAV_REPEAT_PERIOD_MS 130
 #endif
 
+// --- Idle wallpaper view ----------------------------------------------------
+// Left alone for LAUNCHER_IDLE_FADE_DELAY_MS (no button held), the app icons
+// AND the top bar (title, clock, battery, steps) fade out so the whole
+// wallpaper shows; with no wallpaper (the plain white theme) there is nothing
+// to show and nothing fades. Any button brings them back. A press that lands while they are mostly gone (under half
+// opacity) ONLY brings them back -- it is swallowed until every button is
+// released -- so you never move or launch something you can't see. Auto-launch
+// (3s, Music/Games) fires before this and is unaffected. 0 = off.
+#ifndef LAUNCHER_IDLE_FADE
+#define LAUNCHER_IDLE_FADE            1
+#endif
+#ifndef LAUNCHER_IDLE_FADE_DELAY_MS
+#define LAUNCHER_IDLE_FADE_DELAY_MS   5000
+#endif
+#ifndef LAUNCHER_IDLE_FADE_OUT_MS
+#define LAUNCHER_IDLE_FADE_OUT_MS     800    // gentle on the way out...
+#endif
+#ifndef LAUNCHER_IDLE_FADE_IN_MS
+#define LAUNCHER_IDLE_FADE_IN_MS      200    // ...quick on the way back
+#endif
+
 // --- Background-scan pacing -------------------------------------------------
 // The home screen builds the playlist AND the ROM list from the card while it
 // idles. Both are SD work on the same core that runs the carousel, so the only
@@ -8052,6 +8196,18 @@ typedef struct {
 #ifndef LAUNCHER_PF_PROFILE_WINDOW
 #define LAUNCHER_PF_PROFILE_WINDOW 128
 #endif
+
+// --- 320x288 home screen (UI_HIRES) ----------------------------------------
+// The layout above is in 160x144 pixels. On the hi-res surface every one of
+// them is drawn at exactly 2x -- LHR() -- so the screen is the same one, just
+// sharper: text in the 20px twin of the UI face, the 64x64 icons at LVGL zoom
+// 512 (nearest neighbour at rest = the same 2x2 blocks as before), and the
+// wallpaper at real 320x288 detail. s_lhr is set when the launcher starts and
+// stays 1 if the surface can't come up (or in the legacy build, which is not
+// laid out for it), so every path below still works at 160x144.
+#define LAUNCHER_HIRES (HOME_HIRES && !LAUNCHER_LEGACY_STYLE)
+static int s_lhr = 1;
+#define LHR(x) ((x) * s_lhr)
 
 typedef struct {
     lv_img_dsc_t *icon_dsc[APP_COUNT];
@@ -8216,6 +8372,17 @@ static bool g_launcher_bg_light = false;
 // lvgl_bg_free_current); on failure `pix` is freed here. Returns true if the
 // background was installed. Shared by the SD bg.png and embedded-default paths.
 static bool launcher_apply_bg(lv_obj_t *cont, uint16_t *pix, int w, int h) {
+    // On the 320x288 surface a smaller picture (a 160x144 screenshot, a GBA
+    // frame, the built-in default) is enlarged to fit HERE, after the cache was
+    // read or written, so the cache keeps only the detail the picture has. OOM
+    // just leaves it at its own size, centred.
+#if LAUNCHER_HIRES
+    if (s_lhr > 1) img_fit_up(&pix, &w, &h, UI_HR_W, UI_HR_H);
+    else
+#endif
+    // ...and on the 160x144 screen a picture made for the 320x288 one (a PPB3
+    // "Set as Wallpaper" cache) is fitted down to it.
+    img_fit_to(&pix, &w, &h, DISP_HOR_RES, DISP_VER_RES);
     lv_img_dsc_t *bdsc = launcher_wrap_img(pix, w, h, false);
     if (!bdsc) { free(pix); return false; }
     lvgl_bg_free_current();
@@ -8294,7 +8461,24 @@ static bool launcher_try_bg(lv_obj_t *cont, sd_card_t *pSD,
     //    file at all a cache written by "Set as Wallpaper" (src_kind NONE) is
     //    the wallpaper itself.
     uint16_t *pix = NULL; int w = 0, h = 0;
-    if (bg_cache_load_if_fresh(cpath, kind, ssize, smtime, &pix, &w, &h)) {
+    bool read_err = false;
+    bool cached = bg_cache_load_if_fresh(cpath, kind, ssize, smtime, &pix, &w, &h, &read_err);
+    if (!cached && read_err && sd_mount_retry("bg-cache-retry")) {
+        // The same recovery the .png/.jpg decode below gets: one bad block
+        // shouldn't cost the wallpaper for the whole session.
+        watchdog_update();
+        cached = bg_cache_load_if_fresh(cpath, kind, ssize, smtime, &pix, &w, &h, NULL);
+        if (cached) printf("[bg] %s: read OK on retry\n", slot->cache);
+    }
+    if (cached && s_lhr == 1 && (w > DISP_HOR_RES || h > DISP_VER_RES)) {
+        // A 320x288 "Set as Wallpaper" cache on the 160x144 home screen (left
+        // by a HOME_HIRES build): fit it down and rewrite it at this screen's
+        // size, so only this boot pays for the big read.
+        if (img_fit_to(&pix, &w, &h, DISP_HOR_RES, DISP_VER_RES) &&
+            bg_cache_write(cpath, pix, w, h, BG_SRC_NONE, 0, 0))
+            printf("[bg] %s: rewritten at %dx%d for the 160x144 home screen\n", slot->cache, w, h);
+    }
+    if (cached) {
         if (launcher_apply_bg(cont, pix, w, h)) {
             printf("[bg] %s: %dx%d from cache\n", slot->cache, w, h);
             return true;
@@ -8365,7 +8549,7 @@ static lv_color_t launcher_fg_over_bg(lv_obj_t *obj, bool *out_light) {
         lv_area_t oa, ia;
         lv_obj_get_coords(obj, &oa);
         lv_obj_get_coords(g_bg_img, &ia);   // picture is centred; map screen -> image
-        const int pad = LAUNCHER_FG_SAMPLE_PAD;
+        const int pad = LHR(LAUNCHER_FG_SAMPLE_PAD);
         const int iw = (int)g_bg_dsc->header.w, ih = (int)g_bg_dsc->header.h;
         int x0 = oa.x1 - ia.x1 - pad, y0 = oa.y1 - ia.y1 - pad;
         int x1 = oa.x2 - ia.x1 + pad, y1 = oa.y2 - ia.y1 + pad;
@@ -8463,7 +8647,7 @@ static void launcher_shadow_refresh(launcher_shadow_t *p, bool force) {
         lv_obj_set_style_text_color(p->fg, launcher_fg_over_bg(p->fg, &light), 0);
         lv_obj_set_style_text_color(p->sh, light ? lv_color_white()
                                                  : lv_color_hex(LAUNCHER_FG_DARK_HEX), 0);
-        lv_obj_set_pos(p->sh, lv_obj_get_x(p->fg) + 1, lv_obj_get_y(p->fg) + 1);
+        lv_obj_set_pos(p->sh, lv_obj_get_x(p->fg) + LHR(1), lv_obj_get_y(p->fg) + LHR(1));
     }
     // Everything below runs every loop iteration, so only WRITE on a change:
     // lv_obj_add_flag/clear_flag(HIDDEN) invalidate the object unconditionally,
@@ -8517,17 +8701,26 @@ static void launcher_cf_assign(launcher_state_t *st, int sel, lv_obj_t **slot) {
         int idx = st->vis[pos];
         if (st->icon_dsc[idx]) {
             lv_img_set_src(slot[k], st->icon_dsc[idx]);
+            // The box stays the ARTWORK's size (64x64): the 2x of the hi-res
+            // screen is the zoom, which LVGL draws around the box's centre.
+            lv_obj_set_size(slot[k], 64, 64);
             lv_obj_set_style_bg_opa(slot[k], LV_OPA_TRANSP, 0);
         } else {
             // No PNG for this app: fall back to its colored square. The square
             // is the object's own background, so it doesn't scale with zoom —
-            // acceptable, since every shipped app has an icon.
+            // acceptable, since every shipped app has an icon. Sized like the
+            // icon at rest (LHR: 128x128 on the hi-res screen).
             lv_img_set_src(slot[k], NULL);
+            lv_obj_set_size(slot[k], LHR(64), LHR(64));
             lv_obj_set_style_bg_color(slot[k], lv_color_hex(st->fallback_col[idx]), 0);
             lv_obj_set_style_bg_opa(slot[k], LV_OPA_COVER, 0);
         }
     }
 }
+
+// The whole strip's opacity on top of each icon's own (the idle wallpaper view,
+// LAUNCHER_IDLE_FADE): 255 = shown, 0 = gone. Applied by launcher_cf_layout.
+static uint8_t s_lcf_opa = 255;
 
 // Place every slot for scroll position `pos` (app units, 8.8 fixed point).
 // An app at distance d from centre sits at d * SPACING px, scaled and faded
@@ -8543,17 +8736,29 @@ static void launcher_cf_layout(int sel, int vis_n, lv_obj_t **slot, int32_t pos)
         if (ad >= (2 << 8)) { launcher_set_hidden(slot[k], true); continue; }
 
         int32_t f = (ad > 256) ? 256 : ad;           // 0 = centred, 256 = a full step out
-        lv_coord_t x    = (lv_coord_t)((d * LAUNCHER_CF_SPACING) >> 8);
-        uint16_t   zoom = (uint16_t)(256 - (((256 - LAUNCHER_CF_SIDE_ZOOM) * f) >> 8));
+        // Zoom 256 = the artwork's own 64px; the hi-res screen draws it at
+        // LHR(256) = 512 at rest, and every step of the strip scales with it.
+        const int32_t zfull = LHR(256), zside = LHR(LAUNCHER_CF_SIDE_ZOOM);
+        lv_coord_t x    = (lv_coord_t)((d * LHR(LAUNCHER_CF_SPACING)) >> 8);
+        uint16_t   zoom = (uint16_t)(zfull - (((zfull - zside) * f) >> 8));
         lv_opa_t   opa  = (lv_opa_t)(LV_OPA_COVER -
                                      (((LV_OPA_COVER - LAUNCHER_CF_SIDE_OPA) * f) >> 8));
-        lv_coord_t y    = (lv_coord_t)((LAUNCHER_CF_SIDE_DROP * f) >> 8);
+        opa = (lv_opa_t)(((uint32_t)opa * s_lcf_opa + 127) / 255);
+        lv_coord_t y    = (lv_coord_t)((LHR(LAUNCHER_CF_SIDE_DROP) * f) >> 8);
         lv_opa_t   dark = (lv_opa_t)((LAUNCHER_CF_SIDE_DARK * f) >> 8);
 
         launcher_set_hidden(slot[k], false);
         lv_obj_set_style_translate_x(slot[k], x, 0);
         lv_obj_set_style_translate_y(slot[k], y, 0);
         lv_img_set_zoom(slot[k], zoom);
+#if LAUNCHER_HIRES
+        // The settled centre icon is an exact 2x: nearest neighbour, i.e. the
+        // same sharp 2x2 blocks the 160x144 screen showed. Everything else
+        // (neighbours, mid-glide) is a fractional zoom and keeps LVGL's smooth
+        // sampling, as before. lv_img_set_antialias() is a no-op unless it
+        // changes, so this costs nothing per frame.
+        if (s_lhr > 1) lv_img_set_antialias(slot[k], zoom != (uint16_t)zfull);
+#endif
         lv_obj_set_style_opa(slot[k], opa, 0);
         lv_obj_set_style_img_recolor_opa(slot[k], dark, 0);
     }
@@ -8591,26 +8796,41 @@ launcher_app_t run_launcher(void) {
     hold_power();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
 
-    // Standard 160x144 LVGL screen (hardware-upscaled like every other UI).
+    // The 320x288 surface (UI_HIRES) when it can come up, else the standard
+    // 160x144 LVGL screen (hardware-upscaled like every other UI). Everything
+    // below is laid out in 160x144 pixels through LHR().
     lv_init();
-    memset(lvgl_fb, 0, lvgl_fb_bytes);
     // Shadow pairs point at objects lv_init just wiped, so the table starts empty
     // every time. Allocated here and freed at the handoff below; if the alloc
     // fails the homescreen simply renders without shadows rather than failing.
     g_lsh_n = 0;
     if (!g_lsh) g_lsh = (launcher_shadow_t *)calloc(LAUNCHER_SHADOW_MAX, sizeof(*g_lsh));
 
-    static lv_disp_draw_buf_t draw_buf;
-    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
-    lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res  = DISP_HOR_RES;
-    disp_drv.ver_res  = DISP_VER_RES;
-    disp_drv.flush_cb = lvgl_flush_cb;
-    disp_drv.draw_buf = &draw_buf;
-    lv_disp_drv_register(&disp_drv);
+    s_lhr = 1;
+    s_lcf_opa = 255;   // the strip starts shown (idle wallpaper view)
+#if LAUNCHER_HIRES
+    if (lvgl_hires_display_begin()) s_lhr = UI_HR_SCALE;
+    else printf("[home] hi-res surface unavailable -- 160x144\n");
+#endif
+    if (s_lhr == 1) {
+        memset(lvgl_fb, 0, lvgl_fb_bytes);
+        static lv_disp_draw_buf_t draw_buf;
+        lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+        lv_disp_drv_init(&disp_drv);
+        disp_drv.hor_res  = DISP_HOR_RES;
+        disp_drv.ver_res  = DISP_VER_RES;
+        disp_drv.flush_cb = lvgl_flush_cb;
+        disp_drv.draw_buf = &draw_buf;
+        lv_disp_drv_register(&disp_drv);
+    }
 
     lv_obj_t *cont = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+#if LAUNCHER_HIRES
+    // The theme's padding/border at exactly 2x: the top bar's -15 is measured
+    // from cont's content area (see below), so this is what keeps it in place.
+    if (s_lhr > 1) ui_hr_card_fix(cont);
+#endif
+    lv_obj_set_size(cont, LHR(DISP_HOR_RES), LHR(DISP_VER_RES));
     lv_obj_center(cont);
     lv_obj_set_style_bg_color(cont, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
@@ -8759,7 +8979,7 @@ launcher_app_t run_launcher(void) {
     // under the icon is now the only caption, which also keeps the caption
     // attached to the thing it names as the strip glides.
     lv_obj_t *status_label;
-    lv_obj_t *top_bar = create_top_bar(cont, &status_label);
+    lv_obj_t *top_bar = create_top_bar_ex(cont, &status_label, s_lhr);
     update_status_label(status_label);
     // NULL in the current build and stays that way; the legacy build fills them
     // in below. Declared unconditionally so the handful of sites that touch
@@ -8793,8 +9013,9 @@ launcher_app_t run_launcher(void) {
     for (int k = 0; k < LAUNCHER_CF_SLOTS; k++) {
         slot[k] = lv_img_create(cont);
         lv_obj_clear_flag(slot[k], LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(slot[k], 64, 64);              // icons are 64x64; also
-        lv_obj_set_style_radius(slot[k], 12, 0);       // sizes the fallback square
+        lv_obj_set_size(slot[k], 64, 64);              // icons are 64x64 (zoomed
+        lv_obj_set_style_radius(slot[k], LHR(12), 0);  // 2x on hi-res); also rounds
+                                                       // the fallback square
         lv_obj_set_style_border_width(slot[k], 0, 0);
         lv_obj_set_style_pad_all(slot[k], 0, 0);
         lv_obj_set_style_bg_opa(slot[k], LV_OPA_TRANSP, 0);
@@ -8805,13 +9026,17 @@ launcher_app_t run_launcher(void) {
         // corners and a per-frame cost. The colored fallback square doesn't need
         // it either way: that's the object's own background, and lv_draw_rect
         // rounds a background by `radius` without any clipping.
-        lv_obj_set_style_clip_corner(slot[k], !icons_rounded_all, 0);
+        //
+        // Never on the hi-res screen: the mask is the 64x64 BOX's, and the icon
+        // is drawn zoomed 2x beyond it, so it would cut the icon to its middle.
+        // A failed bake there just shows square corners.
+        lv_obj_set_style_clip_corner(slot[k], !icons_rounded_all && s_lhr == 1, 0);
         // Constant parts of the depth cues; the per-frame opacities that drive
         // them live in launcher_cf_layout.
         lv_obj_set_style_img_recolor(slot[k], lv_color_black(), 0);
         lv_obj_set_style_img_recolor_opa(slot[k], LV_OPA_TRANSP, 0);
         // No shadow here on purpose — see the LAUNCHER_CF_SIDE_* block above.
-        lv_obj_align(slot[k], LV_ALIGN_CENTER, 0, LAUNCHER_CF_Y);
+        lv_obj_align(slot[k], LV_ALIGN_CENTER, 0, LHR(LAUNCHER_CF_Y));
         lv_obj_add_flag(slot[k], LV_OBJ_FLAG_HIDDEN);    // laid out below
     }
 
@@ -8833,9 +9058,9 @@ launcher_app_t run_launcher(void) {
     lv_obj_t *auto_launch_overlay = NULL;
     if (auto_launch_eligible) {
         auto_launch_overlay = lv_obj_create(cont);
-        lv_obj_set_size(auto_launch_overlay, 64, 64);
-        lv_obj_align(auto_launch_overlay, LV_ALIGN_CENTER, 0, LAUNCHER_CF_Y);
-        lv_obj_set_style_radius(auto_launch_overlay, 12, 0);
+        lv_obj_set_size(auto_launch_overlay, LHR(64), LHR(64));
+        lv_obj_align(auto_launch_overlay, LV_ALIGN_CENTER, 0, LHR(LAUNCHER_CF_Y));
+        lv_obj_set_style_radius(auto_launch_overlay, LHR(12), 0);
         lv_obj_set_style_border_width(auto_launch_overlay, 0, 0);
         lv_obj_set_style_pad_all(auto_launch_overlay, 0, 0);
         lv_obj_set_style_bg_color(auto_launch_overlay, lv_color_white(), 0);
@@ -9020,6 +9245,16 @@ launcher_app_t run_launcher(void) {
     uint64_t launcher_entry_us = time_us_64();
     bool user_interacted = false;
 
+#if LAUNCHER_IDLE_FADE
+    // Idle wallpaper view (LAUNCHER_IDLE_FADE): when a button was last down,
+    // the strip's fade (8.8 fixed point, linear in time -- eased when shown),
+    // and whether the press that woke it is still being swallowed.
+    uint64_t idle_since_us = launcher_entry_us;
+    uint64_t fade_prev_us  = launcher_entry_us;
+    int32_t  strip_fade    = 255 << 8;
+    bool     wake_swallow  = false;
+#endif
+
     // Background music preload: a few directory entries are scanned per idle
     // frame so that picking Music is instant (no "loading" screen). Start after
     // the short bg fade so its initial SD mount doesn't hitch the fade-in. The
@@ -9124,6 +9359,22 @@ launcher_app_t run_launcher(void) {
         bt_service_idle();
 #endif
 
+#if LAUNCHER_IDLE_FADE
+        // Any button down is activity. One pressed while the icons are mostly
+        // faded only brings them back: it is swallowed (no move, no launch)
+        // until every button is up again. (Holding resets the idle timer, so
+        // a button found down while faded was pressed just now.)
+        {
+            const bool any_down = !up || !down || !left || !right || !a || !b || !start;
+            if (any_down) {
+                if (strip_fade < (128 << 8)) wake_swallow = true;
+                idle_since_us = time_us_64();
+            } else {
+                wake_swallow = false;
+            }
+        }
+#endif
+
         // Direction input. The carousel crossfade never blocks here: it is
         // advanced once per loop pass below, so input is always sampled within
         // one pass (~8ms) instead of being swallowed by a 240ms sleep loop.
@@ -9144,6 +9395,11 @@ launcher_app_t run_launcher(void) {
         else if (!right || !up)   held = +1;
 #endif
 
+#if LAUNCHER_IDLE_FADE
+        // A waking press: keep the repeat clock at "just pressed" so neither
+        // the press nor holding it moves the strip.
+        if (wake_swallow) { nav_held = held; nav_hold_us = now_nav; nav_repeating = false; }
+#endif
         if (held != nav_held) {              // press or release edge
             nav_held = held;
             nav_hold_us = now_nav;
@@ -9200,7 +9456,49 @@ launcher_app_t run_launcher(void) {
             launcher_cf_layout(sel, st->vis_n, slot, cf_pos);
         }
 
-        if ((!a && prev_a) || (!start && prev_start)) {
+#if LAUNCHER_IDLE_FADE
+        // The idle wallpaper view: fade the strip out after the idle delay, back
+        // in on activity (or while it glides). Time-based like the glide, so a
+        // slow frame doesn't slow it; the layout is only re-applied when the
+        // visible opacity actually changes. Eased (smoothstep), so the fade
+        // settles in and out instead of starting/stopping abruptly.
+        {
+            const uint64_t now_f = time_us_64();
+            const bool hide = have_bg && !cf_moving &&
+                              (now_f - idle_since_us) >= (uint64_t)LAUNCHER_IDLE_FADE_DELAY_MS * 1000ULL;
+            const int32_t target = hide ? 0 : (255 << 8);
+            if (strip_fade != target) {
+                const uint32_t span_us = (hide ? LAUNCHER_IDLE_FADE_OUT_MS : LAUNCHER_IDLE_FADE_IN_MS) * 1000u;
+                int32_t step = (int32_t)(((now_f - fade_prev_us) * (uint64_t)(255u << 8)) / span_us);
+                if (step < 1) step = 1;
+                strip_fade = hide ? (strip_fade - step < 0 ? 0 : strip_fade - step)
+                                  : (strip_fade + step > target ? target : strip_fade + step);
+                const uint32_t x = (uint32_t)strip_fade >> 8;                    // 0..255
+                const uint8_t  o = (uint8_t)((x * x * (765u - 2u * x)) / 65025u); // smoothstep
+                if (o != s_lcf_opa) {
+                    s_lcf_opa = o;
+                    launcher_cf_layout(sel, st->vis_n, slot, cf_pos);
+                    // The bars by their OBJECT opacity, which LVGL multiplies
+                    // into everything drawn inside them -- labels and their
+                    // shadows alike -- so the status label's own text_opa (the
+                    // steps flash, status_flash_timer_cb) carries on untouched.
+                    lv_obj_set_style_opa(top_bar, o, 0);
+                    if (bot_bar) lv_obj_set_style_opa(bot_bar, o, 0);   // legacy build
+                    // The legacy build's caption goes with its icon (its shadow
+                    // mirrors text_opa).
+                    if (name_lbl) lv_obj_set_style_text_opa(name_lbl, o, 0);
+                }
+                ui_animating = true;   // keep the background scans off its frames
+            }
+            fade_prev_us = now_f;
+        }
+#endif
+
+        if (((!a && prev_a) || (!start && prev_start))
+#if LAUNCHER_IDLE_FADE
+            && !wake_swallow   // a waking A/START launches nothing
+#endif
+           ) {
             result = (launcher_app_t)st->vis[sel];
             break;
         }
@@ -9380,7 +9678,13 @@ launcher_app_t run_launcher(void) {
     // from any race conditions while other parts of the code potentially mess with lvgl_fb.
     __atomic_store_n(&show_gui, false, __ATOMIC_RELEASE);
     sleep_ms(20);
-        
+#if LAUNCHER_HIRES
+    // Hand fb0-fb2 + lvgl_fb back as the 160x144 buffers every app expects,
+    // cleared (they held the 320x288 screen), and scan them as such again.
+    ui_hires_end();
+#endif
+    s_lhr = 1;
+
     // Prev here I was memsetting the lvgl_fb and thus yanking it from core1 not even parking.
     // this is very bad and wrong practice and caused race conditions where core1 froze up.
     // next time if you'd like to do that you need to wrap it around the shutdown and start lcd

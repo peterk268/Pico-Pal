@@ -19,6 +19,41 @@
 #define DISP_VER_RES 144
 #define LV_BUF_LINES DISP_VER_RES  // Number of lines per buffer chunk
 
+// The 320x288 surface (HOME_HIRES / PHOTOS_HIRES, settings.h): the 160x144
+// layout at exactly UI_HR_SCALE, so a screen can be written once with UI_HR()
+// around its coordinates and come out identical. With UI_HIRES 0 every macro
+// folds back to the 160x144 value, so the lo-res build is unchanged.
+#if UI_HIRES
+#define UI_HR_SCALE 2
+#else
+#define UI_HR_SCALE 1
+#endif
+#define UI_HR(x)  ((x) * UI_HR_SCALE)
+#define UI_HR_W   (DISP_HOR_RES * UI_HR_SCALE)   // 320
+#define UI_HR_H   (DISP_VER_RES * UI_HR_SCALE)   // 288
+
+// Their text: UI_FONT_10 with every pixel doubled (ui_font_10x2 below), i.e.
+// exactly the text the 2x scan-out made of it before -- or, with
+// UI_FONT_20_NATIVE (lv_conf.h), a real 20px rendering of the face.
+#if UI_HIRES && defined(UI_FONT_20)
+#define UI_HR_FONT  UI_FONT_20
+#elif UI_HIRES
+static const lv_font_t *ui_font_10x2_get(void);
+#define UI_HR_FONT  (ui_font_10x2_get())
+#else
+#define UI_HR_FONT  UI_FONT_10
+#endif
+
+// The size the home screen's wallpaper is kept at: its own panel. 160x144
+// unless HOME_HIRES -- Photos fits a picture to this when it sets one.
+#if HOME_HIRES
+#define HOME_PIC_W UI_HR_W
+#define HOME_PIC_H UI_HR_H
+#else
+#define HOME_PIC_W DISP_HOR_RES
+#define HOME_PIC_H DISP_VER_RES
+#endif
+
 const scanvideo_timing_t tft_timing_320x320_60 = {
     .clock_freq      =  20 * 1000 * 1000,
     .h_active        =  H_ACTIVE,
@@ -57,6 +92,9 @@ static void scanline_update_logic();
 static void render_scanline(struct scanvideo_scanline_buffer *dest, const uint16_t *fb);
 #if NATIVE_320_OUTPUT
 static void render_scanline_idx(struct scanvideo_scanline_buffer *dest, const uint8_t *row, const uint16_t *lut);
+#endif
+#if UI_HIRES
+static void render_scanline_320(struct scanvideo_scanline_buffer *dest, const uint16_t *row);
 #endif
 uint16_t shift_components(uint16_t pixel);
 #if WALNUT_FULL_GBC_SUPPORT
@@ -211,6 +249,38 @@ static uint16_t idx_dim_lut[FB_IDX_LUT_N];
 static inline uint8_t *fb_idx_row(const fb_idx_t *f, unsigned r) {
     return r < f->split ? f->rows_a + r * FB_IDX_W
                         : f->rows_b + (r - f->split) * FB_IDX_W;
+}
+#endif
+
+// MARK: - HI-RES UI SURFACE (UI_HIRES: home screen + Photos)
+// A 320x288 RGB565 surface core1 scans out 1:1 into the same 288-line window the
+// doubled 160x144 surfaces fill (same top padding, same place on the panel).
+//
+// Memory: NO extra RAM, like the indexed frames. 288 rows of 640 B = 184,320 B =
+// exactly the four 160x144 buffers fb_init() leaves behind -- fb0, fb1, fb2 and
+// lvgl_fb, 46,080 B each = 72 rows each -- so the surface is laid over them, 72
+// rows per buffer, and lv_buf1 (also 46,080 B) is LVGL's 72-row draw buffer.
+// Every buffer keeps its address, and all four are cleared when the surface
+// ends (ui_hires_end), so the next app finds them black, as fb_init made them.
+//
+// While ui_hires is up core1 scans the surface whatever show_gui says: a game
+// frame never runs at the same time, and this way no order of show_gui vs.
+// ui_hires can show the surface's rows read as 160-wide game rows.
+#if UI_HIRES
+#define HIRES_W           320
+#define HIRES_H           (2 * DISP_VER_RES)   // 288: the game window
+#define HIRES_CHUNK_ROWS  (DISP_VER_RES / 2)   // 72 rows per 160x144 buffer
+#define HIRES_CHUNK_BYTES ((size_t)HIRES_CHUNK_ROWS * HIRES_W * sizeof(uint16_t))
+#define HIRES_DRAW_ROWS   HIRES_CHUNK_ROWS     // lv_buf1 as a 320-wide draw buffer
+_Static_assert(HIRES_CHUNK_BYTES == (size_t)DISP_HOR_RES * DISP_VER_RES * sizeof(uint16_t),
+               "a 320x72 chunk is exactly one 160x144 buffer");
+_Static_assert(UI_HR_W == HIRES_W && UI_HR_H == HIRES_H, "UI_HR_* is the surface size");
+
+static uint16_t *hires_chunk[4];   // rows 0-71, 72-143, 144-215, 216-287
+static bool      ui_hires = false; // core0 -> core1: scan the surface
+
+static inline uint16_t *hires_row(uint32_t r) {
+    return hires_chunk[r / HIRES_CHUNK_ROWS] + (r % HIRES_CHUNK_ROWS) * HIRES_W;
 }
 #endif
 
@@ -602,6 +672,16 @@ void __no_inline_not_in_flash_func(render_loop)() {
         bool is_content_scanline = scanlines_active ? is_even_scanline : true;
         bool advance_y = scanlines_active ? is_even_scanline : !is_even_scanline;
 
+#if UI_HIRES
+        // The 320x288 surface, one row per panel line of the game window. Plain
+        // copy, ~half the work of the 2x path below.
+        if (__atomic_load_n(&ui_hires, __ATOMIC_ACQUIRE)) {
+            if (in_window && !blank_now && win_line < HIRES_H)
+                render_scanline_320(scanline_buffer, hires_row(win_line));
+            else
+                render_scanline(scanline_buffer, black_fb);
+        } else
+#endif
 #if NATIVE_320_OUTPUT
         if (idx_now) {
             uint32_t oy = win_line - idx_voff;   // wraps above the picture: fails < idx_out_h
@@ -1021,6 +1101,24 @@ void __no_inline_not_in_flash_func(render_scanline_idx)(struct scanvideo_scanlin
 }
 #endif
 
+#if UI_HIRES
+// One 320-pixel row of the hi-res UI surface, 1:1. Inline word copy for the
+// same reason as render_scanline (no memcpy: it lives in flash). RAM-resident.
+void __no_inline_not_in_flash_func(render_scanline_320)(struct scanvideo_scanline_buffer *dest,
+                                                       const uint16_t *row) {
+    uint16_t *colour_buf = raw_scanline_prepare(dest, VGA_MODE.width);
+    const uint32_t *s32 = (const uint32_t *)row;
+    uint32_t       *d32 = (uint32_t *)colour_buf;
+    for (unsigned i = 0; i < HIRES_W / 2; i += 4) {
+        d32[i + 0] = s32[i + 0];
+        d32[i + 1] = s32[i + 1];
+        d32[i + 2] = s32[i + 2];
+        d32[i + 3] = s32[i + 3];
+    }
+    raw_scanline_finish(dest);
+}
+#endif
+
 // NOTE: the old manual scanvideo_display_enable() that bit-banged the DE GPIO was
 // removed. DE is now owned by the scanvideo timing PIO; freeze/unfreeze the display
 // with scanvideo_set_display_enable() in scanvideo.c instead.
@@ -1183,6 +1281,44 @@ static inline void fb_ext_end(void) {
     uint32_t t0 = time_us_32();
     while (__atomic_load_n(&fb_ext_running, __ATOMIC_SEQ_CST) && (time_us_32() - t0) < 50000u)
         tight_loop_contents();
+}
+#endif
+
+#if UI_HIRES
+// MARK: CORE0 HI-RES UI SURFACE (see HI-RES UI SURFACE above)
+static void hires_clear_chunks(void) {
+    for (int k = 0; k < 4; k++) memset(hires_chunk[k], 0, HIRES_CHUNK_BYTES);
+}
+
+// Lay the surface over fb0-fb2 + lvgl_fb, black, and have core1 scan it from
+// its next line. False (nothing changed) if an app has freed one of the five
+// buffers -- the caller then stays on the 160x144 path. Call before the first
+// draw. Idempotent.
+static bool ui_hires_begin(void) {
+    if (__atomic_load_n(&ui_hires, __ATOMIC_ACQUIRE)) return true;
+    if (!fb0 || !fb1 || !fb2 || !lvgl_fb || !lv_buf1) return false;
+    __atomic_store_n(&fb_blank, true, __ATOMIC_RELEASE);
+    busy_wait_us_32(60);   // let core1 finish the line it may be reading
+    hires_chunk[0] = &fb0->data[0][0];
+    hires_chunk[1] = &fb1->data[0][0];
+    hires_chunk[2] = &fb2->data[0][0];
+    hires_chunk[3] = &lvgl_fb[0][0];
+    hires_clear_chunks();
+    __atomic_store_n(&ui_hires, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&fb_blank, false, __ATOMIC_RELEASE);
+    return true;
+}
+
+// Back to the 160x144 surfaces: blank, hand the four buffers back cleared. Call
+// after lv_deinit() (or before re-registering a 160x144 display). No-op when the
+// surface is not up.
+static void ui_hires_end(void) {
+    if (!__atomic_load_n(&ui_hires, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&fb_blank, true, __ATOMIC_RELEASE);
+    busy_wait_us_32(60);
+    __atomic_store_n(&ui_hires, false, __ATOMIC_RELEASE);
+    hires_clear_chunks();
+    __atomic_store_n(&fb_blank, false, __ATOMIC_RELEASE);
 }
 #endif
 
@@ -1697,6 +1833,139 @@ void lvgl_core1(void) {
 }
 
 static lv_disp_drv_t disp_drv;
+
+#if UI_HIRES
+// MARK: HI-RES LVGL DISPLAY (home screen + Photos, see HI-RES UI SURFACE)
+// LVGL renders the 320x288 screen in 72-row pieces through lv_buf1, each copied
+// into the surface rows it covers. Only the FIRST piece of a refresh waits for
+// vblank: waiting on every piece would block up to 8 ms each (4 of them on a
+// full-screen redraw), and the pieces of one refresh land a few ms apart either
+// way -- inside the panel's ~30 ms LC response.
+static bool s_hires_flush_synced = false;
+
+static void lvgl_flush_cb_hires(struct _lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p) {
+    if (!s_hires_flush_synced) {
+        scanvideo_wait_for_vblank();
+        s_hires_flush_synced = true;
+    }
+    const int32_t w = area->x2 - area->x1 + 1;
+    for (int32_t y = area->y1; y <= area->y2; y++) {
+        memcpy(hires_row((uint32_t)y) + area->x1, color_p, (size_t)w * sizeof(lv_color_t));
+        color_p += w;
+    }
+    if (lv_disp_flush_is_last(drv)) s_hires_flush_synced = false;
+    lv_disp_flush_ready(drv);
+}
+
+// Bring the surface up and register the 320x288 display. Call right after
+// lv_init(), in place of the 160x144 registration. False (nothing registered,
+// nothing changed) when the five 160x144 buffers aren't all there -- the caller
+// then registers its 160x144 display as before.
+//
+// Theme note: the display keeps LV_DPI_DEF, so the default theme's paddings,
+// borders and radii come out at their 160x144 sizes. A screen that relies on
+// them (a lv_obj_create container) applies ui_hr_card_fix() to get exactly 2x.
+static bool lvgl_hires_display_begin(void) {
+    if (!ui_hires_begin()) return false;
+    static lv_disp_draw_buf_t draw_buf_hr;
+    lv_disp_draw_buf_init(&draw_buf_hr, lv_buf1, NULL, HIRES_W * HIRES_DRAW_ROWS);
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res  = HIRES_W;
+    disp_drv.ver_res  = HIRES_H;
+    disp_drv.flush_cb = lvgl_flush_cb_hires;
+    disp_drv.draw_buf = &draw_buf_hr;
+    s_hires_flush_synced = false;
+    lv_disp_drv_register(&disp_drv);
+    return true;
+}
+
+// The default theme's card geometry (lv_theme_default.c, DISP_SMALL) at exactly
+// twice its 160x144 size. Doubling the display's DPI instead would get the
+// paddings right but round the 2px border to 3 and the 7px radius to 13.
+static void ui_hr_card_fix(lv_obj_t *o) {
+    lv_obj_set_style_radius(o,       UI_HR(_LV_DPX_CALC(LV_DPI_DEF, 8)), 0);
+    lv_obj_set_style_border_width(o, UI_HR(_LV_DPX_CALC(LV_DPI_DEF, 2)), 0);
+    lv_obj_set_style_pad_all(o,      UI_HR(_LV_DPX_CALC(LV_DPI_DEF, 16)), 0);
+    lv_obj_set_style_pad_row(o,      UI_HR(_LV_DPX_CALC(LV_DPI_DEF, 10)), 0);
+    lv_obj_set_style_pad_column(o,   UI_HR(_LV_DPX_CALC(LV_DPI_DEF, 10)), 0);
+}
+
+#if !defined(UI_FONT_20)
+// MARK: UI_FONT_10 AT 2x (the 320x288 screens' text)
+// A font that IS UI_FONT_10 -- its whole fallback chain too (intl, JP) -- with
+// every glyph pixel drawn as a 2x2 block and every metric doubled. Text on the
+// 320x288 surface is then pixel-for-pixel what the 160x144 surface showed after
+// core1 doubled it: same glyphs, same antialiasing, same spacing. Spacing is
+// exact because LVGL rounds each advance (kerning included) to whole pixels
+// INSIDE the 10px font's get_glyph_dsc, and only that rounded value is doubled.
+// No font data: glyphs are doubled on the fly into one small heap buffer, which
+// LVGL draws from before it asks for the next glyph (lv_draw_sw_letter).
+#define UI_FONT_2X_BUF_BYTES 1024   // a 2x glyph: <= 32x32 px at 8 bpp; 4 bpp here
+
+static uint8_t *s_font2x_buf = NULL;
+
+static bool ui_font_10x2_dsc(const lv_font_t *f, lv_font_glyph_dsc_t *d,
+                             uint32_t letter, uint32_t letter_next) {
+    // Through the base font's own fallback chain. A glyph none of them has
+    // returns false here, so LVGL draws its placeholder at THIS font's size.
+    if (!lv_font_get_glyph_dsc((const lv_font_t *)f->dsc, d, letter, letter_next)) return false;
+    d->adv_w *= 2; d->box_w *= 2; d->box_h *= 2;
+    d->ofs_x *= 2; d->ofs_y *= 2;
+    return true;
+}
+
+static const uint8_t *ui_font_10x2_bitmap(const lv_font_t *f, uint32_t letter) {
+    lv_font_glyph_dsc_t g;
+    if (!lv_font_get_glyph_dsc((const lv_font_t *)f->dsc, &g, letter, '\0') || !g.resolved_font)
+        return NULL;
+    const uint8_t *src = lv_font_get_glyph_bitmap(g.resolved_font, letter);
+    const uint32_t bpp = g.bpp, w = g.box_w, h = g.box_h;
+    if (!src || !w || !h || (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8)) return NULL;
+    // LVGL glyph bitmaps are one continuous MSB-first bit stream, rows NOT
+    // padded to bytes (lv_draw_sw_letter reads them that way).
+    const uint32_t ow = 2 * w, out_bytes = (ow * 2 * h * bpp + 7) / 8;
+    if (out_bytes > UI_FONT_2X_BUF_BYTES) return NULL;
+    if (!s_font2x_buf && !(s_font2x_buf = (uint8_t *)malloc(UI_FONT_2X_BUF_BYTES))) return NULL;
+    uint8_t *out = s_font2x_buf;
+    memset(out, 0, out_bytes);
+    const uint32_t mask = (1u << bpp) - 1u;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            const uint32_t sb = (y * w + x) * bpp;
+            const uint32_t v = ((uint32_t)src[sb >> 3] >> (8 - bpp - (sb & 7))) & mask;
+            if (!v) continue;
+            for (uint32_t dy = 0; dy < 2; dy++) {
+                const uint32_t db = ((2 * y + dy) * ow + 2 * x) * bpp;   // two pixels from here
+                for (uint32_t k = 0; k < 2; k++) {
+                    const uint32_t b = db + k * bpp;
+                    out[b >> 3] |= (uint8_t)(v << (8 - bpp - (b & 7)));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Metrics come from the base font at run time (another TU's const struct is
+// not a constant initializer), filled in on first use.
+static lv_font_t s_font_10x2;
+static const lv_font_t *ui_font_10x2_get(void) {
+    if (!s_font_10x2.get_glyph_dsc) {
+        const lv_font_t *base = UI_FONT_10;
+        s_font_10x2.get_glyph_bitmap    = ui_font_10x2_bitmap;
+        s_font_10x2.line_height         = (lv_coord_t)(2 * base->line_height);
+        s_font_10x2.base_line           = (lv_coord_t)(2 * base->base_line);
+        s_font_10x2.subpx               = LV_FONT_SUBPX_NONE;
+        s_font_10x2.underline_position  = (int8_t)(2 * base->underline_position);
+        s_font_10x2.underline_thickness = (int8_t)(2 * base->underline_thickness);
+        s_font_10x2.dsc                 = base;
+        s_font_10x2.fallback            = NULL;   // the base chain is searched in _dsc
+        s_font_10x2.get_glyph_dsc       = ui_font_10x2_dsc;   // last: marks it ready
+    }
+    return &s_font_10x2;
+}
+#endif
+#endif
 
 void lvgl_setup(void)
 {

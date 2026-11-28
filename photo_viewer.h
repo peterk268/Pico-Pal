@@ -3,11 +3,12 @@
 // A full-screen picture browser for every .png / .jpg / .jpeg on the SD card
 // (game screenshots live in GBC/Saves/<rom>/screenshotN.png; a future camera
 // will drop shots here too). Pictures are shown one at a time, newest-first by
-// FAT creation date. PNGs are drawn at native size (screenshots are already
-// 160x144 = the panel's native res, hardware-upscaled like every other UI, so
-// no scaling is needed); JPEGs come off phones and cameras at sizes no heap
-// here could hold, so jpeg.h scales them down to fit the panel during the
-// decode and rotates them upright per their EXIF orientation.
+// FAT creation date. The screen is 320x288 (UI_HIRES, see s_pv below): PNGs
+// decode at their own size and one smaller than the panel -- every game
+// screenshot: GB 160x144, GBA 240x160, NES 256x240 -- is drawn enlarged to fit
+// it, nearest neighbour (photo_img_fit_zoom); JPEGs come off phones and cameras
+// at sizes no heap here could hold, so jpeg.h scales them down to fit the panel
+// during the decode and rotates them upright per their EXIF orientation.
 //
 //   Left / Right   previous / next picture
 //   Up   / Down    jump back / forward 5
@@ -22,8 +23,9 @@
 //
 // "Set as Wallpaper" does not copy the file. The picture on screen has already
 // been decoded and fitted to the panel, so it is written out as a pre-scaled
-// cache (bg_cache_write in sd.h) -- 46KB on the card instead of a multi-MB
-// original, and boot reads it with no decoder at all.
+// cache (bg_cache_write in sd.h) at the HOME screen's size (160x144 unless
+// HOME_HIRES: 46KB, even though Photos itself shows the picture at 320x288)
+// instead of a multi-MB original -- and boot reads it with no decoder at all.
 //
 // A bottom overlay shows "N/M" and the picture's capture date/time; in-game
 // screenshots also get a top banner with the game title. The title is recovered
@@ -72,6 +74,37 @@
 #define PHOTO_DELETE_HOLD_MS 1000 // hold A this long to confirm a delete
 #define PHOTO_BAR_IDLE_MS  3000   // fade the bottom bar out after this idle time
 #define PHOTO_BAR_FADE_STEP  20   // per-loop opacity step for the bar fade
+
+// --- 320x288 Photos (PHOTOS_HIRES) ------------------------------------------
+// Every size below is written in 160x144 pixels and drawn through PVS(): x2 on
+// the hi-res surface, so the bars and popups are the same ones -- text in the
+// 10px face pixel-doubled (UI_HR_FONT), exactly as before -- and the PICTURE
+// gets the whole 320x288: a GBA (240x160) or NES (256x240) screenshot shows
+// every pixel instead of being squeezed to 160 wide.
+// s_pv is set when the app starts and stays 1 if the surface can't come up.
+static int s_pv = 1;
+#define PVS(x)   ((x) * s_pv)
+#define PV_W     PVS(DISP_HOR_RES)
+#define PV_H     PVS(DISP_VER_RES)
+#define PV_FONT  (s_pv > 1 ? UI_HR_FONT : UI_FONT_10)
+
+// A picture smaller than the panel is drawn ENLARGED to fit it by LVGL's zoom
+// (no second buffer), nearest neighbour so a screenshot's pixels stay sharp
+// blocks: a 160x144 one is an exact 2x, exactly what the 2x scan-out made of it
+// before. Uniform, so a picture keeps its shape (GBA 240x160 -> 320x213, NES
+// 256x240 -> 307x288 between thin black bars). A picture that already fills the
+// panel one way is drawn 1:1. 160x144 screen: always 1:1, as before.
+static void photo_img_fit_zoom(lv_obj_t *img, int w, int h) {
+    uint32_t z = LV_IMG_ZOOM_NONE;
+    if (s_pv > 1 && w > 0 && h > 0) {
+        uint32_t zw = ((uint32_t)PV_W << 8) / (uint32_t)w;
+        uint32_t zh = ((uint32_t)PV_H << 8) / (uint32_t)h;
+        z = zw < zh ? zw : zh;
+        if (z < LV_IMG_ZOOM_NONE) z = LV_IMG_ZOOM_NONE;   // decodes are fitted down already
+    }
+    lv_img_set_antialias(img, false);
+    lv_img_set_zoom(img, (uint16_t)z);
+}
 
 typedef struct {
     char     path[PHOTO_PATH_MAX];
@@ -129,31 +162,47 @@ static int            g_photo_src_h = 0;
 // whatever is on screen, which is the whole point: it is how you crop a photo
 // into a 160x144 wallpaper instead of accepting the letterboxed fit.
 // ---------------------------------------------------------------
-#define PHOTO_ZOOM_SRC_W   480    // 3x panel: ~414KB, and for a big JPEG still
-#define PHOTO_ZOOM_SRC_H   432    // the cheap 1/8 TJpgDec descale
+#define PHOTO_ZOOM_SRC_W   480    // 3x the 160x144 panel (1.5x the 320x288 one):
+#define PHOTO_ZOOM_SRC_H   432    // ~414KB, and for a big JPEG still the cheap
+                                  // 1/8 TJpgDec descale
 #define PHOTO_ZOOM_MAX_LVL 3      // 1 = fill the screen, 2 = 2x that, 3 = 3x
 // Pan: a SMALL step per press, the same distance on screen at every level
 // (the old step, a fraction of the viewport, was ~26 screen pixels at 2x on a
-// screenshot), repeating while held so a long move is still quick.
-#define PHOTO_ZOOM_PAN_PX          4     // screen pixels per step (of 160)
-#define PHOTO_ZOOM_REPEAT_DELAY_MS 250   // hold this long before repeating
-#define PHOTO_ZOOM_REPEAT_MS       40    // then one step every this long
+// screenshot). Holding then GLIDES, by time rather than per loop, speeding up
+// the longer it is held. It used to repeat that small step every 40 ms, which
+// at 3x on a GBA shot (a 59x53 window) rounded down to 1 source pixel a step:
+// ~7 s to cross the picture, ~15 s once the 320x288 redraws slowed the loop --
+// it felt stuck in one region. Distances are kept in 1/256 source pixels, so
+// nothing rounds away at any level, and a slow redraw makes bigger steps, not a
+// slower pan.
+#define PHOTO_ZOOM_PAN_PX          4     // a tap: screen pixels (of 160)
+#define PHOTO_ZOOM_REPEAT_DELAY_MS 250   // hold this long before it glides
+#define PHOTO_ZOOM_GLIDE_PPS       120   // then screen px/s (of 160): 3/4 screen/s...
+#define PHOTO_ZOOM_GLIDE_PPS_MAX   480   // ...building to 3 screens/s
+#define PHOTO_ZOOM_GLIDE_RAMP_MS   800   // over this long
 
-typedef struct { uint32_t next_ms; } photo_pan_rep_t;
+typedef struct { uint32_t t_down; } photo_pan_rep_t;
 
-// 1 when a pan step is due for this direction: on the press, then every
-// PHOTO_ZOOM_REPEAT_MS once it has been held PHOTO_ZOOM_REPEAT_DELAY_MS.
-// Buttons are active-low (pressed = false), as pressed_edge() assumes.
-static int photo_pan_tick(photo_pan_rep_t *r, bool prev, bool cur, uint32_t now) {
+// How far one direction moves the view this loop, in 1/256 screen pixels (of
+// 160): PHOTO_ZOOM_PAN_PX on the press, then the glide for the dt_ms the loop
+// took. Buttons are active-low (pressed = false), as pressed_edge() assumes.
+static int32_t photo_pan_tick(photo_pan_rep_t *r, bool prev, bool cur,
+                              uint32_t now, uint32_t dt_ms) {
     if (cur) return 0;                                    // not held
-    if (prev) { r->next_ms = now + PHOTO_ZOOM_REPEAT_DELAY_MS; return 1; }   // just pressed
-    if ((int32_t)(now - r->next_ms) >= 0) { r->next_ms = now + PHOTO_ZOOM_REPEAT_MS; return 1; }
-    return 0;
+    if (prev) { r->t_down = now; return PHOTO_ZOOM_PAN_PX * 256; }   // just pressed
+    uint32_t held = now - r->t_down;
+    if (held < PHOTO_ZOOM_REPEAT_DELAY_MS) return 0;
+    uint32_t ramp = held - PHOTO_ZOOM_REPEAT_DELAY_MS;
+    if (ramp > PHOTO_ZOOM_GLIDE_RAMP_MS) ramp = PHOTO_ZOOM_GLIDE_RAMP_MS;
+    uint32_t pps = PHOTO_ZOOM_GLIDE_PPS +
+                   ((PHOTO_ZOOM_GLIDE_PPS_MAX - PHOTO_ZOOM_GLIDE_PPS) * ramp) / PHOTO_ZOOM_GLIDE_RAMP_MS;
+    if (dt_ms > 100) dt_ms = 100;   // one long frame (a toast, a popup) doesn't fling it
+    return (int32_t)((pps * dt_ms * 256u) / 1000u);
 }
 
 static uint16_t     *g_zoom_src = NULL;     // working copy (ordinary heap)
 static int           g_zoom_src_w = 0, g_zoom_src_h = 0;
-static uint16_t     *g_zoom_pix = NULL;     // 160x144 render target (SRAM)
+static uint16_t     *g_zoom_pix = NULL;     // panel-sized render target (PV_W x PV_H)
 static lv_img_dsc_t *g_zoom_dsc = NULL;
 static int           g_zoom_level = 0;      // 0 = not zoomed (the fitted view)
 static int           g_zoom_cx = 0, g_zoom_cy = 0;   // viewport centre, src coords
@@ -208,24 +257,29 @@ static void photo_zoom_render(void) {
     if (x0 > g_zoom_src_w - vw) x0 = g_zoom_src_w - vw;
     if (y0 > g_zoom_src_h - vh) y0 = g_zoom_src_h - vh;
 
-    if ((vw > DISP_HOR_RES || vh > DISP_VER_RES) &&
+    if ((vw > PV_W || vh > PV_H) &&
         img_resample_rgb565(g_zoom_src, g_zoom_src_w, x0, y0, vw, vh,
-                            g_zoom_pix, DISP_HOR_RES, DISP_VER_RES)) {
+                            g_zoom_pix, PV_W, PV_H)) {
         if (g_zoom_dsc) lv_obj_invalidate(lv_scr_act());
         return;
     }
 
-    static uint16_t colx[DISP_HOR_RES];
-    for (int x = 0; x < DISP_HOR_RES; x++)
-        colx[x] = (uint16_t)(x0 + ((int64_t)x * vw) / DISP_HOR_RES);
+    // Source column per screen column (640 B at 320 wide: heap, not stack or
+    // .bss -- see the big-buffers rule; it only lives for this one render).
+    const int pw = PV_W, ph = PV_H;
+    uint16_t *colx = (uint16_t *)malloc((size_t)pw * sizeof(uint16_t));
+    if (!colx) return;   // the old frame stays up
+    for (int x = 0; x < pw; x++)
+        colx[x] = (uint16_t)(x0 + ((int64_t)x * vw) / pw);
 
-    for (int y = 0; y < DISP_VER_RES; y++) {
+    for (int y = 0; y < ph; y++) {
         const uint16_t *srow = g_zoom_src +
-            (size_t)(y0 + ((int64_t)y * vh) / DISP_VER_RES) * g_zoom_src_w;
-        uint16_t *drow = g_zoom_pix + (size_t)y * DISP_HOR_RES;
-        for (int x = 0; x < DISP_HOR_RES; x++) drow[x] = srow[colx[x]];
+            (size_t)(y0 + ((int64_t)y * vh) / ph) * g_zoom_src_w;
+        uint16_t *drow = g_zoom_pix + (size_t)y * pw;
+        for (int x = 0; x < pw; x++) drow[x] = srow[colx[x]];
         watchdog_update();
     }
+    free(colx);
     if (g_zoom_dsc) lv_obj_invalidate(lv_scr_act());
 }
 
@@ -435,10 +489,42 @@ static bool photo_set_wallpaper(uint8_t slots); // zoom mode can install directl
 // ---------------------------------------------------------------
 #define PHOTO_CANCEL_POLL_US  40000   // at most 25 button polls a second
 
+// Holding a direction keeps paging (the main loop): Left/Right one picture,
+// Up/Down PHOTO_JUMP_STEP. After the first press waits PHOTO_NAV_REPEAT_DELAY_MS,
+// one step every PHOTO_NAV_REPEAT_MS, each counted from when the previous
+// picture went up -- so every picture is on screen at least that long, and a
+// slow one just slows the hold down.
+#define PHOTO_NAV_REPEAT_DELAY_MS  400   // same feel as the home screen strip
+#define PHOTO_NAV_REPEAT_MS        150
+
+// Which button a hold is on (the step alone can't say: PHOTO_JUMP_STEP may be 1).
+enum { PV_NAV_LEFT, PV_NAV_RIGHT, PV_NAV_UP, PV_NAV_DOWN };
+// Is that button down, given the four states (active-low: false = pressed)?
+static inline bool photo_nav_held(int btn, bool l, bool r, bool u, bool d) {
+    switch (btn) {
+        case PV_NAV_LEFT:  return !l;
+        case PV_NAV_RIGHT: return !r;
+        case PV_NAV_UP:    return !u;
+        default:           return !d;
+    }
+}
+
 static int  g_photo_cancel_step = 0;      // list step to apply after an abort
 static bool g_photo_cancel_exit = false;  // B was pressed: leave the app
 static uint64_t s_pv_poll_next  = 0;
 static bool s_pv_pu = 1, s_pv_pd = 1, s_pv_pl = 1, s_pv_pr = 1, s_pv_pb = 1;
+// A held direction (set by the main loop around a show): its list step (0 =
+// none) and button (PV_NAV_*). A
+// slow decode that is still running when the hold's next step is due is
+// abandoned in that direction, so holding pages through a folder of phone
+// photos ("Loading..." each) instead of stopping on every one -- and the one
+// it ends on decodes in full once the button is let go. s_pv_hold_first_us is
+// when the hold's FIRST repeat is due (press + delay), so a single press that
+// is merely slow to lift never skips the picture it asked for.
+static int      g_photo_hold_step = 0;
+static int      g_photo_hold_btn  = PV_NAV_RIGHT;
+static uint64_t s_pv_hold_first_us = 0;
+static uint64_t s_pv_hold_due_us  = 0;
 
 // Snapshot the buttons as they are NOW, so the decode's poll only reacts to
 // presses that happen from here on.
@@ -449,14 +535,34 @@ static void photo_cancel_arm(void) {
     s_pv_pu = gpio_read(IOX_B_UP);   s_pv_pd = gpio_read(IOX_B_DOWN);
     s_pv_pl = gpio_read(IOX_B_LEFT); s_pv_pr = gpio_read(IOX_B_RIGHT);
     s_pv_pb = gpio_read(IOX_B_B);
-    s_pv_poll_next = time_us_64() + PHOTO_CANCEL_POLL_US;
+    const uint64_t now = time_us_64();
+    s_pv_poll_next = now + PHOTO_CANCEL_POLL_US;
+    s_pv_hold_due_us = now + PHOTO_NAV_REPEAT_MS * 1000ULL;
+    if (s_pv_hold_due_us < s_pv_hold_first_us) s_pv_hold_due_us = s_pv_hold_first_us;
 }
 
 static bool photo_decode_cancel_cb(void) {
     uint64_t now = time_us_64();
     if (now < s_pv_poll_next) return false;
     s_pv_poll_next = now + PHOTO_CANCEL_POLL_US;
-    if (gpio_read(GPIO_IOX_nINT)) return false;   // nothing changed on the expander
+    if (gpio_read(GPIO_IOX_nINT)) {
+        // Nothing changed on the expander, so a direction that was held at the
+        // last read still is. Page on once its step is due -- unless the list
+        // is already at that end (the last picture must get to finish: a
+        // step the clamp would undo would just decode this one again, forever).
+        const int st = g_photo_hold_step;
+        if (st && now >= s_pv_hold_due_us &&
+            photo_nav_held(g_photo_hold_btn, s_pv_pl, s_pv_pr, s_pv_pu, s_pv_pd)) {
+            int to = g_photo_sel + st;
+            if (to < 0) to = 0;
+            if (to > g_photo_count - 1) to = g_photo_count - 1;
+            if (to != g_photo_sel) {
+                g_photo_cancel_step = st;
+                return true;
+            }
+        }
+        return false;
+    }
 
     read_io_expander_states(0);
     bool u = gpio_read(IOX_B_UP),   d = gpio_read(IOX_B_DOWN);
@@ -532,7 +638,7 @@ static bool photo_show_current(lv_obj_t *img) {
         // photo viewer's buttons.
         photo_cancel_arm();
         g_jpg_cancel_cb = photo_decode_cancel_cb;
-        ok = jpg_load_rgb565_fit(path, DISP_HOR_RES, DISP_VER_RES,
+        ok = jpg_load_rgb565_fit(path, PV_W, PV_H,
                                  &pix, &w, &h, &g_photo_src_w, &g_photo_src_h);
         g_jpg_cancel_cb = NULL;
     } else {
@@ -542,7 +648,7 @@ static bool photo_show_current(lv_obj_t *img) {
         // cropped (and installed as a cropped wallpaper) while the same photo
         // as a JPEG was shown whole.
         g_photo_src_w = w; g_photo_src_h = h;
-        if (ok) img_fit_to_panel(&pix, &w, &h);
+        if (ok) img_fit_to(&pix, &w, &h, PV_W, PV_H);
     }
     if (!ok) {
         // A skip is not a failure -- the caller is about to show something
@@ -562,6 +668,7 @@ static bool photo_show_current(lv_obj_t *img) {
     g_photo_pix = pix;
     g_photo_dsc = dsc;
     lv_img_set_src(img, dsc);
+    photo_img_fit_zoom(img, w, h);
     lv_obj_center(img);
     lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_background(img);   // stay behind the overlay labels
@@ -583,7 +690,7 @@ static void photo_update_overlay(lv_obj_t *idx_lbl, lv_obj_t *date_lbl, lv_obj_t
     char date[24];
     photo_format_date(g_photo_count ? g_photos[g_photo_sel].crt : 0, date, sizeof(date));
     lv_label_set_text(date_lbl, date);
-    lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, -3, 0);   // re-hug right after text change
+    lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, PVS(-3), 0);   // re-hug right after text change
 
     lv_obj_t *bar = lv_obj_get_parent(rom_lbl);   // the full-width top banner
     char title[96];
@@ -636,9 +743,9 @@ static void photo_show_with_skip(lv_obj_t *img, lv_obj_t *ov,
 // A brief centered toast ("Wallpaper Set!") shown for `ms` milliseconds.
 static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
     lv_obj_t *box = lv_obj_create(cont);
-    lv_obj_set_size(box, 130, 26);
+    lv_obj_set_size(box, PVS(130), PVS(26));
     lv_obj_align(box, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_radius(box, 6, 0);
+    lv_obj_set_style_radius(box, PVS(6), 0);
     lv_obj_set_style_border_width(box, 0, 0);
     lv_obj_set_style_pad_all(box, 0, 0);
     lv_obj_set_style_bg_color(box, lv_color_hex(0x101010), 0);
@@ -646,7 +753,7 @@ static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
     lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(box);
     lv_obj_t *l = lv_label_create(box);
-    lv_obj_set_style_text_font(l, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(l, PV_FONT, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_label_set_text(l, text);
     lv_obj_center(l);
@@ -670,15 +777,15 @@ static void photo_toast(lv_obj_t *cont, const char *text, uint32_t ms) {
 static int photo_list_modal(lv_obj_t *cont, const char *title,
                             const char *const *opts, int count) {
     if (count > PHOTO_MODAL_MAX_ROWS) count = PHOTO_MODAL_MAX_ROWS;
-    const int rows_y = title ? 16 : 2;   // first row's top, below the title line
-    const int height = rows_y + count * PHOTO_MODAL_ROW_H + 10;
+    const int rows_y = PVS(title ? 16 : 2);   // first row's top, below the title line
+    const int height = rows_y + count * PVS(PHOTO_MODAL_ROW_H) + PVS(10);
 
     lv_obj_t *panel = lv_obj_create(cont);
-    lv_obj_set_size(panel, 150, height);
+    lv_obj_set_size(panel, PVS(150), height);
     lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_radius(panel, PVS(8), 0);
     lv_obj_set_style_border_width(panel, 0, 0);
-    lv_obj_set_style_pad_all(panel, 4, 0);
+    lv_obj_set_style_pad_all(panel, PVS(4), 0);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x101010), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_90, 0);
     lv_obj_set_scrollbar_mode(panel, LV_SCROLLBAR_MODE_OFF);
@@ -687,17 +794,17 @@ static int photo_list_modal(lv_obj_t *cont, const char *title,
 
     if (title) {
         lv_obj_t *t = lv_label_create(panel);
-        lv_obj_set_style_text_font(t, UI_FONT_10, 0);
+        lv_obj_set_style_text_font(t, PV_FONT, 0);
         lv_obj_set_style_text_color(t, lv_color_hex(0xA0A0A0), 0);
-        lv_obj_align(t, LV_ALIGN_TOP_LEFT, 6, 0);
+        lv_obj_align(t, LV_ALIGN_TOP_LEFT, PVS(6), 0);
         lv_label_set_text(t, title);
     }
 
     lv_obj_t *rows[PHOTO_MODAL_MAX_ROWS];
     for (int i = 0; i < count; i++) {
         rows[i] = lv_label_create(panel);
-        lv_obj_set_style_text_font(rows[i], UI_FONT_10, 0);
-        lv_obj_align(rows[i], LV_ALIGN_TOP_LEFT, 6, rows_y + i * PHOTO_MODAL_ROW_H);
+        lv_obj_set_style_text_font(rows[i], PV_FONT, 0);
+        lv_obj_align(rows[i], LV_ALIGN_TOP_LEFT, PVS(6), rows_y + i * PVS(PHOTO_MODAL_ROW_H));
     }
 
     int sel = 0;
@@ -762,26 +869,26 @@ static uint8_t photo_wallpaper_slot_modal(lv_obj_t *cont) {
 // to delete, false if released early or B/switch cancels.
 static bool photo_confirm_delete(lv_obj_t *cont) {
     lv_obj_t *panel = lv_obj_create(cont);
-    lv_obj_set_size(panel, 150, 44);
+    lv_obj_set_size(panel, PVS(150), PVS(44));
     lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_radius(panel, PVS(8), 0);
     lv_obj_set_style_border_width(panel, 0, 0);
-    lv_obj_set_style_pad_all(panel, 4, 0);
+    lv_obj_set_style_pad_all(panel, PVS(4), 0);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x300808), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_90, 0);
     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(panel);
 
     lv_obj_t *l = lv_label_create(panel);
-    lv_obj_set_style_text_font(l, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(l, PV_FONT, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 0);
     lv_label_set_text(l, "Hold A to Delete");
 
     lv_obj_t *bar = lv_obj_create(panel);
-    lv_obj_set_size(bar, 0, 8);
+    lv_obj_set_size(bar, 0, PVS(8));
     lv_obj_align(bar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_set_style_radius(bar, 2, 0);
+    lv_obj_set_style_radius(bar, PVS(2), 0);
     lv_obj_set_style_border_width(bar, 0, 0);
     lv_obj_set_style_pad_all(bar, 0, 0);
     lv_obj_set_style_bg_color(bar, lv_color_hex(0xE04040), 0);
@@ -804,7 +911,7 @@ static bool photo_confirm_delete(lv_obj_t *cont) {
             if (hold_start == 0) hold_start = time_us_64();
             uint64_t held = (time_us_64() - hold_start) / 1000;
             if (held >= PHOTO_DELETE_HOLD_MS) { result = true; break; }
-            lv_obj_set_width(bar, (lv_coord_t)((142 * held) / PHOTO_DELETE_HOLD_MS));
+            lv_obj_set_width(bar, (lv_coord_t)((PVS(142) * held) / PHOTO_DELETE_HOLD_MS));
         } else {
             hold_start = 0;
             lv_obj_set_width(bar, 0);
@@ -901,15 +1008,16 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
         return;
     }
     if (!g_zoom_pix) {
-        g_zoom_pix = (uint16_t *)malloc((size_t)DISP_HOR_RES * DISP_VER_RES * sizeof(uint16_t));
+        g_zoom_pix = (uint16_t *)malloc((size_t)PV_W * PV_H * sizeof(uint16_t));
         if (!g_zoom_pix) { photo_toast(cont, "Zoom unavailable", 900); return; }
-        g_zoom_dsc = launcher_wrap_img(g_zoom_pix, DISP_HOR_RES, DISP_VER_RES, false);
+        g_zoom_dsc = launcher_wrap_img(g_zoom_pix, PV_W, PV_H, false);
         if (!g_zoom_dsc) { free(g_zoom_pix); g_zoom_pix = NULL; photo_toast(cont, "Zoom unavailable", 900); return; }
     }
     if (g_zoom_level < 1) g_zoom_level = 1;
     photo_zoom_clamp();
     photo_zoom_render();
     lv_img_set_src(img, g_zoom_dsc);
+    photo_img_fit_zoom(img, PV_W, PV_H);   // panel-sized: drawn 1:1
     lv_obj_center(img);
     lv_obj_clear_flag(img, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_background(img);
@@ -920,13 +1028,13 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
     lv_obj_add_flag(ov, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *hint = lv_label_create(cont);
-    lv_obj_set_style_text_font(hint, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(hint, PV_FONT, 0);
     lv_obj_set_style_text_color(hint, lv_color_white(), 0);
     lv_obj_set_style_bg_color(hint, lv_color_hex(0x101010), 0);
     lv_obj_set_style_bg_opa(hint, LV_OPA_70, 0);
-    lv_obj_set_style_pad_all(hint, 2, 0);
-    lv_obj_set_style_radius(hint, 4, 0);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_set_style_pad_all(hint, PVS(2), 0);
+    lv_obj_set_style_radius(hint, PVS(4), 0);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, PVS(-2));
     lv_obj_move_foreground(hint);
 
     bool up=1, down=1, left=1, right=1, a=1, b=1, start=1;
@@ -939,6 +1047,8 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
     ps = gpio_read(IOX_B_START);
 
     bool redraw = true;
+    int32_t frac_x = 0, frac_y = 0;   // pan not yet applied, 1/256 source px
+    uint32_t last_ms = to_ms_since_boot(get_absolute_time());
     while (true) {
         if (!gpio_read(GPIO_IOX_nINT)) {
             read_io_expander_states(0);
@@ -952,19 +1062,26 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
 
         int vw, vh;
         photo_zoom_viewport(&vw, &vh);
-        // PHOTO_ZOOM_PAN_PX screen pixels, in source pixels at this level.
-        int stepx = (vw * PHOTO_ZOOM_PAN_PX + DISP_HOR_RES / 2) / DISP_HOR_RES;
-        int stepy = (vh * PHOTO_ZOOM_PAN_PX + DISP_VER_RES / 2) / DISP_VER_RES;
-        if (stepx < 1) stepx = 1;
-        if (stepy < 1) stepy = 1;
 
         const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-        const int dx = photo_pan_tick(&rep_r, pr, right, now_ms) - photo_pan_tick(&rep_l, pl, left, now_ms);
-        const int dy = photo_pan_tick(&rep_d, pd, down, now_ms)  - photo_pan_tick(&rep_u, pu, up, now_ms);
-        if (dx || dy) {
-            g_zoom_cx += dx * stepx;
-            g_zoom_cy += dy * stepy;
-            redraw = true;
+        const uint32_t dt_ms  = now_ms - last_ms;
+        last_ms = now_ms;
+        // Screen distance (1/256 px of 160) -> source distance at this level.
+        const int32_t sx = photo_pan_tick(&rep_r, pr, right, now_ms, dt_ms) -
+                           photo_pan_tick(&rep_l, pl, left,  now_ms, dt_ms);
+        const int32_t sy = photo_pan_tick(&rep_d, pd, down,  now_ms, dt_ms) -
+                           photo_pan_tick(&rep_u, pu, up,    now_ms, dt_ms);
+        if (sx || sy) {
+            frac_x += (int32_t)(((int64_t)sx * vw) / DISP_HOR_RES);
+            frac_y += (int32_t)(((int64_t)sy * vh) / DISP_VER_RES);
+            const int ix = frac_x / 256, iy = frac_y / 256;   // whole pixels, toward zero
+            frac_x -= ix * 256;
+            frac_y -= iy * 256;
+            if (ix || iy) {
+                g_zoom_cx += ix;
+                g_zoom_cy += iy;
+                redraw = true;
+            }
         }
         if (pressed_edge(pa, a)) {
             g_zoom_level = (g_zoom_level % PHOTO_ZOOM_MAX_LVL) + 1;
@@ -983,16 +1100,27 @@ static void photo_zoom_modal(lv_obj_t *cont, lv_obj_t *img, lv_obj_t *ov) {
             a = pa = gpio_read(IOX_B_A);       b     = pb = gpio_read(IOX_B_B);
             start = ps = gpio_read(IOX_B_START);
             lv_obj_move_foreground(hint);
+            // A direction held through the popup starts over (a press, then
+            // the glide from its slow end), not at the speed it had reached.
+            rep_l.t_down = rep_r.t_down = rep_u.t_down = rep_d.t_down =
+                last_ms = to_ms_since_boot(get_absolute_time());
         }
 
         if (redraw) {
+            const int want_x = g_zoom_cx, want_y = g_zoom_cy;
             photo_zoom_clamp();
+            // At an edge: drop the leftover fraction, so turning round moves at once.
+            if (g_zoom_cx != want_x) frac_x = 0;
+            if (g_zoom_cy != want_y) frac_y = 0;
             photo_zoom_render();
             char t[40];
             snprintf(t, sizeof(t), "%s  A:zoom START:set B:ok", photo_zoom_level_name());
             lv_label_set_text(hint, t);
-            lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -2);
+            lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, PVS(-2));
             redraw = false;
+            // Show it now rather than at LVGL's next 60 ms refresh: a held
+            // direction then moves at the redraw rate (~20+ fps), not 16.
+            lv_refr_now(NULL);
         }
 
         pu=up; pd=down; pl=left; pr=right; pa=a; pb=b; ps=start;
@@ -1031,21 +1159,21 @@ static void photo_info_modal(lv_obj_t *cont) {
     bool has_rom = photo_rom_title(path, rom_title, sizeof(rom_title));
 
     lv_obj_t *panel = lv_obj_create(cont);
-    lv_obj_set_size(panel, 152, has_rom ? 80 : 66);
+    lv_obj_set_size(panel, PVS(152), PVS(has_rom ? 80 : 66));
     lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_radius(panel, 8, 0);
+    lv_obj_set_style_radius(panel, PVS(8), 0);
     lv_obj_set_style_border_width(panel, 0, 0);
-    lv_obj_set_style_pad_all(panel, 4, 0);
+    lv_obj_set_style_pad_all(panel, PVS(4), 0);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x101010), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_90, 0);
     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(panel);
 
     lv_obj_t *l = lv_label_create(panel);
-    lv_obj_set_style_text_font(l, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(l, PV_FONT, 0);
     lv_obj_set_style_text_color(l, lv_color_white(), 0);
     lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(l, 142);
+    lv_obj_set_width(l, PVS(142));
     lv_obj_align(l, LV_ALIGN_TOP_LEFT, 0, 0);
     char buf[200];
     if (has_rom)
@@ -1078,8 +1206,9 @@ static void photo_info_modal(lv_obj_t *cont) {
 // Nothing is copied: the picture on screen has ALREADY been decoded and fitted
 // to the panel, which is exactly what the launcher wants, so it is written
 // straight out as a pre-scaled cache (bg_cache_write, see sd.h). A 4MB phone
-// JPEG therefore costs 46KB on the card instead of 4MB, and boot reads it in
-// one f_read with no decoder at all -- the picture is never scaled down twice.
+// JPEG therefore costs 46KB on the card instead of 4MB (the home screen's
+// 160x144; bg_cache_write area-averages Photos' bigger picture down to it), and
+// boot reads it in one f_read with no decoder at all.
 //
 // The slot's hand-droppable .png/.jpg are removed on success: they would be a
 // stale second wallpaper for the same slot, and the launcher prefers them over
@@ -1180,31 +1309,43 @@ void run_photo_viewer(void) {
     // LVGL down before dispatching us). ---
     lv_init();
 
-    // Reclaim RAM like the Steps/G-Meter/Music apps: free the dedicated LVGL
-    // buffers and the spare GB framebuffer, and reuse the idle front_fb/write_fb
-    // as LVGL's display + draw buffers (see step_app.h for why the aliasing is
-    // safe through auto-sleep). fb_init() allocated fb2, lvgl_fb and lv_buf1
-    // back to back, so this hands ~138 KB back as one run -- without it the
-    // picture list's neighbours and every decode spilled to PSRAM.
-    lvgl_free_buffers();
-    if (free_fb) { free(free_fb); free_fb = NULL; }
-    lvgl_fb = front_fb->data;
-    lv_buf1 = (lv_color_t *)write_fb->data;
-    for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t*)lvgl_fb)[i] = 0x0000;
+    // 320x288 (UI_HIRES): the surface is laid over fb0-fb2 + lvgl_fb and
+    // lv_buf1 is its draw buffer, so all five stay -- the ~138 KB the 160x144
+    // path below hands back is what the bigger screen costs. The app has the
+    // donated game RAM on top of the heap, and the 320x288 picture buffers
+    // (zoom render, a fitted JPEG) go to PSRAM like the zoom source always has.
+    s_pv = 1;
+#if PHOTOS_HIRES
+    if (lvgl_hires_display_begin()) s_pv = UI_HR_SCALE;
+    else printf("[photos] hi-res surface unavailable -- 160x144\n");
+#endif
+    if (s_pv == 1) {
+        // Reclaim RAM like the Steps/G-Meter/Music apps: free the dedicated LVGL
+        // buffers and the spare GB framebuffer, and reuse the idle front_fb/write_fb
+        // as LVGL's display + draw buffers (see step_app.h for why the aliasing is
+        // safe through auto-sleep). fb_init() allocated fb2, lvgl_fb and lv_buf1
+        // back to back, so this hands ~138 KB back as one run -- without it the
+        // picture list's neighbours and every decode spilled to PSRAM.
+        lvgl_free_buffers();
+        if (free_fb) { free(free_fb); free_fb = NULL; }
+        lvgl_fb = front_fb->data;
+        lv_buf1 = (lv_color_t *)write_fb->data;
+        for (size_t i = 0; i < (lvgl_fb_bytes / 2); i++) ((uint16_t*)lvgl_fb)[i] = 0x0000;
 
-    static lv_disp_draw_buf_t draw_buf;
-    lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
-    lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res  = DISP_HOR_RES;
-    disp_drv.ver_res  = DISP_VER_RES;
-    disp_drv.flush_cb = lvgl_flush_cb;
-    disp_drv.draw_buf = &draw_buf;
-    lv_disp_drv_register(&disp_drv);
+        static lv_disp_draw_buf_t draw_buf;
+        lv_disp_draw_buf_init(&draw_buf, lv_buf1, NULL, DISP_HOR_RES * LV_BUF_LINES);
+        lv_disp_drv_init(&disp_drv);
+        disp_drv.hor_res  = DISP_HOR_RES;
+        disp_drv.ver_res  = DISP_VER_RES;
+        disp_drv.flush_cb = lvgl_flush_cb;
+        disp_drv.draw_buf = &draw_buf;
+        lv_disp_drv_register(&disp_drv);
+    }
 
     g_rom_selector_has_bg = false;   // plain bars/theme, no launcher background
 
     lv_obj_t *cont = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(cont, DISP_HOR_RES, DISP_VER_RES);
+    lv_obj_set_size(cont, PV_W, PV_H);
     lv_obj_center(cont);
     lv_obj_set_style_bg_color(cont, lv_color_hex(0x000000), 0);
     lv_obj_set_style_border_width(cont, 0, 0);
@@ -1220,7 +1361,7 @@ void run_photo_viewer(void) {
 
     // Bottom overlay: translucent bar with "N/M   date" (left) + "A:Menu" (right).
     lv_obj_t *ov = lv_obj_create(cont);
-    lv_obj_set_size(ov, DISP_HOR_RES, 16);
+    lv_obj_set_size(ov, PV_W, PVS(16));
     lv_obj_align(ov, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_radius(ov, 0, 0);
     lv_obj_set_style_border_width(ov, 0, 0);
@@ -1230,22 +1371,22 @@ void run_photo_viewer(void) {
     lv_obj_clear_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *idx_lbl = lv_label_create(ov);
-    lv_obj_set_style_text_font(idx_lbl, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(idx_lbl, PV_FONT, 0);
     lv_obj_set_style_text_color(idx_lbl, lv_color_white(), 0);
-    lv_obj_align(idx_lbl, LV_ALIGN_LEFT_MID, 3, 0);
+    lv_obj_align(idx_lbl, LV_ALIGN_LEFT_MID, PVS(3), 0);
 
     // Date/time hugs the right edge; the N/M index hugs the left (idx_lbl above).
     lv_obj_t *date_lbl = lv_label_create(ov);
-    lv_obj_set_style_text_font(date_lbl, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(date_lbl, PV_FONT, 0);
     lv_obj_set_style_text_color(date_lbl, lv_color_white(), 0);
-    lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, -3, 0);
+    lv_obj_align(date_lbl, LV_ALIGN_RIGHT_MID, PVS(-3), 0);
     lv_label_set_text(date_lbl, "");
 
     // Top banner: a full-width translucent bar (mirrors the bottom bar) showing
     // the ROM name, only for in-game screenshots. The centered label truncates
     // with an ellipsis when the name is too wide to fit.
     lv_obj_t *tov = lv_obj_create(cont);
-    lv_obj_set_size(tov, DISP_HOR_RES, 16);
+    lv_obj_set_size(tov, PV_W, PVS(16));
     lv_obj_align(tov, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_set_style_radius(tov, 0, 0);
     lv_obj_set_style_border_width(tov, 0, 0);
@@ -1256,11 +1397,11 @@ void run_photo_viewer(void) {
     lv_obj_add_flag(tov, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *rom_lbl = lv_label_create(tov);
-    lv_obj_set_style_text_font(rom_lbl, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(rom_lbl, PV_FONT, 0);
     lv_obj_set_style_text_color(rom_lbl, lv_color_white(), 0);
     lv_obj_set_style_text_align(rom_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(rom_lbl, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(rom_lbl, DISP_HOR_RES - 8);
+    lv_obj_set_width(rom_lbl, PV_W - PVS(8));
     lv_obj_align(rom_lbl, LV_ALIGN_CENTER, 0, 0);
 
     // Status label for the "Scanning..." / empty states (reuses the overlay).
@@ -1303,15 +1444,15 @@ void run_photo_viewer(void) {
 
     // Undecodable-picture notice, hidden until a decode fails.
     g_photo_err_lbl = lv_label_create(cont);
-    lv_obj_set_style_text_font(g_photo_err_lbl, UI_FONT_10, 0);
+    lv_obj_set_style_text_font(g_photo_err_lbl, PV_FONT, 0);
     lv_obj_set_style_text_color(g_photo_err_lbl, lv_color_white(), 0);
     lv_obj_set_style_text_align(g_photo_err_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_bg_color(g_photo_err_lbl, lv_color_hex(0x101010), 0);
     lv_obj_set_style_bg_opa(g_photo_err_lbl, LV_OPA_80, 0);
-    lv_obj_set_style_pad_all(g_photo_err_lbl, 4, 0);
-    lv_obj_set_style_radius(g_photo_err_lbl, 6, 0);
+    lv_obj_set_style_pad_all(g_photo_err_lbl, PVS(4), 0);
+    lv_obj_set_style_radius(g_photo_err_lbl, PVS(6), 0);
     lv_label_set_long_mode(g_photo_err_lbl, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(g_photo_err_lbl, 130);
+    lv_obj_set_width(g_photo_err_lbl, PVS(130));
     lv_label_set_text(g_photo_err_lbl, "Can't show this picture");
     lv_obj_align(g_photo_err_lbl, LV_ALIGN_CENTER, 0, 0);
     lv_obj_add_flag(g_photo_err_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -1336,6 +1477,14 @@ void run_photo_viewer(void) {
     lv_opa_t  bar_opa      = LV_OPA_COVER;
     uint64_t  last_activity = time_us_64();
 
+    // Hold a direction to keep paging (PHOTO_NAV_REPEAT_*): the held step
+    // (0 = none) and its button, when its next step is due, and whether it has
+    // started repeating yet.
+    int      nav_hold      = 0;
+    int      nav_btn       = PV_NAV_RIGHT;
+    uint64_t nav_due_us    = 0;
+    bool     nav_repeating = false;
+
     while (true) {
         if (!gpio_read(GPIO_IOX_nINT)) {
             read_io_expander_states(0);
@@ -1356,14 +1505,41 @@ void run_photo_viewer(void) {
                         pressed_edge(pa, a);
 
         int old_sel = g_photo_sel;
-        if (pressed_edge(pl, left))  g_photo_sel--;
-        if (pressed_edge(pr, right)) g_photo_sel++;
-        if (pressed_edge(pu, up))    g_photo_sel += PHOTO_JUMP_STEP;   // Up = forward
-        if (pressed_edge(pd, down))  g_photo_sel -= PHOTO_JUMP_STEP;   // Down = back
+        const uint64_t now_us = time_us_64();
+        // A press moves at once and starts that button's hold.
+#define PHOTO_NAV_PRESS(btn, step) do {                                   \
+            g_photo_sel += (step);                                        \
+            nav_hold = (step); nav_btn = (btn); nav_repeating = false;    \
+            nav_due_us = now_us + PHOTO_NAV_REPEAT_DELAY_MS * 1000ULL;    \
+        } while (0)
+        if (pressed_edge(pl, left))  PHOTO_NAV_PRESS(PV_NAV_LEFT,  -1);
+        if (pressed_edge(pr, right)) PHOTO_NAV_PRESS(PV_NAV_RIGHT, +1);
+        if (pressed_edge(pu, up))    PHOTO_NAV_PRESS(PV_NAV_UP,    +PHOTO_JUMP_STEP);   // Up = forward
+        if (pressed_edge(pd, down))  PHOTO_NAV_PRESS(PV_NAV_DOWN,  -PHOTO_JUMP_STEP);   // Down = back
+#undef PHOTO_NAV_PRESS
+        // Still holding it: keep going once the next step is due.
+        if (nav_hold && !photo_nav_held(nav_btn, left, right, up, down)) {
+            nav_hold = 0;
+        } else if (nav_hold && g_photo_sel == old_sel && now_us >= nav_due_us) {
+            g_photo_sel += nav_hold;
+            nav_repeating = true;
+            activity = true;            // keeps the bars up while it pages
+        }
         if (g_photo_sel < 0) g_photo_sel = 0;
         if (g_photo_sel >= g_photo_count) g_photo_sel = g_photo_count - 1;
         if (g_photo_sel != old_sel) {
+            // Let a slow JPEG decode give way to the hold too (see
+            // photo_decode_cancel_cb), but never before the hold's first repeat.
+            g_photo_hold_step  = nav_hold;
+            g_photo_hold_btn   = nav_btn;
+            s_pv_hold_first_us = nav_repeating ? 0 : nav_due_us;
             photo_show_with_skip(img, ov, idx_lbl, date_lbl, rom_lbl);
+            g_photo_hold_step  = 0;
+            s_pv_hold_first_us = 0;
+            // The next step counts from THIS picture being up, so each one is
+            // seen for at least PHOTO_NAV_REPEAT_MS however long it took.
+            const uint64_t shown_until = time_us_64() + PHOTO_NAV_REPEAT_MS * 1000ULL;
+            if (nav_due_us < shown_until) nav_due_us = shown_until;
             // A skip consumed button edges of its own; re-seed the loop's
             // previous states or the press that skipped fires a second time.
             read_io_expander_states(0);
@@ -1405,6 +1581,7 @@ void run_photo_viewer(void) {
             }
             photo_update_overlay(idx_lbl, date_lbl, rom_lbl);
             lv_obj_move_foreground(ov);
+            nav_hold = 0;   // a direction held through the menu starts over
             // The menu's A/B press is drained by its own edge loop, and a
             // post-delete decode may have consumed d-pad edges of its own
             // (photo_decode_cancel_cb) -- re-seed every button, not just A/B.
