@@ -223,8 +223,8 @@
 #ifndef ENABLE_GBA
 #define ENABLE_GBA GBA_BENCH
 #endif
-// GBA taller picture (docs/gba-emerald.md §19-20): 1 = 240x216 on the
-// overworld and main menu (gba_emerald.h gba_em_tall), with the game's
+// GBA taller picture (docs/gba-emerald.md §19-21): 1 = 240x216 on the
+// overworld, the player centred (gba_emerald.h gba_em_tall), with the game's
 // culling patches (gba_em_patches) in the translated image and the ROM. 0 =
 // the GBA's 160 lines everywhere, letterboxed, the game unpatched (a change
 // retranslates the image once: its key includes the patches).

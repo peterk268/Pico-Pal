@@ -4876,3 +4876,122 @@ Player centring (needs new code: the ring's rows above the view; immediates
 can't do the South / East / West slices and the whole-map draw), the message
 box, transition effects in the bottom rows, weather sprites, a fade option
 for the reveal.
+
+## 21. Run 52 (2026-11-28): the player centred, and the glitches' causes
+The user, after run 51 was committed (`a03142e`, "phase 2 some fixes and
+blur"): "continue the fixes for the taller overworld stuff and do more of the
+patches".
+
+### The bottom glitch was the map ring, not (only) sprites
+- **§20's ring analysis missed the camera's pan.** The game scrolls the
+  field BGs to `yPixelOffset + 8 + sVerticalCameraPan`, and the pan is 32
+  (`InstallCameraPanAheadCallback` / `SetCameraPanning`: `vertical + 32`), so
+  BG VOFS reads 40 at rest (host peek: `sVerticalCameraPan` `0x03000e2a` =
+  `0x0020`, BG1VOFS = `0x28`). The 160-line view starts 40 px into the
+  ring's 256, not 8. Ring rows 0-14 are always current. Row 15 is the next
+  row below after a step up, but after a step down it is the row ABOVE row
+  0 (the old top). So the 96 spare px split 40 above / 56 below or 56 / 40,
+  by the last step's direction.
+- **Run 50-51's 56 rows all below therefore showed a stale map row in the
+  bottom 16 rows after every step down.** That was the run 50 report ("some
+  parts of the top get duped at the bottom of the screen if i move to a
+  certain spot"): the row 15 metatiles up, drawn at the bottom. Host check:
+  consecutive per-frame shots (`GBA_HOST_SHOT_EVERY=1`), each matched to the
+  last at the camera's shift: run 51's layout flags 12-16 bottom rows on every
+  move down (15 pairs in a 700-frame walk), and the centred one flags none
+  (walking and biking, all four directions; only the message box sliding in
+  and fades differ).
+- **The fix is the centring itself:** 28 rows above, 160, 28 below
+  (`gba_em_tall`, `GBA_EM_TALL_ABOVE_FIELD`). Both sides need ≤ 28 of the
+  ≥ 40 always current. **No camera code changes.** The ring-shift work §20
+  planned isn't needed.
+
+### The culling patches, for the centred extent (`gba_em_patches`)
+- The PPU reads OAM y below 180 (`188 - GBA_PPU_TALL_SLACK`) as below line
+  160, the rest as above.
+- `UpdateObjectEventOffscreen`: `cmp r0, #179` (top at y ≥ 180: off)
+  and `movs r1, #36` (bottom above -36: off). A 32-tall sprite still
+  shown above then has its top ≥ -68 = OAM y 188.
+- `UpdateObjectEventSpriteInvisibility` tests top + height/4, not the bottom:
+  `cmp #179`, `movs #60` (the same line for a 32-tall sprite).
+- The spawn window (`TrySpawnObjectEvents`: map rows `pos.y .. pos.y + 16`)
+  already covers the centred view (its top is at `pos.y + 0.75` at rest,
+  `pos.y - 0.25` at worst while stepping): no patch.
+- Known limit: a 64-tall object 77-100 px above the view reads OAM y 156-179
+  and is drawn below. Only scripted sprites are that tall (Kyogre / Groudon /
+  Rayquaza scenes, the ship).
+- The patch table changed, so its CRC changes the image key: the first launch
+  shows "Setting up Emerald" once (retranslation, then the ROM's full path).
+
+### The band pool: late rows only at the bottom (`gba_video.h`)
+- Run 51 put the rows above (main menu: 27) in the front's bands, drawn after
+  line 159 but read FIRST by the scanout, so they tore whenever core1 came late.
+  Run 51's tears (21-726 a window, at 35-39 fps) were most likely the main
+  menu (the only screen with rows above).
+- Now a frame's rows 0-161 take the spare bands (rows above, drawn right after
+  line 0 from its capture, then the real lines), and rows 162-215 (real lines
+  134-159 and the 28 below) take the front's top bands. They are drawn in
+  order once line 159 is in, and read last (row 162 at picture line 216, ~5 ms
+  after the picture starts). Real lines 134-159 wait for line 159 again (as in
+  runs 46-48), with run 47's escape (`c0_wait_cap`) for core0's mid-frame
+  drains.
+- **Commit with time left (`gba_pool_in_time`, flash):** the first shared
+  write (= the commit) now also needs time for the rest before the scanout
+  reaches it. The check: lines to where the new front's row `rows_done` is
+  first read (including a plain→tall flip at a picture's end, where the new
+  front's bottom shows at once), compared with core1's measured time per row
+  (`row_us`: rows above / below timed in `gba_video_rows`, smoothed per frame,
+  60 µs to start) × 1.25 + 16 lines. Not in time → the front repeats.
+  The escape skips the check (it must go on).
+- **A line that would read a row not drawn yet** (a tear) shows the last whole
+  group's bottom row again instead of the band's old content (the previous
+  picture's top). Still counted as `tears`.
+- `gba_video_late` → `gba_video_rows` (flash; above and below), the shared
+  band's check → `gba_pool_shared_ok` (flash; only rows in the front's bands
+  get there), `gba_row_order` gone (rows from 162 on are drawn in order).
+- core0 keeps a frame plain if its rows above don't fit in the spare bands
+  (a short pool; `gba_core.h`).
+
+### The red flashes: scanvideo's missing-line colour
+- scanvideo fills a scanline nobody generated in time with
+  `PICO_SCANVIDEO_MISSING_SCANLINE_COLOR` (default `RGB8(0,0,255)`, i.e. bits
+  11-15 with this build's pixel shifts). This panel shows those bits as **red**.
+  So the red flashes are lines the scanout missed. The 8 scanline buffers last
+  ~190 µs.
+- Run 51 added `gba_video_ambient`, which averaged 18 rows × 240 pixels in one
+  go, in flash, on core1, once a frame. That is ~150 µs at best, more with
+  core0 thrashing the XIP cache, so it overran the buffers. Now it samples 3
+  rows per edge (0, 4, 8 / 151, 155, 159) and feeds the scanout after each
+  row. Not measured on the device: check that the red flashes are gone.
+
+### The main menu: 160 rows, solid bars
+- Its rows past the 160 were all backdrop (host: rows 0-27 and 187-215 one
+  colour), as are its GBA lines 0 and 159. `gba_video_ambient` now flags an
+  edge whose line is one colour, and the scanout fills that bar with the colour,
+  undimmed. So the menu looks as it did tall, with a quarter less for core1
+  to draw (run 50-51: 39 fps, `draw` ~18 ms).
+- Any letterboxed screen with a one-colour edge line gets the same: fades to
+  black or white, plain backdrops.
+
+### Sizes
+Code slice 44,720 B (104 under GB's; run 51 44,728), state slice 57,592 B.
+No new allocations: the session's heap is run 49-51's.
+
+### Run 52 (`build/gba_run52`)
+**On hardware, check:**
+- First launch: "Setting up Emerald" once (new patch table).
+- Overworld: the player in the middle; walk/bike/run down, then stop. The
+  bottom must show the right map (no repeated top rows). NPCs leaving at the
+  top go out smoothly, and ones entering at the bottom show in the last ~28
+  rows (the bottom 8 pop in).
+- Main menu: looks as before (backdrop around the boxes). Its fps (was 39).
+- Red flashes: gone?
+- `tears` in every window (expected 0 or close; any are now a repeated row,
+  not other content).
+- Battle → field: the reveal and the transition.
+- fps in the overworld as run 51 (58.9-59.5); `late` may rise a little (the
+  time check prefers a repeat to a tear).
+
+**Still to do:** the message box (now 28 rows of map below it, not 56), the
+battle transitions' rows above/below (per-line effects reuse line 0's /
+159's registers), weather sprites (rain/snow cover 160 rows).
