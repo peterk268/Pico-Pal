@@ -9072,10 +9072,12 @@ launcher_app_t run_launcher(void) {
 
     // sel is a POSITION on the strip, not an app enum. Start on the last-used app
     // if it's still visible; if the user hid it since, fall back to Games, and to
-    // position 0 (whatever that is now) if Games is hidden too.
+    // position 0 (whatever that is now) if Games is hidden too. Settings is never
+    // the last-used app (see the bottom of this function), but a system.bin saved
+    // before that rule can still name it -- treat it like a hidden app.
     int sel = 0;
     for (int i = 0; i < st->vis_n; i++) {
-        if (st->vis[i] == last_used_app) { sel = i; break; }
+        if (st->vis[i] == last_used_app && last_used_app != APP_SETTINGS) { sel = i; break; }
         if (st->vis[i] == APP_GAMES)     { sel = i; }   // fallback, keep looking
     }
     launcher_select(st, sel, slot, name_lbl, hint_left);
@@ -9694,8 +9696,11 @@ launcher_app_t run_launcher(void) {
     // and also the biggest thing is to also deinit lvgl because it gets init everywhere else 
     // and takes up so much memory you don't even know. SO be careful. and keep this in mind pls.
     
-    // Persist choice and tear down.
-    last_used_app = (uint8_t)result;
+    // Persist choice and tear down. Settings is a detour, not a destination: it
+    // saves system.bin on exit, so recording it here would bring the home screen
+    // back on Settings. Keep whatever app was last used before it instead.
+    // (Photos records itself only when it sets a wallpaper -- photo_viewer.h.)
+    if (result != APP_SETTINGS) last_used_app = (uint8_t)result;
     // this causes issues with music app where red screen glitch persists.. 
     // it's also not super necassary since it's already called on power downs in music and gameplay
     // and it's fine that it doesn't save for alarm and g-meter since those are kinda 1 off cases
