@@ -1232,6 +1232,10 @@ static bool photo_install_wallpaper(const char *cache, const char *png, const ch
     return true;
 }
 
+// A wallpaper went in this session: the exit records Photos as the last-used
+// app, so the home screen comes back on Photos. Browsing alone records nothing.
+static bool g_photo_wallpaper_set = false;
+
 // Install the current picture into every slot named by `slots` (PHOTO_WP_*).
 // Both halves of "Both" are attempted even if the first fails, so a full card
 // still leaves whichever copy fits; false if any one of them failed.
@@ -1243,6 +1247,7 @@ static bool photo_set_wallpaper(uint8_t slots) {
     if (slots & PHOTO_WP_NIGHT)
         ok &= photo_install_wallpaper(LAUNCHER_BG_NIGHT_CACHE_PATH,
                                       PHOTO_WALLPAPER_NIGHT_PATH, PHOTO_WALLPAPER_NIGHT_JPG_PATH);
+    if (ok) g_photo_wallpaper_set = true;
     return ok;
 }
 
@@ -1278,6 +1283,14 @@ static void photo_shutdown_and_reboot(void) {
     // on the switch path, so the card has to be given time to commit first;
     // see [[project_sd_poweroff_settle]] -- "if adding a new save->power-off
     // path, call sd_settle_for_power_off() right before release_power()".
+    if (g_photo_wallpaper_set) {
+        // Photos' only system.bin write: make it the last-used app. Same
+        // diff-gated save as a home-screen power-off; it mounts and unmounts
+        // the card itself, and drops the panel (we reboot anyway).
+        last_used_app = APP_PHOTOS;
+        watchdog_update();
+        menu_power_off_save_settings();
+    }
     f_unmount(pSD->pcName);
     photo_free_all();
     sd_settle_for_power_off();
