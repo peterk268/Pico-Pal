@@ -99,6 +99,9 @@ size_t sfe_mem_sram_max_free_size(void);
 size_t sfe_mem_used(void);
 size_t sfe_mem_sram_size(void);
 size_t sfe_mem_sram_used(void);
+size_t sfe_mem_sram_in_use(void);      // without a walk (sfe_pico_alloc.c)
+size_t sfe_mem_sram_peak(void);        // the most in use since sfe_mem_sram_peak_reset()
+void   sfe_mem_sram_peak_reset(void);
 bool   sfe_mem_sram_add_region(void *mem, size_t bytes);
 size_t sfe_mem_psram_size(void);
 size_t sfe_mem_psram_used(void);
