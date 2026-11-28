@@ -223,6 +223,14 @@
 #ifndef ENABLE_GBA
 #define ENABLE_GBA GBA_BENCH
 #endif
+// GBA taller picture (docs/gba-emerald.md §19-20): 1 = 240x216 on the
+// overworld and main menu (gba_emerald.h gba_em_tall), with the game's
+// culling patches (gba_em_patches) in the translated image and the ROM. 0 =
+// the GBA's 160 lines everywhere, letterboxed, the game unpatched (a change
+// retranslates the image once: its key includes the patches).
+#ifndef GBA_TALL_VIEW
+#define GBA_TALL_VIEW 1
+#endif
 // GBA image check (gba_load.h): 1 translates the image again at every
 // launch, even when the slot already holds this firmware's; an identical
 // image rewrites 0 sectors (the log line says). Debug only -- 0 normally.

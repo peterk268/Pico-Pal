@@ -416,6 +416,9 @@ static void gba_image_inputs(gba_pp_in_t *in)
 	in->blob_len = (uint32_t)(gba_rt_end - (const uint8_t *)gba_rt_table);
 	memcpy(in->rom_sha1, gba_emerald_sha1, sizeof in->rom_sha1);
 	in->recipe_crc = gba_pp_crc32(0, gba_recipe_bin, GBA_RECIPE_LEN);
+#if GBA_TALL_VIEW   // the taller picture's game patches are in the image: part of its key
+	in->recipe_crc = gba_pp_crc32(in->recipe_crc, (const uint8_t *)gba_em_patches, sizeof gba_em_patches);
+#endif
 	in->idle_pc = GBA_EM_IDLE_PC;
 	in->twait_pc = GBA_EM_TWAIT_PC;
 	in->fprog_pc = GBA_EM_FPROG_PC;
@@ -584,6 +587,15 @@ static const gba_pp_hdr_t *gba_translate(const char *rom_path, const gba_pp_in_t
 		         d[1], d[2], d[3]);
 		goto out;
 	}
+
+#if GBA_TALL_VIEW
+	// the taller picture's game patches, into the code before it's translated
+	// (the SHA-1 above is the clean ROM's)
+	if (gba_em_patch_apply(prefix, 0x08000000u, need) < 0) {
+		GBA_FAIL("the taller picture's patches don't match this ROM");
+		goto out;
+	}
+#endif
 
 	// translate: everything after sector 0 goes into flash as it's made
 	w.head = malloc(GBA_BLK);

@@ -87,6 +87,7 @@ static FILE *fbhash;          /* --fbhash FILE: one frame-buffer hash per frame 
 /* --tall: frames as tall as the screen allows (gba_emerald.h gba_em_tall),
  * into a 216-row frame; shots write the rows the last frame drew */
 static int tall_mode;
+int gba_host_patched;   /* the ROM carries gba_em_patches (--tall): the image key includes them (gba_rec_uc.c) */
 static uint16_t *tall_rows[216];
 static gba_ppu_tall_t tall_last = { 0, 160 };
 static int ppu_time;          /* --ppu-time: host time spent in gba_ppu_render_line */
@@ -564,6 +565,14 @@ static void run(uint16_t keys, long n) {
 			fb_flush();
 		}
 		tall_last = tall_now;
+		if (getenv("GBA_HOST_OAM_LOW")) {   /* log OAM entries with y 160-255 that aren't hidden (the taller picture's ambiguous range) */
+			for (int i = 0; i < 128; ++i) {
+				uint16_t a0 = (uint16_t) (g->oam[i * 8] | g->oam[i * 8 + 1] << 8), a1 = (uint16_t) (g->oam[i * 8 + 2] | g->oam[i * 8 + 3] << 8);
+				int y = a0 & 0xFF, x = a1 & 0x1FF;
+				if ((a0 & 0x300) == 0x200 || y < 160 || (x >= 240 && x < 496)) continue;
+				printf("frame %lu oam %d y %d x %d shape %d size %d\n", frames, i, y, x, a0 >> 14, a1 >> 14);
+			}
+		}
 		{   /* GBA_HOST_SHOT_EVERY=N:PREFIX: a shot every N frames (PREFIX_<frame>.ppm), to find a moment */
 			static long every = -1;
 			static char prefix[400];
@@ -692,6 +701,15 @@ int main(int argc, char **argv) {
 	}
 	uint32_t rom_size;
 	uint8_t *rom = read_file(argv[1], &rom_size);
+	if (rom && tall_mode && !getenv("GBA_HOST_NO_PATCH")) {   /* the taller picture's game patches (gba_emerald.h), as the device applies them; GBA_HOST_NO_PATCH=1: without */
+		const int n = gba_em_patch_apply(rom, 0x08000000u, (uint32_t) rom_size);
+		if (n < 0) {
+			fprintf(stderr, "--tall: the ROM isn't the clean one the patches expect\n");
+			return 2;
+		}
+		gba_host_patched = 1;
+		fprintf(stderr, "--tall: %d game patches applied\n", n);
+	}
 	if (!rom) {
 		fprintf(stderr, "cannot read %s\n", argv[1]);
 		return 1;

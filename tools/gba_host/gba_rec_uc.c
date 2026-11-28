@@ -18,6 +18,8 @@
 #include "../../cores/gba/gba_emerald.h"
 #include "out/gba_rt_blob.h"   /* gba_rt_m33.S assembled by build.sh */
 
+extern int gba_host_patched;   /* gba_host.c: the ROM carries gba_em_patches (--tall): in the image's key */
+
 #include <unicorn/unicorn.h>
 #include <stdio.h>
 #include <time.h>
@@ -613,6 +615,7 @@ int gba_rec_uc_pp_stream(const uint8_t *rom, uint32_t rom_size, const char *reci
 	in.blob_len = gba_rt_blob_bin_len;
 	memcpy(in.rom_sha1, rc.sha1, 20);   /* (the device: the file's own, checked equal to it) */
 	in.recipe_crc = gba_pp_crc32(0, blob, n);
+	if (gba_host_patched) in.recipe_crc = gba_pp_crc32(in.recipe_crc, (const uint8_t *) gba_em_patches, sizeof gba_em_patches);
 	free(blob);
 	in.idle_pc = GBA_EM_IDLE_PC;
 	in.twait_pc = GBA_EM_TWAIT_PC;
@@ -697,6 +700,7 @@ int gba_rec_uc_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const char
 		return -1;
 	}
 	uint32_t recipe_crc = gba_pp_crc32(0, blob, n);
+	if (gba_host_patched) recipe_crc = gba_pp_crc32(recipe_crc, (const uint8_t *) gba_em_patches, sizeof gba_em_patches);
 	free(blob);
 	memset(&rec, 0, sizeof(rec));
 	rec.rom = rom;

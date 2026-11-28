@@ -409,12 +409,19 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 			int hh = obj_hs[((s0 >> 12) & 0xC) | (s1 >> 14)];
 			if (!hh) continue;                     /* shape 3 */
 			const int sy = s0 & 0xFF, bh = (s0 & 0x300) == 0x300 ? hh * 2 : hh;
-			/* the row tests below can pass on some row top .. bot-1 iff the
-			 * entry starts above bot, or wraps (sy - 256) to below top. A
-			 * plain frame (0, 160): sy < 160, or sy - 256 + bh > 0, as ever. */
-			if (sy < bot || sy - 256 + bh > top) obj_cand[obj_ncand++] = (uint8_t) i;
+			if (bot == 160) {
+				/* a plain frame: the row tests below can pass on some line
+				 * 0-159 iff sy < 160, or it wraps (sy - 256 + bh > 0) */
+				if (sy < 160 || sy - 256 + bh > 0) obj_cand[obj_ncand++] = (uint8_t) i;
+			} else {
+				/* a tall frame: its one place (gba.h GBA_PPU_TALL_SLACK) */
+				const int pos = sy < bot - GBA_PPU_TALL_SLACK ? sy : sy - 256;
+				if (pos < bot && pos + bh > top) obj_cand[obj_ncand++] = (uint8_t) i;
+			}
 		}
 	}
+	/* where OAM y stops meaning "below line 160" (gba.h GBA_PPU_TALL_SLACK) */
+	const int tall_split = bot == 160 ? 160 : bot - GBA_PPU_TALL_SLACK;
 	for (int k = 0; k < obj_ncand; ++k) {
 		if ((k & 7) == 7) PPU_YIELD();
 		int i = obj_cand[k];
@@ -434,20 +441,27 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 		int dbl = (a0 & 0x300) == 0x300;
 		int bh = dbl ? h * 2 : h;
 		int sy = a0 & 0xFF;
-		if (sy >= 160) {
-			sy -= 256;
-		}
 		int ly = y;
 		if (a0 & 0x1000) {
 			ly = y - y % omv;  /* OBJ mosaic, vertical */
 		}
-		int row = ly - sy;
-		if (row < 0 || row >= bh) {
-			/* sprites wrapping past line 255 */
-			row = ly - (sy + 256);
-			if (row < 0 || row >= bh) {
-				continue;
+		int row;
+		if (tall_split == 160) {   /* a plain frame: the hardware's two tests */
+			if (sy >= 160) {
+				sy -= 256;
 			}
+			row = ly - sy;
+			if (row < 0 || row >= bh) {
+				/* sprites wrapping past line 255 */
+				row = ly - (sy + 256);
+				if (row < 0 || row >= bh) {
+					continue;
+				}
+			}
+		} else {   /* a tall frame: the sprite's one place (the candidate rule above) */
+			if (sy >= tall_split) sy -= 256;
+			row = ly - sy;
+			if (row < 0 || row >= bh) continue;
 		}
 		int mode = (a0 >> 10) & 3;
 		if (mode == 3) {
@@ -783,7 +797,9 @@ static void ppu_draw_extras(gba_t *g, const gba_ppu_line_t *ln) {
 		for (int r = 160; r < ln->tall_bot; ++r) gba_ppu_draw_extra(g, ln, r);
 }
 
-void GBA_HOT(gba_ppu_render_line)(gba_t *g, int y) {
+/* (not GBA_HOT: on the device the games loop always defers the PPU to core1;
+ * only the bench's core0 mode draws at once, from flash) */
+void gba_ppu_render_line(gba_t *g, int y) {
 	gba_ppu_line_t ln;
 	gba_ppu_capture_line(g, &ln, y);
 	gba_ppu_draw_line(g, &ln);

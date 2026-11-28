@@ -108,11 +108,19 @@
 #define GBA_POOL_MAX    (GBA_FB_BANDS + 162u / GBA_FB_BAND)   // 42: 162 spare rows
 #define GBA_POOL_MARGIN 8     // picture lines past a band before it is written: the other core may still be filling one
 #ifndef GBA_TALL_VIEW
-#define GBA_TALL_VIEW   1     // 0: every frame the GBA's 160 lines, letterboxed (gba_core.h)
+#define GBA_TALL_VIEW   1     // (settings.h) 0: every frame the GBA's 160 lines, letterboxed
 #endif
 #define GBA_PIC_PLAIN   GBA_SCALE_OUT_H                    // 213 lines: a 160-row frame
 #define GBA_PIC_TALL    (GBA_FB_H * 4u / 3u)               // 288 lines: a 216-row frame
 #define GBA_LATE_NONE   0xFFu                              // gba_vid_t.late_j: a spare band
+// The ambient bars (the user's, 2026-11-28): a letterboxed picture's bars
+// show its top and bottom edges blurred, dimmed and fading out -- a soft spill
+// of light instead of a hard edge to black -- and when a tall picture follows
+// a letterboxed one, they slide off (up and down) over it.
+#define GBA_AMB_N       40u   // colour columns across (6 source pixels, 8 panel pixels each)
+#define GBA_AMB_ROWS    9u    // picture rows each edge's colours are averaged from
+#define GBA_BAR_H       37    // a letterboxed picture's bars: (288 - 213) / 2, the bottom one a line more
+#define GBA_REVEAL_N    30u   // refreshes the bars take to slide off a tall picture (~250 ms)
 _Static_assert(GBA_PIC_TALL == FB_WIN_H, "a tall frame fills the game window");
 _Static_assert(GBA_FB_H % GBA_FB_BAND == 0 && GBA_FB_BAND % 3 == 0, "bands: whole groups of 3 rows");
 _Static_assert(GBA_POOL_MAX <= 64 && GBA_POOL_MAX >= GBA_FB_BANDS, "band masks are 64 bits");
@@ -132,6 +140,12 @@ typedef struct {
 	uint16_t pic_h[2], pic_off[2];            // picture lines, first line: 288, 0 (216 rows) or 213, 37 (160)
 	uint8_t late_j[GBA_FB_BANDS];             // the frame being drawn: band k reuses the front's band late_j[k] (else GBA_LATE_NONE)
 	uint8_t draw_above;                       // ...and its rows above line 0
+	uint8_t draw_slot;                        // ...and its slot (the back, until a late flip makes it the front)
+	// The ambient bars: each frame's edge colours (RGB565: top, bottom), from
+	// its GBA lines 0-8 and 151-159 (gba_video_ambient), and their means
+	uint16_t amb[2][2][GBA_AMB_N], amb_mean[2][2];
+	uint8_t reveal;                           // refreshes left of a reveal (the bars sliding off a tall picture)
+	uint8_t rev_h;                            // this refresh's reveal bar height (lines, each end)
 	gba_t *g;                                 // the machine core1 draws for (gba_video_begin)
 	gba_ppu_defer_t *defer;                   // its deferred PPU
 	spin_lock_t *lock;                        // gba_scan_lock
@@ -251,6 +265,7 @@ static void __attribute__((noinline, noclone)) gba_pool_frame_begin(gba_vid_t *v
 	gba_pool_rows(v, b);
 	gba_pool_geom(v, b, above, (uint32_t)(ln0->tall_bot - ln0->tall_top));
 	v->draw_above = (uint8_t)above;
+	v->draw_slot = (uint8_t)b;
 	v->rows_done = 0;
 	g->frame_rows = v->rows[b] + above;
 }
@@ -321,6 +336,71 @@ static void gba_pool_free(void)
 	v->nbands = v->spare = 0;
 }
 
+// Frame f's edge colours for the ambient bars: GBA lines 0-8 and 151-159
+// (whatever the frame's extent), averaged down each column of 6 pixels, then
+// blurred 1-2-1 across. Once a frame, after line 159 is drawn (core1 or
+// core0; flash). The rows are RGB565 by then.
+static void __attribute__((noinline)) gba_video_ambient(gba_vid_t *v, int f)
+{
+	for (int e = 0; e < 2; e++) {
+		uint32_t r[GBA_AMB_N] = { 0 }, gg[GBA_AMB_N] = { 0 }, b[GBA_AMB_N] = { 0 };
+		const uint32_t y0 = v->above[f] + (e ? GBA_H - GBA_AMB_ROWS : 0u);
+		for (uint32_t y = y0; y < y0 + GBA_AMB_ROWS; y++) {
+			const uint16_t *row = v->rows[f][y];
+			for (uint32_t x = 0; x < GBA_W; x++) {
+				const uint32_t c = row[x], k = x / (GBA_W / GBA_AMB_N);
+				r[k] += c >> 11;
+				gg[k] += (c >> 5) & 63u;
+				b[k] += c & 31u;
+			}
+		}
+		const uint32_t n = GBA_AMB_ROWS * (GBA_W / GBA_AMB_N);
+		uint32_t mr = 0, mg = 0, mb = 0;
+		for (uint32_t k = 0; k < GBA_AMB_N; k++) {
+			const uint32_t a = k ? k - 1 : 0, z = k + 1 < GBA_AMB_N ? k + 1 : k;
+			const uint32_t cr = (r[a] + 2 * r[k] + r[z]) / (4 * n), cg = (gg[a] + 2 * gg[k] + gg[z]) / (4 * n),
+			               cb = (b[a] + 2 * b[k] + b[z]) / (4 * n);
+			v->amb[f][e][k] = (uint16_t)(cr << 11 | cg << 5 | cb);
+			mr += cr;
+			mg += cg;
+			mb += cb;
+		}
+		v->amb_mean[f][e] = (uint16_t)((mr / GBA_AMB_N) << 11 | (mg / GBA_AMB_N) << 5 | (mb / GBA_AMB_N));
+	}
+}
+
+// One ambient bar line, dist lines from the picture's edge (1 = next to it):
+// the edge's colours drift to their mean (blurrier) and dim, quadratically,
+// farther out; spread across 320 pixels by linear steps between columns.
+// RGB565 kept "spread" (green in the top half) so a word holds a pixel with
+// 5 spare bits over each field, as gba_video_dim does.
+static void __attribute__((noinline, noclone)) GBA_HOT(gba_video_bar)(uint32_t *d, const uint16_t *prof, uint32_t mean,
+                                                                      uint32_t dist)
+{
+	const uint32_t m = 0x07E0F81Fu, dd = dist < 40u ? dist : 40u;
+	const uint32_t t = dd * 32u / 40u, k = 2u + 16u * (40u - dd) * (40u - dd) / 1600u;   // drift to the mean, brightness (/32)
+	const uint32_t ms = (mean | mean << 16) & m;
+	uint32_t col[GBA_AMB_N + 1];
+#pragma GCC unroll 1
+	for (uint32_t c = 0; c < GBA_AMB_N; c++) {
+		const uint32_t ps = ((uint32_t)prof[c] | (uint32_t)prof[c] << 16) & m;
+		const uint32_t mix = ((ps * (32u - t) + ms * t) >> 5) & m;
+		col[c] = ((mix * k) >> 5) & m;
+	}
+	col[GBA_AMB_N] = col[GBA_AMB_N - 1];
+#pragma GCC unroll 1
+	for (uint32_t c = 0; c < GBA_AMB_N; c++) {
+		const uint32_t a = col[c], b = col[c + 1];
+#pragma GCC unroll 1
+		for (uint32_t j = 0; j < 8u; j += 2) {
+			uint32_t p0 = ((a * (8u - j) + b * j) >> 3) & m, p1 = ((a * (7u - j) + b * (j + 1u)) >> 3) & m;
+			p0 = (p0 | p0 >> 16) & 0xFFFFu;
+			p1 = (p1 | p1 >> 16) & 0xFFFFu;
+			*d++ = p0 | p1 << 16;
+		}
+	}
+}
+
 // A frame row's place in the order rows are drawn (rows_done counts them):
 // the real lines as they are captured, then the rows above, then below.
 static inline __attribute__((always_inline)) uint32_t gba_row_order(uint32_t above, uint32_t r)
@@ -333,6 +413,10 @@ static inline __attribute__((always_inline)) uint32_t gba_row_order(uint32_t abo
 static inline __attribute__((always_inline)) void gba_flip(gba_vid_t *v)
 {
 	v->front ^= 1;
+	if (v->pic_h[v->front] == GBA_PIC_TALL && v->pic_h[v->front ^ 1] != GBA_PIC_TALL) {
+		v->reveal = GBA_REVEAL_N;   // the bars slide off it (gba_scanout_line)
+		v->rev_h = GBA_BAR_H + 1;
+	}
 	// committed but not finished: core1 draws the rest ahead of the scanout
 	if (v->committed && !v->back_ready) {
 		v->on_front = true;
@@ -396,6 +480,10 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 	const bool crt = crt_effects_on();
 	if (line < v->prev_line) {   // a new refresh
 		if (v->in_pic) gba_pic_edge(v, false);   // the picture's end was skipped (late lines)
+		if (v->reveal) {   // the reveal's bars this refresh: easing out, (left / N)^2 of a bar
+			v->reveal--;
+			v->rev_h = (uint8_t)((GBA_BAR_H + 1u) * v->reveal * v->reveal / (GBA_REVEAL_N * GBA_REVEAL_N));
+		}
 		crt_refresh_begin(CRT_DIM_MASK_GAIN);
 		v->crt_seg = 0xFFFFu;
 	}
@@ -431,13 +519,32 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 	} else if (oy >= v->pic_h[front] && v->in_pic) {
 		gba_pic_edge(v, false);
 	}
+	// The ambient bars: in the game window, outside a letterboxed picture, or
+	// over a tall one's edges while it is being revealed. bar_d: lines from
+	// the picture's edge (0: no bar); bar_e: 0 top, 1 bottom.
+	uint32_t bar_d = 0, bar_e = 0;
+	if (wy >= 0 && wy < (int32_t)FB_WIN_H) {
+		if (!pic) {
+			bar_e = oy >= 0;
+			bar_d = (uint32_t)(bar_e ? oy - (int32_t)v->pic_h[front] + 1 : -oy);
+		} else if (v->rev_h && v->pic_h[front] == GBA_PIC_TALL) {
+			if (wy < v->rev_h) {
+				bar_d = (uint32_t)(v->rev_h - wy);
+			} else if (wy >= (int32_t)FB_WIN_H - v->rev_h) {
+				bar_e = 1;
+				bar_d = (uint32_t)(wy - ((int32_t)FB_WIN_H - v->rev_h) + 1);
+			}
+		}
+	}
 	// what this line shows, fixed before the lock goes: a flip after it
 	// hands the old front to the PPU, which starts at row 0 while this line
 	// reads its own row (~10 us; the PPU reaches row 159 ~9 ms later)
 	spin_unlock(lock, save);
 
 	uint32_t *d = (uint32_t *)raw_scanline_prepare(b, VGA_MODE.width);   // 320 pixels
-	if (pic) {
+	if (bar_d) {
+		gba_video_bar(d, v->amb[front][bar_e], v->amb_mean[front][bar_e], bar_d);
+	} else if (pic) {
 		gba_scale_area_line(d, v->rows[front][((uint32_t)oy >> 2) * 3u], (uint32_t)oy);
 		if (SMS_SCANLINE_DIM_PCT > 0 && crt && (oy & 1) && (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH))
 			gba_video_dim(d);
@@ -543,8 +650,9 @@ static void __attribute__((noinline, noclone)) GBA_HOT(gba_video_draw)(gba_vid_t
 // main menu, the one screen with rows above, is still). core1: each row once
 // gba_pool_may_write lets it; false = core1 must leave first (line 159 then
 // stays undrawn, for core0's gba_video_c0_step).
-static bool __attribute__((noinline, noclone)) GBA_HOT(gba_video_late)(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *l0,
-                                                                       const gba_ppu_line_t *l159)
+// (In flash, once a frame: the code slice's budget. What it calls per row is SRAM.)
+static bool __attribute__((noinline, noclone)) gba_video_late(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *l0,
+                                                              const gba_ppu_line_t *l159)
 {
 	const int above = -l159->tall_top;
 #pragma GCC unroll 1
@@ -574,8 +682,8 @@ static void gba_video_late_c0(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *l0, 
 
 // The frame being drawn is whole: shown at once if the scanout is between
 // pictures and the front has had its passes; already shown (a late flip):
-// nothing more.
-static void __attribute__((noinline, noclone)) GBA_HOT(gba_video_frame_done)(gba_vid_t *v)
+// nothing more. (In flash, once a frame: the code slice's budget.)
+static void __attribute__((noinline, noclone)) gba_video_frame_done(gba_vid_t *v)
 {
 	const uint32_t save = spin_lock_blocking(v->lock);
 	if (v->on_front) {
@@ -627,6 +735,7 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
 		const bool all_in = cap - done > GBA_H - 1u - y || __atomic_load_n(&v->c0_wait_cap, __ATOMIC_RELAXED) == cap;
 		if (!gba_pool_may_write(v, y + v->draw_above, all_in)) continue;
 		gba_video_draw(v, g, ln, (int)y);
+		if (y == GBA_H - 1) gba_video_ambient(v, v->draw_slot);   // its bars' colours (flash: once a frame)
 		// a tall frame's rows above and below (line 0's capture is still in the
 		// ring: core0 can't capture the next frame's line 0 before this one is done)
 		if (y == GBA_H - 1 && (ln->tall_top < 0 || ln->tall_bot > GBA_H) &&
@@ -680,6 +789,7 @@ static void gba_video_c0_step(gba_vid_t *v)
 	gba_ppu_draw_line(g, ln);
 	gba_video_to565(v, (uint32_t *)gba_frame_row(g, (int)y));
 	v->rows_done++;
+	if (y == GBA_H - 1) gba_video_ambient(v, v->draw_slot);
 	if (extras) gba_video_late_c0(v, g, &d->line[(done - (GBA_H - 1u)) % GBA_H], ln);
 	__atomic_store_n(&d->done_seq, done + 1, __ATOMIC_RELEASE);
 	if (y == GBA_H - 1) {   // shown once core1 is back (gba_pic_edge)
@@ -713,6 +823,9 @@ static void gba_video_clear(void)
 	v->back_ready = v->committed = v->on_front = false;
 	v->passes = 2;
 	v->rows_done = 0;
+	v->reveal = v->rev_h = 0;
+	memset(v->amb, 0, sizeof v->amb);   // (black bars)
+	memset(v->amb_mean, 0, sizeof v->amb_mean);
 	if (v->g && v->rows[0]) v->g->frame_rows = v->rows[0];
 }
 

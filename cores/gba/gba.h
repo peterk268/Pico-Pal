@@ -234,6 +234,12 @@ typedef struct {
  * exist for every y in [tall_top, tall_bot) (gba_frame_row). */
 typedef struct { int8_t top; uint8_t bot; } gba_ppu_tall_t;
 extern gba_ppu_tall_t gba_ppu_tall;
+/* A tall frame places each sprite once: OAM y below tall_bot - this is
+ * below line 160, from there up it is above line 0 (wrapped). The slack
+ * covers the game hiding a sprite a frame late (gba_emerald.h's culling
+ * patches: a sprite leaving the top reads OAM y 216+, but for one frame it
+ * may still read a few lines less; 8 = a fast bike's step and more). */
+#define GBA_PPU_TALL_SLACK 8
 
 /* Deferred PPU: another core draws the lines (docs/gba-emerald.md, "PPU on
  * core1"). core0 captures each visible line and carries on; the worker draws

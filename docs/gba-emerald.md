@@ -4736,3 +4736,143 @@ tall frames, not 213: ~35% more scanout work); screenshots stay 240×160.
 **Not done yet (next):** the player's centring and NPC culling at y ≥ 176
 (patches to the game), the message box's place, the transitions' bottom rows,
 and weather sprites (rain/snow cover 160 rows).
+
+### Run 50 on hardware (2026-11-28) and the user's notes
+- The view works ("yea i see it nice"). **A glitch:** "some parts of the top
+  get duped at the bottom of the screen if i move to a certain spot".
+- **39.3 fps windows** (100 frames undrawn of 298, `draw` ~18 ms): core1-bound
+  on a still screen, most likely the main menu (14.5 ms at 160 rows in run 49,
+  ×1.35 for 216). Not looked into yet.
+- The user wants the letterbox bars of 160-row screens filled with a
+  Gaussian-blurred ambient spill (eye strain from the hard black edge), the
+  bars sliding off (up and down) when the overworld comes back ("or a fade
+  in?"), and is fine with the title's black/cloud rows ("idk we'll see").
+- Asked to check how emerald-3ds does it: a source port with its own
+  compositor. Its field view is computed at runtime (`CtrFieldView`), the
+  object spawn/cull window is widened to it, "the tilemap's ring follows the
+  picture rather than the camera", and the title, menus and battles are
+  "composed centred with margins from their own art" (still pictures
+  edge-extend and fade to black). All of it C source changes; ideas only
+  (CC BY-NC-SA).
+
+### The duplicated top: sprites, not the map
+- **The map ring is fine:** 16 metatile rows; whichever way the camera last
+  moved, 72-88 px below the 160-line view stay current (the ring's 16th row is
+  the previous top after a move down, the next bottom after a move up), so
+  the 56 extra rows always show the right map, mid-step too.
+- **Sprites:** OAM y is 8 bits. The game hides an object once its bottom is
+  above y -16, so a 32-tall NPC leaving the top sits at OAM y 208-239 for a
+  while; run 50's rule drew OAM y below 216 under line 160, so the top of a
+  sprite that had just left the screen showed again at the bottom.
+- **The fix, two parts:**
+  1. **Game patches** (`gba_emerald.h` `gba_em_patches`, one Thumb halfword
+     each, in place): `UpdateObjectEventOffscreen` (objects) and
+     `UpdateObjectEventSpriteInvisibility` (field effects: grass, ripples,
+     footprints...) hide a sprite at y ≥ 216 (was 176: NPCs now show in the
+     whole bottom strip) and once its bottom is above y -8 (was -16): a
+     32-tall sprite above the screen reads OAM y 216+, never 160-215.
+     `cmp r0,#215` at `0x080965F0` / `0x08097AA6`, `movs r1,#8`
+     at `0x080965F8` / `0x08097AAE`. The spawn window already reaches
+     `pos.y + 16` (enough).
+  2. **One place per sprite in a tall frame** (`gba_ppu.c`): OAM y below
+     `tall_bot - 8` (`GBA_PPU_TALL_SLACK`) is below line 160, the rest above
+     line 0; no second wrapped test. The slack covers the game hiding a
+     sprite a frame late (host: one frame at OAM y 214 left after the
+     patches). Plain frames keep the hardware's two tests.
+- Host (`--tall` applies the patches; `GBA_HOST_NO_PATCH=1` without;
+  `GBA_HOST_OAM_LOW=1` logs OAM y 160-255): walking down past an NPC,
+  unpatched: sprites at OAM y 204-214 for 8 frames; patched: one frame at
+  214. Interpreter vs the translated image with the patches: 158 state
+  hashes identical (battle script). Gate (patches off): ALL PASS.
+
+### The patch mechanism
+- Applied, each halfword checked against the clean ROM first (all or
+  nothing), to: the translator's copy of the code before translating
+  (`gba_translate`, after the SHA-1), and the ROM in RAM after it loads (the
+  first MB is always a PSRAM chunk; a patch in a flash chunk is reported and
+  left out). `gba_image_inputs` folds the table's CRC into the image key, so a
+  change retranslates once; the ROM cache tag follows the image, so that
+  launch also takes the ROM's full path once.
+- `GBA_TALL_VIEW` moved to `settings.h` (`gba_load.h` needs it). 0 = no
+  taller picture and an unpatched game.
+- Our bytes at the game's addresses, like the recipe; the patch table holds
+  only Thumb immediates.
+
+### The ambient bars and the reveal (the user's)
+- A letterboxed (160-row) picture's bars show its top / bottom 9 rows'
+  colours: 40 columns, blurred 1-2-1, drifting to their mean and dimming
+  (quadratic, ~53% next to the picture → ~6% at the bar's far end) with
+  distance, spread across 320 pixels linearly (`gba_video_bar`, SRAM,
+  ~200 B). The colours are taken once a frame after line 159
+  (`gba_video_ambient`, flash).
+- **Reveal:** a tall picture after a letterboxed one starts with the bars
+  over its edges; they shrink by (left/30)² over 30 refreshes (~250 ms), a
+  slide off up and down. (A cross-fade would need two pictures at once.)
+- Cost: a bar line is ~8 µs (estimate) against ~0.5 µs for black: ~1 ms
+  more scanout a GBA frame on letterboxed screens. Not measured.
+- Slice: `gba_ppu_render_line` (bench only), `gba_video_late` and
+  `gba_video_frame_done` (once a frame) moved to flash for room. Code slice
+  44,728 B (96 under GB's), state slice 57,576 B.
+
+### Run 51 (`build/gba_run51`)
+**On hardware, check:** the first launch shows "Setting up Emerald" once
+(new image key: patches; then the ROM's full path); no sprites duplicated at
+the bottom (walk so NPCs leave the top); NPCs walking in the bottom strip
+stay visible; the bars on the title / battles / bag; the reveal when coming
+back to the field (from a battle, the bag, the menu) and title → main menu;
+fps in battles (the bars' scanout cost) vs run 50.
+
+**Next:** the player's centring (a bigger job: the map ring's two top rows
+need new code, not an immediate; options in this section's notes), the
+message box, the main menu's draw cost (39 fps), transition effects in the
+bottom rows, weather sprites.
+
+## Parked 2026-11-28 (after run 51): read this first
+The user parked it ("its glitching really bad ... get a new window with fresh
+context to fix all of this as its been getting messy"). **Run 50 is
+committed (`2a7180a`, "pokemerald taller overworld view phase 1"). Run 51 is
+NOT: it's the working tree** (`cores/gba/gba.h`, `gba_emerald.h`,
+`gba_ppu.c`, `gba_core.h`, `gba_load.h`, `gba_video.h`, `settings.h`,
+`tools/gba_host/gba_host.c`, `gba_rec_uc.c`, this doc). `GBA_TALL_VIEW 0` in
+`settings.h` turns the whole taller picture and the game patches off.
+
+### Run 51 on hardware (2026-11-28)
+- Setup ran once as expected: image retranslated, 3/1406 sectors rewritten;
+  ROM full path, tag written.
+- The overworld: 58.9-59.5 fps, `tears 0`.
+- **Bad windows: 35.3-39.3 fps, `draw` 16.5-18.4 ms (core1-bound), and the
+  tears are there: 21, 726, 12, 83, 155 a window.** The user: "dma red screen
+  glitches every now and then" and "bottom of screen is still glitching a
+  bit with sprites from other places". Which screen those windows were isn't
+  known (the main menu was 39 fps in run 50; ask, or log the screen per
+  window).
+
+### Leads, most likely first
+1. **The bottom glitch is probably the tears, not OAM.** A tear = a frame
+   flipped before its late rows were drawn (`on_front`). Those rows sit in
+   bands that held the previous front's TOP rows, so until core1 gets there
+   the bottom of the picture shows the old frame's top: "sprites from other
+   places". It happens when core1 can't finish (draw ~18 ms). Fixes to weigh:
+   (a) in `gba_scanout_line`, when the row isn't drawn yet (the tear test
+   already knows), draw a bar / black line instead of the stale band;
+   (b) commit only if the late rows can still be done before the next pass
+   reaches them, else let the front repeat (it is intact until the commit);
+   (c) cut core1's load in those scenes.
+2. **The red flashes:** suspect the scanout missing its deadlines (scanvideo's
+   missed-line handling), now that letterboxed screens draw ambient bar lines
+   (~8 µs each, an estimate, never measured) while core1 is at ~18 ms a frame.
+   Check: does it happen with the bars off (`gba_video_bar` → black)? Measure
+   a bar line on the device. Could also be stale/garbage rows from (1).
+3. **Sprites the game parks below the screen with x on screen** (invisible on
+   a 160-line GBA, now drawn under line 160): log with
+   `gba_host --tall` + `GBA_HOST_OAM_LOW=1` in the scene; patch where they're
+   parked if any.
+4. **What draws 16-18 ms a frame:** the main menu was 14.5 ms at 160 rows
+   (run 49) before any of this. Profile the PPU there (windows + colour
+   effects per pixel?) with `tools/gba_host/ppu_m33`.
+
+### Still to do after the glitches
+Player centring (needs new code: the ring's rows above the view; immediates
+can't do the South / East / West slices and the whole-map draw), the message
+box, transition effects in the bottom rows, weather sprites, a fade option
+for the reveal.

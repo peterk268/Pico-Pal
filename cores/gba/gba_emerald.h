@@ -22,6 +22,58 @@
 #define GBA_EM_CB2_OW_BASIC   0x08085E51u   /* CB2_OverworldBasic: the field drawn under a battle's transition */
 #define GBA_EM_CB2_MAIN_MENU  0x0802F6B1u   /* CB2_MainMenu: CONTINUE / NEW GAME / OPTION */
 
+/* Patches to the game's code for the taller picture (docs §20): one Thumb
+ * halfword each, in place (an immediate), so nothing moves and the recipe's
+ * code is the same code. Applied to the ROM's bytes before the image is
+ * translated (gba_load.h gba_translate, gba_host) and to the ROM the game
+ * runs from (its chunk in RAM: gba_load.h, gba_host), each only if the
+ * halfword there is still the clean ROM's. Our bytes at the game's
+ * addresses, like the recipe. The image's key includes them
+ * (gba_em_patch_crc), so a change retranslates once.
+ *
+ * The culling: on a 160-line GBA an object or field effect is hidden once
+ * it is past y 176 below or its bottom is above y -16; a sprite's 8-bit OAM
+ * y 160-255 then always means "above, wrapped". The taller picture draws
+ * OAM y 160-215 below line 160 (gba_ppu.c's candidate rule), so the game
+ * must keep things visible down to y 216 and hide them once their bottom is
+ * above y -8 (a 32-tall sprite's top above -40, OAM y 216): otherwise a
+ * sprite just above the screen showed again at its bottom (run 50). */
+typedef struct {
+	uint32_t addr;
+	uint16_t from, to;
+} gba_em_patch_t;
+static const gba_em_patch_t gba_em_patches[] = {
+	{ 0x080965F0u, 0x0000u, 0x28D7u },   /* UpdateObjectEventOffscreen: cmp r0, #215 (y >= 216: off) */
+	{ 0x080965F8u, 0x0000u, 0x2108u },   /* ...: movs r1, #8 (bottom < -8: off) */
+	{ 0x08097AA6u, 0x0000u, 0x28D7u },   /* UpdateObjectEventSpriteInvisibility (field effects): the same */
+	{ 0x08097AAEu, 0x0000u, 0x2108u },
+};
+#define GBA_EM_PATCHES (sizeof gba_em_patches / sizeof gba_em_patches[0])
+
+/* Apply the patches that fall in buf, which holds the ROM's bytes from ROM
+ * address base (0x08000000 + offset) on, len of them. The number applied
+ * (patches outside buf are left for another call); -1 if one's halfword
+ * isn't the clean ROM's (nothing changed then). */
+static inline int gba_em_patch_apply(uint8_t *buf, uint32_t base, uint32_t len) {
+	int n = 0;
+	for (int pass = 0; pass < 2; ++pass) {   /* (check all, then write: all or nothing) */
+		for (unsigned i = 0; i < GBA_EM_PATCHES; ++i) {
+			const gba_em_patch_t *p = &gba_em_patches[i];
+			if (p->addr < base || p->addr + 2u > base + len) continue;
+			uint8_t *h = buf + (p->addr - base);
+			const uint16_t cur = (uint16_t) (h[0] | h[1] << 8);
+			if (pass == 0) {
+				if (cur != p->from && cur != p->to) return -1;
+			} else {
+				h[0] = (uint8_t) p->to;
+				h[1] = (uint8_t) (p->to >> 8);
+				++n;
+			}
+		}
+	}
+	return n;
+}
+
 #ifdef GBA_CORE_H   /* (gba.h first: gba_t, gba_ppu_tall_t) */
 #include <string.h>
 #define GBA_EM_TALL_ABOVE_MENU 27   /* the main menu's rows above line 0: its boxes centred (a multiple of 9) */
