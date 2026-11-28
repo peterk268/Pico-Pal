@@ -3,9 +3,11 @@
 // ===================================================================
 // See inc/aac_shim.h. Isolates Helix's aacdec.h (platform macros, table
 // sizes) from the rest of the firmware. AAC-LC only — SBR is not compiled in.
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "hardware/regs/addressmap.h"
 #include "aacdec.h"
 #include "../../inc/aac_shim.h"
 
@@ -14,6 +16,34 @@ struct aac_ctx {
     uint32_t    channels;
     uint32_t    sample_rate;
 };
+
+// The decoder's four big trig tables (12.7 KB) live in flash and are copied
+// into one SRAM block while any decoder is open, so they read as fast as when
+// they were .time_critical.data, but only Music pays for them (trigtabs.c).
+// No SRAM block: the decoder reads them from flash (slower, still correct).
+static void *s_trig;
+static int   s_trig_users;
+
+static void trig_acquire(void)
+{
+    if (s_trig_users++ > 0) return;
+    void *p = malloc((size_t)AACTrigTabsBytes());
+    if (p && ((uintptr_t)p < SRAM_BASE || (uintptr_t)p >= SRAM_END)) {   // PSRAM: flash's cache is no slower
+        free(p);
+        p = NULL;
+    }
+    if (!p) printf("[AAC] no %d B SRAM block: trig tables read from flash\n", AACTrigTabsBytes());
+    AACTrigTabsUse(p);
+    s_trig = p;
+}
+
+static void trig_release(void)
+{
+    if (s_trig_users == 0 || --s_trig_users > 0) return;
+    AACTrigTabsUse(NULL);
+    free(s_trig);
+    s_trig = NULL;
+}
 
 aac_ctx *aac_create(uint32_t sample_rate, uint32_t channels)
 {
@@ -24,6 +54,7 @@ aac_ctx *aac_create(uint32_t sample_rate, uint32_t channels)
 
     c->dec = AACInitDecoder();
     if (!c->dec) { free(c); return NULL; }
+    trig_acquire();   // (after the decoder's own state: it is the bigger, hotter block)
 
     // MP4 access units are raw AAC blocks (no ADTS header), so prime the decoder
     // with the stream params parsed from the esds AudioSpecificConfig. LC only.
@@ -33,6 +64,7 @@ aac_ctx *aac_create(uint32_t sample_rate, uint32_t channels)
     fi.sampRateCore = (int)sample_rate;
     fi.profile      = AAC_PROFILE_LC;
     if (AACSetRawBlockParams(c->dec, 0, &fi) != ERR_AAC_NONE) {
+        trig_release();
         AACFreeDecoder(c->dec);
         free(c);
         return NULL;
@@ -46,7 +78,10 @@ aac_ctx *aac_create(uint32_t sample_rate, uint32_t channels)
 void aac_destroy(aac_ctx *c)
 {
     if (!c) return;
-    if (c->dec) AACFreeDecoder(c->dec);
+    if (c->dec) {
+        trig_release();
+        AACFreeDecoder(c->dec);
+    }
     free(c);
 }
 

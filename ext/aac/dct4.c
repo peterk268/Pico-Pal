@@ -74,7 +74,7 @@ static void PreMultiply(int tabidx, int *zbuf1) {
 
     nmdct = nmdctTab[tabidx];
     zbuf2 = zbuf1 + nmdct - 1;
-    csptr = cos4sin4tab + cos4sin4tabOffset[tabidx];
+    csptr = cos4sin4tabP + cos4sin4tabOffset[tabidx];
 
     /* whole thing should fit in registers - verify that compiler does this */
     for (i = nmdct >> 2; i != 0; i--) {
@@ -132,7 +132,7 @@ static void PostMultiply(int tabidx, int *fft1) {
     const int *csptr;
 
     nmdct = nmdctTab[tabidx];
-    csptr = cos1sin1tab;
+    csptr = cos1sin1tabP;
     skipFactor = postSkip[tabidx];
     fft2 = fft1 + nmdct - 1;
 
@@ -193,7 +193,7 @@ static void PostMultiply(int tabidx, int *fft1) {
 
     nmdct = nmdctTab[tabidx];
     zbuf2 = zbuf1 + nmdct - 1;
-    csptr = cos4sin4tab + cos4sin4tabOffset[tabidx];
+    csptr = cos4sin4tabP + cos4sin4tabOffset[tabidx];
 
     /* whole thing should fit in registers - verify that compiler does this */
     for (i = nmdct >> 2; i != 0; i--) {
@@ -249,7 +249,7 @@ static void PostMultiply(int tabidx, int *fft1) {
     const int *csptr;
 
     nmdct = nmdctTab[tabidx];
-    csptr = cos1sin1tab;
+    csptr = cos1sin1tabP;
     skipFactor = postSkip[tabidx];
     fft2 = fft1 + nmdct - 1;
 
