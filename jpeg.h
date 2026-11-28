@@ -384,7 +384,8 @@ done_nofile:
 // png_load_rgb565_inflate(), so callers can dispatch on the extension alone.
 static bool jpg_load_rgb565(const char *path,
                             uint16_t **out_pixels, int *out_w, int *out_h) {
-    return jpg_load_rgb565_fit(path, DISP_HOR_RES, DISP_VER_RES,
+    // The home screen's wallpaper decode is the only user: its panel.
+    return jpg_load_rgb565_fit(path, HOME_PIC_W, HOME_PIC_H,
                                out_pixels, out_w, out_h, NULL, NULL);
 }
 

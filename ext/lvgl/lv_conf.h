@@ -466,9 +466,18 @@
 #define LV_FONT_NUNITO_REGULAR_10 (UI_FACE == UI_FACE_NUNITO_REG)
 #define LV_FONT_NUNITO_SHARP_10   (UI_FACE == UI_FACE_NUNITO_SHARP)
 #define LV_FONT_NUNITO_28         LV_FONT_NUNITO_ANY
+/*A real 20px rendering of the 10px Medium face for the native 320x288 screens
+ *(HOME_HIRES / PHOTOS_HIRES in settings.h). OFF: tried 2026-11-27 and rejected
+ *("the font looks different") -- those screens draw UI_FONT_10 with every
+ *pixel doubled instead (ui_font_10x2, gpu.h), which looks exactly like before.
+ *1 = build it and use it there (only for the face it was drawn from).*/
+#define UI_FONT_20_NATIVE 0
+#define LV_FONT_NUNITO_MEDIUM_20  (UI_FONT_20_NATIVE && UI_FACE == UI_FACE_NUNITO_MED)
 
 #if UI_FACE == UI_FACE_RUBIK
 #define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_rubik_10) LV_FONT_DECLARE(lv_font_rubik_28)
+#elif UI_FACE == UI_FACE_NUNITO_MED && LV_FONT_NUNITO_MEDIUM_20
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_medium_10) LV_FONT_DECLARE(lv_font_nunito_28) LV_FONT_DECLARE(lv_font_nunito_medium_20)
 #elif UI_FACE == UI_FACE_NUNITO_MED
 #define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_medium_10) LV_FONT_DECLARE(lv_font_nunito_28)
 #elif UI_FACE == UI_FACE_NUNITO_REG
@@ -506,6 +515,11 @@
 #else
 #define UI_FONT_10 (&lv_font_montserrat_10)
 #define UI_FONT_28 (&lv_font_montserrat_28)
+#endif
+
+/*UI_FONT_10 rendered at twice the resolution (UI_FONT_20_NATIVE above).*/
+#if LV_FONT_NUNITO_MEDIUM_20
+#define UI_FONT_20 (&lv_font_nunito_medium_20)
 #endif
 
 /*Always set a default font*/

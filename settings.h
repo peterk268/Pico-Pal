@@ -159,6 +159,31 @@
 #ifndef NATIVE_320_OUTPUT
 #define NATIVE_320_OUTPUT 1
 #endif
+// Native 320x288 screens: the screen draws a full 320x288 LVGL surface that
+// core1 scans out 1:1 (gpu.h "HI-RES UI SURFACE"), so pictures -- a GBA/NES
+// screenshot is 240x160 / 256x240 -- show at their real detail instead of
+// squeezed into 160x144. The layout is the old one at exactly 2x, and the text
+// is the SAME 10px face with every pixel doubled (ui_font_10x2 in gpu.h), so it
+// looks exactly as it did. No extra SRAM: the surface is laid over the three GB
+// framebuffers + lvgl_fb (4 x 72 rows) and lv_buf1 is its 72-row draw buffer.
+// Every other screen stays 160x144. Both need NATIVE_320_OUTPUT.
+//
+// HOME_HIRES: the home screen. 0 (default): 160x144 as always, and wallpapers
+//   stay <=160x144 (46KB) so boot reads them as fast as before. 1: 320x288 --
+//   tried 2026-11-27 and turned off for the boot time it added (+20-80 ms: a
+//   wallpaper up to 184KB, enlarged, and a 4x first frame).
+// PHOTOS_HIRES: the Photos app. 1 (default): pictures at 320x288.
+#ifndef HOME_HIRES
+#define HOME_HIRES 0
+#endif
+#ifndef PHOTOS_HIRES
+#define PHOTOS_HIRES 1
+#endif
+// The surface machinery itself: built when any screen uses it.
+#define UI_HIRES (HOME_HIRES || PHOTOS_HIRES)
+#if UI_HIRES && !NATIVE_320_OUTPUT
+#error "HOME_HIRES / PHOTOS_HIRES need NATIVE_320_OUTPUT (the 320-wide scan-out)"
+#endif
 // CRT scanlines for indexed frames (Master System, scaled 1.25x down the panel).
 // GB-style scanlines (black every other line) need exact 2x vertical: at 1.25x
 // a game line is only 1.25 panel lines tall, too fine to carry a lit + dark

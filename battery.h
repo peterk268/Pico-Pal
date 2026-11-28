@@ -1234,6 +1234,11 @@ void shutdown_screen(uint32_t duration_ms) {
     watchdog_update();
 
     lv_deinit();
+#if UI_HIRES
+    // Reached from the 320x288 home screen / Photos too (low battery): back to
+    // the 160x144 surfaces this screen draws on. No-op anywhere else.
+    ui_hires_end();
+#endif
 
     if (lvgl_fb) memset(lvgl_fb, 0, lvgl_fb_bytes);
 
