@@ -542,6 +542,7 @@ int GBA_HOT(gba_ppu_defer_step)(gba_t *g) {
 	uint32_t done = d->done_seq;
 	if (done == __atomic_load_n(&d->cap_seq, __ATOMIC_ACQUIRE)) return 0;
 	gba_ppu_draw_line(g, &d->line[done % GBA_H]);
+	gba_ppu_defer_extras(g, &d->line[done % GBA_H]);   /* a tall frame's rows above / below (gba_ppu.c) */
 	__atomic_store_n(&d->done_seq, done + 1, __ATOMIC_RELEASE);
 	return 1;
 }

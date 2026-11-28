@@ -84,6 +84,11 @@ static uint64_t max_frame_instr;
 static unsigned long max_frame_at;
 static int hash_every;
 static FILE *fbhash;          /* --fbhash FILE: one frame-buffer hash per frame (PPU A/B gate) */
+/* --tall: frames as tall as the screen allows (gba_emerald.h gba_em_tall),
+ * into a 216-row frame; shots write the rows the last frame drew */
+static int tall_mode;
+static uint16_t *tall_rows[216];
+static gba_ppu_tall_t tall_last = { 0, 160 };
 static int ppu_time;          /* --ppu-time: host time spent in gba_ppu_render_line */
 static int ppu_defer;         /* --ppu-defer: lines drawn later, as by core1 on the device */
 /* --ppu-skip (with --ppu-defer): every second frame isn't drawn (gba.h, "Frame
@@ -526,6 +531,8 @@ static void frame_prof_line(uint64_t instr_before, uint64_t frame_ns) {
 	idle_last = g->idle_skips;
 }
 
+static void shot(const char *path);
+
 static void run(uint16_t keys, long n) {
 	g->keys = keys;
 	for (long i = 0; i < n; ++i) {
@@ -534,6 +541,19 @@ static void run(uint16_t keys, long n) {
 		if (ppu_skip) g->ppu_defer->skip_frame = (uint8_t) skip;
 		if (pch_to) g->insn_hook = (frames + 1 >= pch_from && frames + 1 <= pch_to) ? pch_hook : NULL;
 		const uint32_t fp_t0 = frame_prof ? host_ns() : 0;
+		gba_ppu_tall_t tall_now = { 0, 160 };
+		if (getenv("GBA_HOST_CB2")) {   /* log gMain.callback2 changes */
+			static uint32_t last_cb2;
+			uint32_t cb2;
+			memcpy(&cb2, g->iwram + (GBA_EM_MAIN_CB2_ADDR & 0x7FFF), 4);
+			if (cb2 != last_cb2) printf("frame %lu: callback2 %08x\n", frames, cb2);
+			last_cb2 = cb2;
+		}
+		if (tall_mode) {   /* this frame's extent, and its row 'top' at the table's start */
+			tall_now = gba_em_tall(g);
+			gba_ppu_tall = tall_now;
+			g->frame_rows = tall_rows - tall_now.top;
+		}
 		gba_run_frame(g);
 		const uint64_t fp_ns = frame_prof ? (uint32_t) (host_ns() - fp_t0) : 0;   /* (host_ns wraps: 32-bit) */
 		++frames;
@@ -542,6 +562,24 @@ static void run(uint16_t keys, long n) {
 			gba_ppu_sync(g);   /* deferred PPU: the frame drawn before anything looks at it */
 		} else if (skip || hash_now) {
 			fb_flush();
+		}
+		tall_last = tall_now;
+		{   /* GBA_HOST_SHOT_EVERY=N:PREFIX: a shot every N frames (PREFIX_<frame>.ppm), to find a moment */
+			static long every = -1;
+			static char prefix[400];
+			if (every < 0) {
+				const char *e = getenv("GBA_HOST_SHOT_EVERY");
+				every = 0;
+				if (e && strchr(e, ':')) {
+					every = atol(e);
+					snprintf(prefix, sizeof prefix, "%s", strchr(e, ':') + 1);
+				}
+			}
+			if (every > 0 && frames % (unsigned long) every == 0) {
+				char path[460];
+				snprintf(path, sizeof path, "%s_%06lu.ppm", prefix, frames);
+				shot(path);
+			}
 		}
 		audio_frame();
 		ppu_ns += gba_prof_ppu;
@@ -589,9 +627,10 @@ static void shot(const char *path) {
 		fprintf(stderr, "cannot write %s\n", path);
 		return;
 	}
-	fprintf(f, "P6\n%d %d\n255\n", GBA_W, GBA_H);
-	for (int i = 0; i < GBA_W * GBA_H; ++i) {
-		uint16_t c = gba_frame_row(g, (uint32_t) (i / GBA_W))[i % GBA_W];
+	const int rows = tall_mode ? tall_last.bot - tall_last.top : GBA_H;
+	fprintf(f, "P6\n%d %d\n255\n", GBA_W, rows);
+	for (int i = 0; i < GBA_W * rows; ++i) {
+		uint16_t c = tall_mode ? tall_rows[i / GBA_W][i % GBA_W] : gba_frame_row(g, (uint32_t) (i / GBA_W))[i % GBA_W];
 		uint8_t r = c & 31, gg = (c >> 5) & 31, b = (c >> 10) & 31;
 		uint8_t rgb[3] = { (uint8_t) ((r << 3) | (r >> 2)), (uint8_t) ((gg << 3) | (gg >> 2)), (uint8_t) ((b << 3) | (b >> 2)) };
 		fwrite(rgb, 1, 3, f);
@@ -623,6 +662,7 @@ int main(int argc, char **argv) {
 	for (int i = 3; i < argc; ++i) {
 		if (!strcmp(argv[i], "--sav") && i + 1 < argc) sav = argv[++i];
 		else if (!strcmp(argv[i], "--log-pc") && i + 1 < argc) log_pc_every = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--tall")) tall_mode = 1;
 		else if (!strcmp(argv[i], "--hash") && i + 1 < argc) hash_every = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) { recipe = argv[++i]; native = 0; }
 		else if (!strcmp(argv[i], "--rec") && i + 1 < argc) { recipe = argv[++i]; native = 1; }
@@ -676,7 +716,14 @@ int main(int argc, char **argv) {
 	uint8_t *vram, *bios = calloc(1, GBA_BIOS_SIZE);   /* VRAM page aligned: --rt maps it */
 	if (posix_memalign((void **) &ewram, 0x4000, GBA_EWRAM_SIZE) || posix_memalign((void **) &vram, 0x4000, 0x18000) ||
 	    !(flash = malloc(GBA_FLASH_SIZE)) || !bios) return 1;
-	gba_memory_t mem = { .flash = flash, .vram = vram, .bios = bios, .frame_rows = frame_rows };
+	if (tall_mode) {   /* (bands of 9 rows, as the device's pool) */
+		for (int y = 0; y < 216; y += 9) {
+			uint16_t *band = calloc(9 * GBA_W, sizeof(uint16_t));
+			if (!band) return 1;
+			for (int r = 0; r < 9; ++r) tall_rows[y + r] = band + r * GBA_W;
+		}
+	}
+	gba_memory_t mem = { .flash = flash, .vram = vram, .bios = bios, .frame_rows = tall_mode ? tall_rows : frame_rows };
 	/* EWRAM pages scrambled inside the block (page i at slot (37 i + 11) mod 64),
 	 * as the device scatters them over SRAM and PSRAM: anything that assumes
 	 * EWRAM is contiguous breaks the bit-exactness checks here, not on the device */
