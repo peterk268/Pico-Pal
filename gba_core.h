@@ -542,6 +542,21 @@ static gba_t *gba_machine_load(const char *rom_path, bool bench)
 		g = NULL;
 		goto out;
 	}
+#if GBA_TALL_VIEW
+	// the taller picture's game patches (gba_emerald.h) into the ROM the game
+	// runs from too, as they are in the image: the chunks in RAM (the code's
+	// first MB is always one); a patch in a flash chunk is left out and said
+	for (int c = 0, left = (int)GBA_EM_PATCHES; c < 16; c++) {
+		if (gba_map.ptr[c] && gba_map.len[c]) {
+			const uint32_t base = 0x08000000u + (uint32_t)c * GBA_ROM_CHUNK;
+			const bool ram = gba_rom_where[c] == 'P' || gba_rom_where[c] == 'X';
+			const int n = ram ? gba_em_patch_apply((uint8_t *)gba_map.ptr[c], base, gba_map.len[c]) : 0;
+			if (n < 0) GBA_INFO("taller picture: patches don't match the ROM in chunk %d\n", c);
+			else left -= n;
+		}
+		if (c == 15 && left > 0) GBA_INFO("taller picture: %d game patch(es) not in a RAM chunk\n", left);
+	}
+#endif
 
 	// 4. reset and hook up the runtime
 	mem.flash = gba_save;
