@@ -155,7 +155,10 @@ static int __attribute__((noinline)) dma_block(gba_t *g, uint32_t s, uint32_t t,
 	return 1;
 }
 
-static void GBA_HOT(dma_run)(gba_t *g, int i) {
+/* In flash, not the code slice: core0 only, ~30 calls a frame. Its room went to
+ * core1's picture code, which must never run from flash (docs/gba-emerald.md,
+ * run 55: the red lines at map loads). */
+static void __attribute__((noinline)) dma_run(gba_t *g, int i) {
 	GBA_PROF_BEGIN(GBA_PROF_DMA);
 	dma_body(g, i);
 	GBA_PROF_END();
@@ -581,7 +584,7 @@ static void __attribute__((noinline)) vram_block_put(uint8_t *p, const uint8_t *
 	}
 }
 
-void GBA_HOT(gba_ppu_sync)(gba_t *g);
+void gba_ppu_sync(gba_t *g);
 
 /* gba.h. As len / unit gba_video_write calls would leave it: mid-frame, the
  * lines captured so far drawn first, then straight in (no line is captured in
@@ -622,7 +625,10 @@ void gba_video_write_block(gba_t *g, uint32_t off, const uint8_t *src, uint32_t 
 	vram_block_put(g->vram + off, src, fill, len, unit);
 }
 
-void GBA_HOT(gba_ppu_sync)(gba_t *g) {
+/* In flash, not the code slice: core0 only, once a frame. Its room went to
+ * core1's picture code, which must never run from flash (docs/gba-emerald.md,
+ * run 55: the red lines at map loads). */
+void __attribute__((noinline)) gba_ppu_sync(gba_t *g) {
 	gba_ppu_defer_t *d = g->ppu_defer;
 	if (!d) return;
 	ppu_drain(g);

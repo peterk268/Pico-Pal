@@ -5155,3 +5155,133 @@ The heavy overworld scene's PPU time (`tools/gba_host/ppu_m33` on a save
 there: what is 85 µs a row?), the message box (28 rows of map below it),
 battle transitions' rows above / below, weather sprites, the reveal's fade
 option.
+
+## 22. Run 55 (2026-11-30): the map-load red lines, found on the host
+The user: "continue pokeemerald work fixing glitching.. pls try and find the
+problem first on the host side ... its highly probable that its a dma issue or
+something holding us up in the core0/1 video out? or ram issues with psram
+contending dma that video needs".
+
+### What a red line is (scanvideo, `build/_deps/pico_extras-src`)
+- Each active line's PIO IRQ (on core1) takes the head of the *generated*
+  list: lines a core has begun **and** ended. If the head isn't that line, the
+  panel gets the missing-line buffer (red here). 8 buffers: at most ~7 lines
+  (~167 µs) can be queued ahead.
+- So a red line needs one of: both cores not taking a line for > ~167 µs (a
+  gap in the numbers handed out: the report's `missed lines`), or one line
+  taken in time but filled for > ~167 µs (red, but no gap: not counted).
+
+### What was ruled out
+- **DMA.** The scanline DMA reads SRAM (scanvideo's buffers). The only other
+  DMA in a session is the sound queue, whose four chunks are all SRAM
+  (`gba_core.h` `gba_aq`). No hardware DMA in `cores/gba` (GBA DMA is memcpy
+  on core0). HDMI's `bus_ctrl_hw->priority` code isn't linked. So no DMA
+  read-master contention (the July white-line mechanism) can happen.
+- **PSRAM data on core1.** The capture ring (`gba_defer`, 27.6 KB), VRAM, the
+  frame bands, `gba_t` (pal/OAM) and the scanline buffers are all SRAM.
+- **Locks.** scanvideo uses spin locks 2-5, the SDK 9-23, `gba_scan_lock` one
+  of 24-31: no sharing. SDK 2.2's software spin locks (RP2350-E2) spin on
+  `ldaexb` without WFE. Nothing under `gba_scan_lock` is flash (run 54).
+- **Core1's own scanout and IRQs.** The three feed IRQs, `render_loop`,
+  `crt_*`, scanvideo's begin/end and the vector table are RAM; no other IRQ is
+  enabled on core1 in a session (the doorbell only rings for SD work).
+- **The game.** gba_host walked from the save into Mauville's Pokémon Center
+  and out (tools: `peek` of `gSaveBlock1Ptr`/`gMapHeader` for the map's
+  warps). The exit: `CB2_Overworld` → 3 load callbacks for 15 frames (plain
+  160) → back; the load frames carry a 96 KB VRAM fill, 4 KB tile DMAs, 38
+  CpuSets and 2 LZ77s, with mid-frame writes. Nothing the video logic
+  mishandles: the `warp` scenario below runs clean with free flash.
+
+### The cause: flash code on core1, starved at map loads
+- Everything core1 runs per line was SRAM, but **once a frame it ran ~2 KB
+  from flash**: `gba_pool_frame_begin` (run 50), `gba_video_ambient` and
+  `gba_video_frame_done` (run 51), `gba_video_rows`, `gba_pool_shared_ok`,
+  `gba_pool_in_time` (run 52), all moved there for the code slice's budget,
+  plus newlib `memset` (3 for ambient's arrays, ~6 a PPU row) and three const tables
+  (`obj_hs`/`obj_w` per sprite, `phosphor_levels` under the scan lock in CRT
+  phosphor mode). §18's design rule had been "the only flash code core1 can
+  enter is the doorbell ISR". The red flashes started in run 51, and every
+  run since that took flash code off core1 reduced them.
+- At a map load core0 streams PSRAM back-to-back: the stage copies are
+  PSRAM→PSRAM (`stage` is `psram_malloc`, 61 of 64 EWRAM pages are PSRAM),
+  so each 8-byte line is a read miss + a write-allocate fill + a dirty
+  eviction. The XIP cache (16 KB, 8-byte lines, 2-way) turns over in ~2 ms
+  (run 34's map load: `native` 17.7 ms with 20k misses, ~0.85 µs each), so
+  core1's once-a-frame flash code is cold every frame, and each of its lines
+  waits behind core0's QMI traffic. Ambient's head (3 memsets + both
+  solid-colour scans, ~40 lines) and `frame_begin` (75 lines) ran with no
+  scanline fed.
+- Normal play hides it: the helpers stay cached, and core0 fills scanlines
+  while it waits for room in the sound queue. In the load frames (20-34 ms)
+  core0 never waits, so core1 feeds alone.
+- **The host model (`video_sim warp`, the real `gba_video.h`):** a cold flash
+  line costing core1 `SIM_MISS_US` while core0 streams, run 54's layout
+  (`SIM_RUN54=1`, line counts from the ELF), 12% of core1 in its feed IRQs:
+
+  | a cold line costs core1 | longest stretch without a line | red lines, one room exit |
+  |---|---|---|
+  | 1.5 µs | 158 µs | 0 |
+  | 2 µs | 200 µs | 7 |
+  | 3 µs | 286 µs | 77 |
+  | 5 µs | 456 µs | 271 |
+
+  The device's windows with a map load had 74-224. Normal overworld: 46 µs
+  either way.
+- Likely also the white lines: an IRQ can't be taken until core1's
+  outstanding load finishes, and the PIO IRQ has ~4.5 µs to start the line's
+  DMA (scanvideo's comment), so a stalled flash fetch shifts lines.
+
+### Run 55 (`build/gba_run55`): core1 never touches flash
+- **Into the code slice (SRAM):** `gba_pool_frame_begin`, `gba_video_ambient`,
+  `gba_video_solid_col`, `gba_video_rows`, `gba_pool_shared_ok`,
+  `gba_pool_in_time`, `gba_video_frame_done` (the once-a-frame ones `-Os`:
+  ambient 832 → 604 B, frame_begin 594 → 498). Ambient's arrays are zeroed by
+  hand and `solid_col`'s 5 places worked out (no memset, no table).
+- **PPU (`gba_ppu.c`):** `ppu_fill` (SRAM, same bytes as memset, asm barrier so
+  GCC can't turn it back into a call) for the 9 memsets; `obj_hs`/`obj_w` in
+  the slice. **`gpu.h`:** `phosphor_levels` in `.data` by section name (not
+  const isn't enough: LTO saw nothing writes it and put it in `.rodata`).
+- **Room, from core0 functions that run at most ~30 times a frame** (gba_host
+  call counts with `-finstrument-functions` and the `.pp` image, overworld /
+  room exit): `dma_run` (984 B, 32/31), `gba_cpu_set_mode` (236 B, 8/8),
+  `gba_write8` (260 B, 3.5/0.6), `gba_ppu_sync` (222 B, 1/1) moved to flash.
+  The interpreter stays (49k instructions a frame at a room exit, 116k max).
+- Code slice 44,696 B (128 under GB's), state slice 57,632 B. The region is
+  unchanged: no app loses heap, the GBA session keeps its EWRAM pages.
+- Only the BG mosaic/bitmap renderers are left in flash (a BG mosaic size
+  over 1 or a bitmap mode: not the overworld, not a room exit).
+- **`tools/gba_host/core1_flash_check.py`** walks everything core1 can reach
+  in a session in the built ELF and fails on flash code or a flash data load.
+  Run 54's ELF: 10 flash functions + 3 tables. This one: PASS. `video_sim.sh`
+  runs it when `build/RP2350_GBC.elf` exists.
+- **Report additions** (the 5 s line): `c1 gap G us PARTS` = core1's longest
+  stretch between tries for a scanline this window, with the loop parts in it
+  (L loop, R a row, B frame begin, A ambient, a/b rows above/below, D frame
+  done); `fill max c0 X c1 Y us` = each core's longest fill of one line (the
+  red lines `missed` can't count).
+- Host: gate ALL PASS (`ppu_fill` and the moves are pixel- and
+  state-identical); `video_sim.sh` PASS; `warp` with `SIM_MISS_US` 1.5-5:
+  0 red, longest stretch 47 µs.
+
+**On hardware, check:** room exits (into and out of buildings), battles in
+and out, the bike in the overworld:
+- `missed lines` in the windows with a map load (run 54: 74-224): expected 0.
+- `c1 gap`: expected well under 170 µs everywhere (host: ~40-60 µs). If red
+  lines remain with a small `c1 gap`, look at `fill max c0` (core0 interrupted
+  mid-line), then at the IRQ side.
+- White lines: gone too?
+- `draw` and fps in the heavy overworld scene (core1 now fills with
+  `ppu_fill`, not newlib memset), and core0's slow frames at map loads
+  (`dma_run` etc. are flash now).
+
+### Run 55 on hardware (2026-11-30)
+The user: "white lines gone, nice and going in and out is quick.. battles is
+decent it dropped to 58 i think entering but didnt drop when exiting".
+- **`missed lines 0` in every window**, including map loads (VRAM log
+  974-1024, 5-29 slow frames, underruns). White lines gone too: the same cause.
+- `c1 gap` 47-109 µs (139 once, the launch window, `L`), against ~167 µs of
+  buffers. `fill max`: core1 13-14 µs; core0 up to 85 µs (its own IRQs
+  mid-line; no gap reached the panel).
+- Open: long stretches at 38-39 fps shown with `draw` 17.8-18.5 ms (core1's
+  PPU, as run 54's heavy scene), some with `tears` 12-381 (repeated rows).
+  The `FPS: 60` lines are the loop's, not the picture's.
