@@ -54,10 +54,11 @@ static uint8_t wash_out_level, active_warmth;
 static volatile bool show_gui, sd_busy, display_frozen;
 typedef struct {
 	void (*core1_run)(void);
-	const uint16_t *(*view_row)(int y);
+	void (*view_row)(int y, uint16_t *out);
 	uint16_t w, h;
 	int (*view_h)(void);
 } fb_ext_t;
+static bool g_gba_tall_view = true;   /* (global.h: the menu's 10:9 View) */
 static void fb_ext_begin(const fb_ext_t *e) { (void) e; }
 static bool sim_over;
 static bool fb_ext_stop(void) { return sim_over; }
@@ -226,7 +227,12 @@ static void core0_frame_start(void) {
 	c0.t = sim_now + c0.emu_line;
 }
 
+/* shots: a run stops at the first frame end past sim_stop_us, as a
+ * screenshot / the picker backdrop is taken between frames (main loop, menu) */
+static double sim_stop_us;
+static bool sim_stopped;   /* core0 is in the screenshot code: no more emulation */
 static void core0_tick(void) {
+	if (sim_stopped) return;
 	for (;;) {
 		if (c0.state == C0_IDLE) {   /* waiting for room in the sound queue (fills scanlines meanwhile) */
 			/* gba_core.h gba_audio_out: 2 frames of chunks; it waits while more
@@ -289,6 +295,10 @@ static void core0_tick(void) {
 		c0.line++;
 		if (c0.line >= 228) {
 			c0.state = C0_IDLE;
+			if (sim_stop_us > 0 && sim_now >= sim_stop_us) {
+				sim_stopped = sim_over = true;   /* shutdown_lcd: core1 leaves at its next check */
+				return;
+			}
 			continue;
 		}
 		c0.t += c0.emu_line;
@@ -522,6 +532,56 @@ static const struct { const char *key; const phase_t *p; int n, hang_only; } sce
 
 static void core1_entry(void) { gba_video_core1(); }
 
+/* A screenshot with core1 parked (sd_busy, as write_screenshot_png_from_fb's
+ * shutdown_lcd): every row of fb_ext's view must be one frame's, in order
+ * (the markers), 216 rows for a tall frame, and the newest frame drawn.
+ * Also counts what the first 240x216 build read -- the front's rows, nothing
+ * drawn first -- to show the case is hit (2026-11-30: its rows 0-53 were the
+ * next frame's 162-215). */
+static long shots_n, shots_bad, shots_tall, shots_old_bad, shots_owed;
+/* rows [top, top + n) of a view: one frame's rows 0 .. n-1, in order */
+static int view_consistent(void (*row)(int, uint16_t *), int top, int n) {
+	uint16_t r[GBA_W], id;
+	row(top, r);
+	id = r[0];
+	for (int y = 0; y < n; y++) {
+		row(top + y, r);
+		if (r[0] != id || r[1] != conv565[y]) return 0;
+	}
+	return 1;
+}
+static void old_view_row(int y, uint16_t *out) {
+	memcpy(out, gba_vid.rows[gba_vid.front][y + (gba_vid.pic_h[gba_vid.front] == GBA_PIC_TALL ? 0 : gba_vid.above[gba_vid.front])], GBA_W * 2);
+}
+static void shot_check(void) {
+	gba_vid_t *v = &gba_vid;
+	if (!slot_id[0] && !slot_id[1]) return;   /* (nothing drawn yet) */
+	shots_n++;
+	shots_owed += d->cap_seq != d->done_seq;
+	if (!view_consistent(old_view_row, 0, v->pic_h[v->front] == GBA_PIC_TALL ? (int) GBA_FB_H : GBA_H)) shots_old_bad++;
+	sd_busy = true;
+	sim_on_core0 = true;
+	/* 10:9 View on: always 216 rows, a plain frame between its bars (rows 28-187) */
+	const int h = gba_video_view_h();
+	const bool tall = h == (int) GBA_FB_H && gba_vid.pic_h[v->back_ready ? v->front ^ 1 : v->front] == GBA_PIC_TALL;
+	const int top = tall ? 0 : (int) GBA_VIEW_BARS, n = tall ? (int) GBA_FB_H : GBA_H;
+	uint16_t r0[GBA_W], any[GBA_W];
+	for (int y = 0; y < h; y++) gba_video_view_row(y, any);   /* (the bar rows too: run through them) */
+	gba_video_view_row(top, r0);
+	const int ok = h == (int) GBA_FB_H && view_consistent(gba_video_view_row, top, n) &&
+	               r0[0] == conv565[slot_id[v->draw_slot] & 0x7FFF] && tall == (v->pic_h[v->draw_slot] == GBA_PIC_TALL);
+	if (!ok) {
+		if (shots_bad < 5)
+			printf("    BAD shot t %.0f: h %d tall %d, front %d draw_slot %d back_ready %d committed %d on_front %d, first row id %u want %u\n",
+			       sim_now, h, tall, v->front, v->draw_slot, v->back_ready, v->committed, v->on_front, r0[0],
+			       conv565[slot_id[v->draw_slot] & 0x7FFF]);
+		shots_bad++;
+	}
+	shots_tall += tall;
+	sim_on_core0 = false;
+	sd_busy = false;
+}
+
 static int run(const phase_t *p, int n) {
 	ph = p;
 	n_ph = n;
@@ -546,7 +606,15 @@ static int run(const phase_t *p, int n) {
 	gba_video_begin(g, d);
 	gba_video_clear();
 	c0.state = C0_IDLE;
+	sim_stopped = false;
 	core1_entry();   /* until the last phase's frames are run (fb_ext_stop) */
+	if (sim_stop_us > 0) {   /* a shot */
+		shot_check();
+		gba_pool_free();
+		free(g);
+		free(d);
+		return 0;
+	}
 	const double secs = sim_now / 1e6;
 	for (int i = 0; i < n; i++) printf("  %s%s\n", i ? "" : "", p[i].name);
 	printf("  %.1f s: %ld frames run, %u shown (%.1f fps), %u repeats, %u late flips, %ld not drawn, %ld underruns | core0 waits avg %.0f max %.0f us\n",
@@ -682,6 +750,31 @@ int main(int argc, char **argv) {
 		fflush(stdout);
 		const int bad = run(scenarios[i].p, scenarios[i].n) && !scenarios[i].hang_only;
 		printf("  %s\n", bad ? "FAIL (red or stale lines)" : scenarios[i].hang_only ? "ok (no hang)" : "ok");
+		fail |= bad;
+	}
+	/* shots: each scenario stopped at hundreds of frame ends, swept across
+	 * core1's progress (the stop drifts 1.37 ms a run against the 16.7 ms frame) */
+	bool want_shots = argc < 2;
+	for (int a = 1; a < argc; a++) want_shots |= !strcmp(argv[a], "shots");
+	if (want_shots) {
+		/* where each sweep starts (ms): dex and warp at their plain <-> tall switches */
+		static const struct { const char *key; double from_ms; int n; } sw[] = {
+			{ "light", 150, 200 }, { "heavy", 150, 200 }, { "drain", 150, 200 },
+			{ "dex", 4850, 120 },  { "dex", 9850, 120 },  { "warp", 3950, 160 },
+		};
+		for (size_t k = 0; k < sizeof sw / sizeof sw[0]; k++)
+			for (size_t i = 0; i < sizeof scenarios / sizeof scenarios[0]; i++) {
+				if (strcmp(scenarios[i].key, sw[k].key)) continue;
+				for (int n = 0; n < sw[k].n; n++) {
+					sim_stop_us = sw[k].from_ms * 1000.0 + n * 1370.0;
+					run(scenarios[i].p, scenarios[i].n);
+				}
+			}
+		sim_stop_us = 0;
+		printf("shots:\n  %ld screenshots (%ld of them tall frames, the rest plain + bars; %ld with lines still to draw): %ld bad | the first 240x216 build's read: %ld bad\n",
+		       shots_n, shots_tall, shots_owed, shots_bad, shots_old_bad);
+		const int bad = shots_bad > 0 || shots_n == 0;
+		printf("  %s\n", bad ? "FAIL (a screenshot mixed frames or wasn't the newest)" : "ok");
 		fail |= bad;
 	}
 	return fail;

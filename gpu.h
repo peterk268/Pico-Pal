@@ -429,7 +429,7 @@ static void __no_inline_not_in_flash_func(crt_strobe)(uint32_t scanline_count, f
 // (screenshots, the picker backdrop) reads its frame through view_row.
 typedef struct {
     void (*core1_run)(void);               // core1, RAM-resident: the picture, until it must hand back
-    const uint16_t *(*view_row)(int y);    // core0: RGB565 row y (< h) of the frame on screen
+    void (*view_row)(int y, uint16_t *out); // core0: RGB565 row y (< view_h) of the frame on screen, w pixels into out
     uint16_t w, h;                         // that frame's size
     int (*view_h)(void);                   // core0, optional: the height of the frame on screen now, if it varies (h: its most)
 } fb_ext_t;
@@ -1363,7 +1363,7 @@ static inline void fb_view_row(int y, uint16_t *out) {
 #if NATIVE_320_OUTPUT
     const fb_ext_t *e = __atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE);
     if (e) {
-        memcpy(out, e->view_row(y), (size_t)e->w * sizeof(uint16_t));
+        e->view_row(y, out);
         return;
     }
     if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) {

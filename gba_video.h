@@ -1000,25 +1000,6 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
 	__atomic_store_n(&v->live, false, __ATOMIC_RELEASE);
 }
 
-// fb_ext's view_row / view_h: the frame on screen, RGB565 (screenshots, the
-// picker backdrop: gpu.h fb_view_row, from core0) -- all of it: a tall frame
-// (the overworld, 240x216) from its top row, a plain one its 160 lines.
-static bool gba_video_front_tall(void) { return gba_vid.pic_h[gba_vid.front] == GBA_PIC_TALL; }
-static int gba_video_view_h(void) { return gba_video_front_tall() ? GBA_FB_H : GBA_H; }
-static const uint16_t *gba_video_row(int y)
-{
-	const int f = gba_vid.front;
-	return gba_vid.rows[f][(gba_video_front_tall() ? 0 : gba_vid.above[f]) + y];
-}
-
-static const fb_ext_t gba_video_ext = {
-	.core1_run = gba_video_core1,
-	.view_row = gba_video_row,
-	.w = GBA_W,
-	.h = GBA_FB_H,
-	.view_h = gba_video_view_h,
-};
-
 // core0, while it waits for core1's lines (gba_ppu_wait, from the core's
 // gba_ppu_sync and its frame's syncs). core1 on the picture: fill scanlines
 // meanwhile. core1 away -- parked for SD work, or showing the UI -- and kept
@@ -1074,6 +1055,72 @@ static void gba_video_c0_wait(void)
 		gba_video_c0_step(v);
 	}   // (else core1 is on its way back in: wait for it)
 }
+
+// fb_ext's view: the newest WHOLE frame, RGB565 (screenshots, the picker
+// backdrop: gpu.h fb_view_*, from core0) -- all of it: a tall frame (the
+// overworld, 240x216) from its top row, a plain one with its bars (below).
+// The two
+// frames share bands: the one being drawn writes its last rows (162-215)
+// over the shown one's top rows (gba_pool_frame_begin), so once it is past
+// line 133 the shown frame's top 54 rows are the new one's bottom
+// (screenshots of 2026-11-30: rows 0-53 = rows 162-215). With core1 away (the
+// menu, or the screenshot parking it for the SD) core0 first draws what is
+// left of a frame in progress, as at its own waits (gba_video_c0_wait); then
+// the newest whole frame is the back one once it is finished, else the front.
+static int gba_video_view_slot(void)
+{
+	gba_vid_t *const v = &gba_vid;
+	if (v->defer && !__atomic_load_n(&v->live, __ATOMIC_ACQUIRE) &&
+	    (__atomic_load_n(&sd_busy, __ATOMIC_ACQUIRE) || __atomic_load_n(&show_gui, __ATOMIC_ACQUIRE) ||
+	     __atomic_load_n(&display_frozen, __ATOMIC_ACQUIRE)))
+		while (v->defer->done_seq != __atomic_load_n(&v->defer->cap_seq, __ATOMIC_ACQUIRE)) gba_video_c0_step(v);
+	return v->back_ready ? v->front ^ 1 : v->front;
+}
+// Plain frames are saved as the window showed them (10:9 View on): the 160
+// rows between the ambient bars, 216 rows in all -- the window's 288 lines
+// (bars 37 + picture 213 + 38) at the picture's 3 rows a 4 lines, so 28 +
+// 160 + 28 -- each bar row the scanout's bar line at the row's middle line,
+// 320 px taken down to 240. 10:9 View off: the game's own 160 rows.
+#define GBA_VIEW_BARS ((GBA_FB_H - GBA_H) / 2u)   // 28
+static int gba_video_view_h(void)
+{
+	const bool tall = gba_vid.pic_h[gba_video_view_slot()] == GBA_PIC_TALL;
+	return tall || (GBA_TALL_VIEW && g_gba_tall_view) ? (int)GBA_FB_H : (int)GBA_H;
+}
+static void gba_video_view_row(int y, uint16_t *out)
+{
+	gba_vid_t *const v = &gba_vid;
+	const int f = gba_video_view_slot();
+	if (v->pic_h[f] == GBA_PIC_TALL) {
+		memcpy(out, v->rows[f][y], GBA_W * sizeof(uint16_t));
+		return;
+	}
+	const int bars = gba_video_view_h() == (int)GBA_FB_H ? (int)GBA_VIEW_BARS : 0, r = y - bars;
+	if (r >= 0 && r < (int)GBA_H) {
+		memcpy(out, v->rows[f][v->above[f] + r], GBA_W * sizeof(uint16_t));
+		return;
+	}
+	// a bar row: what gba_scanout_line draws on the window line at its middle
+	const int32_t oy = (int32_t)((y * 4 + 2) / 3) - (int32_t)v->pic_off[f];
+	const uint32_t e = oy >= 0, dist = (uint32_t)(e ? oy - (int32_t)v->pic_h[f] + 1 : -oy);
+	const uint32_t bw = v->amb_w[f][e], solid = v->amb_solid[f][e];
+	if (bw >= 16u) {
+		for (int x = 0; x < (int)GBA_W; x++) out[x] = (uint16_t)solid;
+		return;
+	}
+	uint32_t line[160];   // (320 px)
+	gba_video_bar(line, v->amb[f][e], v->amb_mean[f][e] | solid << 16, dist | bw << 8);
+	const uint16_t *px = (const uint16_t *)line;
+	for (int x = 0; x < (int)GBA_W; x++) out[x] = px[x * 4 / 3];
+}
+
+static const fb_ext_t gba_video_ext = {
+	.core1_run = gba_video_core1,
+	.view_row = gba_video_view_row,
+	.w = GBA_W,
+	.h = GBA_FB_H,
+	.view_h = gba_video_view_h,
+};
 
 // Both frames black, frame 0 on screen next (Restart Game). With core1 away
 // from the picture.
