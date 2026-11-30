@@ -306,26 +306,19 @@ static void mp3_menu_clear_queue(void) {
 // the cache doesn't already cover, so editing the tags on a file the card still
 // reports as unchanged is invisible until you press this.
 //
-// STAGED only, like Navigation: the scan blocks for as long as the card takes
-// and draws a full-screen progress overlay, neither of which can happen under
-// this menu. The player loop runs it once open_mp3_menu() returns.
-//
-// The value column is the acknowledgement -- pressing A here otherwise looks
-// like nothing happened until you close the menu. Kept to three characters
-// because the SELECTED row marquees past 130px (see the Navigation row's note).
-static void mp3_get_rescan_text(char *out, size_t sz) {
-    snprintf(out, sz, "%s", g_rescan_dirty ? "..." : "");
-}
-
-static void mp3_menu_rescan_library(void) {
-    if (!is_mp3_app) return;          // no player loop to run it
-    g_rescan_dirty = true;
-}
-
 // An action row that NAVIGATES rather than toggles has to close the menu to show
 // its result: the track list it moves is the very widget this overlay is drawn
 // over. Consumed by the loop's exit test, cleared on every open.
 static bool s_mp3_menu_close_req = false;
+
+// The scan blocks for as long as the card takes and draws a full-screen progress
+// overlay, neither of which can happen under this menu -- so A closes the menu
+// and the player loop runs it the moment open_mp3_menu() returns.
+static void mp3_menu_rescan_library(void) {
+    if (!is_mp3_app) return;          // no player loop to run it
+    g_rescan_dirty = true;
+    s_mp3_menu_close_req = true;
+}
 
 // The right-hand column. Every other row in this menu is label + value, and the
 // two "columns" are nothing but hand-tuned trailing spaces in the label -- see
@@ -374,41 +367,55 @@ static void mp3_reset_audio_defaults(void) {
 
 static ig_menu_item_t *mp3_menu_items = NULL;
 static int             mp3_menu_count = 0;   // rows actually built (scope-dependent)
+// Label of the root "... ->" row the open sub-page came from (NULL at the root).
+static const char     *mp3_menu_items_root_opener = NULL;
 
-// Upper bound on rows (allocation size), independent of ENABLE_EQ.
-// FULL scope: 5 top + Navigation + EQ + 3D + Gain + SpkGain + Output + Channels +
-// Reset + Rescan + Always-On + Idle Check-In + Pocket + Twist-to-Menu +
-// Background + 3 Night + Time&Battery + Clear Queue + Now Playing/Jump.
-// The last of those is CONDITIONAL, so this is the maximum, not the count every
-// build emits -- MP3_PUT silently drops anything past it, so it must never be
-// short of the largest possible row set.
-#define MP3_MENU_MAX 27
+// Upper bound on rows on any one page (allocation size: the one buffer is
+// rebuilt for whichever page is showing). The largest is the FULL root page:
+// Display + Buttons + Navigation + Now Playing/Jump + Shuffle + Repeat + Sort +
+// Button Lock + Clear Queue + Bluetooth -> (ENABLE_ESP) + Audio -> +
+// More Options -> + Time & Battery -> = 13. Now Playing is CONDITIONAL, so this is
+// the maximum, not the count every build emits -- MP3_PUT silently drops
+// anything past it, so it must never be short of the largest possible row set.
+// (The flattened PREFS list is 9 with ENABLE_EQ + MP3_BG_RUNTIME_SELECT.)
+#define MP3_MENU_MAX 13
 
-// Build the now-playing menu rows into a caller-provided array. Returns count.
+// Build one page of the now-playing menu into a caller-provided array. Returns count.
 //
-// scope == MENU_SCOPE_FULL  -> the live now-playing menu (everything), used by
+// scope == MENU_SCOPE_FULL  -> the live now-playing menu, ONE page at a time:
+//                              ROOT, "Audio ->" or "More Options ->". Used by
 //                              open_mp3_menu() while music is playing.
-// scope == MENU_SCOPE_PREFS -> the persistent audio prefs only (EQ, 3D, gains,
-//                              output, reset), shown under the Settings app's
-//                              "Music Settings ->" when music isn't running.
+// scope == MENU_SCOPE_PREFS -> `page` is ignored: every page's persistent prefs
+//                              flattened into one list (the audio prefs, then
+//                              Always-On / Background),
+//                              shown under the Settings app's "Music Settings ->"
+//                              when music isn't running.
+//
+// No Night rows: the night profile isn't offered from Music for now.
 //
 // Both scopes draw from this one list so a change here updates both places.
-static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t scope) {
+static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t scope,
+                                menu_page_t page) {
     int i = 0;
     const bool full = (scope == MENU_SCOPE_FULL);
     #define MP3_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
+    // LIVE(p): live-menu-only row on page p.  PREF(p): persistent row on page p
+    // that the Settings app's flattened PREFS list shows too.
+    #define LIVE(p) (full && page == (p))
+    #define PREF(p) (!full || page == (p))
 
-    if (full) MP3_PUT(((ig_menu_item_t){
+    // ================= ROOT =================
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Display    ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
         in_game_increase_lcd_brightness, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Buttons   ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
     // Browse screen: Songs / Albums / Artists. Directly above Shuffle, which is
     // the other row that changes what the track list is a list OF.
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Navigation      ", IG_ITEM_VALUE, mp3_get_nav_text,
         mp3_nav_inc, mp3_nav_dec, mp3_nav_inc, IG_ACT_NONE }));
     // Directly under Navigation, and CONDITIONAL: it only appears once you have
@@ -421,119 +428,123 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     // two capitals), so its value column is the one this lines up with. Measured
     // by analogy rather than by eye -- and any residual difference is under the
     // ~2px floor that space-padding can resolve anyway.
-    if (full && mp3_jump_np_available()) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT) && mp3_jump_np_available()) MP3_PUT(((ig_menu_item_t){
         "Now Playing   ", IG_ITEM_ACTION, mp3_get_jump_np_text,
         NULL, NULL, mp3_menu_jump_now_playing, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Shuffle            ", IG_ITEM_TOGGLE, mp3_get_shuffle_text,
         mp3_toggle_shuffle, mp3_toggle_shuffle, mp3_toggle_shuffle, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Repeat            ", IG_ITEM_VALUE, mp3_get_repeat_text,
         mp3_repeat_inc, mp3_repeat_dec, mp3_repeat_inc, IG_ACT_NONE }));
     // Track-list order: alphabetical ("Name") vs newest-added by SD creation date.
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Sort                 ", IG_ITEM_VALUE, mp3_get_sort_text,
         mp3_toggle_sort, mp3_toggle_sort, mp3_toggle_sort, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Button Lock    ", IG_ITEM_TOGGLE, mp3_get_lock_text,
         mp3_toggle_lock, mp3_toggle_lock, mp3_toggle_lock, IG_ACT_NONE }));
     // Play-next queue: hold A on a track row to add/remove it, long-hold A to
     // clear; this row shows the depth and clears it from the menu too.
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
         "Clear Queue   ", IG_ITEM_ACTION, mp3_get_queue_text,
         mp3_menu_clear_queue, NULL, mp3_menu_clear_queue, IG_ACT_NONE }));
 
-    // --- Persistent prefs (FULL + PREFS) ---
-    // Audio settings first — these are the ones "Reset Audio" restores, so keep
-    // them grouped together ahead of the display/behavior toggles below.
+#if ENABLE_ESP
+    // Live-menu only, same reason as the in-game copy: the screen drives real
+    // connects and the ESP's power, neither of which exists offline. Directly
+    // under Clear Queue here (Peter's call): in Music it's the headphones row,
+    // so it sits with the playback rows rather than down by Time & Battery.
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
+        "Bluetooth ->", IG_ITEM_ACTION, NULL,
+        NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
+#endif
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){ "Audio ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_AUDIO }));
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){ "More Options ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_MORE }));
+    if (LIVE(MENU_PAGE_ROOT)) MP3_PUT(((ig_menu_item_t){
+        "Time & Battery ->", IG_ITEM_ACTION, NULL,
+        NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
+
+    // ================= Audio -> =================
+    // Exactly the prefs "Reset Audio" restores, with Reset Audio last. This page
+    // runs inside open_mp3_menu()'s own loop, so the track keeps playing and
+    // every change is heard live.
 #if ENABLE_EQ
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "EQ Preset       ", IG_ITEM_VALUE, mp3_get_eq_text,
         mp3_eq_inc, mp3_eq_dec, mp3_eq_inc, IG_ACT_NONE }));
 #endif
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "3D Effect        ", IG_ITEM_TOGGLE, mp3_get_3d_text,
         mp3_toggle_3d, mp3_toggle_3d, mp3_toggle_3d, IG_ACT_NONE }));
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "Analog Gain ", IG_ITEM_SLIDER, mp3_get_gain_text,
         mp3_gain_inc, mp3_gain_dec, mp3_gain_inc, IG_ACT_NONE }));
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "Speaker Gain  ", IG_ITEM_VALUE, mp3_get_spk_gain_text,
         mp3_spk_gain_inc, mp3_spk_gain_dec, mp3_spk_gain_inc, IG_ACT_NONE }));
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "Audio Output  ", IG_ITEM_VALUE, mp3_get_audio_mode_text,
         mp3_audio_mode_inc, mp3_audio_mode_dec, mp3_audio_mode_inc, IG_ACT_NONE }));
     // Stereo (default), a (L+R)/2 mono downmix, or "Spk Mono" = downmix only while
     // the built-in speakers are the output. All done in the DAC, free.
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "Channels         ", IG_ITEM_VALUE, mp3_get_mono_text,
         mp3_channels_inc, mp3_channels_dec, mp3_channels_inc, IG_ACT_NONE }));
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_AUDIO)) MP3_PUT(((ig_menu_item_t){
         "Reset Audio  ", IG_ITEM_ACTION, NULL,
         mp3_reset_audio_defaults, NULL, mp3_reset_audio_defaults, IG_ACT_NONE }));
-    // Rebuild the Albums/Artists library from the files' tags. Parked down here
-    // next to the other rarely-pressed maintenance action: the incremental build
-    // already picks up new and replaced files on its own, so a forced full
-    // rescan is only ever needed for tags edited in place. A on it only -- it
-    // costs up to a minute on a big card and must not fire on a stray L/R.
-    // FULL scope only: the Settings app has no player loop to run it.
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Rescan Library", IG_ITEM_ACTION, mp3_get_rescan_text,
-        NULL, NULL, mp3_menu_rescan_library, IG_ACT_NONE }));
 
-    // --- Display / behavior toggles (FULL + PREFS) ---
+    // ================= More Options -> =================
     // Always-On Display: dim + keep the panel lit on idle instead of sleeping.
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_MORE)) MP3_PUT(((ig_menu_item_t){
         "Always-On      ", IG_ITEM_TOGGLE, mp3_get_always_on_text,
         mp3_toggle_always_on, mp3_toggle_always_on, mp3_toggle_always_on, IG_ACT_NONE }));
     // Idle Check-In: "Still listening?" prompt after MUSIC_CHECKIN_TIMEOUT_US of looping on repeat.
-    if (full) MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_MORE)) MP3_PUT(((ig_menu_item_t){
         "Idle Check-In   ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+    // Smart Sleep + Twist to Menu are universal flags: LIVE only, like Idle
+    // Check-In, because the Settings app has its own rows for all three (under
+    // its Gestures / More Options pages) -- as PREFs they showed up twice there.
     // Smart Sleep (universal): panel off in a pocket (pointing down) or face down on a table.
-    MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_MORE)) MP3_PUT(((ig_menu_item_t){
         "Smart Sleep    ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
-    MP3_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_MORE)) MP3_PUT(((ig_menu_item_t){
         "Twist to Menu", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
         ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
 #ifdef MP3_BG_RUNTIME_SELECT
-    MP3_PUT(((ig_menu_item_t){
+    if (PREF(MENU_PAGE_MORE)) MP3_PUT(((ig_menu_item_t){
         "Background ->", IG_ITEM_ACTION, NULL,
         NULL, NULL, NULL, IG_ACT_MUSIC_BG }));
 #endif
+    // Rebuild the Albums/Artists library from the files' tags. Parked last: the
+    // incremental build already picks up new and replaced files on its own, so a
+    // forced full rescan is only ever needed for tags edited in place. A on it
+    // only -- it costs up to a minute on a big card and must not fire on a stray
+    // L/R. Closes the menu and starts at once. FULL scope only: the Settings app
+    // has no player loop to run it.
+    if (LIVE(MENU_PAGE_MORE)) MP3_PUT(((ig_menu_item_t){
+        "Rescan Library", IG_ITEM_ACTION, NULL,
+        NULL, NULL, mp3_menu_rescan_library, IG_ACT_NONE }));
 
-    // --- Shared system rows: live menu only (the Settings app owns these) ---
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Night Mode     ", IG_ITEM_VALUE, ig_get_night_mode_text,
-        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Night Start      ", IG_ITEM_VALUE, ig_get_night_start_text,
-        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Night End        ", IG_ITEM_VALUE, ig_get_night_end_text,
-        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
-#if ENABLE_ESP
-    // Live-menu only, same reason as the in-game copy: the screen drives real
-    // connects and the ESP's power, neither of which exists offline. Sits directly
-    // above Time & Battery, the same slot it holds in every other menu.
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Bluetooth ->", IG_ITEM_ACTION, NULL,
-        NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
-#endif
-    if (full) MP3_PUT(((ig_menu_item_t){
-        "Time & Battery ->", IG_ITEM_ACTION, NULL,
-        NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
-
+    #undef LIVE
+    #undef PREF
     #undef MP3_PUT
     return i;
+}
+
+// Rebuild mp3_menu_items for `page` (the one buffer serves every page).
+static void mp3_menu_build_page(menu_page_t page) {
+    mp3_menu_count = mp3_build_menu_items(mp3_menu_items, MP3_MENU_MAX, MENU_SCOPE_FULL, page);
 }
 
 static bool mp3_menu_items_init(void) {
     mp3_menu_items = (ig_menu_item_t *)malloc(MP3_MENU_MAX * sizeof(*mp3_menu_items));
     if (!mp3_menu_items) { mp3_menu_count = 0; return false; }
-    mp3_menu_count = mp3_build_menu_items(mp3_menu_items, MP3_MENU_MAX, MENU_SCOPE_FULL);
+    mp3_menu_build_page(MENU_PAGE_ROOT);
     return true;
 }
 
@@ -569,9 +580,10 @@ static inline void draw_mp3_options_list(lv_obj_t *list,
 // ================================================================
 
 static void mp3_update_hints(const ig_menu_item_t *it,
-                              lv_obj_t *hint_left, lv_obj_t *hint_right)
+                              lv_obj_t *hint_left, lv_obj_t *hint_right,
+                              bool in_sub_page)
 {
-    lv_label_set_text(hint_right, "B: Close");
+    lv_label_set_text(hint_right, in_sub_page ? "B: Back" : "B: Close");
     switch (it->type) {
         case IG_ITEM_ACTION: lv_label_set_text(hint_left, "A: Open");   break;
         case IG_ITEM_TOGGLE: lv_label_set_text(hint_left, "A: Toggle"); break;
@@ -725,6 +737,7 @@ void run_mp3_bg_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right
 
     bool up=1, down=1, left=1, right=1, a=1, b=1;
     bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    menu_nav_hold_t nav_hold = {0};
     static uint64_t last_tick = 0;
     last_tick = time_us_64();
 
@@ -761,23 +774,16 @@ void run_mp3_bg_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right
         bool le = pressed_edge(pl, left), re = pressed_edge(pr, right);
         bool ae = pressed_edge(pa, a);
 
-        if (ue) {
-            sel = (sel == 0) ? count - 1 : sel - 1;
-            if (sel < page) page = sel;
-            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
-        }
-        if (de) {
-            sel = (sel >= count - 1) ? 0 : sel + 1;
-            if (sel < page) page = sel;
-            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
-        }
+        int nsel = menu_nav_next(&nav_hold, sel, count, ue, de, up, down);
+        bool nav_moved = (nsel != sel);
+        if (nav_moved) { sel = nsel; page = menu_nav_page(sel, page); }
 
         ig_menu_item_t it = mp3_bg_items[sel];
         if (le && it.dec)      it.dec();
         if (re && it.inc)      it.inc();
         if (ae && it.press_a)  it.press_a();   // reset row
 
-        if (ue || de || le || re || ae) {
+        if (nav_moved || le || re || ae) {
             MP3_BG_REFRESH();
         }
 
@@ -898,12 +904,28 @@ void open_mp3_menu(void) {
         else if (mp3_sel >= mp3_page + IG_VISIBLE_ITEMS)
             mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
     }
-    draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
-    mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
+
+    // Which page is showing. mp3_sel / mp3_page above are the ROOT cursor; a
+    // sub-page ("Audio ->", "More Options ->") gets a fresh cursor of its own,
+    // and the root cursor stays on the row that opened it so B lands back
+    // there. `sel` / `pg` point at whichever cursor is live. Sub-pages run in
+    // THIS loop, so the audio pump keeps the track playing under them.
+    menu_page_t cur_page = MENU_PAGE_ROOT;
+    uint8_t sub_sel = 0, sub_pg = 0;
+    uint8_t *sel = &mp3_sel, *pg = &mp3_page;
+
+    draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, *sel, *pg);
+    mp3_update_hints(&mp3_menu_items[*sel], hint_left, hint_right, false);
 
     // Button state (active-low: 0=pressed, 1=released)
     bool up=1, down=1, left=1, right=1, a=1, b=1;
     bool prev_up=1, prev_down=1, prev_left=1, prev_right=1, prev_a=1, prev_b=1;
+    menu_nav_hold_t nav_hold = {0};
+
+    // B closes the menu on its LEVEL (as it always has) but only while armed:
+    // backing out of a sub-page disarms it until B is released, otherwise the
+    // same hold that left the page would close the whole menu.
+    bool b_armed = true;
 
     static uint64_t last_tick = 0;
     last_tick = time_us_64();
@@ -973,39 +995,61 @@ void open_mp3_menu(void) {
 #endif
         }
 
-        // B, an action that asked to close, power switch, or low battery → exit
-        if (!b || s_mp3_menu_close_req || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
+        // An action that asked to close, power switch, or low battery → exit
+        if (s_mp3_menu_close_req || !gpio_read(GPIO_SW_OUT) || low_power_shutdown) {
             sleep_ms(10);
             break;
+        }
+
+        // B: step back out of a sub-page to the row that opened it, or close
+        // the menu from the root.
+        if (b) b_armed = true;
+        bool back_edge = false;
+        if (!b && b_armed) {
+            if (cur_page == MENU_PAGE_ROOT) {
+                sleep_ms(10);
+                break;
+            }
+            // Rebuild the root and find the opener by LABEL: the conditional
+            // "Now Playing" row can have come or gone while the page was up
+            // (a track change), which shifts every index below it.
+            const char *opener = mp3_menu_items_root_opener;
+            cur_page = MENU_PAGE_ROOT;
+            mp3_menu_build_page(MENU_PAGE_ROOT);
+            int row = mp3_menu_row_of(opener);
+            if (row >= 0) mp3_sel = (uint8_t)row;
+            if (mp3_sel >= mp3_menu_count) mp3_sel = (uint8_t)(mp3_menu_count - 1);
+            {
+                int max_pg = (mp3_menu_count > IG_VISIBLE_ITEMS) ? (mp3_menu_count - IG_VISIBLE_ITEMS) : 0;
+                if (mp3_page > (uint8_t)max_pg) mp3_page = (uint8_t)max_pg;
+                if (mp3_sel < mp3_page) mp3_page = mp3_sel;
+                else if (mp3_sel >= mp3_page + IG_VISIBLE_ITEMS) mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
+            }
+            sel = &mp3_sel;
+            pg  = &mp3_page;
+            b_armed = false;
+            back_edge = true;
+            nav_hold.dir = 0;
         }
 
         bool up_edge    = pressed_edge(prev_up,    up);
         bool down_edge  = pressed_edge(prev_down,  down);
         bool left_edge  = pressed_edge(prev_left,  left);
         bool right_edge = pressed_edge(prev_right, right);
-        bool a_edge     = pressed_edge(prev_a,     a);
+        bool a_edge     = pressed_edge(prev_a,     a) && !back_edge;
 
-        // Navigation (wrap-around with paging)
-        if (up_edge) {
-            if (mp3_sel == 0) mp3_sel = mp3_menu_count - 1;
-            else              mp3_sel--;
-            if (mp3_sel < mp3_page)
-                mp3_page = mp3_sel;
-            else if (mp3_sel >= mp3_page + IG_VISIBLE_ITEMS)
-                mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
-        }
-        if (down_edge) {
-            if (mp3_sel >= mp3_menu_count - 1) mp3_sel = 0;
-            else                               mp3_sel++;
-            if (mp3_sel < mp3_page)
-                mp3_page = mp3_sel;
-            else if (mp3_sel >= mp3_page + IG_VISIBLE_ITEMS)
-                mp3_page = mp3_sel - (IG_VISIBLE_ITEMS - 1);
+        // Navigation: a press wraps, holding repeats and stops at the ends
+        // (menu_nav_next, the Photos feel).
+        int nsel = menu_nav_next(&nav_hold, *sel, mp3_menu_count, up_edge, down_edge, up, down);
+        bool nav_moved = (nsel != *sel);
+        if (nav_moved) {
+            *sel = (uint8_t)nsel;
+            *pg  = (uint8_t)menu_nav_page(nsel, *pg);
         }
         int max_page = (mp3_menu_count > IG_VISIBLE_ITEMS) ? (mp3_menu_count - IG_VISIBLE_ITEMS) : 0;
-        if (mp3_page > (uint8_t)max_page) mp3_page = (uint8_t)max_page;
+        if (*pg > (uint8_t)max_page) *pg = (uint8_t)max_page;
 
-        ig_menu_item_t *it = &mp3_menu_items[mp3_sel];
+        ig_menu_item_t *it = &mp3_menu_items[*sel];
 
         // Adjust slider / value items
         if (left_edge  && it->dec) it->dec();
@@ -1013,21 +1057,32 @@ void open_mp3_menu(void) {
 
         // A press
         if (a_edge) {
+            menu_page_t open_page = menu_page_for_action(it->action);
+            if (open_page != MENU_PAGE_ROOT) {
+                // "... ->": swap this list over to the sub-page, in this loop.
+                mp3_menu_items_root_opener = it->label;
+                cur_page = open_page;
+                mp3_menu_build_page(open_page);
+                sub_sel = 0;
+                sub_pg  = 0;
+                sel = &sub_sel;
+                pg  = &sub_pg;
+                nav_hold.dir = 0;
             // Time & Battery → sub-screen: hand off the same list widget
-            if (it->action == IG_ACT_TIME_BATTERY) {
+            } else if (it->action == IG_ACT_TIME_BATTERY) {
                 mp3_menu_hold_t hold = mp3_menu_hold_audio();
                 run_settings_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
                 // Restore the menu into the same list and reset hints
-                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
-                mp3_update_hints(it, hint_left, hint_right);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, *sel, *pg);
+                mp3_update_hints(it, hint_left, hint_right, cur_page != MENU_PAGE_ROOT);
                 lv_work_pending = true;
                 mp3_menu_release_audio(hold);   // redraw first, then let audio back in
 #ifdef MP3_BG_RUNTIME_SELECT
             } else if (it->action == IG_ACT_MUSIC_BG) {
                 mp3_menu_hold_t hold = mp3_menu_hold_audio();
                 run_mp3_bg_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
-                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
-                mp3_update_hints(it, hint_left, hint_right);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, *sel, *pg);
+                mp3_update_hints(it, hint_left, hint_right, cur_page != MENU_PAGE_ROOT);
                 lv_work_pending = true;
                 mp3_menu_release_audio(hold);
                 b = prev_b = 1;   // swallow the B that exited the sub-screen
@@ -1036,8 +1091,8 @@ void open_mp3_menu(void) {
             } else if (it->action == IG_ACT_BLUETOOTH) {
                 mp3_menu_hold_t hold = mp3_menu_hold_audio();
                 run_bt_screen(list, hint_left, hint_right, MP3_MENU_ACCENT);
-                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
-                mp3_update_hints(it, hint_left, hint_right);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, *sel, *pg);
+                mp3_update_hints(it, hint_left, hint_right, cur_page != MENU_PAGE_ROOT);
                 lv_work_pending = true;
                 mp3_menu_release_audio(hold);
                 b = prev_b = 1;   // swallow the B that exited the sub-screen
@@ -1050,7 +1105,7 @@ void open_mp3_menu(void) {
         // Note the redraw rather than doing it here: the LVGL half below runs
         // only when the audio budget allows, and an input handled inside a tight
         // window must still repaint once there is room.
-        if (up_edge || down_edge || left_edge || right_edge || a_edge)
+        if (nav_moved || left_edge || right_edge || a_edge || back_edge)
             redraw_pending = lv_work_pending = true;
 
         prev_up=up; prev_down=down; prev_left=left; prev_right=right;
@@ -1089,8 +1144,9 @@ void open_mp3_menu(void) {
             read_volume(&i2s_config);
 
             if (redraw_pending) {
-                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, mp3_sel, mp3_page);
-                mp3_update_hints(&mp3_menu_items[mp3_sel], hint_left, hint_right);
+                draw_mp3_options_list(list, mp3_menu_items, mp3_menu_count, *sel, *pg);
+                mp3_update_hints(&mp3_menu_items[*sel], hint_left, hint_right,
+                                 cur_page != MENU_PAGE_ROOT);
                 redraw_pending = false;
             }
             lv_timer_handler();
@@ -1120,7 +1176,12 @@ void open_mp3_menu(void) {
     }
 
     // Which row the cursor is on, for the next open's restore (see above).
-    if (mp3_menu_count > 0) {
+    // Left while a sub-page was up (track ended, power): remember the root row
+    // that opened it -- the items buffer holds the sub-page's rows right now.
+    if (cur_page != MENU_PAGE_ROOT) {
+        mp3_sel_label   = mp3_menu_items_root_opener;
+        mp3_above_label = NULL;
+    } else if (mp3_menu_count > 0) {
         mp3_sel_label   = mp3_menu_items[mp3_sel].label;
         mp3_above_label = (mp3_sel > 0) ? mp3_menu_items[mp3_sel - 1].label : NULL;
     }
