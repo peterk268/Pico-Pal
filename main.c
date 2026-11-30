@@ -1620,8 +1620,12 @@ restart_rom:
 			// takes one screenshot. The A is swallowed so the game never sees it
 			// (same edge invalidation as the menu paths). Off while steering
 			// by tilt, where a hard left turn + A for gas would trip it.
+			// A-mash guard: A must have been untouched for IMU_CAM_A_QUIET_US
+			// before the shutter opened. Mashing A through text while settling
+			// onto the couch spoils the shutter and the A goes to the game.
 			if (g_cam_screenshot && !tilt_active) {
 				static uint64_t last_cam_poll_us = 0;
+				static uint64_t last_a_us = 0;   // last A press / hold, 0 = never
 				if (ig_now - last_cam_poll_us >= IMU_MENU_GESTURE_POLL_US) {
 					last_cam_poll_us = ig_now;
 					if (imu_cam_ensure_ready()) imu_cam_poll();
@@ -1629,11 +1633,17 @@ restart_rom:
 				if (emu_pressed(EMU_BTN_A) &&
 				    !emu_held(EMU_BTN_SELECT | EMU_BTN_START) &&
 				    imu_cam_shutter_open()) {
-					imu_cam_shutter_used();
-					in_game_screenshot();
-					emu_btn_swallow(EMU_BTN_A);
-					last_input_us = time_us_64();
+					uint64_t opened = imu_cam_shutter_opened_at();
+					imu_cam_shutter_used();      // one try per turn, hit or spoiled
+					if (last_a_us && last_a_us + IMU_CAM_A_QUIET_US > opened) {
+						// Mashing: leave the A for the game.
+					} else {
+						in_game_screenshot();
+						emu_btn_swallow(EMU_BTN_A);
+						last_input_us = time_us_64();
+					}
 				}
+				if (emu_held(EMU_BTN_A)) last_a_us = ig_now;
 			}
 #endif
 		}

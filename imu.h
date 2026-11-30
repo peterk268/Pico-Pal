@@ -1129,6 +1129,13 @@ static inline bool imu_poll_menu_gesture(void) {
 #ifndef IMU_CAM_SIDE
 #define IMU_CAM_SIDE              (+1)   /* tilt LEFT: HW-verified, landscape y>0 */
 #endif
+/* A-mash guard: the shutter only counts if A was untouched (no press, not held)
+ * for this long before it opened. Mashing A through text while shifting on the
+ * couch keeps A busy across the turn, so the shutter is spoiled and that A goes
+ * to the game. A deliberate shot only needs a ~1s pause on A before turning. */
+#ifndef IMU_CAM_A_QUIET_US
+#define IMU_CAM_A_QUIET_US        1000000ULL
+#endif
 /* Serial debug: prints pose changes, arm, shutter open/expire with raw accel. */
 #ifndef IMU_CAM_DEBUG
 #define IMU_CAM_DEBUG             0
@@ -1227,6 +1234,11 @@ static inline bool imu_cam_shutter_open(void) {
  * shot needs portrait again. */
 static inline void imu_cam_shutter_used(void) {
     s_imu_cam_open_until = 0;
+}
+
+/* When the current shutter opened (only meaningful while it's open). */
+static inline uint64_t imu_cam_shutter_opened_at(void) {
+    return s_imu_cam_open_until - IMU_CAM_WINDOW_US;
 }
 
 /* ============================================================
