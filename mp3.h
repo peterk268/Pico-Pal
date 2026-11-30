@@ -8000,19 +8000,34 @@ static play_result_t mp3_play_single_track(const char *filepath,
         }
         prev_timer_task_flagged = timer_task_flagged;
 
-        // ================= Pocket detection (Always-On off/restore) =========
+        // ================= Smart Sleep (Always-On off/restore) ==============
         // When enabled, poll the IMU ~1s: if the device is pocketed (pointing
-        // down) turn the panel OFF to save power (even in Always-On), and restore
-        // it when removed. Skipped on the battery-service tick so we don't pile
-        // onto the same I2C window as the fuel gauge / RTC.
+        // down) or lies face down on a table (still for IMU_FACEDOWN_STILL_US),
+        // turn the panel OFF to save power (even in Always-On), and restore it
+        // when taken out / turned back over. Face down is sampled every
+        // IMU_FACEDOWN_POLL_US while it settles so a hand's wobble is seen.
+        // Skipped on the battery-service tick so we don't pile onto the same
+        // I2C window as the fuel gauge / RTC.
         {
             static uint64_t last_pocket_poll_us = 0;
             static bool     pocket_forced_off   = false;
+            static bool     facedown_settling   = false;
             if (g_pocket_detect && !timer_task_flagged &&
-                (now - last_pocket_poll_us >= 1000000ULL)) {
+                (now - last_pocket_poll_us >=
+                 (facedown_settling ? IMU_FACEDOWN_POLL_US : 1000000ULL))) {
                 last_pocket_poll_us = now;
+                facedown_settling   = false;
                 if (imu_pocket_ensure_ready()) {
                     bool in_pocket = imu_in_pocket();
+                    if (pocket_forced_off) {
+                        // Already off: only turning it over / taking it out wakes
+                        // it, so a bump on the table doesn't light the panel.
+                        if (!in_pocket) in_pocket = imu_is_face_down();
+                    } else if (!in_pocket) {
+                        imu_facedown_t fd = imu_facedown_poll();
+                        in_pocket         = fd == IMU_FACEDOWN_STILL;
+                        facedown_settling = fd == IMU_FACEDOWN_SETTLING;
+                    }
                     if (in_pocket) {
                         if (!g_mp3_inactive) {
                             // Collapse any dim state WITHOUT flashing the LEDs back

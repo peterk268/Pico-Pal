@@ -333,7 +333,7 @@ static void ig_toggle_idle_checkin(void) {
 static void ig_get_pocket_detect_text(char *out, size_t out_sz) {
     snprintf(out, out_sz, "%s", g_pocket_detect ? "ON" : "OFF");
 }
-// Pocket Detection (universal flag, shared with Music): when ON, if the device is
+// Smart Sleep (universal flag, shared with Music; pocket OR face down on a table): when ON, if the device is
 // slipped into a pocket (pointing down) while a game is idle for GAME_POCKET_SLEEP_US
 // it sleeps, and only wakes when taken back out of the pocket. Persisted in system.bin.
 static void ig_toggle_pocket_detect(void) {
@@ -763,9 +763,9 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (full) IG_PUT(((ig_menu_item_t){
         "Idle Check-In      ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
-    // Pocket Detect (universal): sleep when the device sits in a pocket (pointing down) idle.
+    // Smart Sleep (universal): sleep when idle in a pocket (pointing down) or face down on a table.
     if (full) IG_PUT(((ig_menu_item_t){
-        "Pocket Detect    ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        "Smart Sleep       ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
     if (full) IG_PUT(((ig_menu_item_t){

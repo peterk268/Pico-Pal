@@ -1580,8 +1580,9 @@ void light_sleep_loop_pocket(void) {
 
             watchdog_update();
 
-            // Re-check orientation: if we're no longer pointing down, wake up.
-            if (!imu_in_pocket()) {
+            // Re-check orientation: wake once it's neither pointing down (pocket)
+            // nor lying face down (table). Turning it back over is the wake.
+            if (!imu_in_pocket() && !imu_is_face_down()) {
                 left_pocket = true;
             }
 
