@@ -1025,6 +1025,22 @@ static void gba_core_run_frame(void)
 			       (unsigned long)(gba_t_wait / mhz / gba_t_frames), (unsigned long)(gba_vid.late_flips - gba_t_lflip),
 			       (unsigned long)(gba_vid.tears - gba_t_tears), (unsigned long)(gba_vid.missed - gba_t_missed));
 			gba_t_missed = gba_vid.missed;
+			// core1's longest stretch without trying for a line, with the parts of
+			// its loop in it (gba_video.h GBA_C1_*), and each core's longest fill
+			// of one line: past ~170 us the 8 buffers run dry (red lines)
+			{
+				static const char c1l[] = "LRBAabD";
+				char parts[8];
+				int np = 0;
+				const uint32_t seen = gba_vid.c1_gap_seen;
+				for (int i = 0; i < 7; i++)
+					if (seen >> i & 1u) parts[np++] = c1l[i];
+				parts[np] = 0;
+				printf(" | c1 gap %lu us %s, fill max c0 %lu c1 %lu us", (unsigned long)(gba_vid.c1_gap / mhz), parts,
+				       (unsigned long)(gba_vid.fill_max[0] / mhz), (unsigned long)(gba_vid.fill_max[1] / mhz));
+				gba_vid.c1_gap = 0;
+				gba_vid.fill_max[0] = gba_vid.fill_max[1] = 0;
+			}
 			gba_t_draw = draw;
 			gba_t_wait = 0;
 		}

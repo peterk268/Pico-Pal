@@ -129,7 +129,11 @@ extern bool emu_active;         // defined in global.h
 // affects the PWM register so settings save/load always reflect the user's real preference.
 // Phosphor decay levels per bright phase (% of compensated peak), repeated every 60Hz.
 // 4 bright phases per 60Hz cycle at 240Hz BFI: 100%→70%→35%→10%.
-static const uint8_t phosphor_levels[4] = {100, 85, 65, 45};
+// In .data (SRAM), by name: crt_strobe (SRAM) reads it from core1's scanout,
+// the GBA's under its scan lock, and a table in flash is a flash read there
+// (gba_video.h). Not just "not const": LTO sees nothing writes it and puts it
+// in .rodata anyway.
+static uint8_t phosphor_levels[4] __attribute__((section(".data.phosphor_levels"))) = {100, 85, 65, 45};
 
 // scanline_gain: the boost for the scanlines actually drawn this frame --
 // 1.25 for the GB-style black lines, less for the dimmed mask indexed frames

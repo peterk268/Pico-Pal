@@ -219,12 +219,29 @@ typedef struct {
 	volatile uint32_t late_flips;             // frames shown before their last rows were drawn (on_front)
 	volatile uint32_t tears;                  // picture lines that read a row not drawn yet
 	volatile uint32_t missed;                 // scanlines nobody filled in time (scanvideo skipped them: shown red)
+	volatile uint32_t fill_max[2];            // each core's longest fill of one line, taken to handed back (GBA_PROFILE, cycles):
+	                                          // one over the buffers' ~170 us shows red with no gap in the numbers
+	// core1's longest stretch between tries at a scanline (GBA_PROFILE, its
+	// own cycles), and what it was doing: past ~170 us the buffers run dry
+	uint32_t c1_last;
+	volatile uint32_t c1_gap;
+	uint8_t c1_phase, c1_seen;                // GBA_C1_*: the part core1's loop is in, and the parts since its last try (bits)
+	volatile uint8_t c1_gap_seen;             // ...the longest stretch's parts
 	volatile uint32_t core1_cyc;              // core1 cycles drawing lines (GBA_PROFILE, its own DWT)
 	volatile uint32_t conv_cyc;               // core1 cycles turning drawn rows into RGB565
 	// scanout cycles: core1's inside / outside drawing a line, and core0's
 	volatile uint32_t scan_cyc_in, scan_cyc_out, scan_cyc_c0;
 } gba_vid_t;
 static gba_vid_t gba_vid GBA_BSS(gba_vid);
+// gba_vid_t.c1_phase: the part of gba_video_core1's loop core1 is in (the
+// report's letters, gba_core.h: L loop, R a row, B frame begin, A ambient,
+// a rows above, b rows below, D frame done)
+enum { GBA_C1_LOOP, GBA_C1_ROW, GBA_C1_BEGIN, GBA_C1_AMBIENT, GBA_C1_ABOVE, GBA_C1_BELOW, GBA_C1_DONE };
+#if GBA_PROFILE
+#define GBA_C1_PHASE(v, p) ((v)->c1_phase = (uint8_t)(p), (v)->c1_seen |= (uint8_t)(1u << (p)))
+#else
+#define GBA_C1_PHASE(v, p) ((void)0)
+#endif
 // The lock is claimed once a boot and kept (the slice is zeroed every session).
 static spin_lock_t *gba_scan_lock;
 
@@ -262,9 +279,13 @@ static inline __attribute__((always_inline)) void gba_pool_geom(gba_vid_t *v, in
 // front's bands, top first (the order the scanout frees them), for the rest:
 // the last real lines and the rows below, in the order they are drawn. The
 // row table follows; the PPU's row 0 is line 0's. core1, or core0 while
-// core1 is away. In flash, not the code slice (run 50: the slice was 352 B
-// over GB's budget): once a frame, and nothing writes flash during a session.
-static void __attribute__((noinline, noclone)) gba_pool_frame_begin(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *ln0)
+// core1 is away. SRAM (the code slice), as everything core1 runs here: runs
+// 50-54 had this and the other once-a-frame helpers in flash for the slice's
+// budget, and at a map load -- core0 streaming flash and PSRAM -- every
+// cold line of them cost core1 microseconds with no scanline fed, past the 8
+// buffers: the red lines (docs/gba-emerald.md, run 55). Room: core0's
+// once-a-frame functions went to flash instead.
+static void __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_pool_frame_begin)(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *ln0)
 {
 	const int f = v->front, b = f ^ 1;
 	const uint8_t *const fr = v->fb[f];
@@ -381,13 +402,14 @@ static void gba_pool_free(void)
 static void gba_scanout_service(void);
 
 // The colour covering GBA_SOLID_COVER of a line or more, tried at 5 places
-// across it; false if none does
-static bool gba_video_solid_col(const uint16_t *row, uint32_t *col)
+// across it (0, 60, 120, 180, 239: worked out, not a table -- a const table
+// is flash, and core1 runs this); false if none does. In the slice by name:
+// ambient's -Os made GCC take it out of line, into flash.
+static bool __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_video_solid_col)(const uint16_t *row, uint32_t *col)
 {
-	static const uint8_t at[5] = { 0, 60, 120, 180, GBA_W - 1 };
 	GBA_VIDEO_SIM_COST(10);
 	for (uint32_t i = 0; i < 5u; i++) {
-		const uint16_t c = row[at[i]];
+		const uint16_t c = row[i < 4u ? i * 60u : GBA_W - 1u];
 		uint32_t n = 0;
 		for (uint32_t x = 0; x < GBA_W; x++) n += row[x] == c;
 		if (n >= GBA_SOLID_COVER) {
@@ -402,14 +424,20 @@ static bool gba_video_solid_col(const uint16_t *row, uint32_t *col)
 // 155, 159 (whatever the frame's extent), averaged down each column of 6
 // pixels, then blurred 1-2-1 across; and how solid each bar is (above: line
 // 0 / 159 one colour, steadily). Once a frame, after line 159 is drawn (core1
-// or core0; flash). The rows are RGB565 by then. The scanout is fed between
+// or core0; SRAM). The rows are RGB565 by then. The scanout is fed between
 // the rows: run 51 averaged all 18 rows in one go, in flash, ~150 us or more
 // with core0 thrashing the XIP cache -- past the 8 scanline buffers' ~190 us,
 // so scanvideo showed its missing-line colour (the red flashes).
-static void __attribute__((noinline)) gba_video_ambient(gba_vid_t *v, int f)
+static void __attribute__((noinline, optimize("Os"))) GBA_HOT(gba_video_ambient)(gba_vid_t *v, int f)
 {
 	for (int e = 0; e < 2; e++) {
-		uint32_t r[GBA_AMB_N] = { 0 }, gg[GBA_AMB_N] = { 0 }, b[GBA_AMB_N] = { 0 };
+		uint32_t r[GBA_AMB_N], gg[GBA_AMB_N], b[GBA_AMB_N];
+		// zeroed by hand: "= { 0 }" is a call to memset, which is in flash
+#pragma GCC unroll 1
+		for (uint32_t k = 0; k < GBA_AMB_N; k++) {
+			r[k] = gg[k] = b[k] = 0;
+			__asm__ volatile("" ::: "memory");
+		}
 		const uint32_t y0 = v->above[f] + (e ? GBA_H - GBA_AMB_ROWS : 0u);
 		uint32_t x;
 		if (e == 0) {   // both edge lines first (line 0, line 159): the bars go solid together or not at all
@@ -639,6 +667,9 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 	// hands the old front to the PPU, which starts at row 0 while this line
 	// reads its own row (~10 us; the PPU reaches row 159 ~9 ms later)
 	spin_unlock(lock, save);
+#if GBA_PROFILE
+	const uint32_t f0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);
+#endif
 
 	uint32_t *d = (uint32_t *)raw_scanline_prepare(b, VGA_MODE.width);   // 320 pixels
 	uint32_t z = 0;   // a plain line's colour: black, or a solid bar's
@@ -660,6 +691,12 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 		GBA_SCALE_REG(z);
 		for (int i = 0; i < 160; i++) d[i] = z;
 	}
+#if GBA_PROFILE
+	{   // this line's fill, its IRQs included (each core's own counter)
+		const uint32_t ft = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET) - f0, c = get_core_num();
+		if (ft > v->fill_max[c]) v->fill_max[c] = ft;
+	}
+#endif
 	raw_scanline_finish(b);
 	scanvideo_end_scanline_generation(b);   // (scanvideo queues lines in order, whoever finishes first)
 	return true;
@@ -675,6 +712,15 @@ static void __attribute__((noinline)) GBA_HOT(gba_scanout_service)(void)
 	if (!__atomic_load_n(&v->live, __ATOMIC_ACQUIRE)) return;   // core1 isn't feeding the panel
 #if GBA_PROFILE
 	const uint32_t t0 = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);   // this core's own counter
+	if (get_core_num() == 1) {   // core1's stretch since its last try (its IRQs included: they hold it up too)
+		const uint32_t gap = t0 - v->c1_last;
+		if (gap > v->c1_gap) {
+			v->c1_gap = gap;
+			v->c1_gap_seen = v->c1_seen;
+		}
+		v->c1_last = t0;
+		v->c1_seen = (uint8_t)(1u << v->c1_phase);
+	}
 #endif
 	if (!gba_scanout_line()) return;
 	while (gba_scanout_line()) {
@@ -710,13 +756,13 @@ static void gba_video_tint(void)
 // next picture edge shows it? Lines from the scanout's place to where the new
 // front's row rows_done is first read (picture line 4g + k for row 3g + k),
 // against core1's measured time a row, a quarter more for what else it does
-// meanwhile, and 16 lines. Under the lock (flash: a few times a frame).
+// meanwhile, and 16 lines. Before the lock (SRAM: core1, a few times a frame).
 // A preference, never a wall: once the front has been shown a 3rd time (one
 // repeat), yes regardless. Run 52 had no such limit: a few slow frames sent
 // row_us past every window, no frame finished to bring it down, and core0
 // waited at its next frame forever (the watchdog, leaving the Pokedex;
 // tools/gba_host/video_sim "spike" reproduces it).
-static bool __attribute__((noinline, noclone)) gba_pool_in_time(const gba_vid_t *v)
+static bool __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_pool_in_time)(const gba_vid_t *v)
 {
 	const int f = v->front, b = v->draw_slot;
 	const uint32_t rows = v->pic_h[b] == GBA_PIC_TALL ? GBA_FB_H : GBA_H, rd = v->rows_done;
@@ -742,8 +788,8 @@ static bool __attribute__((noinline, noclone)) gba_pool_in_time(const gba_vid_t 
 // the first such write commits (under the lock, so the next picture edge
 // sees it), and only with time left for the rest (gba_pool_in_time); or (in
 // 2) core0 waits for core1 to draw what it captured (c0_wait_cap): it must
-// go on, time or not, or neither core moves (run 46). Flash: only the rows
-// that share the front's bands come here.
+// go on, time or not, or neither core moves (run 46). Only the rows that
+// share the front's bands come here.
 // The locked part (SRAM: spin_lock_blocking masks interrupts on this core,
 // and core1 takes scanvideo's feed IRQ -- flash code here, a cache miss behind
 // core0's flash/PSRAM traffic, held the feed up: runs 51-53's red and white
@@ -765,7 +811,7 @@ static bool __attribute__((noinline, noclone)) GBA_HOT(gba_pool_commit)(gba_vid_
 	return ok;
 }
 
-static bool __attribute__((noinline, noclone)) gba_pool_shared_ok(gba_vid_t *v, uint32_t j, uint32_t in)
+static bool __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_pool_shared_ok)(gba_vid_t *v, uint32_t j, uint32_t in)
 {
 	// the front's band j ends at its picture line (GBA_FB_BAND * 4/3) (j + 1)
 	const int32_t need = (int32_t)((j + 1u) * (GBA_FB_BAND * 4u / 3u)) + GBA_POOL_MARGIN;
@@ -826,11 +872,11 @@ static void __attribute__((noinline, noclone)) GBA_HOT(gba_video_draw)(gba_vid_t
 // once gba_pool_may_write lets it (the rows above are in spare bands: at
 // once); false = core1 must leave first (c then stays undrawn, for core0's
 // gba_video_c0_step). Each row's time is summed for gba_pool_in_time.
-// (In flash, twice a frame: the code slice's budget. What it calls per row is SRAM.)
-static bool __attribute__((noinline, noclone)) gba_video_rows(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *c,
-                                                              uint32_t done, int r0, int r1)
+static bool __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_video_rows)(gba_vid_t *v, gba_t *g, const gba_ppu_line_t *c,
+                                                                       uint32_t done, int r0, int r1)
 {
 	gba_ppu_defer_t *const d = v->defer;
+	GBA_VIDEO_SIM_COST(1);
 #pragma GCC unroll 1
 	for (int r = r0; r < r1; r++) {
 		for (;;) {
@@ -873,9 +919,8 @@ static void __attribute__((noinline, noclone)) GBA_HOT(gba_frame_done_locked)(gb
 // The frame being drawn is whole: shown at once if the scanout is between
 // pictures and the front has had its passes; already shown (a late flip):
 // nothing more. Its rows' time goes into core1's time a row (a frame with
-// few rows timed -- a plain one -- leaves it). (In flash, once a frame: the
-// code slice's budget.)
-static void __attribute__((noinline, noclone)) gba_video_frame_done(gba_vid_t *v)
+// few rows timed -- a plain one -- leaves it).
+static void __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_video_frame_done)(gba_vid_t *v)
 {
 	GBA_VIDEO_SIM_COST(3);
 	if (v->rows_n >= 8u) {
@@ -904,9 +949,14 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
 	// end) is something core0 does between frames, never while it fills.
 	v->in_pic = false;
 	v->prev_line = 0xFFFFu;
+#if GBA_PROFILE
+	v->c1_last = GBA_PROF_REG(PPB_BASE + M33_DWT_CYCCNT_OFFSET);   // (the time away isn't a stretch)
+	v->c1_seen = 0;
+#endif
 	__atomic_store_n(&v->live, true, __ATOMIC_RELEASE);   // core0 may fill lines from now on
 	for (;;) {
 		gba_scanout_service();
+		GBA_C1_PHASE(v, GBA_C1_LOOP);
 		// the next captured line (only this core advances done_seq); a new
 		// frame only into a free buffer
 		const uint32_t done = d->done_seq, cap = __atomic_load_n(&d->cap_seq, __ATOMIC_ACQUIRE);
@@ -919,23 +969,33 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
 			if (v->back_ready) continue;   // the last frame is still waiting for its turn on screen
 			// (no flip can happen now: one needs a ready or committed frame,
 			// and only the frame being drawn commits)
+			GBA_C1_PHASE(v, GBA_C1_BEGIN);
 			gba_pool_frame_begin(v, g, ln);
 		}
 		// a row in a band shared with the front: once the scanout is done with
 		// it, and the frame's line 159 (159 - y captures on) is in -- or core0
 		// waits for this line to be drawn (the frames, above)
 		if (!gba_pool_may_write(v, y + v->draw_above, gba_pool_in(v, done, cap, y))) continue;
+		GBA_C1_PHASE(v, GBA_C1_ROW);
 		gba_video_draw(v, g, ln, (int)y);
 		// a tall frame's rows above, from line 0's capture (spare bands: now),
 		// and below, from line 159's (the front's bands: as the scanout frees
 		// them); a line whose rows can't all be drawn is left undrawn
-		if (y == 0 && ln->tall_top < 0 && !gba_video_rows(v, g, ln, done, ln->tall_top, 0)) break;
+		if (y == 0 && ln->tall_top < 0) {
+			GBA_C1_PHASE(v, GBA_C1_ABOVE);
+			if (!gba_video_rows(v, g, ln, done, ln->tall_top, 0)) break;
+		}
 		if (y == GBA_H - 1) {
-			gba_video_ambient(v, v->draw_slot);   // its bars' colours (flash: once a frame)
+			GBA_C1_PHASE(v, GBA_C1_AMBIENT);
+			gba_video_ambient(v, v->draw_slot);   // its bars' colours (once a frame)
+			GBA_C1_PHASE(v, GBA_C1_BELOW);
 			if (ln->tall_bot > GBA_H && !gba_video_rows(v, g, ln, done, GBA_H, ln->tall_bot)) break;
 		}
 		__atomic_store_n(&d->done_seq, done + 1, __ATOMIC_RELEASE);
-		if (y == GBA_H - 1) gba_video_frame_done(v);
+		if (y == GBA_H - 1) {
+			GBA_C1_PHASE(v, GBA_C1_DONE);
+			gba_video_frame_done(v);
+		}
 	}
 	__atomic_store_n(&v->live, false, __ATOMIC_RELEASE);
 }

@@ -139,7 +139,10 @@ uint32_t GBA_HOT(gba_read32)(gba_t *g, uint32_t a) {
 	}
 }
 
-void GBA_HOT(gba_write8)(gba_t *g, uint32_t a, uint8_t v) {
+/* In flash, not the code slice: core0 only, ~1-4 calls a frame with the .pp
+ * image. Its room went to core1's picture code, which must never run from
+ * flash (docs/gba-emerald.md, run 55: the red lines at map loads). */
+void __attribute__((noinline)) gba_write8(gba_t *g, uint32_t a, uint8_t v) {
 	switch (a >> 24) {
 	case 0x2: *gba_ewram_at(g, a) = v; return;
 	case 0x3: g->iwram[a & 0x7FFF] = v; return;

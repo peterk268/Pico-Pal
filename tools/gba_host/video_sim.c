@@ -122,6 +122,7 @@ typedef struct {
 	double emu_us;       /* core0's time for a frame's 228 lines */
 	int drain_line;      /* a mid-frame drain before this line's capture (0: none) */
 	int drain_every;     /* ...every n-th frame */
+	int qmi;             /* core0 streams through flash/PSRAM all frame (a map load): core1's flash code misses (SIM_MISS_US) */
 } phase_t;
 
 #define T_LINE   23.85
@@ -147,6 +148,8 @@ static struct {
 	long skipped;
 	long drained;          /* the frame whose mid-frame drain is done */
 	bool mid;              /* the drain under way is mid-frame: the line runs on at once after it */
+	double audio_end;      /* when the sound queue runs dry (0: not started) */
+	long underruns;
 } c0;
 static bool sim_on_core0;   /* code running as core0 now: its costs aren't core1's */
 
@@ -164,7 +167,25 @@ static struct {
 	long lines, red, stale, repeat, missed_by_begin;
 	long flips0, rep0, tears0, late0;
 	double c1_gap_max, c1_last_service;
+	unsigned gap_mask, gap_max_mask;   /* the flash helpers core1 ran since its last line (bits: sim_fl_names) */
+	long long_gaps, gap_by[8];         /* core1 stretches without a line over SIM_GAP_US, and which helper was in each */
+	double fl_us;                      /* core1 time in flash helpers' misses */
 } st;
+
+/* Flash code on core1 while core0 streams through the QMI (SIM_MISS_US > 0,
+ * phases with qmi): each helper's code is cold once core0 has turned the 16
+ * KB XIP cache over (2048 lines at ~0.85 us a miss: ~1.7 ms), and each cold
+ * 8-byte line costs SIM_MISS_US. Lines = the helper's code in the device
+ * build (arm-none-eabi-objdump of build/RP2350_GBC.elf): the part that runs
+ * before its first scanline feed. Run 55 put them all in SRAM (0 lines);
+ * SIM_RUN54=1 puts run 54's flash layout back, to compare. */
+static double sim_miss_us, sim_irq_scale = 1.0, sim_gap_us = 140.0;
+static const char *const sim_fl_names[] = { "gba_pool_frame_begin", "gba_video_solid_col", "gba_video_ambient", "gba_video_rows",
+                                            "gba_pool_shared_ok", "gba_pool_in_time", "gba_video_frame_done", "ppu" };
+static int sim_fl_lines[8];
+static const int sim_fl_lines_run54[] = { 75, 40, 78, 35, 9, 26, 7, 0 };   /* solid_col: ambient's head + 3 memsets; ambient: its tail (once a frame) */
+static double sim_fl_last[8];
+static int sim_amb_calls;
 static int cur_line = -1;   /* the scanline being filled (begin to its fill) */
 
 static double line_time(long r, int l) { return sim_phase0 + r * T_REF + l * T_LINE; }
@@ -206,12 +227,20 @@ static void core0_frame_start(void) {
 
 static void core0_tick(void) {
 	for (;;) {
-		if (c0.state == C0_IDLE) {   /* waiting for the audio clock (fills scanlines meanwhile) */
-			const double start = sim_phase0 + 500.0 + (double) c0.frame * T_FRAME;
-			if (sim_now < start) {
+		if (c0.state == C0_IDLE) {   /* waiting for room in the sound queue (fills scanlines meanwhile) */
+			/* gba_core.h gba_audio_out: 2 frames of chunks; it waits while more
+			 * than one frame is queued, then queues the frame's. Queue run dry: an
+			 * underrun, and the frames that follow don't wait (no catching up past it) */
+			if (c0.audio_end == 0) c0.audio_end = sim_phase0 + 500.0 + T_FRAME;
+			if (sim_now < c0.audio_end - T_FRAME) {
 				core0_service();
 				return;
 			}
+			if (c0.audio_end < sim_now) {
+				c0.underruns++;
+				c0.audio_end = sim_now;
+			}
+			c0.audio_end += T_FRAME;
 			core0_frame_start();
 			continue;
 		}
@@ -308,7 +337,7 @@ static void sim_cost(double us) {
 			printf(" | spare %u\n", gba_vid.spare);
 		}
 	}
-	const double end = sim_now + us;
+	const double end = sim_now + us * sim_irq_scale;   /* (core1's feed IRQs take their share of every us) */
 	while (sim_now < end) {
 		const double step = end - sim_now < 1.0 ? end - sim_now : 1.0;
 		sim_now += step;
@@ -321,6 +350,29 @@ static void sim_flash_cost(double us, const char *where) {
 		fprintf(stderr, "video_sim: flash code (%s) runs with the scan lock held (interrupts off on the device)\n", where);
 		exit(4);
 	}
+	if (!sim_on_core0) {
+		int k = 0;
+		while (k < 7 && strcmp(where, sim_fl_names[k])) k++;
+		if (k < 7) {
+			st.gap_mask |= 1u << k;
+			double miss = 0;
+			if (sim_miss_us > 0 && ph[c0.phase].qmi) {
+				/* ambient: its head (solid_col's first call) and its tail (before
+				 * the 2nd edge's first row: the 1st edge's blur) once a call */
+				if (k == 1) {
+					if (sim_now - sim_fl_last[1] > 1700.0) miss = sim_fl_lines[1];
+					sim_amb_calls = 0;
+				} else if (k == 2) {
+					if (++sim_amb_calls == 4) miss = sim_fl_lines[2];
+				} else if (sim_now - sim_fl_last[k] > 1700.0) {
+					miss = sim_fl_lines[k];
+				}
+			}
+			sim_fl_last[k] = sim_now;
+			st.fl_us += miss * sim_miss_us;
+			us += miss * sim_miss_us;
+		}
+	}
 	sim_cost(us);
 }
 
@@ -329,6 +381,22 @@ static struct scanvideo_scanline_buffer sim_buf[2];   /* (one each core at most)
 
 static struct scanvideo_scanline_buffer *scanvideo_begin_scanline_generation(bool block) {
 	(void) block;
+	/* core1's stretches between tries for a line (taken or not: the queue full
+	 * is fine) -- how long it went without being able to feed the panel */
+	if (!sim_on_core0) {
+		const double gap = sim_now - st.c1_last_service;
+		if (st.c1_last_service > 0 && gap > st.c1_gap_max) {
+			st.c1_gap_max = gap;
+			st.gap_max_mask = st.gap_mask;
+		}
+		if (st.c1_last_service > 0 && gap > sim_gap_us) {
+			st.long_gaps++;
+			for (int k = 0; k < 7; k++) st.gap_by[k] += st.gap_mask >> k & 1u;
+			st.gap_by[7] += !st.gap_mask;   /* none of them: PPU / scanout only */
+		}
+		st.gap_mask = 0;
+		st.c1_last_service = sim_now;
+	}
 	/* lines whose time has gone by without being handed out: shown red */
 	while (line_time(ref_n, ref_l) < sim_now) {
 		st.red++;
@@ -348,11 +416,6 @@ static struct scanvideo_scanline_buffer *scanvideo_begin_scanline_generation(boo
 	b->scanline_id = (uint32_t) ref_l;
 	b->deadline = line_time(ref_n, ref_l);
 	cur_line = ref_l;
-	if (!sim_on_core0) {
-		const double gap = sim_now - st.c1_last_service;
-		if (st.c1_last_service > 0 && gap > st.c1_gap_max) st.c1_gap_max = gap;
-		st.c1_last_service = sim_now;
-	}
 	if (++ref_l >= 320) { ref_l = 0; ref_n++; }
 	return b;
 }
@@ -435,13 +498,25 @@ static const phase_t sc_spike[] = {   /* one frame whose rows stall (an XIP / lo
 	{ "-> overworld, heavy (rows ~110 us)", 300, 1, 100, 8500, 0, 1 },
 };
 static const phase_t sc_intro[] = { { "intro bike scene (plain, 115 us a row)", 900, 0, 115, 8000, 0, 1 } };
+/* A room exit (gba_host, Mauville's Pokemon Center: CB2 leaves CB2_Overworld
+ * for 15 frames; GBA_HOST_FRAME_PROF: a 96 KB VRAM fill, 4 KB tile DMAs, 38
+ * CpuSets and 2 LZ77s in 4-5 frames, mid-frame writes). The device's run 54
+ * windows with one: slow frames avg 20-24 ms, worst 34 ms, sound underruns
+ * (core0 never waits on the sound then, so it fills no scanlines). */
+static const phase_t sc_warp[] = {
+	{ "overworld (light, 45 us a row)", 240, 1, 45, 8000, 0, 1, 0 },
+	{ "-> fade out (tall)", 20, 1, 45, 8500, 0, 1, 0 },
+	{ "-> the load: plain, core0 25 ms a frame streaming flash/PSRAM, a mid-frame write", 6, 0, 10, 25000, 100, 1, 1 },
+	{ "-> after it: tall, black, core0 18 ms a frame, still streaming", 4, 1, 45, 18000, 0, 1, 1 },
+	{ "-> fade in, overworld", 240, 1, 45, 8000, 0, 1, 0 },
+};
 /* hang_only: the scenario only has to finish (spike's 700 us rows outlast
  * the scanline buffers between the PPU's yields by design: red there is the
  * scenario, not the pool) */
 static const struct { const char *key; const phase_t *p; int n, hang_only; } scenarios[] = {
 	{ "light", sc_light, 1, 0 },   { "heavy", sc_heavy, 1, 0 },         { "drain", sc_drain, 1, 0 },
 	{ "drainlo", sc_drain_lo, 1, 0 }, { "dex", sc_dex, 4, 0 },          { "dexheavy", sc_dex_heavy, 3, 0 },
-	{ "spike", sc_spike, 5, 1 },   { "intro", sc_intro, 1, 0 },
+	{ "spike", sc_spike, 5, 1 },   { "intro", sc_intro, 1, 0 },          { "warp", sc_warp, 5, 0 },
 };
 
 static void core1_entry(void) { gba_video_core1(); }
@@ -452,6 +527,7 @@ static int run(const phase_t *p, int n) {
 	memset(&c0, 0, sizeof c0);
 	memset(&st, 0, sizeof st);
 	memset(&gba_vid, 0, sizeof gba_vid);
+	memset(sim_fl_last, 0, sizeof sim_fl_last);
 	sim_now = 0;
 	ref_n = 0;
 	ref_l = 0;
@@ -472,11 +548,20 @@ static int run(const phase_t *p, int n) {
 	core1_entry();   /* until the last phase's frames are run (fb_ext_stop) */
 	const double secs = sim_now / 1e6;
 	for (int i = 0; i < n; i++) printf("  %s%s\n", i ? "" : "", p[i].name);
-	printf("  %.1f s: %ld frames run, %u shown (%.1f fps), %u repeats, %u late flips, %ld not drawn | core0 waits avg %.0f max %.0f us\n",
-	       secs, c0.frame, gba_vid.flips, gba_vid.flips / secs, gba_vid.repeats, gba_vid.late_flips, c0.skipped,
+	printf("  %.1f s: %ld frames run, %u shown (%.1f fps), %u repeats, %u late flips, %ld not drawn, %ld underruns | core0 waits avg %.0f max %.0f us\n",
+	       secs, c0.frame, gba_vid.flips, gba_vid.flips / secs, gba_vid.repeats, gba_vid.late_flips, c0.skipped, c0.underruns,
 	       c0.wait_sum / (c0.frame ? c0.frame : 1), c0.wait_max);
 	printf("  lines: %ld filled, %ld red (%ld skipped; gba_video.h counted %u), %ld stale (other content), %ld repeated rows | tears counted %u | row_us %u\n",
 	       st.lines, st.red, st.missed_by_begin, gba_vid.missed, st.stale, st.repeat, gba_vid.tears, gba_vid.row_us);
+	printf("  core1: longest stretch without a line %.0f us", st.c1_gap_max);
+	for (int k = 0; k < 7; k++) if (st.gap_max_mask >> k & 1u) printf(" [%s]", sim_fl_names[k]);
+	if (sim_miss_us > 0) printf(" | flash misses %.0f us", st.fl_us);
+	printf("\n");
+	if (st.long_gaps) {
+		printf("  %ld stretches over %.0f us, with:", st.long_gaps, sim_gap_us);
+		for (int k = 0; k < 8; k++) if (st.gap_by[k]) printf(" %s %ld", k < 7 ? sim_fl_names[k] : "(none: PPU/scanout)", st.gap_by[k]);
+		printf("\n");
+	}
 	const int bad = st.red > 0 || st.stale > 0;
 	gba_pool_free();
 	free(g);
@@ -580,6 +665,13 @@ int main(int argc, char **argv) {
 		}
 		return r;
 	}
+	/* SIM_MISS_US: a cold flash line's cost on core1 while core0 streams (qmi
+	 * phases; 0 = none, the default); SIM_IRQ_PCT: core1's time in its feed
+	 * IRQs (2 a line); SIM_GAP_US: stretches without a line counted over this */
+	if (getenv("SIM_MISS_US")) sim_miss_us = atof(getenv("SIM_MISS_US"));
+	if (getenv("SIM_RUN54")) memcpy(sim_fl_lines, sim_fl_lines_run54, sizeof sim_fl_lines);
+	if (getenv("SIM_IRQ_PCT")) sim_irq_scale = 1.0 / (1.0 - atof(getenv("SIM_IRQ_PCT")) / 100.0);
+	if (getenv("SIM_GAP_US")) sim_gap_us = atof(getenv("SIM_GAP_US"));
 	int fail = 0;
 	for (size_t i = 0; i < sizeof scenarios / sizeof scenarios[0]; i++) {
 		bool want = argc < 2;

@@ -59,9 +59,34 @@ void gba_ppu_reset(void) {
 }
 #define LP_BACKDROP (5 | 4 << 4)
 
-static const uint8_t obj_w[3][4] = { { 8, 16, 32, 64 }, { 16, 32, 32, 64 }, { 8, 8, 16, 32 } };
+/* The sprite size tables in the code slice (GBA_HOT: SRAM for the session):
+ * the PPU runs on core1 on the device, which must never read flash -- there
+ * a read waits behind core0's flash/PSRAM traffic, the whole map load long
+ * (docs/gba-emerald.md, run 55) */
+static const uint8_t GBA_HOT(obj_w)[3][4] = { { 8, 16, 32, 64 }, { 16, 32, 32, 64 }, { 8, 8, 16, 32 } };
 /* obj_h indexed by shape << 2 | size, 0 for shape 3 (not drawn) */
-static const uint8_t obj_hs[16] = { 8, 16, 32, 64, 8, 8, 16, 32, 16, 32, 32, 64, 0, 0, 0, 0 };
+static const uint8_t GBA_HOT(obj_hs)[16] = { 8, 16, 32, 64, 8, 8, 16, 32, 16, 32, 32, 64, 0, 0, 0, 0 };
+
+/* memset for the line buffers, in SRAM: newlib's memset is in flash (above).
+ * Same bytes as memset; the empty asm keeps GCC from turning the loops back
+ * into a call to it. Two words a step in the middle (strd). */
+static __attribute__((noinline, noclone)) void GBA_HOT(ppu_fill)(uint8_t *d, uint32_t v, uint32_t n) {
+	v = (v & 0xFFu) * 0x01010101u;
+	for (; n && ((uintptr_t) d & 3u); --n) {
+		*d++ = (uint8_t) v;
+		__asm__ volatile("" ::: "memory");
+	}
+	uint32_t *w = (uint32_t *) (void *) d;
+	for (; n >= 8; n -= 8, w += 2) {
+		w[0] = v;
+		w[1] = v;
+		__asm__ volatile("" ::: "memory");
+	}
+	for (d = (uint8_t *) w; n; --n) {
+		*d++ = (uint8_t) v;
+		__asm__ volatile("" ::: "memory");
+	}
+}
 
 /* VRAM, palette and OAM are little-endian byte arrays and so are both hosts
  * (M33, x86/arm64): whole-halfword/word loads read the same values as the
@@ -618,7 +643,7 @@ static int GBA_HOT(in_range_v)(int v, int a, int b) {
 static __attribute__((noinline)) int GBA_HOT(build_windows)(gba_t *g, int y) {
 	uint16_t dc = lio16(REG_DISPCNT);
 	if (!(dc & 0xE000)) {
-		memset(win_mask, 0x3F, sizeof(win_mask));
+		ppu_fill(win_mask, 0x3F, sizeof(win_mask));
 		return 0x3F;
 	}
 	uint16_t winin = lio16(REG_WININ), winout = lio16(REG_WINOUT);
@@ -642,7 +667,7 @@ static __attribute__((noinline)) int GBA_HOT(build_windows)(gba_t *g, int y) {
 			if (obj_win[x] && objw_m != out_m) { u = -1; break; }
 		}
 	} else {
-		memset(win_mask, out_m, sizeof(win_mask));
+		ppu_fill(win_mask, out_m, sizeof(win_mask));
 	}
 	for (int k = 1; k >= 0; --k) {
 		if (!(k ? in1 : in0)) continue;
@@ -654,7 +679,7 @@ static __attribute__((noinline)) int GBA_HOT(build_windows)(gba_t *g, int y) {
 		}
 		if (a < b) {
 			uint8_t m = k ? (winin >> 8) & 0x3F : winin & 0x3F;
-			memset(win_mask + a, m, (size_t) (b - a));
+			ppu_fill(win_mask + a, m, (uint32_t) (b - a));
 			if (a == 0 && b == GBA_W) u = m;   /* covers the line */
 			else if (u != m) u = -1;
 		}
@@ -858,10 +883,10 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 	/* sprites: clear only the columns the last line's sprites touched */
 	if (obj_lo < obj_hi) {
 		int n = obj_hi - obj_lo;
-		memset(obj_line + obj_lo, 0xFF, (size_t) n * sizeof(obj_line[0]));
-		memset(obj_win + obj_lo, 0, (size_t) n);
-		memset(obj_semi + obj_lo, 0, (size_t) n);
-		memset(obj_prio + obj_lo, 4, (size_t) n);
+		ppu_fill((uint8_t *) (obj_line + obj_lo), 0xFF, (uint32_t) n * sizeof(obj_line[0]));
+		ppu_fill(obj_win + obj_lo, 0, (uint32_t) n);
+		ppu_fill(obj_semi + obj_lo, 0, (uint32_t) n);
+		ppu_fill(obj_prio + obj_lo, 4, (uint32_t) n);
 	}
 	obj_lo = GBA_W;
 	obj_hi = 0;
@@ -922,7 +947,7 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 
 	uint32_t bd2 = backdrop | (uint32_t) backdrop << 16;
 	for (int x = 0; x < GBA_W; x += 2) memcpy(out + x, &bd2, 4);
-	memset(top_lp, LP_BACKDROP, sizeof(top_lp));
+	ppu_fill(top_lp, LP_BACKDROP, sizeof(top_lp));
 
 	if (want == 1) {
 		/* only the top layer matters: paint the BGs back to front (the
@@ -956,7 +981,7 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 	 * pushing each opaque, window-visible pixel onto a two-deep stack: the
 	 * stack ends as the first two layers of the front-to-back search */
 	for (int x = 0; x < GBA_W; x += 2) memcpy(sec_c + x, &bd2, 4);
-	memset(sec_lp, LP_BACKDROP, sizeof(sec_lp));
+	ppu_fill(sec_lp, LP_BACKDROP, sizeof(sec_lp));
 	paint_bgs_2(g, y, nbg, order, oprio, how, out, win, objs_vis);
 	for (int x = 0; x < GBA_W; ++x) {
 		uint8_t m = win_mask[x];

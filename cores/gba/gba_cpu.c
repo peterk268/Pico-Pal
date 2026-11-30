@@ -30,7 +30,10 @@ static int bank_of(uint32_t mode) {
 	}
 }
 
-void GBA_HOT(gba_cpu_set_mode)(gba_t *g, uint32_t mode) {
+/* In flash, not the code slice: core0 only, ~8 calls a frame. Its room went to
+ * core1's picture code, which must never run from flash (docs/gba-emerald.md,
+ * run 55: the red lines at map loads). */
+void __attribute__((noinline)) gba_cpu_set_mode(gba_t *g, uint32_t mode) {
 	int ob = bank_of(CPU.cpsr), nb = bank_of(mode);
 	if (ob != nb) {
 		CPU.bank_r13[ob] = R[13];
