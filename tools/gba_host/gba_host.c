@@ -590,6 +590,38 @@ static void run(uint16_t keys, long n) {
 				shot(path);
 			}
 		}
+		{   /* GBA_HOST_CAPDUMP_EVERY=N:PREFIX (with --ppu-defer): every N frames,
+			 * the frame's 160 line captures (by y), palette, OAM and VRAM to
+			 * PREFIX_<frame>.cap -- core1's real per-row input, for
+			 * tools/gba_host/ppu_m33/run_cap.sh (docs/gba-emerald.md §23) */
+			static long cap_every = -1;
+			static char cap_prefix[400];
+			if (cap_every < 0) {
+				const char *e = getenv("GBA_HOST_CAPDUMP_EVERY");
+				cap_every = 0;
+				if (e && strchr(e, ':')) {
+					cap_every = atol(e);
+					snprintf(cap_prefix, sizeof cap_prefix, "%s", strchr(e, ':') + 1);
+				}
+			}
+			if (cap_every > 0 && g->ppu_defer && frames % (unsigned long) cap_every == 0) {
+				char path[460];
+				snprintf(path, sizeof path, "%s_%06lu.cap", cap_prefix, frames);
+				FILE *df = fopen(path, "wb");
+				if (df) {
+					for (int y = 0; y < GBA_H; ++y)
+						for (int i = 0; i < GBA_H; ++i)
+							if (g->ppu_defer->line[i].y == y) {
+								fwrite(&g->ppu_defer->line[i], sizeof(gba_ppu_line_t), 1, df);
+								break;
+							}
+					fwrite(g->pal, 1, sizeof(g->pal), df);
+					fwrite(g->oam, 1, sizeof(g->oam), df);
+					fwrite(g->vram, 1, GBA_VRAM_SIZE, df);
+					fclose(df);
+				}
+			}
+		}
 		audio_frame();
 		ppu_ns += gba_prof_ppu;
 		if (ppu_time > 1) {   /* --ppu-time N: also print each N-frame window */

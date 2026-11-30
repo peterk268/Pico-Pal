@@ -5285,3 +5285,61 @@ decent it dropped to 58 i think entering but didnt drop when exiting".
 - Open: long stretches at 38-39 fps shown with `draw` 17.8-18.5 ms (core1's
   PPU, as run 54's heavy scene), some with `tears` 12-381 (repeated rows).
   The `FPS: 60` lines are the loop's, not the picture's.
+
+## 23. Run 56 (2026-11-30): the tall overworld's sprites
+The user, after run 55: battles and "right after flying to a new town then
+moving around" ran ~38-40 fps (`draw` 17-18.5 ms). "yea just do host testing
+as much as possible."
+
+### Measuring it on the host
+- **The user's own states** (`state1.sta`: a battle; `town.sta`: Fly to
+  Rustboro started), converted with `tools/gba_host/state_conv` and replayed
+  with gba_host (`--pp` too: the same callbacks and extents as the device).
+- **Core1's real per-row work, per frame** (now in the repo):
+  `GBA_HOST_CAPDUMP_EVERY=N:PREFIX gba_host ROM SCRIPT --ppu-defer [--tall]`
+  writes a frame's 160 line captures + palette, OAM, VRAM (`PREFIX_<frame>.cap`);
+  `tools/gba_host/ppu_m33/run_cap.sh FILE.cap...` runs `gba_ppu_draw_line` /
+  `gba_ppu_draw_extra` and the RGB565 conversion on them for the M33 in Unicorn
+  (`harness_cap.c`), tall rows included, and prints instructions per function,
+  rows, and the PPU's yields to the scanout. The static-snapshot model
+  (`ppu_m33/run.sh`) gives the same totals for plain frames but can't do tall
+  ones or per-line register changes.
+- **The battle is fine:** 2.63 M instructions a frame; the device ran its end
+  of the log at 59 fps, `draw` 9-10 ms (~1.2-1.3 cycles an instruction, as run
+  6's calibration). The 38-40 fps windows were the town: tall frames, late
+  flips on nearly every frame (only 216-row frames can late-flip; plain
+  battles show `shown unfinished 0`). The user's state file was written at the
+  END of that log (the battle), which first made it look like the battle.
+
+### The cause: 123 parked sprites on every row
+- A tall Rustboro frame: 3.74 M instructions, `render_objs` 1.49 M (40%); the
+  route the same (3.75 M). The same route drawn 160 rows: sprites 0.26 M.
+- OAM: **123 of 128 entries parked at (x 304, y 160)**, Emerald's unused
+  sprites. A plain frame's candidate list drops them by y (160 = below the
+  picture: 4 candidates); in a tall frame y 160 is inside the picture, so all
+  **128** were candidates on every one of 216 rows.
+- Each row then also yielded to the scanout every 8 candidates: **4,752 yields
+  a frame** (1,120 in a battle). On the device each one takes the scan lock
+  and scanvideo's with interrupts off, and `draw` doesn't subtract a try that
+  finds the queue full: cost the instruction model doesn't see.
+
+### Run 56 (`build/gba_run56`)
+- **`obj_cand_build`** (`gba_ppu.c`, the candidate list on its own, `-Os`: it
+  runs about once a frame): an entry entirely off the screen sideways (x 240-511
+  with its box -- doubled for double-size -- not reaching column 0) isn't a
+  candidate. Both drawing paths already clipped such a sprite to nothing and
+  the PPU models no per-line sprite-cycle limit, so it's exact.
+- **`ppu_fill`** four words a step (run 55's two cost ~1% of a frame more than
+  newlib's memset; now equal), `noclone` GCC-only (clang warned).
+- **Model:** tall overworld frames 3.74 → **2.52 M** instructions (−33%;
+  sprites 1.49 → 0.30 M), yields 4,752 → **1,296** a frame; battles 2.66 →
+  2.62 M.
+- **Pixel-identical:** every frame of the Rustboro Fly (900) and the Route
+  117 → Mauville → Pokémon Center walk (2,372), tall, against run 55's PPU;
+  the host gate (plain frames). Code slice 44,744 B (80 under GB's);
+  `core1_flash_check.py` PASS.
+
+**On hardware, check:** Rustboro and other towns walking around (run 55:
+38-40 fps, `draw` ~17.5 ms; expected ~59 fps with `draw` around 10-11 ms and
+`shown unfinished` near 0); battles unchanged (~59 fps in the menu); `missed
+lines` still 0, `c1 gap` still well under 170 µs.
