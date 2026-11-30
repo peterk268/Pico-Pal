@@ -961,6 +961,105 @@ static inline bool imu_in_pocket(void) {
 }
 
 /* ============================================================
+ * Face-down-on-table detection, POLLED (raw accel only).
+ *
+ * The other half of "Pocket Detect": the device turned over onto its screen on
+ * a table. Two things together, and neither is enough alone:
+ *   1. FACE DOWN: gravity almost entirely on the screen normal (IMU Z), with the
+ *      face-down sign (IMU_FACEDOWN_Z_SIGN).
+ *   2. STILL: every axis stays within ~2% of g of a reference sample for
+ *      IMU_FACEDOWN_STILL_US. A table is dead still; a hand never is. That is
+ *      what keeps someone lying on their back, holding the device above their
+ *      face (also screen-down), from being put to sleep.
+ * The threshold is relative to the measured gravity, so the accel range (4g vs
+ * 16g part) doesn't matter.
+ * ============================================================ */
+
+#ifndef IMU_FACEDOWN_ENABLE
+#define IMU_FACEDOWN_ENABLE       1
+#endif
+/* Sign of IMU Z when the screen faces the table. (+1) was a guess and the
+ * user's HW test (2026-11-30) said it was backwards, so face down = z < 0.
+ * IMU_FACEDOWN_DEBUG prints the raw z to check against. */
+#ifndef IMU_FACEDOWN_Z_SIGN
+#define IMU_FACEDOWN_Z_SIGN       (-1)
+#endif
+/* tan^2 of the flat cone: 0.18 = within ~23° of flat. */
+#ifndef IMU_FACEDOWN_TAN2
+#define IMU_FACEDOWN_TAN2         0.18f
+#endif
+/* Allowed wander per axis, as a fraction of g: 1/50 = ~20 mg (~1.1° of tilt). */
+#ifndef IMU_FACEDOWN_STILL_DIV
+#define IMU_FACEDOWN_STILL_DIV    50
+#endif
+/* How long it must sit still (face down) before it counts. */
+#ifndef IMU_FACEDOWN_STILL_US
+#define IMU_FACEDOWN_STILL_US     1000000ULL
+#endif
+/* Sample cadence while face down (callers poll slowly otherwise). */
+#ifndef IMU_FACEDOWN_POLL_US
+#define IMU_FACEDOWN_POLL_US      100000ULL
+#endif
+#ifndef IMU_FACEDOWN_DEBUG
+#define IMU_FACEDOWN_DEBUG        0
+#endif
+
+typedef enum { IMU_FACEDOWN_NO = 0, IMU_FACEDOWN_SETTLING, IMU_FACEDOWN_STILL } imu_facedown_t;
+
+static inline bool imu_facedown_classify(int16_t ax, int16_t ay, int16_t az) {
+    if ((IMU_FACEDOWN_Z_SIGN > 0) != (az > 0)) return false;
+    float x2 = (float)ax * ax, y2 = (float)ay * ay, z2 = (float)az * az;
+    return (x2 + y2) <= IMU_FACEDOWN_TAN2 * z2;
+}
+
+/* Orientation only (no stillness): for the sleep loop's wake check, where
+ * turning it back over is the wake. Needs the accel running
+ * (imu_pocket_ensure_ready() does that). */
+static inline bool imu_is_face_down(void) {
+#if IMU_FACEDOWN_ENABLE
+    int16_t ax, ay, az;
+    imu_read_accel_raw(&ax, &ay, &az);
+    return imu_facedown_classify(ax, ay, az);
+#else
+    return false;
+#endif
+}
+
+static int16_t  s_imu_fd_ref[3];
+static uint64_t s_imu_fd_still_since = 0;   // 0 = not face down
+
+/* One sample: face down + how long it has been still. Poll every
+ * IMU_FACEDOWN_POLL_US while it returns SETTLING; slower is fine otherwise. */
+static inline imu_facedown_t imu_facedown_poll(void) {
+#if IMU_FACEDOWN_ENABLE
+    int16_t a[3];
+    imu_read_accel_raw(&a[0], &a[1], &a[2]);
+    uint64_t now = time_us_64();
+#if IMU_FACEDOWN_DEBUG
+    printf("[FD] x=%d y=%d z=%d\n", a[0], a[1], a[2]);
+#endif
+    if (!imu_facedown_classify(a[0], a[1], a[2])) {
+        s_imu_fd_still_since = 0;
+        return IMU_FACEDOWN_NO;
+    }
+    int thr = (a[2] < 0 ? -a[2] : a[2]) / IMU_FACEDOWN_STILL_DIV;
+    bool moved = !s_imu_fd_still_since;
+    for (int i = 0; i < 3 && !moved; i++) {
+        int d = a[i] - s_imu_fd_ref[i];
+        if (d > thr || d < -thr) moved = true;
+    }
+    if (moved) {                                     // (re)start the still clock here
+        s_imu_fd_ref[0] = a[0]; s_imu_fd_ref[1] = a[1]; s_imu_fd_ref[2] = a[2];
+        s_imu_fd_still_since = now;
+    }
+    return (now - s_imu_fd_still_since >= IMU_FACEDOWN_STILL_US) ? IMU_FACEDOWN_STILL
+                                                                 : IMU_FACEDOWN_SETTLING;
+#else
+    return IMU_FACEDOWN_NO;
+#endif
+}
+
+/* ============================================================
  * Gyro "twist-flick" menu gesture, POLLED.
  *
  * A deliberate wrist twist spins the device fast (hundreds of deg/s) about one

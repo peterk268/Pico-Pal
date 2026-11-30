@@ -490,9 +490,9 @@ static int mp3_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t s
     if (full) MP3_PUT(((ig_menu_item_t){
         "Idle Check-In   ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
         ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
-    // Pocket Detect (universal): turn the always-on display off when pocketed (pointing down).
+    // Smart Sleep (universal): panel off in a pocket (pointing down) or face down on a table.
     MP3_PUT(((ig_menu_item_t){
-        "Pocket Detect ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        "Smart Sleep    ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
         ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
     // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
     MP3_PUT(((ig_menu_item_t){

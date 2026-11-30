@@ -1564,11 +1564,25 @@ restart_rom:
 				static uint64_t last_pocket_poll_us = 0;
 				static uint64_t pocket_idle_since   = 0;
 				static bool     in_pocket           = false;
+				static bool     facedown_settling   = false;
 				if (pocket_idle_since == 0) pocket_idle_since = ig_now;
 
-				if (ig_now - last_pocket_poll_us >= 1000000ULL) {
+				// Face down on a table counts as pocketed once it has sat
+				// still for IMU_FACEDOWN_STILL_US; sampled faster while it
+				// might be settling so a hand's wobble is seen.
+				if (ig_now - last_pocket_poll_us >=
+				    (facedown_settling ? IMU_FACEDOWN_POLL_US : 1000000ULL)) {
 					last_pocket_poll_us = ig_now;
-					in_pocket = imu_pocket_ensure_ready() && imu_in_pocket();
+					in_pocket = false;
+					facedown_settling = false;
+					if (imu_pocket_ensure_ready()) {
+						in_pocket = imu_in_pocket();
+						if (!in_pocket) {
+							imu_facedown_t fd = imu_facedown_poll();
+							in_pocket = fd == IMU_FACEDOWN_STILL;
+							facedown_settling = fd == IMU_FACEDOWN_SETTLING;
+						}
+					}
 				}
 
 				if (any_btn || !in_pocket) {

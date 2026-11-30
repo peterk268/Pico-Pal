@@ -285,7 +285,8 @@ bool g_idle_checkin = false;
 #define GAME_CHECKIN_TIMEOUT_US  (15ULL * 60ULL * 1000000ULL)  // 15 min no input -> prompt
 #define GAME_CHECKIN_SLEEP_US    (1ULL * 60ULL * 1000000ULL)   // prompt ignored 1 min -> sleep
 
-// Pocket detection (IMU 6D orientation). One universal toggle covers both:
+// "Smart Sleep" (g_pocket_detect): pocket (IMU 6D) OR face down + still on a
+// table (imu_facedown_poll). One universal toggle covers both:
 //   Music: while a track plays, if the device is slipped into a pocket (pointing
 //          down) the always-on display panel is turned off to save power; it is
 //          restored automatically when removed from the pocket.
