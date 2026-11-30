@@ -431,6 +431,7 @@ typedef struct {
     void (*core1_run)(void);               // core1, RAM-resident: the picture, until it must hand back
     const uint16_t *(*view_row)(int y);    // core0: RGB565 row y (< h) of the frame on screen
     uint16_t w, h;                         // that frame's size
+    int (*view_h)(void);                   // core0, optional: the height of the frame on screen now, if it varies (h: its most)
 } fb_ext_t;
 static const fb_ext_t *fb_ext = NULL;      // core0: fb_ext_begin / fb_ext_end
 static bool fb_ext_running = false;        // core1 is inside core1_run()
@@ -1352,7 +1353,7 @@ static inline int fb_view_w(void) {
 static inline int fb_view_h(void) {
 #if NATIVE_320_OUTPUT
     const fb_ext_t *e = __atomic_load_n(&fb_ext, __ATOMIC_ACQUIRE);
-    if (e) return e->h;
+    if (e) return e->view_h ? e->view_h() : e->h;
     if (__atomic_load_n(&fb_indexed, __ATOMIC_ACQUIRE)) return idx_front ? idx_front->src_h : 0;
 #endif
     return EMU_FB_H;

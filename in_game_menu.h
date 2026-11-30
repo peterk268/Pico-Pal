@@ -437,6 +437,16 @@ static void ig_toggle_cam_screenshot(void) {
     g_cam_screenshot = !g_cam_screenshot;
 }
 
+static void ig_get_gba_tall_view_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", g_gba_tall_view ? "ON" : "OFF");
+}
+// 10:9 View (GBA = Emerald only): ON = the taller 240x216 overworld; OFF = the
+// game's own 240x160 everywhere, letterboxed. Takes effect on the next frame
+// (gba_core_run_frame). Persisted in system.bin.
+static void ig_toggle_gba_tall_view(void) {
+    g_gba_tall_view = !g_gba_tall_view;
+}
+
 static void ig_get_tilt_dpad_text(char *out, size_t out_sz) {
     // "L/R+U/D" puts the row at exactly 130px, the most an unselected row can
     // show; anything longer clips.
@@ -945,10 +955,17 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
         ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, IG_ACT_NONE }));
 #endif
 
-    // Picture: CRT, Color Palette, Wash Out. None can reach the 85-87px toggle
+    // Picture: 10:9 View (GBA), CRT, Color Palette, Wash Out. None can reach the 85-87px toggle
     // column above -- each value is too wide (worst cases, max 130px a row):
     //   CRT + Wash Out share 61-62px ("Scanlines+BFI" 68px, "[||||||||||] 15/15" 66px)
     //   Color Palette sits at 82px  ("13 | | | | | |" 48px, rows at exactly 130px)
+#if GBA_TALL_VIEW
+    // GBA (Emerald) only, live menu only: the taller overworld, or the game's
+    // own 160 lines. Toggle column (79px label, like Turbo / Twist to Menu).
+    if (LIVE(MENU_PAGE_MORE) && g_emu_sys == EMU_SYS_GBA) IG_PUT(((ig_menu_item_t){
+        "10:9 View          ", IG_ITEM_TOGGLE, ig_get_gba_tall_view_text,
+        ig_toggle_gba_tall_view, ig_toggle_gba_tall_view, ig_toggle_gba_tall_view, IG_ACT_NONE }));
+#endif
     if (PREF(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
         "CRT            ", IG_ITEM_VALUE, ig_get_crt_mode_text,
         ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));

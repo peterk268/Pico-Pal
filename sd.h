@@ -2222,15 +2222,19 @@ static inline uint8_t screenshot_pal_index(const uint16_t *pal, int n, uint16_t 
 
 // ------------------------------------------------------------
 // Main: Write screenshot PNG of the game frame on screen, at the system's own
-// resolution (160x144; Master System 256x192 / 256x224).
+// resolution (160x144; Master System 256x192 / 256x224; GBA 240x160, or
+// 240x216 for an Emerald overworld frame in the 10:9 view).
 // ------------------------------------------------------------
 bool write_screenshot_png_from_fb(int screenshot_num,
                                   bool hold_sd_busy)
 {
-    const int img_w = fb_view_w(), img_h = fb_view_h();
-    if (img_w <= 0 || img_h <= 0) return false;
+    if (fb_view_w() <= 0 || fb_view_h() <= 0) return false;
 
     shutdown_lcd(false, false);
+    // The size once the panel is parked: the GBA's frame height varies (plain
+    // 160 / tall 216) and core1 may flip frames until shutdown_lcd stops it
+    // (the Tilt Left+A gesture shoots mid-game).
+    const int img_w = fb_view_w(), img_h = fb_view_h();
 
     sd_card_t *pSD = sd_get_by_num(0);
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
@@ -7334,11 +7338,13 @@ typedef struct {
     uint8_t night_end_hour;    // 0-23, default 7
     // --- Night warmth (appended after the night block; tolerant read defaults it) ---
     uint8_t night_warmth;      // 0..255 GBC warm-tint level, default 96
-    // Reserved byte: forces sizeof to grow past the previous 276-byte layout so a
-    // size-based tolerant read can actually tell warmth-aware files apart (without
-    // it, night_warmth would land in the old struct's trailing padding and old
-    // files would read a garbage warmth). Spare for a future appended field.
-    uint8_t night_reserved0;
+    // Was night_reserved0: forces sizeof to grow past the previous 276-byte layout
+    // so a size-based tolerant read can actually tell warmth-aware files apart
+    // (without it, night_warmth would land in the old struct's trailing padding
+    // and old files would read a garbage warmth). Every file that has it wrote it
+    // as 0 (zero-init), so each flag here must mean "not the default".
+    uint8_t game_flags;
+#define SETTINGS_GAME_GBA_ORIGINAL 0x01  // !g_gba_tall_view (Emerald's 10:9 View off: the game's own 240x160)
     // --- Display offset + battery monitoring (appended; tolerant read defaults
     // these for older files). ---
     uint8_t top_padding;       // vertical display offset, 0..TOP_PADDING_MAX, default TOP_PADDING (6)
@@ -7489,6 +7495,7 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .night_start_hour = g_night_start_hour,
         .night_end_hour = g_night_end_hour,
         .night_warmth = night_warmth_setting,
+        .game_flags = (uint8_t)(g_gba_tall_view ? 0 : SETTINGS_GAME_GBA_ORIGINAL),
         .top_padding = (uint8_t)(g_top_padding > TOP_PADDING_MAX ? TOP_PADDING_MAX : g_top_padding),
         .always_on = g_mp3_always_on ? 1 : 0,
         .bright_fmt = 1,   // brightness_* fields are level indices
@@ -7547,7 +7554,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     // silently reset their night schedule.
     bool has_night  = (br >= (UINT)offsetof(system_settings_t, night_warmth));
     // has_warmth threshold = offsetof(top_padding), which equals the OLD struct
-    // size (through night_reserved0) — so warmth-aware files predating the display
+    // size (through game_flags, was night_reserved0) — so warmth-aware files predating the display
     // offset block still read their warmth correctly instead of being reset.
     bool has_warmth = (br >= (UINT)offsetof(system_settings_t, top_padding));
     bool has_disp   = (br >= sizeof(s));
@@ -7568,6 +7575,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     }
     if (!has_warmth) {
         s.night_warmth = 96;   // default warmth for files predating the slider
+        s.game_flags   = 0;    // (the same block) every game flag at its default
     }
     if (!has_disp) {
         // Files predating the display-offset block: default the offset and the
@@ -7634,6 +7642,7 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_night_start_hour    = s.night_start_hour;
     g_night_end_hour      = s.night_end_hour;
     night_warmth_setting  = s.night_warmth;
+    g_gba_tall_view       = (s.game_flags & SETTINGS_GAME_GBA_ORIGINAL) == 0;
     g_top_padding         = s.top_padding;
     g_mp3_always_on       = (s.always_on != 0);
     g_idle_checkin        = (s.idle_flags & SETTINGS_IDLE_ENABLED) != 0;

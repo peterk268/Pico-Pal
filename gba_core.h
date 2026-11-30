@@ -937,7 +937,8 @@ static void gba_core_run_frame(void)
 	// show, the GBA's 160 elsewhere; its captures carry it to core1. Plain if
 	// its rows above wouldn't all fit in the pool's spare bands (a short pool:
 	// they are drawn right after line 0, gba_video.h)
-	gba_ppu_tall = GBA_TALL_VIEW ? gba_em_tall(g) : (gba_ppu_tall_t){ 0, GBA_H };
+	// (the in-game menu's "10:9 View" OFF: the game's own 160 lines everywhere)
+	gba_ppu_tall = GBA_TALL_VIEW && g_gba_tall_view ? gba_em_tall(g) : (gba_ppu_tall_t){ 0, GBA_H };
 	if ((uint32_t)-gba_ppu_tall.top > (uint32_t)gba_vid.spare * GBA_FB_BAND) gba_ppu_tall = (gba_ppu_tall_t){ 0, GBA_H };
 	if (gba_fskip) {
 		gba_fphase = !gba_fphase;

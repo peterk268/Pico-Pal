@@ -356,6 +356,13 @@ uint8_t g_tilt_dpad = TILT_OFF;
 // i.e. it belongs to that game's state0. Persisted with the pointer in
 // system.bin (SETTINGS_TILT_RESUME / SETTINGS_TILT_RESUME_UD).
 uint8_t g_resume_tilt = TILT_OFF;
+// GBA (Emerald) "10:9 View": the taller overworld (gba_emerald.h gba_em_tall,
+// GBA_TALL_VIEW builds). false = the game's own 240x160 everywhere,
+// letterboxed. Switchable mid-game (gba_core_run_frame reads it every frame);
+// the culling patches stay in the image either way -- in a 160-line frame they
+// only keep sprites that are already off screen. Default ON; persisted in
+// system.bin's game_flags (SETTINGS_GAME_GBA_ORIGINAL, set = OFF).
+bool g_gba_tall_view = true;
 // Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
 #define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
 

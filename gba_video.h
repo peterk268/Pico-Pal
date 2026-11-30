@@ -1000,15 +1000,23 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_core1)(void)
 	__atomic_store_n(&v->live, false, __ATOMIC_RELEASE);
 }
 
-// fb_ext's view_row: row y of the frame on screen, RGB565 (screenshots, the
-// picker backdrop: gpu.h fb_view_row, from core0).
-static const uint16_t *gba_video_row(int y) { return gba_vid.rows[gba_vid.front][gba_vid.above[gba_vid.front] + y]; }
+// fb_ext's view_row / view_h: the frame on screen, RGB565 (screenshots, the
+// picker backdrop: gpu.h fb_view_row, from core0) -- all of it: a tall frame
+// (the overworld, 240x216) from its top row, a plain one its 160 lines.
+static bool gba_video_front_tall(void) { return gba_vid.pic_h[gba_vid.front] == GBA_PIC_TALL; }
+static int gba_video_view_h(void) { return gba_video_front_tall() ? GBA_FB_H : GBA_H; }
+static const uint16_t *gba_video_row(int y)
+{
+	const int f = gba_vid.front;
+	return gba_vid.rows[f][(gba_video_front_tall() ? 0 : gba_vid.above[f]) + y];
+}
 
 static const fb_ext_t gba_video_ext = {
 	.core1_run = gba_video_core1,
 	.view_row = gba_video_row,
 	.w = GBA_W,
-	.h = GBA_H,
+	.h = GBA_FB_H,
+	.view_h = gba_video_view_h,
 };
 
 // core0, while it waits for core1's lines (gba_ppu_wait, from the core's
