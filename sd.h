@@ -2521,10 +2521,11 @@ cleanup:
 // The backdrop is always 160x144. A wider frame (Master System) is scaled down
 // to the full width at its own aspect (256x192 -> 160x120) and letterboxed.
 bool write_last_exit_screen_rgb565(bool hold_sd_busy) {
-    const int src_w = fb_view_w(), src_h = fb_view_h();
-    if (src_w <= 0 || src_h <= 0) return false;
+    if (fb_view_w() <= 0 || fb_view_h() <= 0) return false;
 
     shutdown_lcd(false, false);
+    // The size once the panel is parked (see write_screenshot_png_from_fb).
+    const int src_w = fb_view_w(), src_h = fb_view_h();
 
     sd_card_t *pSD = sd_get_by_num(0);
     FRESULT fr = f_mount(&pSD->fatfs, pSD->pcName, 1);
