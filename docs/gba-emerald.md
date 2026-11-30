@@ -5343,3 +5343,11 @@ as much as possible."
 38-40 fps, `draw` ~17.5 ms; expected ~59 fps with `draw` around 10-11 ms and
 `shown unfinished` near 0); battles unchanged (~59 fps in the menu); `missed
 lines` still 0, `c1 gap` still well under 170 µs.
+
+### Run 56 on hardware (2026-11-30)
+Rustboro from the user's state, walking around: **58.7-59.3 fps, `draw`
+10.6-10.9 ms** (run 55: 38-40 fps, ~17.5 ms), `tears 0`, `missed lines 0`,
+`c1 gap` 61-75 µs. `shown unfinished` 103-228 a window: frames go up before
+their last rows are drawn and core1 finishes them ahead of the scanout, as
+designed (`tears 0`), not the "near 0" §23 guessed. Session SRAM peak +2,032 B
+(a state load) of the 6 KB reserve.
