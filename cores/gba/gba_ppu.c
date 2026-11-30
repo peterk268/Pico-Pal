@@ -69,17 +69,29 @@ static const uint8_t GBA_HOT(obj_hs)[16] = { 8, 16, 32, 64, 8, 8, 16, 32, 16, 32
 
 /* memset for the line buffers, in SRAM: newlib's memset is in flash (above).
  * Same bytes as memset; the empty asm keeps GCC from turning the loops back
- * into a call to it. Two words a step in the middle (strd). */
-static __attribute__((noinline, noclone)) void GBA_HOT(ppu_fill)(uint8_t *d, uint32_t v, uint32_t n) {
+ * into a call to it. Four words a step in the middle, as newlib's does
+ * (run 55's two cost ~1% of a frame more than memset; the M33 model). */
+#if defined(__GNUC__) && !defined(__clang__)
+#define PPU_NOCLONE noclone,   /* (GCC made a constant-argument copy of it) */
+#else
+#define PPU_NOCLONE
+#endif
+static __attribute__((PPU_NOCLONE noinline)) void GBA_HOT(ppu_fill)(uint8_t *d, uint32_t v, uint32_t n) {
 	v = (v & 0xFFu) * 0x01010101u;
 	for (; n && ((uintptr_t) d & 3u); --n) {
 		*d++ = (uint8_t) v;
 		__asm__ volatile("" ::: "memory");
 	}
 	uint32_t *w = (uint32_t *) (void *) d;
-	for (; n >= 8; n -= 8, w += 2) {
+	for (; n >= 16; n -= 16, w += 4) {
 		w[0] = v;
 		w[1] = v;
+		w[2] = v;
+		w[3] = v;
+		__asm__ volatile("" ::: "memory");
+	}
+	for (; n >= 4; n -= 4, w++) {
+		*w = v;
 		__asm__ volatile("" ::: "memory");
 	}
 	for (d = (uint8_t *) w; n; --n) {
@@ -402,6 +414,47 @@ static __attribute__((noinline)) void render_bitmap_bg(gba_t *g, int mode, int y
 }
 
 /* ---------------------------------------------------------------- OBJs */
+/* The candidate list, from OAM attributes 0-1 (render_objs, below): rebuilt
+ * only when they change, so at most about once a frame (OAM is written in
+ * VBlank) -- for size, not speed (the code slice's budget). */
+#if defined(__GNUC__) && !defined(__clang__)
+#define PPU_SMALL optimize("Os"),
+#else
+#define PPU_SMALL
+#endif
+static __attribute__((PPU_SMALL noinline)) void GBA_HOT(obj_cand_build)(const uint8_t *oam, int top, int bot) {
+	obj_ncand = 0;
+	obj_top = (int8_t) top;
+	obj_bot = (uint8_t) bot;
+	for (int i = 0; i < 128; ++i) {
+		uint32_t w01;
+		memcpy(&w01, oam + i * 8, 4);
+		obj_shadow[i] = w01;
+		uint16_t s0 = (uint16_t) w01, s1 = (uint16_t) (w01 >> 16);
+		if ((s0 & 0x300) == 0x200) continue;   /* disabled */
+		int hh = obj_hs[((s0 >> 12) & 0xC) | (s1 >> 14)];
+		if (!hh) continue;                     /* shape 3 */
+		/* entirely off the screen sideways: x 240-511 is -272..-1, and a
+		 * box (doubled for double-size) that doesn't reach column 0 draws
+		 * nothing on any line -- both paths below clip it away. Emerald
+		 * parks its unused sprites at (304, 160): a plain frame drops them
+		 * by y, but in a tall one y 160 is inside the picture, and all 128
+		 * entries were candidates on every row (run 56: 40% of the frame) */
+		const int sx = s1 & 0x1FF, bw = obj_w[s0 >> 14][s1 >> 14] << ((s0 & 0x300) == 0x300);
+		if (sx >= GBA_W && sx + bw <= 512) continue;
+		const int sy = s0 & 0xFF, bh = (s0 & 0x300) == 0x300 ? hh * 2 : hh;
+		if (bot == 160) {
+			/* a plain frame: the row tests below can pass on some line
+			 * 0-159 iff sy < 160, or it wraps (sy - 256 + bh > 0) */
+			if (sy < 160 || sy - 256 + bh > 0) obj_cand[obj_ncand++] = (uint8_t) i;
+		} else {
+			/* a tall frame: its one place (gba.h GBA_PPU_TALL_SLACK) */
+			const int pos = sy < bot - GBA_PPU_TALL_SLACK ? sy : sy - 256;
+			if (pos < bot && pos + bh > top) obj_cand[obj_ncand++] = (uint8_t) i;
+		}
+	}
+}
+
 static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 	uint16_t dc = lio16(REG_DISPCNT);
 	int one_d = (dc >> 6) & 1;
@@ -421,30 +474,7 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 		memcpy(&w01, oam + i * 8, 4);
 		same = w01 == obj_shadow[i];
 	}
-	if (!same) {
-		obj_ncand = 0;
-		obj_top = (int8_t) top;
-		obj_bot = (uint8_t) bot;
-		for (int i = 0; i < 128; ++i) {
-			uint32_t w01;
-			memcpy(&w01, oam + i * 8, 4);
-			obj_shadow[i] = w01;
-			uint16_t s0 = (uint16_t) w01, s1 = (uint16_t) (w01 >> 16);
-			if ((s0 & 0x300) == 0x200) continue;   /* disabled */
-			int hh = obj_hs[((s0 >> 12) & 0xC) | (s1 >> 14)];
-			if (!hh) continue;                     /* shape 3 */
-			const int sy = s0 & 0xFF, bh = (s0 & 0x300) == 0x300 ? hh * 2 : hh;
-			if (bot == 160) {
-				/* a plain frame: the row tests below can pass on some line
-				 * 0-159 iff sy < 160, or it wraps (sy - 256 + bh > 0) */
-				if (sy < 160 || sy - 256 + bh > 0) obj_cand[obj_ncand++] = (uint8_t) i;
-			} else {
-				/* a tall frame: its one place (gba.h GBA_PPU_TALL_SLACK) */
-				const int pos = sy < bot - GBA_PPU_TALL_SLACK ? sy : sy - 256;
-				if (pos < bot && pos + bh > top) obj_cand[obj_ncand++] = (uint8_t) i;
-			}
-		}
-	}
+	if (!same) obj_cand_build(oam, top, bot);
 	/* where OAM y stops meaning "below line 160" (gba.h GBA_PPU_TALL_SLACK) */
 	const int tall_split = bot == 160 ? 160 : bot - GBA_PPU_TALL_SLACK;
 	for (int k = 0; k < obj_ncand; ++k) {

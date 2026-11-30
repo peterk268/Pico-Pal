@@ -97,6 +97,9 @@ int main(int argc, char **argv) {
 	}
 	uint32_t setup = (uint32_t) strtoul(argv[3], 0, 16), frame = (uint32_t) strtoul(argv[4], 0, 16);
 	uint32_t fbfn = (uint32_t) strtoul(argv[5], 0, 16);
+	/* optional (run_cap.sh): HARNESS_YIELDS / HARNESS_ROWS = harness_yields / harness_rows' addresses */
+	const uint32_t yields_fn = getenv("HARNESS_YIELDS") ? (uint32_t) strtoul(getenv("HARNESS_YIELDS"), 0, 16) : 0;
+	const uint32_t rows_fn = getenv("HARNESS_ROWS") ? (uint32_t) strtoul(getenv("HARNESS_ROWS"), 0, 16) : 0;
 	uc_engine *uc;
 	if (uc_open(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS, &uc)) return 1;
 	uc_ctl_set_cpu_model(uc, UC_CPU_ARM_CORTEX_M33);
@@ -142,6 +145,16 @@ int main(int argc, char **argv) {
 				printf("    %-28s %6.2f M  %4.1f%%\n", syms[s].name, syms[s].n / 1e6, 100.0 * syms[s].n / count);
 		}
 		hot_report();
+		if (yields_fn) {   /* harness_cap.c: the PPU's yields this frame (device: a scanline try each) */
+			uint32_t yv, rv = 160;
+			call(uc, yields_fn, 0);
+			uc_reg_read(uc, UC_ARM_REG_R0, &yv);
+			if (rows_fn) {
+				call(uc, rows_fn, 0);
+				uc_reg_read(uc, UC_ARM_REG_R0, &rv);
+			}
+			printf("    %u rows, %u yields to the scanout (%.1f a row)\n", rv, yv, yv / (double) (rv ? rv : 1));
+		}
 		total += count;
 		++frames;
 	}
