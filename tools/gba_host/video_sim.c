@@ -56,6 +56,7 @@ typedef struct {
 	void (*core1_run)(void);
 	const uint16_t *(*view_row)(int y);
 	uint16_t w, h;
+	int (*view_h)(void);
 } fb_ext_t;
 static void fb_ext_begin(const fb_ext_t *e) { (void) e; }
 static bool sim_over;
