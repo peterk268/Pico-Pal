@@ -4,14 +4,17 @@
 // now-playing menus (ig_menu_item_t + draw_options_list + the top/bottom bars):
 //
 //   Display / Buttons            brightness bars (edit the live day/night profile)
-//   Night Mode / Start / End     the night-profile rows shared with both menus
+//   Night ->                     Night Mode / Start / End / Warmth (shared with the
+//                                in-game menu's Night page: night_build_menu_items)
+//   Gestures ->                  Smart Sleep / Twist to Menu
+//   More Options ->              Idle Check-In, Startup Chime (lives ONLY here),
+//                                Display Offset, Game Clock Sync, Reset Wallpaper
+//   Hide Apps ->                 per-app home-screen visibility toggles
+//   Archive ->                   move games / songs to an Archive folder and back (archive.h)
 //   Bluetooth ->                 the BT sink/pairing screen (ENABLE_ESP only)
 //   Time & Battery ->            opens the existing RTC + battery screen
 //   Game Settings ->             the in-game menu's persistent prefs (MENU_SCOPE_PREFS)
 //   Music Settings ->            the now-playing menu's audio prefs (MENU_SCOPE_PREFS)
-//   Startup Chime                power-on chime on/off (lives ONLY here)
-//   Hide Apps ->                 per-app home-screen visibility toggles
-//   Archive ->                   move games / songs to an Archive folder and back (archive.h)
 //   Hotkeys ->                   read-only button-combo reference (Games/Music/G-Meter)
 //
 // B saves everything (system.bin + mp3.bin) and reboots via the watchdog.
@@ -33,7 +36,8 @@
 // cool tint (a plain grey blended in too much) while staying calm next to the
 // hub's grey, and distinct from the vivid now-playing blue (0x0094E1).
 #define SETTINGS_TB_ACCENT  0x4F7CAC
-#define SETTINGS_HUB_MAX    19
+#define SETTINGS_HUB_MAX    12   // hub rows, ENABLE_ESP build
+#define SETTINGS_PAGE_MAX   5    // largest hub sub-page (More Options, with the chime)
 
 // archive.h is included after this file (it runs on run_prefs_submenu below).
 static void run_archive_hub(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hint_right);
@@ -143,6 +147,7 @@ static void run_prefs_submenu(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hin
 
     bool up=1, down=1, left=1, right=1, a=1, b=1;
     bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    menu_nav_hold_t nav_hold = {0};
     static uint64_t last_tick = 0;
     last_tick = time_us_64();
 
@@ -174,16 +179,10 @@ static void run_prefs_submenu(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hin
         bool le = pressed_edge(pl, left), re = pressed_edge(pr, right);
         bool ae = pressed_edge(pa, a);
 
-        if (ue) {
-            sel = (sel == 0) ? count - 1 : sel - 1;
-            if (sel < page) page = sel;
-            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
-        }
-        if (de) {
-            sel = (sel >= count - 1) ? 0 : sel + 1;
-            if (sel < page) page = sel;
-            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
-        }
+        // A press wraps, holding repeats and stops at the ends (menu_nav_next).
+        int nsel = menu_nav_next(&nav_hold, sel, count, ue, de, up, down);
+        bool nav_moved = (nsel != sel);
+        if (nav_moved) { sel = nsel; page = menu_nav_page(sel, page); }
         int max_page = (count > IG_VISIBLE_ITEMS) ? (count - IG_VISIBLE_ITEMS) : 0;
         if (page > max_page) page = max_page;
         if (page < 0) page = 0;
@@ -199,12 +198,13 @@ static void run_prefs_submenu(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hin
                 run_mp3_bg_screen(list, hint_left, hint_right, accent);
                 lv_label_set_text(hint_right, "B: Back");
                 b = pb = 1;   // no stale B edge back into this loop
+                nav_hold.dir = 0;
             } else
 #endif
             if (it->press_a)    it->press_a();
         }
 
-        if (ue || de || le || re || ae) {
+        if (nav_moved || le || re || ae) {
             draw_options_list(list, items, count, sel, page, accent);
             settings_set_left_hint(it, hint_left);
         }
@@ -413,6 +413,7 @@ static void run_hotkeys_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hi
 
     bool up=1, down=1, b=1;
     bool pu=1, pd=1, pb=1;
+    menu_nav_hold_t nav_hold = {0};
     static uint64_t last_tick = 0;
     last_tick = time_us_64();
 
@@ -437,10 +438,25 @@ static void run_hotkeys_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hi
         }
 
         bool ue = pressed_edge(pu, up), de = pressed_edge(pd, down);
-        if (ue) do { sel = (sel == 0) ? count - 1 : sel - 1; } while (hk_is_header(&hk_items[sel]));
-        if (de) do { sel = (sel >= count - 1) ? 0 : sel + 1; } while (hk_is_header(&hk_items[sel]));
+        // A press wraps, holding repeats and stops at the ends (menu_nav_next).
+        // Section headers are skipped in the direction of travel; a held repeat
+        // that would have to wrap to get past one stays put instead.
+        int nsel = menu_nav_next(&nav_hold, sel, count, ue, de, up, down);
+        if (nsel != sel) {
+            const bool press = ue || de;
+            while (hk_is_header(&hk_items[nsel])) {
+                int n2 = nsel + nav_hold.dir;
+                if (n2 < 0 || n2 >= count) {
+                    if (!press) { nsel = sel; break; }
+                    n2 = (n2 < 0) ? count - 1 : 0;
+                }
+                nsel = n2;
+            }
+        }
+        bool nav_moved = (nsel != sel);
+        sel = nsel;
 
-        if (ue || de) {
+        if (nav_moved) {
             if (sel < page) page = sel;
             else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
             // Keep a section header visible when the cursor sits right under it.
@@ -461,7 +477,7 @@ static void run_hotkeys_screen(lv_obj_t *list, lv_obj_t *hint_left, lv_obj_t *hi
 }
 
 // ================================================================
-// Settings hub item list
+// Settings hub item list + its own sub-pages
 // ================================================================
 static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     int i = 0;
@@ -475,48 +491,13 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
         "Buttons    ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
-    SET_PUT(((ig_menu_item_t){
-        "Night Mode         ", IG_ITEM_VALUE, ig_get_night_mode_text,
-        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
-    SET_PUT(((ig_menu_item_t){
-        "Night Start          ", IG_ITEM_VALUE, ig_get_night_start_text,
-        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
-    SET_PUT(((ig_menu_item_t){
-        "Night End            ", IG_ITEM_VALUE, ig_get_night_end_text,
-        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
-    // Idle Check-In (universal): "Still listening?"/"Still playing?" anti-AFK.
-    SET_PUT(((ig_menu_item_t){
-        "Idle Check-In       ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
-        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
-    // Smart Sleep (universal): pocket / face-down -> Music panel off + game auto-sleep.
-    SET_PUT(((ig_menu_item_t){
-        "Smart Sleep        ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
-        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
-    // Twist to Menu (universal): a wrist-twist opens the in-game / MP3 menu.
-    SET_PUT(((ig_menu_item_t){
-        "Twist to Menu    ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
-        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
-#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
-    // Power-on chime on/off. Only offered here -- see the helpers above.
-    SET_PUT(((ig_menu_item_t){
-        "Startup Chime    ", IG_ITEM_TOGGLE, settings_get_startup_chime_text,
-        settings_toggle_startup_chime, settings_toggle_startup_chime,
-        settings_toggle_startup_chime, IG_ACT_NONE }));
-#endif
-    SET_PUT(((ig_menu_item_t){
-        "Display Offset    ", IG_ITEM_VALUE, settings_get_disp_offset_text,
-        settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
-    // Gen 2 Pokemon in-game clock sync. Only offered here -- see the helpers above.
-    SET_PUT(((ig_menu_item_t){
-        "Game Clock Sync", IG_ITEM_TOGGLE, settings_get_gen2_clock_text,
-        settings_toggle_gen2_clock, settings_toggle_gen2_clock,
-        settings_toggle_gen2_clock, IG_ACT_NONE }));
-    // Reset the Photo Viewer's day + night wallpapers (revert to the built-in default).
-    SET_PUT(((ig_menu_item_t){ "Reset Wallpaper", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_wallpaper, IG_ACT_NONE }));
+    SET_PUT(((ig_menu_item_t){ "Night ->",          IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_NIGHT }));
+    SET_PUT(((ig_menu_item_t){ "Gestures ->",       IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_GESTURES }));
+    SET_PUT(((ig_menu_item_t){ "More Options ->",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_MORE }));
     // Which apps appear on the home-screen carousel (Settings itself is always shown).
-    SET_PUT(((ig_menu_item_t){ "Hide Apps ->",     IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HIDE_APPS }));
+    SET_PUT(((ig_menu_item_t){ "Hide Apps ->",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HIDE_APPS }));
     // Move games / songs out of the picker and the playlist (and back).
-    SET_PUT(((ig_menu_item_t){ "Archive ->",       IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_ARCHIVE }));
+    SET_PUT(((ig_menu_item_t){ "Archive ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_ARCHIVE }));
 #if ENABLE_ESP
     // The only place BT is reachable without a game or track running -- pairing a
     // new sink from the home screen goes through here. Kept directly above the
@@ -527,6 +508,51 @@ static int settings_build_hub_items(ig_menu_item_t *out, int out_max) {
     SET_PUT(((ig_menu_item_t){ "Game Settings ->",  IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_GAME_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Music Settings ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_MUSIC_SETTINGS }));
     SET_PUT(((ig_menu_item_t){ "Hotkeys ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_HOTKEYS }));
+
+    #undef SET_PUT
+    return i;
+}
+
+// The hub's own sub-pages (Night is the in-game menu's shared builder). Each
+// page is its own screen, so each keeps one value column of its own.
+static int settings_build_page_items(ig_menu_item_t *out, int out_max, menu_page_t page) {
+    if (page == MENU_PAGE_NIGHT) return night_build_menu_items(out, out_max);
+
+    int i = 0;
+    #define SET_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
+
+    if (page == MENU_PAGE_GESTURES) {
+        // Smart Sleep (universal): pocket / face-down -> Music panel off + game auto-sleep.
+        SET_PUT(((ig_menu_item_t){
+            "Smart Sleep        ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+            ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
+        // Twist to Menu (universal): a wrist-twist opens the in-game / MP3 menu.
+        SET_PUT(((ig_menu_item_t){
+            "Twist to Menu    ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+            ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
+    } else if (page == MENU_PAGE_MORE) {
+        // Idle Check-In (universal): "Still listening?"/"Still playing?" anti-AFK.
+        SET_PUT(((ig_menu_item_t){
+            "Idle Check-In       ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+            ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+#if ENABLE_SOUND && ENABLE_STARTUP_SOUND
+        // Power-on chime on/off. Only offered here -- see the helpers above.
+        SET_PUT(((ig_menu_item_t){
+            "Startup Chime    ", IG_ITEM_TOGGLE, settings_get_startup_chime_text,
+            settings_toggle_startup_chime, settings_toggle_startup_chime,
+            settings_toggle_startup_chime, IG_ACT_NONE }));
+#endif
+        SET_PUT(((ig_menu_item_t){
+            "Display Offset    ", IG_ITEM_VALUE, settings_get_disp_offset_text,
+            settings_disp_offset_inc, settings_disp_offset_dec, settings_disp_offset_inc, IG_ACT_NONE }));
+        // Gen 2 Pokemon in-game clock sync. Only offered here -- see the helpers above.
+        SET_PUT(((ig_menu_item_t){
+            "Game Clock Sync", IG_ITEM_TOGGLE, settings_get_gen2_clock_text,
+            settings_toggle_gen2_clock, settings_toggle_gen2_clock,
+            settings_toggle_gen2_clock, IG_ACT_NONE }));
+        // Reset the Photo Viewer's day + night wallpapers (revert to the built-in default).
+        SET_PUT(((ig_menu_item_t){ "Reset Wallpaper", IG_ITEM_ACTION, NULL, NULL, NULL, settings_reset_wallpaper, IG_ACT_NONE }));
+    }
 
     #undef SET_PUT
     return i;
@@ -635,6 +661,7 @@ void run_settings_app(void) {
 
     bool up=1, down=1, left=1, right=1, a=1, b=1;
     bool pu=1, pd=1, pl=1, pr=1, pa=1, pb=1;
+    menu_nav_hold_t nav_hold = {0};
     static uint64_t last_tick = 0;
     last_tick = time_us_64();
 
@@ -679,16 +706,10 @@ void run_settings_app(void) {
         bool le = pressed_edge(pl, left), re = pressed_edge(pr, right);
         bool ae = pressed_edge(pa, a);
 
-        if (ue) {
-            sel = (sel == 0) ? hub_count - 1 : sel - 1;
-            if (sel < page) page = sel;
-            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
-        }
-        if (de) {
-            sel = (sel >= hub_count - 1) ? 0 : sel + 1;
-            if (sel < page) page = sel;
-            else if (sel >= page + IG_VISIBLE_ITEMS) page = sel - (IG_VISIBLE_ITEMS - 1);
-        }
+        // A press wraps, holding repeats and stops at the ends (menu_nav_next).
+        int nsel = menu_nav_next(&nav_hold, sel, hub_count, ue, de, up, down);
+        bool nav_moved = (nsel != sel);
+        if (nav_moved) { sel = nsel; page = menu_nav_page(sel, page); }
         int max_page = (hub_count > IG_VISIBLE_ITEMS) ? (hub_count - IG_VISIBLE_ITEMS) : 0;
         if (page > max_page) page = max_page;
         if (page < 0) page = 0;
@@ -704,10 +725,20 @@ void run_settings_app(void) {
                     run_settings_screen(list, hint_left, hint_right, SETTINGS_TB_ACCENT);
                     opened_sub = true;
                     break;
+                case IG_ACT_PAGE_NIGHT:
+                case IG_ACT_PAGE_GESTURES:
+                case IG_ACT_PAGE_MORE: {
+                    ig_menu_item_t pi[SETTINGS_PAGE_MAX];
+                    int n = settings_build_page_items(pi, SETTINGS_PAGE_MAX,
+                                                      menu_page_for_action(it->action));
+                    run_prefs_submenu(list, hint_left, hint_right, pi, n, SETTINGS_APP_ACCENT);
+                    opened_sub = true;
+                    break;
+                }
                 case IG_ACT_GAME_SETTINGS: {
                     ig_menu_item_t *gi = (ig_menu_item_t *)malloc(IG_MENU_MAX * sizeof(*gi));
                     if (gi) {
-                        int n = ig_build_menu_items(gi, IG_MENU_MAX, MENU_SCOPE_PREFS);
+                        int n = ig_build_menu_items(gi, IG_MENU_MAX, MENU_SCOPE_PREFS, MENU_PAGE_ROOT);
                         run_prefs_submenu(list, hint_left, hint_right, gi, n, IG_MENU_ACCENT);
                         free(gi);
                     }
@@ -717,7 +748,7 @@ void run_settings_app(void) {
                 case IG_ACT_MUSIC_SETTINGS: {
                     ig_menu_item_t *mi = (ig_menu_item_t *)malloc(MP3_MENU_MAX * sizeof(*mi));
                     if (mi) {
-                        int n = mp3_build_menu_items(mi, MP3_MENU_MAX, MENU_SCOPE_PREFS);
+                        int n = mp3_build_menu_items(mi, MP3_MENU_MAX, MENU_SCOPE_PREFS, MENU_PAGE_ROOT);
                         run_prefs_submenu(list, hint_left, hint_right, mi, n, MP3_MENU_ACCENT);
                         free(mi);
                     }
@@ -762,8 +793,9 @@ void run_settings_app(void) {
             lv_label_set_text(hint_right, "B: Save & Exit");
             update_status_label(status_label);
             b = pb = 1;            // ensure no stale B edge into save & reboot
+            nav_hold.dir = 0;      // a held direction doesn't carry out of the sub-screen
             last_tick = time_us_64();  // avoid a huge lv_tick_inc after the blocking sub-screen
-        } else if (ue || de || le || re || ae || bright_changed) {
+        } else if (nav_moved || le || re || ae || bright_changed) {
             draw_options_list(list, hub, hub_count, sel, page, SETTINGS_APP_ACCENT);
             settings_set_left_hint(&hub[sel], hint_left);
         }

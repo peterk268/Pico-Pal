@@ -160,8 +160,39 @@ typedef enum {
     IG_ACT_HOTKEYS,         // opens the read-only hotkeys reference (Settings app)
     IG_ACT_BLUETOOTH,       // opens the BT device screen (bluetooth.h), all 3 menus
     IG_ACT_HIDE_APPS,       // opens the home-screen app visibility toggles (Settings app)
-    IG_ACT_ARCHIVE          // opens the Archive hub: games / music (Settings app, archive.h)
+    IG_ACT_ARCHIVE,         // opens the Archive hub: games / music (Settings app, archive.h)
+    // The in-game "Exit Game" row: one row, L/R picks Save / No Save, A exits
+    // with whichever is showing (resolved to IG_ACT_EXIT_SAVE / _NOSAVE).
+    IG_ACT_EXIT_GAME,
+    // Sub-page openers ("... ->"). The live in-game and now-playing menus swap
+    // their own row set to the page (same loop, so music keeps playing under
+    // the Audio page); the Settings app runs the page on run_prefs_submenu().
+    IG_ACT_PAGE_MORE,       // "More Options ->"
+    IG_ACT_PAGE_GESTURES,   // "Gestures ->" (Settings app only)
+    IG_ACT_PAGE_NIGHT,      // "Night ->"
+    IG_ACT_PAGE_AUDIO       // "Audio ->" (now-playing menu)
 } ig_menu_action_t;
+
+// Which page of a paged menu to build. ROOT is the top level; every other page
+// is reached from a "... ->" row carrying the matching IG_ACT_PAGE_* action.
+typedef enum {
+    MENU_PAGE_ROOT = 0,
+    MENU_PAGE_MORE,
+    MENU_PAGE_GESTURES,
+    MENU_PAGE_NIGHT,
+    MENU_PAGE_AUDIO
+} menu_page_t;
+
+// The page a "... ->" row opens, or MENU_PAGE_ROOT for any other action.
+static inline menu_page_t menu_page_for_action(ig_menu_action_t act) {
+    switch (act) {
+        case IG_ACT_PAGE_MORE:     return MENU_PAGE_MORE;
+        case IG_ACT_PAGE_GESTURES: return MENU_PAGE_GESTURES;
+        case IG_ACT_PAGE_NIGHT:    return MENU_PAGE_NIGHT;
+        case IG_ACT_PAGE_AUDIO:    return MENU_PAGE_AUDIO;
+        default:                   return MENU_PAGE_ROOT;
+    }
+}
 
 // Which slice of a menu to build. FULL is the normal live menu (in-game /
 // now-playing). PREFS is the persistent-preferences subset shown by the
@@ -195,6 +226,53 @@ typedef struct {
 // ================================================================
 static inline bool pressed_edge(bool prev_level, bool curr_level) {
     return (prev_level == true) && (curr_level == false);
+}
+
+// ================================================================
+// Hold Up/Down to keep moving through an options list -- the Photos feel
+// (PHOTO_NAV_REPEAT_*): a press moves one row at once, and holding it on
+// repeats after MENU_NAV_REPEAT_DELAY_MS, then one row every MENU_NAV_REPEAT_MS,
+// counted from the previous step so a slow redraw only slows the hold down.
+// A PRESS still wraps top <-> bottom as before; a held REPEAT stops at the
+// first/last row instead of wrapping round.
+//
+// The menus only re-read the buttons on an expander interrupt, so a held
+// button's level just stays put in the loop's up/down variables -- which is
+// what the "still held" test below reads.
+// ================================================================
+#define MENU_NAV_REPEAT_DELAY_MS 400
+#define MENU_NAV_REPEAT_MS       150
+
+typedef struct {
+    int8_t   dir;      // -1 up, +1 down, 0 none
+    uint64_t due_us;   // when the next repeat step is due
+} menu_nav_hold_t;
+
+// up/down: the live levels (active-low). Returns the new selection.
+static int menu_nav_next(menu_nav_hold_t *h, int sel, int count,
+                         bool up_edge, bool down_edge, bool up, bool down) {
+    if (count <= 0) { h->dir = 0; return sel; }
+    const uint64_t now = time_us_64();
+    if (up_edge || down_edge) {
+        h->dir    = up_edge ? -1 : 1;
+        h->due_us = now + MENU_NAV_REPEAT_DELAY_MS * 1000ULL;
+        if (h->dir < 0) return (sel <= 0) ? count - 1 : sel - 1;
+        return (sel >= count - 1) ? 0 : sel + 1;
+    }
+    const bool held = (h->dir < 0) ? !up : (h->dir > 0) ? !down : false;
+    if (!held) { h->dir = 0; return sel; }
+    if (now < h->due_us) return sel;
+    h->due_us = now + MENU_NAV_REPEAT_MS * 1000ULL;
+    int ns = sel + h->dir;
+    if (ns < 0 || ns > count - 1) return sel;   // held into an end: stop there
+    return ns;
+}
+
+// Scroll the window so `sel` is on screen.
+static inline int menu_nav_page(int sel, int page) {
+    if (sel < page) return sel;
+    if (sel >= page + IG_VISIBLE_ITEMS) return sel - (IG_VISIBLE_ITEMS - 1);
+    return page;
 }
 
 // ================================================================
@@ -690,10 +768,19 @@ static inline void draw_in_game_options_list(lv_obj_t *list,
     draw_options_list(list, items, item_count, ig_selected, ig_page_start, IG_MENU_ACCENT);
 }
 
-static void ig_update_hints(const ig_menu_item_t *it, lv_obj_t *hint_left, lv_obj_t *hint_right) {
+static void ig_update_hints(const ig_menu_item_t *it, lv_obj_t *hint_left, lv_obj_t *hint_right,
+                            bool in_sub_page) {
     // Left hint = what A does
-    // Right hint = what B does (you already want B = Exit Menu)
-    lv_label_set_text(hint_right, "B: Exit Menu");
+    // Right hint = what B does: close the menu at the top level, step back out
+    // of a sub-page otherwise.
+    lv_label_set_text(hint_right, in_sub_page ? "B: Back" : "B: Exit Menu");
+
+    // The Exit Game row is a VALUE row (L/R picks Save / No Save), but what
+    // matters under the thumb is that A leaves the game.
+    if (it->action == IG_ACT_EXIT_GAME) {
+        lv_label_set_text(hint_left, "A: Exit");
+        return;
+    }
 
     switch (it->type) {
         case IG_ITEM_ACTION: lv_label_set_text(hint_left,  "A: Select"); break;
@@ -709,132 +796,188 @@ static uint8_t ig_page_start = 0;
 static ig_menu_item_t *menu_items = NULL;
 static uint8_t menu_count = 0;
 
-// Max rows in the FULL in-game menu (allocation size). Bump if you add rows.
-#define IG_MENU_MAX 28
+// Max rows on any one page of the FULL in-game menu (allocation size: the one
+// buffer is rebuilt for whichever page is showing). The root page is the
+// largest -- 16 with ENABLE_ESP (More Options is 9). Bump if you add rows.
+#define IG_MENU_MAX 16
 
-// Build the in-game menu rows into a caller-provided array. Returns the count.
+// --- Exit Game: one row, L/R picks what the exit does, A exits. ---
+// Reset to Save on every open (in_game_menu()), so the destructive choice is
+// never left armed from a previous visit.
 //
-// scope == MENU_SCOPE_FULL  -> the live in-game menu (everything, in the order
-//                              the game expects), used during gameplay.
-// scope == MENU_SCOPE_PREFS -> the persistent emulation prefs only (Auto-Load,
-//                              CRT, Palette, Wash Out), shown under the Settings
-//                              app's "Game Settings ->" when no game is running.
+// RIGHT-aligned, "<...>" like Music's Navigation row: the label's padding puts
+// "<No Save>" at 129px, and the 6 leading spaces (18px = the 17px "No " gap
+// to within the 3px a space resolves) end "<Save>" at 130px. Both measured
+// with tools/menu_width.py; re-measure on a font change.
+static bool ig_exit_nosave = false;
+static void ig_get_exit_game_text(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s", ig_exit_nosave ? "<No Save>" : "      <Save>");
+}
+static void ig_toggle_exit_nosave(void) {
+    ig_exit_nosave = !ig_exit_nosave;
+}
+
+// The night-profile page, shared by the in-game menu's "Night ->" and the
+// Settings app's "Night ->" so the rows (and their padding) live in one place.
+// Not in the now-playing menu. Night Warmth tints the GBC image only, while the
+// night profile is active (rides the night shift).
+static int night_build_menu_items(ig_menu_item_t *out, int out_max) {
+    int i = 0;
+    #define NIGHT_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
+    NIGHT_PUT(((ig_menu_item_t){
+        "Night Mode        ", IG_ITEM_VALUE, ig_get_night_mode_text,
+        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
+    NIGHT_PUT(((ig_menu_item_t){
+        "Night Start         ", IG_ITEM_VALUE, ig_get_night_start_text,
+        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
+    NIGHT_PUT(((ig_menu_item_t){
+        "Night End           ", IG_ITEM_VALUE, ig_get_night_end_text,
+        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
+    NIGHT_PUT(((ig_menu_item_t){
+        "Night Warmth   ", IG_ITEM_SLIDER, ig_get_night_warmth_text,
+        night_warmth_inc, night_warmth_dec, night_warmth_inc, IG_ACT_NONE }));
+    #undef NIGHT_PUT
+    return i;
+}
+
+// Build one page of the in-game menu into a caller-provided array. Returns the count.
+//
+// scope == MENU_SCOPE_FULL  -> the live in-game menu, ONE page at a time:
+//                              ROOT, or a "... ->" sub-page (More Options --
+//                              which also holds the gesture and picture
+//                              rows -- or Night).
+// scope == MENU_SCOPE_PREFS -> `page` is ignored: every page's persistent
+//                              emulation prefs flattened into one list (Auto
+//                              Load, Tilt Left+A, CRT, Palette, Wash Out), shown
+//                              under the Settings app's "Game Settings ->" when
+//                              no game is running. (Night lives under the
+//                              Settings app's own "Night ->".)
 //
 // Both scopes draw their rows from this single list, so editing/adding a row
 // here updates the live menu and the Settings sub-screen together.
-static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t scope) {
-    int i = 0;
+static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t scope,
+                               menu_page_t page) {
     const bool full = (scope == MENU_SCOPE_FULL);
-    #define IG_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
+    if (full && page == MENU_PAGE_NIGHT) return night_build_menu_items(out, out_max);
 
-    if (full) IG_PUT(((ig_menu_item_t){
+    int i = 0;
+    #define IG_PUT(it) do { if (i < out_max) out[i] = (it); i++; } while (0)
+    // LIVE(p): live-menu-only row on page p.  PREF(p): persistent row on page p
+    // that the Settings app's flattened PREFS list shows too.
+    #define LIVE(p) (full && page == (p))
+    #define PREF(p) (!full || page == (p))
+
+    // ================= ROOT =================
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
         "Display     ", IG_ITEM_SLIDER, ig_get_lcd_brightness_text,
         in_game_increase_lcd_brightness, in_game_decrease_lcd_brightness,
         in_game_increase_lcd_brightness, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
         "Buttons    ", IG_ITEM_SLIDER, ig_get_btn_brightness_text,
         in_game_increase_button_brightness, in_game_decrease_button_brightness,
         in_game_increase_button_brightness, IG_ACT_NONE }));
 
-    if (full) IG_PUT(((ig_menu_item_t){ "Save Game",       IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_game_no_hold, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Save State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_state, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Load State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_state, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Load Auto State", IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_auto_state, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Screenshot",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_screenshot, IG_ACT_NONE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Save Game",       IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_game_no_hold, IG_ACT_NONE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Save State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_save_state, IG_ACT_NONE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Load State",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_state, IG_ACT_NONE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Load Auto State", IG_ITEM_ACTION, NULL, NULL, NULL, in_game_load_auto_state, IG_ACT_NONE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Screenshot",      IG_ITEM_ACTION, NULL, NULL, NULL, in_game_screenshot, IG_ACT_NONE }));
 
-    if (full) IG_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
         "Turbo                 ", IG_ITEM_TOGGLE, ig_get_fast_forward_text,
         ig_toggle_fast_forward, ig_toggle_fast_forward, ig_toggle_fast_forward, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
         "Battery Saving   ", IG_ITEM_TOGGLE, ig_get_battery_save_text,
         ig_toggle_battery_save, ig_toggle_battery_save, ig_toggle_battery_save, IG_ACT_NONE }));
-    // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not when the game reads
-    // the accelerometer itself (GB: MBC7 carts). Live menu only, so the Settings
-    // app -- where no core is loaded -- never asks.
-    if (full && !g_core->uses_motion()) IG_PUT(((ig_menu_item_t){
-        "Tilt D-Pad          ", IG_ITEM_VALUE, ig_get_tilt_dpad_text,
-        ig_tilt_dpad_next, ig_tilt_dpad_prev, ig_tilt_dpad_next, IG_ACT_NONE }));
 
-    // --- Persistent emulation prefs (FULL + PREFS) ---
-    IG_PUT(((ig_menu_item_t){
-        "Auto Load State", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
-        ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE }));
-    // Idle Check-In: "Still playing?" prompt after GAME_CHECKIN_TIMEOUT_US idle, then auto-sleep after GAME_CHECKIN_SLEEP_US.
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Idle Check-In      ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
-        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
-    // Smart Sleep (universal): sleep when idle in a pocket (pointing down) or face down on a table.
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Smart Sleep       ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
-        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
-    // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Twist to Menu   ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
-        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
-#if ENABLE_CAMERA_GESTURE
-    // Tilt Left+A to SS (game only, so FULL + PREFS): portrait -> landscape-left + A = screenshot.
-    IG_PUT(((ig_menu_item_t){
-        "Tilt Left+A to SS", IG_ITEM_TOGGLE, ig_get_cam_screenshot_text,
-        ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, IG_ACT_NONE }));
-#endif
-    IG_PUT(((ig_menu_item_t){
-        "CRT         ", IG_ITEM_VALUE, ig_get_crt_mode_text,
-        ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
-    // GB only: the DMG colourisation palettes. Every other system draws its own
-    // colours. (IG_MENU_MAX is GB's count, the largest.)
-    if (g_emu_sys == EMU_SYS_GB) IG_PUT(((ig_menu_item_t){
-        "Color Palette     ", IG_ITEM_VALUE, ig_get_palette_text,
-        in_game_next_color_palette, in_game_prev_color_palette,
-        in_game_next_color_palette, IG_ACT_NONE }));
-    IG_PUT(((ig_menu_item_t){
-        "Wash Out ", IG_ITEM_SLIDER, ig_get_washout_text,
-        in_game_increase_washout, in_game_decrease_washout,
-        in_game_cycle_washout, IG_ACT_NONE }));
-
-    // --- Shared system rows: live menu only (the Settings app owns these) ---
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Night Mode        ", IG_ITEM_VALUE, ig_get_night_mode_text,
-        night_mode_next, night_mode_prev, night_mode_next, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Night Start         ", IG_ITEM_VALUE, ig_get_night_start_text,
-        night_start_inc, night_start_dec, night_start_inc, IG_ACT_NONE }));
-    if (full) IG_PUT(((ig_menu_item_t){
-        "Night End           ", IG_ITEM_VALUE, ig_get_night_end_text,
-        night_end_inc, night_end_dec, night_end_inc, IG_ACT_NONE }));
-    // Grouped with the Night rows here, but kept unconditional (FULL + PREFS) so
-    // it also shows under Settings > Game Settings — unlike the schedule rows
-    // above, which the Settings hub owns and are live-menu only. Warm-tint applies
-    // to the GBC image while the night profile is active (rides the night shift).
-    IG_PUT(((ig_menu_item_t){
-        "Night Warmth   ", IG_ITEM_SLIDER, ig_get_night_warmth_text,
-        night_warmth_inc, night_warmth_dec, night_warmth_inc, IG_ACT_NONE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "More Options ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_MORE }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Night ->",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_PAGE_NIGHT }));
 #if ENABLE_ESP
     // Live-menu only: the screen powers the ESP up/down and drives real connects,
     // so it has no meaning in the Settings app's offline PREFS slice. Sits directly
-    // above Time & Battery, the same slot it holds in every other menu.
-    if (full) IG_PUT(((ig_menu_item_t){
+    // above Time & Battery, as in the Settings hub (Music has it under Clear Queue).
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
         "Bluetooth ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_BLUETOOTH }));
 #endif
     // No "Sync Game Clock" row on purpose: gen2_clock_poll() keeps a Gen 2
     // game's clock on the system clock by itself, and a button for it read as
     // "you must do this every time you change the clock", which is the opposite
     // of what happens.
-    if (full) IG_PUT(((ig_menu_item_t){
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
         "Time & Battery ->", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_TIME_BATTERY }));
 
-    if (full) IG_PUT(((ig_menu_item_t){ "Exit Game & Save",   IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_SAVE }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Exit Game w/o Save", IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_EXIT_NOSAVE }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Restart Game",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_RESTART }));
-    if (full) IG_PUT(((ig_menu_item_t){ "Sleep",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_SLEEP }));
+    // One row instead of "Exit Game & Save" + "Exit Game w/o Save": L/R picks,
+    // A exits. Value right-aligned -- see ig_get_exit_game_text().
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){
+        "Exit Game       ", IG_ITEM_VALUE, ig_get_exit_game_text,
+        ig_toggle_exit_nosave, ig_toggle_exit_nosave, NULL, IG_ACT_EXIT_GAME }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Restart Game",      IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_RESTART }));
+    if (LIVE(MENU_PAGE_ROOT)) IG_PUT(((ig_menu_item_t){ "Sleep",        IG_ITEM_ACTION, NULL, NULL, NULL, NULL, IG_ACT_SLEEP }));
 
+    // ================= More Options -> =================
+    // Tilt D-Pad (this game only): OFF / L/R / L/R+U/D. Not when the game reads
+    // the accelerometer itself (GB: MBC7 carts). Live menu only, so the Settings
+    // app -- where no core is loaded -- never asks.
+    if (LIVE(MENU_PAGE_MORE) && !g_core->uses_motion()) IG_PUT(((ig_menu_item_t){
+        "Tilt D-Pad          ", IG_ITEM_VALUE, ig_get_tilt_dpad_text,
+        ig_tilt_dpad_next, ig_tilt_dpad_prev, ig_tilt_dpad_next, IG_ACT_NONE }));
+    if (PREF(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "Auto Load State", IG_ITEM_TOGGLE, ig_get_auto_load_state_text,
+        ig_toggle_auto_load_state, ig_toggle_auto_load_state, ig_toggle_auto_load_state, IG_ACT_NONE }));
+    // Idle Check-In: "Still playing?" prompt after GAME_CHECKIN_TIMEOUT_US idle, then auto-sleep after GAME_CHECKIN_SLEEP_US.
+    if (LIVE(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "Idle Check-In      ", IG_ITEM_TOGGLE, ig_get_idle_checkin_text,
+        ig_toggle_idle_checkin, ig_toggle_idle_checkin, ig_toggle_idle_checkin, IG_ACT_NONE }));
+
+    // Gestures: Smart Sleep, Twist to Menu, Tilt Left+A.
+    // Smart Sleep (universal): sleep when idle in a pocket (pointing down) or face down on a table.
+    if (LIVE(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "Smart Sleep       ", IG_ITEM_TOGGLE, ig_get_pocket_detect_text,
+        ig_toggle_pocket_detect, ig_toggle_pocket_detect, ig_toggle_pocket_detect, IG_ACT_NONE }));
+    // Twist to Menu (universal): a wrist-twist opens this menu (alt to SELECT+START).
+    if (LIVE(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "Twist to Menu   ", IG_ITEM_TOGGLE, ig_get_twistmenu_text,
+        ig_toggle_twistmenu, ig_toggle_twistmenu, ig_toggle_twistmenu, IG_ACT_NONE }));
+#if ENABLE_CAMERA_GESTURE
+    // Tilt Left+A to SS (game only, so FULL + PREFS): portrait -> landscape-left + A = screenshot.
+    if (PREF(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "Tilt Left+A to SS", IG_ITEM_TOGGLE, ig_get_cam_screenshot_text,
+        ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, ig_toggle_cam_screenshot, IG_ACT_NONE }));
+#endif
+
+    // Picture: CRT, Color Palette, Wash Out. None can reach the 85-87px toggle
+    // column above -- each value is too wide (worst cases, max 130px a row):
+    //   CRT + Wash Out share 61-62px ("Scanlines+BFI" 68px, "[||||||||||] 15/15" 66px)
+    //   Color Palette sits at 82px  ("13 | | | | | |" 48px, rows at exactly 130px)
+    if (PREF(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "CRT            ", IG_ITEM_VALUE, ig_get_crt_mode_text,
+        ig_cycle_crt_mode_next, ig_cycle_crt_mode_prev, ig_cycle_crt_mode_next, IG_ACT_NONE }));
+    // GB only: the DMG colourisation palettes. Every other system draws its own
+    // colours.
+    if (PREF(MENU_PAGE_MORE) && g_emu_sys == EMU_SYS_GB) IG_PUT(((ig_menu_item_t){
+        "Color Palette    ", IG_ITEM_VALUE, ig_get_palette_text,
+        in_game_next_color_palette, in_game_prev_color_palette,
+        in_game_next_color_palette, IG_ACT_NONE }));
+    if (PREF(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
+        "Wash Out  ", IG_ITEM_SLIDER, ig_get_washout_text,
+        in_game_increase_washout, in_game_decrease_washout,
+        in_game_cycle_washout, IG_ACT_NONE }));
+
+    #undef LIVE
+    #undef PREF
     #undef IG_PUT
     return i;
+}
+
+// Rebuild menu_items for `page` (the one buffer serves every page).
+static void ig_menu_build_page(menu_page_t page) {
+    menu_count = (uint8_t)ig_build_menu_items(menu_items, IG_MENU_MAX, MENU_SCOPE_FULL, page);
 }
 
 static bool ig_menu_items_init_heap(void) {
     menu_items = (ig_menu_item_t *)malloc(IG_MENU_MAX * sizeof(*menu_items));
     if (!menu_items) { menu_count = 0; return false; }
-    menu_count = (uint8_t)ig_build_menu_items(menu_items, IG_MENU_MAX, MENU_SCOPE_FULL);
+    ig_menu_build_page(MENU_PAGE_ROOT);
 
     // The row count is not fixed any more -- "Sync Game Clock" only exists on a
     // Gen 2 cart, and the Bluetooth row is build-gated -- while ig_selected and
@@ -1037,16 +1180,31 @@ void in_game_menu() {
     (void)hint_bar;
 
     ig_menu_items_init_heap();
+    ig_exit_nosave = false;   // Exit Game always opens on "Save"
 
-    draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
-    ig_update_hints(&menu_items[ig_selected], hint_left, hint_right);
+    // Which page is showing. ig_selected / ig_page_start (statics, kept across
+    // opens) are the ROOT cursor; a sub-page gets a fresh cursor of its own, and
+    // the root cursor stays on the "... ->" row that opened it, so B lands back
+    // there. `sel` / `pg` point at whichever cursor is live.
+    menu_page_t cur_page = MENU_PAGE_ROOT;
+    uint8_t sub_sel = 0, sub_pg = 0;
+    uint8_t *sel = &ig_selected, *pg = &ig_page_start;
+
+    draw_in_game_options_list(list, menu_items, menu_count, *sel, *pg);
+    ig_update_hints(&menu_items[*sel], hint_left, hint_right, false);
 
     ig_menu_action_t requested_action = IG_ACT_NONE;
 
     // Buttons (active-low levels)
     bool up = true, down = true, left = true, right = true, a = true, b = true, select_btn = true, start = true;
     bool prev_up = true, prev_down = true, prev_left = true, prev_right = true;
+    menu_nav_hold_t nav_hold = {0};
     bool prev_a = true, prev_b = true, prev_start = true, prev_select = true;
+
+    // B closes the menu on its LEVEL (as it always has) but only while armed:
+    // backing out of a sub-page disarms it until B is released, otherwise the
+    // same hold that left the page would close the whole menu.
+    bool b_armed = true;
 
     // LVGL tick baseline (prevents huge first dt)
     static uint64_t last_lvgl_tick = 0;
@@ -1082,18 +1240,29 @@ void in_game_menu() {
             start = gpio_read(IOX_B_START);
         }
 
-        // Exit menu on B or power switch out or low power shutdown
-        if (!b || !gpio_read(GPIO_SW_OUT) || low_power_shutdown || g_request_exit_menu) {
-            // while(!b && gpio_read(GPIO_SW_OUT) && !low_power_shutdown) {
-            //     if (!iox_nint) {
-            //         read_io_expander_states(0);
-            //         b = gpio_read(IOX_B_B);
-            //     }
-            //     watchdog_update();
-            //     tight_loop_contents();
-            // }
+        // Exit menu on power switch out, low power shutdown, or an action that
+        // asked to close (Save Game, Screenshot).
+        if (!gpio_read(GPIO_SW_OUT) || low_power_shutdown || g_request_exit_menu) {
             sleep_ms(10);
             break;
+        }
+
+        // B: step back out of a sub-page to the row that opened it, or close
+        // the menu from the root.
+        if (b) b_armed = true;
+        bool back_edge = false;
+        if (!b && b_armed) {
+            if (cur_page == MENU_PAGE_ROOT) {
+                sleep_ms(10);
+                break;
+            }
+            cur_page = MENU_PAGE_ROOT;
+            ig_menu_build_page(MENU_PAGE_ROOT);
+            sel = &ig_selected;
+            pg  = &ig_page_start;
+            b_armed = false;
+            back_edge = true;
+            nav_hold.dir = 0;
         }
 
         // ============================================================
@@ -1103,38 +1272,22 @@ void in_game_menu() {
         bool down_edge  = pressed_edge(prev_down, down);
         bool left_edge  = pressed_edge(prev_left, left);
         bool right_edge = pressed_edge(prev_right, right);
-        bool a_edge     = pressed_edge(prev_a, a);
+        bool a_edge     = pressed_edge(prev_a, a) && !back_edge;
 
-        // Move selection (with wrap)
-        if (up_edge && menu_count > 0) {
-            if (ig_selected == 0) ig_selected = menu_count - 1;
-            else ig_selected--;
-
-            // ensure ig_selected is visible
-            if (ig_selected < ig_page_start) {
-                ig_page_start = ig_selected;
-            } else if (ig_selected >= ig_page_start + IG_VISIBLE_ITEMS) {
-                ig_page_start = ig_selected - (IG_VISIBLE_ITEMS - 1);
-            }
-        }
-
-        if (down_edge && menu_count > 0) {
-            if (ig_selected >= (menu_count - 1)) ig_selected = 0;
-            else ig_selected++;
-
-            // ensure ig_selected is visible
-            if (ig_selected < ig_page_start) {
-                ig_page_start = ig_selected;
-            } else if (ig_selected >= ig_page_start + IG_VISIBLE_ITEMS) {
-                ig_page_start = ig_selected - (IG_VISIBLE_ITEMS - 1);
-            }
+        // Move selection: a press wraps, holding repeats (stops at the ends).
+        // Page swaps and back-outs clear `nav_hold`, so a held direction never
+        // carries into the new page.
+        int nsel = menu_nav_next(&nav_hold, *sel, menu_count, up_edge, down_edge, up, down);
+        bool nav_moved = (nsel != *sel);
+        if (nav_moved) {
+            *sel = (uint8_t)nsel;
+            *pg  = (uint8_t)menu_nav_page(nsel, *pg);
         }
         int max_page_start = (menu_count > IG_VISIBLE_ITEMS) ? (menu_count - IG_VISIBLE_ITEMS) : 0;
-        if (ig_page_start > max_page_start) ig_page_start = max_page_start;
-        if (ig_page_start < 0) ig_page_start = 0;
+        if (*pg > max_page_start) *pg = (uint8_t)max_page_start;
 
 
-        ig_menu_item_t *it = &menu_items[ig_selected];
+        ig_menu_item_t *it = &menu_items[*sel];
 
         // Adjust current item
         if (left_edge && it->dec)  it->dec();
@@ -1142,17 +1295,27 @@ void in_game_menu() {
 
         // A action
         if (a_edge) {
-            if (it->type == IG_ITEM_ACTION) {
+            menu_page_t open_page = menu_page_for_action(it->action);
+            if (open_page != MENU_PAGE_ROOT) {
+                // "... ->": swap this list over to the sub-page.
+                cur_page = open_page;
+                ig_menu_build_page(open_page);
+                sub_sel = 0;
+                sub_pg  = 0;
+                sel = &sub_sel;
+                pg  = &sub_pg;
+                it  = &menu_items[*sel];
+                nav_hold.dir = 0;
+            } else if (it->action == IG_ACT_EXIT_GAME) {
+                requested_action = ig_exit_nosave ? IG_ACT_EXIT_NOSAVE : IG_ACT_EXIT_SAVE;
+                break;
+            } else if (it->type == IG_ITEM_ACTION) {
                 if (it->action == IG_ACT_TIME_BATTERY) {
                     // Inline sub-screen: reuses the same list + bars, returns here.
                     run_settings_screen(list, hint_left, hint_right, IG_MENU_ACCENT);
-                    draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
-                    ig_update_hints(it, hint_left, hint_right);
 #if ENABLE_ESP
                 } else if (it->action == IG_ACT_BLUETOOTH) {
                     run_bt_screen(list, hint_left, hint_right, IG_MENU_ACCENT);
-                    draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
-                    ig_update_hints(it, hint_left, hint_right);
 #endif
                 } else if (it->action != IG_ACT_NONE) {
                     requested_action = it->action;
@@ -1166,9 +1329,10 @@ void in_game_menu() {
         }
 
         // Redraw only if something changed
-        if (up_edge || down_edge || left_edge || right_edge || a_edge) {
-            draw_in_game_options_list(list, menu_items, menu_count, ig_selected, ig_page_start);
-            ig_update_hints(it, hint_left, hint_right);
+        if (nav_moved || left_edge || right_edge || a_edge || back_edge) {
+            it = &menu_items[*sel];
+            draw_in_game_options_list(list, menu_items, menu_count, *sel, *pg);
+            ig_update_hints(it, hint_left, hint_right, cur_page != MENU_PAGE_ROOT);
         }
 
         // Save states for edge detection
