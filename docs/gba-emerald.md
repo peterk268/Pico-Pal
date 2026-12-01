@@ -5406,3 +5406,45 @@ run 55: ~17.5), 58.6-59.3 fps, `tears 0`, `missed lines 0`, `c1 gap` 66-80
 µs. The slow frames left are core0's at map edges: avg 23-24 ms, of which
 `native` ~11 ms (16k XIP misses), `bios` ~4 ms, `apu` 2.3-3.4 ms; the worst
 (34-36 ms) are `native` 23-26 ms with 29-31k misses.
+
+## 25. Run 58 (2026-12-01): the BIOS copies and decompressors
+The user, after run 57: "nice lets do it" (the next item, the BIOS).
+
+### What the BIOS moves (gba_host, a scratch SWI log)
+- The Fly arrival in Rustboro: ~115 KB through the BIOS in ~30 frames -- LZ77
+  ROM→EWRAM 31.6 KB (2 calls), CpuSet fills to EWRAM 22.7 KB, CpuFastSet fills
+  21 KB, the game's 1 KB CpuSet to OAM every frame, CpuSet ROM→EWRAM 8.2 KB.
+  The Mauville Pokémon Center exit: ~100 KB, the same mix.
+- Every unit went through `gba_read8` / `gba_write16` (a call and a region
+  switch; from flash, via a veneer, on the device).
+- Run 57's device log puts the BIOS at ~4 ms of a 23-24 ms slow frame, most of
+  it XIP misses (EWRAM pages in PSRAM): the fast path can't remove those. The
+  worst frames (34-36 ms) are `native` 23-26 ms / ~30k misses, not the BIOS.
+
+### Run 58 (`build/gba_run58`)
+- `gba_bios.c`: LZ77 / RL read their stream and write their output, and
+  CpuSet / CpuFastSet copy and fill, through pointers wherever the address is
+  plain memory -- ROM past the GPIO bytes inside the stored ROM, EWRAM, IWRAM
+  -- a span at a time (to a ROM chunk's end, an EWRAM page's, the IWRAM
+  mirror's). Same values, same order, same units (halfwords at the same even
+  addresses; odd destinations byte by byte; CpuSet unit by unit ascending, so
+  an overlap copies as before). Video memory, I/O, the save chip, open bus and
+  a chunk's fill keep the old path; a CpuSet whose end isn't plain memory (the
+  OAM copy) runs the old loop throughout -- a first cut looked a span up per
+  unit there and made CpuSet 10% slower on the host.
+- **Bit-exact:** whole-machine state hashes (RAM, VRAM, I/O, save chip, CPU,
+  APU) identical to HEAD's core on boot (every frame), new game (293 over
+  17.6k frames), the wild battle (deferred and not), the Mauville walk, the
+  Rustboro Fly (`.pp` image and interpreter), the user's battle. (Compare such
+  runs back to back: a baseline recorded earlier in the day didn't match its
+  own binary later -- the inputs' conditions had changed.)
+- **Host time** (a ratio only; the device's cost is mostly PSRAM misses):
+  LZ77 to RAM 1.7×, CpuFastSet 3.7-5.5×, CpuSet ~1.0-1.1× (its volume is the
+  OAM copy). Estimated on the device: ~5 ms of BIOS compute at a Fly arrival
+  down to ~1 ms; the misses stay.
+- Core0 code in flash, so the code slice is unchanged (44,480 B);
+  `core1_flash_check.py` PASS.
+
+**On hardware, check:** Fly arrivals and room exits: the `[GBA] worst` /
+`slow frames` lines' `bios` share (run 57: ~4 ms in slow frames, up to 15-22 ms
+in an arrival frame) and `underruns` in those windows.
