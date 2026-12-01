@@ -527,6 +527,16 @@ static void frame_prof_line(uint64_t instr_before, uint64_t frame_ns) {
 		       fp_dma_big_src, fp_dma_big_dst, fp_dma_big_ctl & 3, (fp_dma_big_ctl >> 4) & 1, (fp_dma_big_ctl >> 8) & 3,
 		       (fp_dma_big_ctl >> 12) & 3);
 	fp_dma_units = fp_dma_n = fp_dma_big = 0;
+	if (c.xip) {   /* GBA_HOST_XIP: the modelled cache under native code (gba_rec_uc.c) */
+		static const char *const xn[8] = { "code", "blob", "hash", "img", "romP", "romF", "ew", "fill" };
+		uint64_t m = 0;
+		for (int k = 0; k < 8; ++k) m += c.xmiss[k] - last.xmiss[k];
+		printf(" | xip %llu/%llu", (unsigned long long) m, (unsigned long long) (c.xacc - last.xacc));
+		for (int k = 0; k < 8; ++k)
+			if (c.xmiss[k] != last.xmiss[k]) printf(" %s %llu", xn[k], (unsigned long long) (c.xmiss[k] - last.xmiss[k]));
+		printf(" wmiss %llu wb %llu foot %llu", (unsigned long long) (c.xwmiss - last.xwmiss), (unsigned long long) (c.xwb - last.xwb),
+		       (unsigned long long) (c.xfoot - last.xfoot));
+	}
 	printf("\n");
 	last = c;
 	idle_last = g->idle_skips;

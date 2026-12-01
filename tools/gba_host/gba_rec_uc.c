@@ -443,6 +443,293 @@ static void m33_count_hook(uc_engine *u, uint64_t addr, uint32_t size, void *use
 	++m33_count;
 }
 
+/* GBA_HOST_XIP=LAYOUT[:N]: the device's XIP cache (16 KB, 2-way, 8-byte
+ * lines, LRU; write-allocate, write-back for PSRAM) under native code, which
+ * is what the device's "native" bucket's misses are. LAYOUT = where the ROM's
+ * chunks 0-F are, as the device's load log prints it (P/X = PSRAM, C/F =
+ * flash, . = none); N = EWRAM pages in SRAM (the first N of gba_ewram_hot,
+ * default 3). Code, helpers and the dispatch hash are flash (the image's
+ * slot); the gba_t, context, VRAM and the host stack are SRAM. Only the M33
+ * code Unicorn runs is modelled: the C runtime between native runs evicts
+ * lines too on the device, so these are a floor. Per frame in
+ * GBA_HOST_FRAME_PROF's line; GBA_HOST_XIP_TOP=FROM,TO: the misses of frames
+ * FROM..TO by code (guest function) / ROM page / EWRAM page at the end. */
+enum { XC_CODE, XC_BLOB, XC_HASH, XC_IMG, XC_ROMP, XC_ROMF, XC_EW, XC_FILL, XC_N };
+#define XIP_SETS 1024u
+static uint32_t xip_tag[XIP_SETS][2];   /* (device address >> 3) + 1, 0 = empty */
+static uint8_t xip_dirty[XIP_SETS][2], xip_lru[XIP_SETS];   /* lru = the way to evict next */
+static uint64_t xip_acc, xip_miss[XC_N], xip_wmiss, xip_wb;
+static int xip_on, xip_top_on;
+static unsigned long xip_top_from, xip_top_to;
+static uint32_t xip_rom_dev[16];   /* device address of chunk c's first byte; 0 = SRAM (never) */
+static uint32_t xip_rom_host[16], xip_rom_len[16];
+static uint32_t xip_ew_dev[GBA_EWRAM_PAGES];   /* 0 = SRAM */
+static uint32_t xip_ew_host[GBA_EWRAM_PAGES];
+static uint32_t xip_last_line;   /* the last code line fetched (a straight run hits it) */
+/* GBA_HOST_XIP_TOP: misses by host code 64-byte block, ROM 4 KB page, EWRAM page */
+#define XT_CODE_N (1u << 17)   /* 8 MB of image / 64 */
+static uint32_t *xt_code, xt_rom[16 * 256], xt_ew[GBA_EWRAM_PAGES];
+static uint32_t xt_hash, xt_blob;
+static gba_t *xip_g;
+
+/* GBA_HOST_XIP_PIN=N,F[,blob]: at frame F pin the N image lines (any, or
+ * the helper blob's only) that missed most so far, one per set at most, in
+ * the way the hardware picks for the address (bit 13: xip_cache.h "selected
+ * by address modulo XIP_CACHE_SIZE"); a pinned way never misses or evicts */
+static uint32_t *xip_line_miss;   /* per image line (image offset >> 3) */
+static uint8_t xip_pinned[XIP_SETS];   /* way + 1 pinned, 0 = none */
+static uint32_t xip_pin_n, xip_pin_frame, xip_pin_done, xip_pin_blob_only;
+
+/* the image lines touched this frame (distinct): the frame's flash footprint */
+static uint32_t *xip_stamp, xip_foot;
+static void xip_touch(uint32_t dev, int cat, int write, uint32_t host_for_top) {
+	const uint32_t line = (dev >> 3) + 1u, set = (dev >> 3) & (XIP_SETS - 1u);
+	++xip_acc;
+	if (xip_stamp && dev >= rt.pp->base && dev - rt.pp->base < rt.pp->total_size) {
+		uint32_t *st = &xip_stamp[(dev - rt.pp->base) >> 3];
+		if (*st != xip_g->frame + 1u) { *st = xip_g->frame + 1u; ++xip_foot; }
+	}
+	int w = xip_tag[set][0] == line ? 0 : xip_tag[set][1] == line ? 1 : -1;
+	if (w < 0) {
+		w = xip_lru[set];
+		if (xip_pinned[set]) w = 2 - xip_pinned[set];   /* the other way */
+		if (xip_line_miss && dev >= rt.pp->base && dev - rt.pp->base < rt.pp->total_size) ++xip_line_miss[(dev - rt.pp->base) >> 3];
+		if (xip_dirty[set][w]) ++xip_wb;
+		xip_tag[set][w] = line;
+		xip_dirty[set][w] = 0;
+		++xip_miss[cat];
+		if (write) ++xip_wmiss;
+		if (xip_top_on && xip_g->frame >= xip_top_from && xip_g->frame <= xip_top_to) {
+			switch (cat) {
+			case XC_CODE: if (xt_code) ++xt_code[((host_for_top - GBA_PP_BASE) >> 6) & (XT_CODE_N - 1u)]; break;
+			case XC_BLOB: ++xt_blob; break;
+			case XC_HASH: ++xt_hash; break;
+			case XC_ROMP: case XC_ROMF: ++xt_rom[(host_for_top >> 12) & (16u * 256u - 1u)]; break;
+			case XC_EW: ++xt_ew[host_for_top & 63u]; break;
+			default: break;
+			}
+		}
+	}
+	xip_lru[set] = (uint8_t) (w ^ 1);
+	if (write) xip_dirty[set][w] = 1;
+}
+
+static int xip_img_cat(uint32_t a) {
+	const gba_pp_hdr_t *pp = rt.pp;
+	const uint32_t off = a - pp->base;
+	if (off >= pp->blob_off && off < pp->blob_off + pp->blob_len) return XC_BLOB;
+	if (off >= pp->code_off && off < pp->code_off + pp->code_len) return XC_CODE;
+	if (off >= pp->disp_off && off < pp->disp_off + pp->disp_slots * 8u) return XC_HASH;
+	return XC_IMG;
+}
+
+static int xip_pin_cmp_v(const void *x, const void *y) {
+	uint32_t a = xip_line_miss[*(const uint32_t *) x], b = xip_line_miss[*(const uint32_t *) y];
+	return a < b ? 1 : a > b ? -1 : 0;
+}
+static void xip_do_pin(void) {
+	const gba_pp_hdr_t *pp = rt.pp;
+	const uint32_t nl = pp->total_size >> 3;
+	uint32_t *idx = malloc(nl * 4), n = 0;
+	for (uint32_t i = 0; i < nl; ++i) {
+		if (!xip_line_miss[i]) continue;
+		if (xip_pin_blob_only && xip_img_cat(pp->base + i * 8u) != XC_BLOB) continue;
+		idx[n++] = i;
+	}
+	qsort(idx, n, 4, xip_pin_cmp_v);
+	uint32_t pinned = 0, bytes_blob = 0;
+	uint64_t covered = 0, total = 0;
+	for (uint32_t i = 0; i < nl; ++i) total += xip_line_miss[i];
+	for (uint32_t k = 0; k < n && pinned < xip_pin_n; ++k) {
+		const uint32_t dev = pp->base + idx[k] * 8u, set = (dev >> 3) & (XIP_SETS - 1u), way = (dev >> 13) & 1u;
+		if (xip_pinned[set]) continue;
+		xip_pinned[set] = (uint8_t) (way + 1u);
+		xip_tag[set][way] = (dev >> 3) + 1u;
+		if (xip_dirty[set][way]) ++xip_wb;
+		xip_dirty[set][way] = 0;
+		covered += xip_line_miss[idx[k]];
+		if (xip_img_cat(dev) == XC_BLOB) bytes_blob += 8;
+		++pinned;
+	}
+	fprintf(stderr, "xip pin at frame %u: %u lines (%u B of them helpers), %.1f%% of the image's misses so far\n",
+	        xip_pin_frame, pinned, bytes_blob, total ? 100.0 * (double) covered / (double) total : 0.0);
+	free(idx);
+	xip_pin_done = 1;
+}
+
+static void xip_code_hook(uc_engine *u, uint64_t addr, uint32_t size, void *user) {
+	(void) u; (void) user;
+	if (xip_pin_n && !xip_pin_done && xip_g->frame >= xip_pin_frame) xip_do_pin();
+	const uint32_t a = (uint32_t) addr, last = (a + size - 1u) >> 3;
+	for (uint32_t l = a >> 3; l <= last; ++l) {
+		if (l == xip_last_line) continue;
+		xip_last_line = l;
+		xip_touch(l << 3, xip_img_cat(l << 3), 0, l << 3);
+	}
+}
+
+static void xip_mem_hook(uc_engine *u, uc_mem_type type, uint64_t addr, int size, int64_t value, void *user) {
+	(void) u; (void) value; (void) user;
+	const uint32_t a = (uint32_t) addr, write = type == UC_MEM_WRITE;
+	for (uint32_t l = a >> 3; l <= (a + (uint32_t) size - 1u) >> 3; ++l) {
+		const uint32_t h = l << 3;
+		if (h >= rt.pp->base && h - rt.pp->base < rt.pp->total_size) {
+			xip_touch(h, xip_img_cat(h), 0, h);
+		} else if (h >= ROMV_ADDR && h < ZERO_ADDR) {
+			for (int c = 0; c < 16; ++c) {
+				if (xip_rom_len[c] && h >= xip_rom_host[c] && h - xip_rom_host[c] < xip_rom_len[c]) {
+					const uint32_t dev = xip_rom_dev[c] + (h - xip_rom_host[c]);
+					xip_touch(dev, (dev >> 24) == 0x11 ? XC_ROMP : XC_ROMF, (int) write,
+					          ((uint32_t) c << 20 | (h - xip_rom_host[c])) );
+					break;
+				}
+			}
+		} else if (h >= ZERO_ADDR && h < ZERO_ADDR + 0x00200000u) {
+			xip_touch(0x11700000u + (h - ZERO_ADDR), XC_FILL, (int) write, 0);
+		} else if (h >= EW_ADDR && h < EW_ADDR + GBA_EWRAM_SIZE) {
+			for (int i = 0; i < GBA_EWRAM_PAGES; ++i) {
+				if (h - xip_ew_host[i] < GBA_EWRAM_PAGE) {
+					if (xip_ew_dev[i]) xip_touch(xip_ew_dev[i] + (h - xip_ew_host[i]), XC_EW, (int) write, (uint32_t) i);
+					break;
+				}
+			}
+		}
+	}
+}
+
+static int xt_cmp_idx(const void *x, const void *y, const uint32_t *v) {
+	uint32_t a = v[*(const uint32_t *) x], b = v[*(const uint32_t *) y];
+	return a < b ? 1 : a > b ? -1 : 0;
+}
+static const uint32_t *xt_sort_v;
+static int xt_cmp(const void *x, const void *y) { return xt_cmp_idx(x, y, xt_sort_v); }
+
+/* the guest entry point (dispatch hash key) whose code starts at or before host h */
+static uint32_t *xr_host, *xr_pc, xr_n;
+static int xr_cmp(const void *x, const void *y) {
+	uint32_t a = xr_host[*(const uint32_t *) x], b = xr_host[*(const uint32_t *) y];
+	return a < b ? -1 : a > b;
+}
+static void xr_build(void) {
+	const gba_pp_hdr_t *pp = rt.pp;
+	const uint32_t *t = (const uint32_t *) (const void *) (rt_img + pp->disp_off);
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < pp->disp_slots; ++i) if (t[2 * i] && t[2 * i + 1]) ++n;
+	uint32_t *idx = malloc(n * 4), *hh = malloc(n * 4), *pc = malloc(n * 4);
+	xr_host = malloc(n * 4);
+	xr_pc = malloc(n * 4);
+	n = 0;
+	for (uint32_t i = 0; i < pp->disp_slots; ++i) {
+		if (!t[2 * i] || !t[2 * i + 1]) continue;
+		hh[n] = t[2 * i + 1] & ~1u;
+		pc[n] = t[2 * i] & ~GBA_PP_CKPT_ONLY;
+		idx[n] = n;
+		++n;
+	}
+	uint32_t *sv = xr_host;
+	xr_host = hh;
+	qsort(idx, n, 4, xr_cmp);
+	for (uint32_t i = 0; i < n; ++i) { sv[i] = hh[idx[i]]; xr_pc[i] = pc[idx[i]]; }
+	xr_host = sv;
+	xr_n = n;
+	free(idx); free(hh); free(pc);
+}
+static uint32_t xr_guest(uint32_t h) {
+	uint32_t lo = 0, hi = xr_n;
+	while (hi - lo > 1) {
+		uint32_t m = (lo + hi) / 2;
+		if (xr_host[m] <= h) lo = m; else hi = m;
+	}
+	return xr_n && xr_host[lo] <= h ? xr_pc[lo] : 0;
+}
+
+static void xip_top_report(void) {
+	if (!xip_top_on) return;
+	printf("xip misses, frames %lu-%lu: blob %u, hash %u\n", xip_top_from, xip_top_to, xt_blob, xt_hash);
+	/* code: by guest entry point (summed over its 64-byte blocks) */
+	xr_build();
+	enum { NE = 1 << 16 };
+	static uint32_t epc[NE], en[NE];
+	uint32_t ne = 0;
+	uint64_t code_total = 0;
+	for (uint32_t b = 0; xt_code && b < XT_CODE_N; ++b) {
+		if (!xt_code[b]) continue;
+		code_total += xt_code[b];
+		uint32_t pc = xr_guest(GBA_PP_BASE + (b << 6));
+		uint32_t i;
+		for (i = 0; i < ne && epc[i] != pc; ++i) {}
+		if (i == ne && ne < NE) { epc[ne] = pc; en[ne] = 0; ++ne; }
+		if (i < NE) en[i] += xt_code[b];
+	}
+	static uint32_t idx[NE];
+	for (uint32_t i = 0; i < ne; ++i) idx[i] = i;
+	xt_sort_v = en;
+	qsort(idx, ne, 4, xt_cmp);
+	printf("  code %llu in %u entry points; top:\n", (unsigned long long) code_total, ne);
+	for (uint32_t i = 0; i < ne && i < 60; ++i) printf("  code %08x %u\n", epc[idx[i]], en[idx[i]]);
+	static uint32_t ridx[16 * 256];
+	for (uint32_t i = 0; i < 16 * 256; ++i) ridx[i] = i;
+	xt_sort_v = xt_rom;
+	qsort(ridx, 16 * 256, 4, xt_cmp);
+	for (uint32_t i = 0; i < 30 && xt_rom[ridx[i]]; ++i)
+		printf("  rom %08x %c %u\n", 0x08000000u + (ridx[i] << 12), (xip_rom_dev[ridx[i] >> 8] >> 24) == 0x11 ? 'P' : 'F', xt_rom[ridx[i]]);
+	for (int i = 0; i < GBA_EWRAM_PAGES; ++i) if (xt_ew[i]) printf("  ew page %2d (%08x) %u\n", i, 0x02000000u + (uint32_t) i * GBA_EWRAM_PAGE, xt_ew[i]);
+}
+
+/* gba_rt_init has run: the device addresses, and the hooks */
+static void xip_setup(gba_t *g, const gba_pp_hdr_t *pp, const gba_rom_map_t *map, const uint32_t rom_view[16],
+                      const uint32_t ew_host[GBA_EWRAM_PAGES]) {
+	const char *spec = getenv("GBA_HOST_XIP");
+	if (!spec) return;
+	char lay[17] = "PPPPPXCCCC.PCCX.";
+	int n_sram = 3;
+	if (strlen(spec) >= 16) { memcpy(lay, spec, 16); if (spec[16] == ':') n_sram = atoi(spec + 17); }
+	static const uint8_t hot[GBA_EWRAM_PAGES] = {
+		33, 55, 32,  2,  3, 59, 36,  0, 58,  1, 15, 56, 57, 38, 16, 60,
+		37,  4, 34,  7, 50,  5,  6, 28,  8,  9, 14, 10, 39, 40, 48, 47,
+		46, 45, 44, 43, 42, 41, 49, 51, 12, 11, 17, 22, 18, 13, 54, 53,
+		52, 20, 19, 21, 29, 35, 63, 62, 61, 31, 30, 27, 26, 25, 24, 23,
+	};   /* gba_core.h gba_ewram_hot */
+	/* PSRAM: the 1.75 MB explicit heap first, then the main pool (the
+	 * allocators' own placement isn't modelled: only the low 13 bits matter
+	 * to the cache's sets) */
+	uint32_t psram = 0x11000040u, flash = (pp->base + pp->total_size + 0xFFFFu) & ~0xFFFFu;
+	for (int k = 0; k < GBA_EWRAM_PAGES; ++k) {
+		const int i = hot[k];
+		xip_ew_host[i] = ew_host[i];
+		if (k < n_sram) xip_ew_dev[i] = 0;
+		else { xip_ew_dev[i] = psram; psram += GBA_EWRAM_PAGE + 16u; }
+	}
+	for (int c = 0; c < 16; ++c) {
+		xip_rom_host[c] = rom_view[c];
+		xip_rom_len[c] = map->len[c];
+		if (!map->len[c]) continue;
+		if (lay[c] == 'P' || lay[c] == 'X') { xip_rom_dev[c] = psram; psram += (map->len[c] + 0x47u) & ~7u; }
+		else { xip_rom_dev[c] = flash; flash += (map->len[c] + 0xFFFFu) & ~0xFFFFu; }
+	}
+	xip_g = g;
+	xip_on = 1;
+	xip_stamp = calloc(pp->total_size >> 3, 4);
+	const char *pin = getenv("GBA_HOST_XIP_PIN");
+	if (pin && sscanf(pin, "%u,%u", &xip_pin_n, &xip_pin_frame) == 2) {
+		xip_pin_blob_only = strstr(pin, "blob") != NULL;
+		xip_line_miss = calloc(pp->total_size >> 3, 4);
+	}
+	const char *top = getenv("GBA_HOST_XIP_TOP");
+	if (top && sscanf(top, "%lu,%lu", &xip_top_from, &xip_top_to) == 2) {
+		xip_top_on = 1;
+		xt_code = calloc(XT_CODE_N, 4);
+	}
+	uc_hook hh;
+	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) xip_code_hook, NULL, pp->base, pp->base + pp->total_size - 1u);
+	uc_hook_add(uc, &hh, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void *) xip_mem_hook, NULL, pp->base,
+	            pp->base + pp->total_size - 1u);
+	uc_hook_add(uc, &hh, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void *) xip_mem_hook, NULL, ROMV_ADDR, 0x681FFFFFu);
+	uc_hook_add(uc, &hh, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void *) xip_mem_hook, NULL, EW_ADDR,
+	            EW_ADDR + GBA_EWRAM_SIZE - 1u);
+	fprintf(stderr, "xip model: chunks %s, EWRAM %d pages in SRAM\n", lay, n_sram);
+}
+
 static uint64_t uc_ns;   /* host time inside Unicorn (GBA_HOST_FRAME_PROF: the rest is the C runtime) */
 static uint64_t uc_now_ns(void) {
 	struct timespec ts;
@@ -560,6 +847,7 @@ static int rt_setup(gba_t *g, const uint8_t *rom, uint32_t rom_size, const uint8
 	fprintf(stderr, "rt: ROM stored as %u KB in chunks of whole 64 KB pages (flat %u KB), zero page %u KB, "
 	        "0xFF page %u KB\n", packed / 1024, rom_size / 1024, zero_len / 1024, need_ff ? GBA_RT_ROM_PAGE / 1024 : 0);
 	gba_rt_init(&rt, g, rt_img, rt_ctx, &a, uc_exec);
+	xip_setup(g, pp, &map, a.rom_chunk, a.ewram);
 	uc_hook hh;
 	uint32_t trap = gba_rt_entry(pp, rt_img, GBA_RT_SLOW_TRAP);
 	uc_hook_add(uc, &hh, UC_HOOK_CODE, (void *) slow_hook, NULL, trap, trap);
@@ -578,6 +866,12 @@ void gba_rec_uc_counts(gba_rec_uc_counts_t *c) {
 	c->slow = rt.st.slow;
 	c->m33 = m33_count;
 	c->uc_ns = uc_ns;
+	c->xip = xip_on;
+	c->xacc = xip_acc;
+	memcpy(c->xmiss, xip_miss, sizeof c->xmiss);
+	c->xwmiss = xip_wmiss;
+	c->xwb = xip_wb;
+	c->xfoot = xip_foot;
 }
 
 static int open_unicorn(void) {
@@ -788,6 +1082,7 @@ void gba_rec_uc_report(void) {
 		       (unsigned long long) rt.st.exits[REC_EX_SWI], (unsigned long long) rt.st.slow,
 		       (unsigned long long) rt.st.tpeek);
 		for (int i = 0; i < rt.n_miss; ++i) printf("  recipe miss %08x x%u\n", rt.miss_pc[i], rt.miss_n[i]);
+		xip_top_report();
 		if (getenv("GBA_RT_SLOW_HIST")) {
 			static const char *ops[] = { "ld8", "ld16r", "lds8", "lds16", "ld32r", "ld32a", "st8", "st16", "st32",
 			                             "swi", "push", "pop", "poppc" };
