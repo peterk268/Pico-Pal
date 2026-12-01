@@ -23,6 +23,7 @@ void harness_setup(const uint8_t *snap) {
 	memcpy(G.pal, snap + SNAP_PAL, GBA_PAL_SIZE);
 	memcpy(vram, snap + SNAP_VRAM, GBA_VRAM_SIZE);
 	memcpy(G.oam, snap + SNAP_OAM, GBA_OAM_SIZE);
+	gba_ppu_oam_touch();   /* (a new OAM: gba.h) */
 	G.vram = vram;
 	for (int y = 0; y < GBA_H; ++y) fb_rows[y] = fb + y * GBA_W;
 	G.frame_rows = fb_rows;

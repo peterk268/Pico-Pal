@@ -310,7 +310,9 @@ void GBA_HOT(gba_timers_advance)(gba_t *g, uint32_t cycles) {
  * next timer event, so no overflow can be due mid-slice and the next sync
  * lands on the same state. 0 = use the full read: a count-up timer, or an
  * overflow the full path must process. */
-int GBA_HOT(gba_timer_peek)(const gba_t *g, int i, int32_t budget, uint16_t *out) {
+/* (In flash: core0 only, 0 calls a frame in the field, ~110 at a map load:
+ * its room in the code slice went to core1's PPU, run 57) */
+int __attribute__((noinline)) gba_timer_peek(const gba_t *g, int i, int32_t budget, uint16_t *out) {
 	const gba_timer_t *t = &g->timer[i];
 	if (!(t->cnt & 0x80)) {
 		*out = (uint16_t) t->counter;
@@ -635,6 +637,7 @@ void __attribute__((noinline)) gba_ppu_sync(gba_t *g) {
 	if (d->vblank) {   /* the back copies are current from VBlank on */
 		memcpy(g->pal, d->pal_back, GBA_PAL_SIZE);
 		memcpy(g->oam, d->oam_back, GBA_OAM_SIZE);
+		gba_ppu_oam_touch();
 	}
 	for (uint32_t i = 0; i < d->log_n; ++i) {
 		uint32_t a = d->log_a[i], off = a & 0x1FFFF;
@@ -669,6 +672,7 @@ void GBA_HOT(gba_video_write)(gba_t *g, uint32_t region, uint32_t off, uint32_t 
 	if (!d->vblank) {
 		ppu_drain(g);   /* mid-frame: the lines captured so far must not see it */
 		p = (region == 5 ? g->pal : region == 7 ? g->oam : g->vram) + off;
+		gba_ppu_oam_touch();   /* (OAM or not: mid-frame writes are rare, a spare rebuild costs nothing) */
 	} else if (region != 6) {
 		p = (region == 5 ? d->pal_back : d->oam_back) + off;
 	} else if (!d->log_n && __atomic_load_n(&d->done_seq, __ATOMIC_ACQUIRE) == d->cap_seq) {

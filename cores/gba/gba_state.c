@@ -77,6 +77,7 @@ int gba_state_load_stream(gba_t *g, gba_state_io_fn read, void *ctx, size_t len)
 	g->twait_pc = twait_pc;
 	g->twait_t = 0;   /* a lap must run before the next skip */
 	g->ppu_defer = pd;
+	gba_ppu_oam_touch();   /* (the loaded OAM: the PPU's sprite candidates are stale) */
 	if (pd) {   /* the loaded palette and OAM are current; nothing pending */
 		pd->vblank = 0;
 		pd->log_n = 0;

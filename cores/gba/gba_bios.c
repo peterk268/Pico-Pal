@@ -284,7 +284,10 @@ static void register_ram_reset(gba_t *g, uint32_t f) {
 	gba_ppu_sync(g);   /* deferred PPU: all drawn and applied, so video memory clears in place */
 	if (f & 0x04) memset(g->pal, 0, sizeof(g->pal));
 	if (f & 0x08) memset(g->vram, 0, GBA_VRAM_SIZE);
-	if (f & 0x10) memset(g->oam, 0, sizeof(g->oam));
+	if (f & 0x10) {
+		memset(g->oam, 0, sizeof(g->oam));
+		gba_ppu_oam_touch();
+	}
 	if (g->ppu_defer && g->ppu_defer->vblank) {   /* ...and the copies core0 sees until the next frame */
 		if (f & 0x04) memset(g->ppu_defer->pal_back, 0, GBA_PAL_SIZE);
 		if (f & 0x10) memset(g->ppu_defer->oam_back, 0, GBA_OAM_SIZE);
