@@ -5544,3 +5544,41 @@ The user: "gba clicks and pops in audio.. could be underruns".
 distortion; `underruns` in the `[GBA]` lines at warps, battle starts, Fly
 arrivals and map edges (before: up to 15-62 a window); whether the extra lag
 shows (menu beeps vs button presses).
+
+### Run 59 on hardware (2026-12-01)
+`0 underruns` in every window, including a 76 ms frame at launch and 34-35 ms
+worst frames (`bios` 24 ms / `native` 26 ms). User: "somewhat cleaned, still
+hearing a few clicks here and there"; no lag noticed. So the clicks left are
+not dropouts.
+
+## 28. Run 60 (2026-12-01): cut notes fade out
+### Found on the host (`--mp2k --wav`, a scratch click finder)
+Isolated steps (the 2nd difference > 12x its local RMS and > 300) in title,
+battle and newgame renders: almost none at our frame boundaries, but 44 of
+76 (battle) and 53 of 138 (newgame) at output sample **573-574** of a frame
+= `738 * 779 / 1000`, where `gba_mp2k_render` moves from the older plan to
+the newest. A channel the engine stops (envelope down to 0, or taken for a
+new note) has no segment in the new plan, so its sound ended on its last
+level in one sample. (The game's own mixer does the same; its 8-bit steps
+hide it.)
+
+### Run 60 (`build/gba_run60`, `cores/gba/gba_mp2k.h`)
+- After a plan is read, every channel of the last plan that played at a
+  non-zero end level and isn't continued gets a **tail**: the same sample from
+  where the last plan's render ended, ramped from that level to 0 over
+  `MP2K_FADE` (128 samples, ~2.9 ms), in its own slot if free, else any free
+  slot (none: cut, as before). `seg.fade` = the ramp length; `mp2k_part`
+  renders a tail only up to it.
+- Tails end at volume 0 (`v1`), so the `mp2k check` (the game's mixed bytes
+  from `v1`) can't see them.
+- Renders: at 572-576, battle 44 -> 0, newgame 53 -> 3; all events battle 76
+  -> 35, newgame 138 -> 90, title 10 -> 9. What's left is spread over the
+  frame: instrument attacks (checked one repeating battle hit at +584: a
+  smooth fast oscillation, not a step).
+
+**On hardware, check:** clicks in music, especially fast passages and
+battle music; nothing smeared (a cut note now rings ~3 ms longer); `music`
+us per window about as before.
+
+### Run 60 on hardware (2026-12-01)
+User: "it sounds perfect now". The clicks were the HLE's note cuts.

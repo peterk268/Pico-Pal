@@ -41,6 +41,13 @@
  * is an index or runs backwards, so they are followed by count (samples left)
  * and fw instead: progress = size - count. One that runs out stores count 0.
  *
+ * Cuts: a note the engine stops (its envelope reached 0, or the channel was
+ * taken for a new note) would end on its last level in one sample, at the
+ * plan boundary -- a click (the real mixer's 8-bit steps hide it). So its
+ * sound goes on from where the last plan left it, faded to 0 over MP2K_FADE
+ * samples, in a free slot of the new plan (a "tail": v1 0, so not part of
+ * what the game mixed).
+ *
  * Not handled: a note started and ended within one frame is lost. Nothing
  * here is saved in states: after a load the first frame treats every channel
  * as restarted (at worst one frame slightly off).
@@ -75,6 +82,7 @@ enum {
 #define MP2K_FRAC     23
 #define MP2K_FMASK    ((1u << MP2K_FRAC) - 1)
 #define MP2K_BLOCK    64      /* output samples a channel renders at a time */
+#define MP2K_FADE     128     /* a cut note's fade-out, output samples (~2.9 ms) */
 
 /* The game's mix of one frame plays from the NEXT VBlank on (line 160, 0.70
  * of a frame past the frame's end) plus the FIFO's few samples: measured on
@@ -88,6 +96,7 @@ typedef struct {          /* what the game mixed of one channel in one frame */
 	uint32_t size, loop_start;
 	uint64_t start, step;     /* progress at the frame's start, step per OUTPUT sample (2^23 units) */
 	float    v0r, v1r, v0l, v1l;   /* volume ramp across the frame */
+	uint16_t fade;            /* 0: the ramp spans the frame; else a tail: the ramp's length, silent after */
 } gba_mp2k_seg_t;
 
 typedef struct {          /* one frame's mix */
@@ -158,7 +167,8 @@ static inline uint64_t mp2k_advance(uint64_t pos, uint64_t n, uint32_t size, int
  * engine mixed this frame into a new plan. Sets g->apu.ds_mute while the
  * engine is there. */
 static void gba_mp2k_frame(gba_mp2k_t *m, gba_t *g) {
-	gba_mp2k_plan_t *pl = &m->plan[m->newest ^ 1];   /* the older plan has finished playing */
+	const gba_mp2k_plan_t *prev = &m->plan[m->newest];   /* last frame's: cut notes fade out from it */
+	gba_mp2k_plan_t *pl = &m->plan[m->newest ^ 1];       /* the older plan has finished playing */
 	m->newest ^= 1;
 	const uint8_t *ptr = mp2k_ram(g, MP2K_INFO_PTR);
 	const uint8_t *si = ptr ? mp2k_ram(g, mp2k_rd32(ptr)) : 0;
@@ -180,10 +190,12 @@ static void gba_mp2k_frame(gba_mp2k_t *m, gba_t *g) {
 	pl->wj = pl->wn = 0;
 	pl->wsum = 0.0f;
 	pl->wp = 0;
+	uint32_t kept = 0;   /* channels whose sound goes on into this plan (no tail) */
 	for (uint32_t c = 0; c < MP2K_CHANS; ++c) {
 		gba_mp2k_trk_t *k = &m->trk[c];
 		gba_mp2k_seg_t *sg = &pl->ch[c];
 		sg->play = 0;
+		sg->fade = 0;
 		if (c >= nch) { k->on = 0; continue; }
 		const uint8_t *ch = si + MP2K_SI_CHANS + c * MP2K_CH_SIZE;
 		const uint8_t status = ch[MP2K_CH_STATUS], type = ch[MP2K_CH_TYPE];
@@ -211,6 +223,7 @@ static void gba_mp2k_frame(gba_mp2k_t *m, gba_t *g) {
 		int mixed = 1, cont = 0;
 		if (on && same && endpos == k->pos && T) {
 			mixed = 0;        /* skipped this frame (SoundMain out of time: maxLines) */
+			kept |= 1u << c;  /* (it goes on next frame) */
 		} else if (on) {
 			if (same && mp2k_advance(k->pos, T, size, loop, loop_start) == endpos) {
 				start = k->pos;   /* kept playing */
@@ -225,6 +238,7 @@ static void gba_mp2k_frame(gba_mp2k_t *m, gba_t *g) {
 		} else {
 			mixed = 0;        /* off, or stopped by its envelope before mixing */
 		}
+		if (cont) kept |= 1u << c;
 		if (mixed && size) {
 			sg->play = 1;
 			sg->loop = (uint8_t) loop;
@@ -246,6 +260,27 @@ static void gba_mp2k_frame(gba_mp2k_t *m, gba_t *g) {
 		k->vr = vr;
 		k->vl = vl;
 	}
+	/* tails: last plan's notes that stopped here, faded out from where they
+	 * were (own slot if it's free, else any free one; none free: cut) */
+	if (prev->ok) {
+		const uint64_t whole = (uint64_t) m->out_spf;
+		for (uint32_t c = 0; c < MP2K_CHANS; ++c) {
+			const gba_mp2k_seg_t *o = &prev->ch[c];
+			if (!o->play || o->fade || (kept >> c & 1) || (o->v1r == 0.0f && o->v1l == 0.0f)) continue;
+			const uint64_t at = o->start + o->step * whole;
+			if (at >= (uint64_t) o->size << MP2K_FRAC && !(o->loop && o->loop_start < o->size)) continue;   /* ran out */
+			gba_mp2k_seg_t *t = pl->ch[c].play ? 0 : &pl->ch[c];
+			for (int f = MP2K_CHANS - 1; !t && f >= 0; --f)
+				if (!pl->ch[f].play) t = &pl->ch[f];
+			if (!t) break;
+			*t = *o;
+			t->start = at;
+			t->v0r = o->v1r;
+			t->v0l = o->v1l;
+			t->v1r = t->v1l = 0.0f;
+			t->fade = MP2K_FADE;
+		}
+	}
 	g->apu.ds_mute = 1;
 }
 
@@ -256,7 +291,8 @@ typedef struct {
 	const gba_mp2k_seg_t *k;
 	uint64_t pos, step, end, len;   /* progress, 2^23 units; len 0 = one-shot */
 	float vr, vl, dvr, dvl;   /* volume now, and per sample */
-	uint8_t done;             /* a one-shot ran out: silent from here */
+	uint8_t done;             /* a one-shot ran out (or a tail faded out): silent from here */
+	uint32_t left;            /* samples before it's silent (a tail), else ~0 */
 	int32_t blk;              /* compressed: the block in dec[] (-1: none) */
 	int8_t dec[64];
 } mp2k_live_t;
@@ -327,6 +363,7 @@ static void mp2k_part(gba_mp2k_t *m, const gba_rom_map_t *rom, gba_mp2k_plan_t *
 		const gba_mp2k_seg_t *k = &pl->ch[c];
 		if (!k->play) continue;
 		if (k->v0r == 0.0f && k->v1r == 0.0f && k->v0l == 0.0f && k->v1l == 0.0f) continue;   /* silent all frame */
+		if (k->fade && idx0 >= k->fade) continue;   /* a tail, faded out already */
 		mp2k_live_t *L = &live[nl];
 		L->k = k;
 		L->done = 0;
@@ -340,11 +377,13 @@ static void mp2k_part(gba_mp2k_t *m, const gba_rom_map_t *rom, gba_mp2k_plan_t *
 			L->pos = L->end - L->len + (L->pos - (L->end - L->len)) % L->len;
 		}
 		L->p = k->cmp ? 0 : mp2k_rom_span(rom, k->data, k->size);
-		const float t = (float) idx0 * inv;
+		const float ri = k->fade ? 1.0f / (float) k->fade : inv;   /* the ramp's length */
+		const float t = (float) idx0 * ri;
 		L->vr = (k->v0r + (k->v1r - k->v0r) * t) * (1.0f / 256.0f);
 		L->vl = (k->v0l + (k->v1l - k->v0l) * t) * (1.0f / 256.0f);
-		L->dvr = (k->v1r - k->v0r) * inv * (1.0f / 256.0f);
-		L->dvl = (k->v1l - k->v0l) * inv * (1.0f / 256.0f);
+		L->dvr = (k->v1r - k->v0r) * ri * (1.0f / 256.0f);
+		L->dvl = (k->v1l - k->v0l) * ri * (1.0f / 256.0f);
+		L->left = k->fade ? k->fade - idx0 : UINT32_MAX;
 		++nl;
 	}
 	/* The reverb ring: P slots of spv engine samples, slot after slot in
@@ -362,13 +401,13 @@ static void mp2k_part(gba_mp2k_t *m, const gba_rom_map_t *rom, gba_mp2k_plan_t *
 	int16_t wpend = pl->wpend;
 	float acc_a[MP2K_BLOCK], acc_b[MP2K_BLOCK];
 	for (uint32_t base = 0; base < n; base += MP2K_BLOCK) {
-		const uint32_t nb = n - base < MP2K_BLOCK ? n - base : MP2K_BLOCK;
+		const uint32_t nbk = n - base < MP2K_BLOCK ? n - base : MP2K_BLOCK;
 		/* the engine's reverb: both buffers of the slot being overwritten (P
 		 * frames old) and of the next one, x reverb / 512, into both FIFOs.
 		 * Engine sample j of this slot isn't written until the output moves
 		 * past it, so these read the old contents, as the engine does. */
 		if (wet) {
-			for (uint32_t j = 0; j < nb; ++j) {
+			for (uint32_t j = 0; j < nbk; ++j) {
 				const uint32_t x = (idx0 + base + j) * xstep;
 				uint32_t h0 = hbase + (x >> 16), h1 = h0 + 1, g0 = h0 + spv, g1;
 				if (h1 >= L) h1 -= L;
@@ -380,11 +419,14 @@ static void mp2k_part(gba_mp2k_t *m, const gba_rom_map_t *rom, gba_mp2k_plan_t *
 				acc_a[j] = acc_b[j] = (s0 + (s1 - s0) * f) * rv;
 			}
 		} else {
-			for (uint32_t j = 0; j < nb; ++j) acc_a[j] = acc_b[j] = 0.0f;
+			for (uint32_t j = 0; j < nbk; ++j) acc_a[j] = acc_b[j] = 0.0f;
 		}
 		for (uint32_t c = 0; c < nl; ++c) {
 			mp2k_live_t *L = &live[c];
 			if (L->done) continue;
+			const uint32_t nb = nbk < L->left ? nbk : L->left;   /* (a tail: up to its end) */
+			L->left -= nb;
+			if (!L->left) L->done = 1;
 			uint64_t pos = L->pos;
 			const uint64_t step = L->step;
 			float vr = L->vr, vl = L->vl;
@@ -425,7 +467,7 @@ static void mp2k_part(gba_mp2k_t *m, const gba_rom_map_t *rom, gba_mp2k_plan_t *
 			L->vr = vr;
 			L->vl = vl;
 		}
-		for (uint32_t j = 0; j < nb; ++j) {
+		for (uint32_t j = 0; j < nbk; ++j) {
 			const float a = acc_a[j], b = acc_b[j];
 			if (L) {
 				/* the history, at the engine's rate: engine sample h is the
