@@ -5582,3 +5582,33 @@ us per window about as before.
 
 ### Run 60 on hardware (2026-12-01)
 User: "it sounds perfect now". The clicks were the HLE's note cuts.
+
+## 29. Overworld zoom (2026-12-01)
+The in-game menu's **Zoom** (More Options, GBA only, shown only while 10:9
+View is on): OFF / 1.5x / 2x, persisted in system.bin `game_flags` bits 1-2
+(`SETTINGS_GAME_GBA_ZOOM`). The 10:9 View's bars stay blur-only with 10:9 View
+off (no solid bars there, the same day).
+
+- **What it shows.** Tall (overworld) frames only, centred on the player:
+  2x = GBA columns 40-199, rows 30-173 of the 216, every pixel 2x2; 1.5x =
+  columns 14-227, rows 10-201, area-scaled (`a b -> a, (a+b)/2, b` across and
+  down, so nothing shimmers while scrolling, like the plain 4:3). Between
+  scales the scanout eases (nearest-neighbour), out in ~10 refreshes, in in
+  ~25. `gba_video.h` (`gba_zoom_refresh`, `gba_zoom_rows`,
+  `gba_video_zoom_line`); the frames, the pool and the PPU are unchanged
+  (core1 still draws all 216 rows).
+- **Pool safety.** At every scale, row 90 is read at window line 120, the
+  same as at 4:3: rows below it are read no earlier, and rows above it no later.
+  So `gba_pool_in_time` and the release of the front's top bands hold
+  unchanged. `video_sim zoom` checks this (it eases none/1.5x/2x every 25 frames,
+  under heavy load with mid-frame writes): 0 red, 0 stale, 0 tears.
+- **Windows.** Message boxes and the Start menu reach the screen's edges, so
+  the zoom is out while one is up. `gba_em_window_up` tests whether BG0's map
+  has any tile other than 0; in the field, cleared entries are `0xE000`
+  (palette 14), not 0. `gba_host` logs it with `GBA_HOST_WIN=1`. The zoom goes back in only after
+  90 frames with none (1.5 s): on HW it zoomed in leaving a building, out for
+  the town-name popup (~30 frames after the map is back), and in again.
+- **Ease alignment.** The ease's first column is piecewise (`GBA_ZOOM_X0`) so
+  it lands on the area path's column 14. A straight centred ease ended at
+  13.33 and the picture jumped left when the area path took over (HW report).
+- Code slice +504 B (45,512; GB's is 44,824).

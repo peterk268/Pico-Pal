@@ -66,6 +66,10 @@
 #ifndef GBA_VIDEO_SIM_COST
 #define GBA_VIDEO_SIM_COST(us) ((void)0)
 #endif
+// (video_sim checks the rows each zoomed line reads in its place)
+#ifndef GBA_VIDEO_ZOOM_LINE
+#define GBA_VIDEO_ZOOM_LINE gba_video_zoom_line
+#endif
 
 // ---------------------------------------------------------------- the frames
 // A frame is the GBA's 160 lines, or -- on the screens with more to show
@@ -160,6 +164,37 @@
 #define GBA_SOLID_OFF   30    // ...and without, before it goes back to the blur
 #define GBA_BAR_H       37    // a letterboxed picture's bars: (288 - 213) / 2, the bottom one a line more
 #define GBA_REVEAL_N    30u   // refreshes the bars take to slide off a tall picture (~250 ms)
+// The overworld zoom (the in-game menu's Zoom, the user's, 2026-12-01): a tall
+// picture shown larger, the player in the middle -- 1.5x (213x192 GBA pixels
+// across the window: area-scaled, a b -> a, (a+b)/2, b both ways, so nothing
+// shimmers in motion, as the plain 4:3) or 2x (160x144, every pixel 2x2).
+// Tall frames only (10:9 View on), and none while a window is up (core0,
+// gba_core.h: gba_em_window_up -- message boxes and the Start menu reach the
+// screen's edges), back in GBA_ZOOM_SETTLE frames after the last one shut.
+// The scale eases there each refresh (out faster than in), nearest-neighbour
+// on the way. Held as zd = how far below the plain scale's 0.75 source pixels
+// an output pixel the scale is (16.16; 0 = none, so the zeroed slice starts
+// unzoomed). The rows a zoomed picture reads are a band-safe subset of the
+// plain picture's timing: row 90 sits at window line 120 at every scale, rows
+// below it are read no earlier and rows above it no later than at 4:3, so the
+// pool's checks (gba_pool_in_time, the front's top bands) hold unchanged.
+#define GBA_ZS0         0xC000u   // the plain scale: 3 source pixels to 4
+#define GBA_ZD_15       0x1555u   // 1.5x: 2/3 -- the area path (exactly this)
+#define GBA_ZD_2        0x4000u   // 2x: 1/2
+#define GBA_Z15_X0      14u       // 1.5x's first source column (word aligned; 13.33 centred)
+#define GBA_Z15_Y0      10u       // ...and row (zd * 120, rounded)
+#define GBA_ZOOM_SETTLE 90        // frames with no window up before the zoom goes (back) in: 1.5 s
+// (the user, on HW: leaving a building zoomed in, then out for the town's
+// name popup ~30 frames after the map is back (host log, GBA_HOST_WIN), then
+// in again. 90 also holds it out between one message box and the next.)
+// The ease's first source row and column (16.16): row 90 / column 120 stay
+// put (above); the columns piecewise so that 1.5x lands on the area path's
+// column 14 exactly (13.33 centred: the ease ended 2/3 px off and the
+// picture jumped left when the area path took over, the user's report), then
+// on to 2x's 40. +1/256 against flooring 9.9997 down a row at 1.5x.
+#define GBA_ZOOM_Y0(zd) ((uint32_t)(zd) * 120u + 0x100u)
+#define GBA_ZOOM_X0(zd) ((zd) <= GBA_ZD_15 ? (uint32_t)(zd) * 168u + 0x100u \
+                                           : (14u << 16) + ((uint32_t)(zd) - GBA_ZD_15) * 156u + 0x100u)
 _Static_assert(GBA_PIC_TALL == FB_WIN_H, "a tall frame fills the game window");
 _Static_assert(GBA_FB_H % GBA_FB_BAND == 0 && GBA_FB_BAND % 3 == 0, "bands: whole groups of 3 rows");
 _Static_assert(GBA_POOL_MAX <= 64 && GBA_POOL_MAX >= GBA_FB_BANDS, "band masks are 64 bits");
@@ -193,6 +228,12 @@ typedef struct {
 	uint16_t sol_col[2];
 	uint8_t reveal;                           // refreshes left of a reveal (the bars sliding off a tall picture)
 	uint8_t rev_h;                            // this refresh's reveal bar height (lines, each end)
+	// the overworld zoom: what core0 asks for (each frame), its frames with
+	// no window up, and this refresh's scale (under lock, at its first line)
+	volatile uint8_t zoom_want;               // 0 none, 1 1.5x, 2 2x
+	uint8_t zoom_clear;
+	uint16_t zd;                              // GBA_ZS0 - source pixels an output pixel (16.16): 0 none
+	uint32_t zx0;                             // the first source column (16.16; nearest only: GBA_ZOOM_X0)
 	gba_t *g;                                 // the machine core1 draws for (gba_video_begin)
 	gba_ppu_defer_t *defer;                   // its deferred PPU
 	spin_lock_t *lock;                        // gba_scan_lock
@@ -585,6 +626,81 @@ static void __attribute__((noinline)) GBA_HOT(gba_video_dim)(uint32_t *d)
 	}
 }
 
+// A zoomed picture line (the overworld zoom, above) from RGB565 rows p and q.
+// x = 0: 1.5x's area scale -- p and q averaged (the same row twice: itself),
+// then from column GBA_Z15_X0 every 2 pixels a b -> a, (a+b)/2, b, two pixels
+// a word (the RGB565 average: (a & b) + ((a ^ b) & ~each field's low bit) / 2).
+// Else nearest from row p, source column x and step zs (16.16): 2x, and the
+// ease between scales.
+static void __attribute__((noinline, optimize("Os"))) GBA_HOT(gba_video_zoom_line)(uint32_t *d, const uint16_t *p, const uint16_t *q,
+                                                                   uint32_t x, uint32_t zs)
+{
+	if (!x) {
+		uint32_t mk = 0xF7DEF7DEu;
+		GBA_SCALE_REG(mk);
+		const uint32_t *s = (const uint32_t *)(p + GBA_Z15_X0), *t = (const uint32_t *)(q + GBA_Z15_X0);
+#define GBA_AVG(a, b) (((a) & (b)) + ((((a) ^ (b)) & mk) >> 1))
+		for (uint32_t *end = d + 159; d < end; d += 3, s += 2, t += 2) {   // 53 x (4 -> 6): 318 pixels
+			const uint32_t w0 = GBA_AVG(s[0], t[0]), w1 = GBA_AVG(s[1], t[1]);
+			const uint32_t ac = gba_scale_lo_lo(w0, w1), bd = gba_scale_hi_hi(w0, w1), m = GBA_AVG(ac, bd);
+			d[0] = gba_scale_lo_lo(w0, m);         // a ab
+			d[1] = gba_scale_lo_lo(w0 >> 16, w1);  // b c
+			d[2] = gba_scale_hi_hi(m, w1);         // cd d
+		}
+		const uint32_t w = GBA_AVG(*s, *t);   // the last 2: e ef
+		*d = gba_scale_lo_lo(w, GBA_AVG(w, w >> 16));
+#undef GBA_AVG
+		return;
+	}
+#pragma GCC unroll 1
+	for (uint32_t *end = d + GBA_SCALE_OUT_W / 2; d < end; d++) {
+		const uint32_t a = p[x >> 16];
+		x += zs;
+		const uint32_t b = p[x >> 16];
+		x += zs;
+		*d = a | b << 16;
+	}
+}
+
+// This refresh's zoom (its first line, under the lock): toward what core0
+// asks for while the front is tall -- out in ~10 refreshes, in in ~25 -- and
+// at once to none on a plain one. -Os, out of line: the code slice.
+static void __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_zoom_refresh)(gba_vid_t *v)
+{
+	const uint32_t w = v->zoom_want;
+	const bool tall = v->pic_h[v->front] == GBA_PIC_TALL;
+	const int32_t t = !tall ? 0 : w == 2u ? (int32_t)GBA_ZD_2 : w ? (int32_t)GBA_ZD_15 : 0;
+	int32_t zd = v->zd;
+	const int32_t dz = t - zd;
+	if (!tall || (dz > -0x40 && dz < 0x40)) zd = t;
+	else zd += dz > 0 ? dz / 6 : dz / 3;
+	v->zd = (uint16_t)zd;
+	v->zx0 = GBA_ZOOM_X0(zd);
+}
+
+// A zoomed picture line oy's rows, r[0] and r[1] (under the lock), and its
+// first source column (the return; 0: 1.5x's area path). The front still
+// being drawn (a late flip): the last drawn row for one not drawn yet, as
+// the plain picture does (a tear).
+static uint32_t __attribute__((noinline, noclone, optimize("Os"))) GBA_HOT(gba_zoom_rows)(gba_vid_t *v, uint32_t oy,
+                                                                                          uint32_t *r)
+{
+	const uint32_t zd = v->zd, g3 = oy / 3u, k = oy - g3 * 3u, rd = v->rows_done;
+	uint32_t x = 0;
+	if (zd == GBA_ZD_15) {
+		r[0] = GBA_Z15_Y0 + 2u * g3 + (k == 2u);
+		r[1] = GBA_Z15_Y0 + 2u * g3 + (k != 0u);
+	} else {
+		r[0] = r[1] = (GBA_ZOOM_Y0(zd) + oy * (GBA_ZS0 - zd)) >> 16;
+		x = v->zx0;
+	}
+	if (v->on_front && r[1] >= rd) {
+		v->tears++;
+		r[0] = r[1] = rd ? rd - 1u : 0u;
+	}
+	return x;
+}
+
 // One scanline, from either core. The next free buffer is taken and the
 // picture state moved on to it under gba_scan_lock: scanvideo hands lines out
 // in order, and taking and updating under one lock keeps the state in that
@@ -613,6 +729,7 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 		}
 		crt_refresh_begin(CRT_DIM_MASK_GAIN);
 		v->crt_seg = 0xFFFFu;
+		gba_zoom_refresh(v);
 	}
 	v->prev_line = (uint16_t)line;
 	// BFI / phosphor: at each phase this refresh enters (a late line can skip
@@ -629,6 +746,7 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 	int32_t oy = wy - v->pic_off[front];
 	bool pic = oy >= 0 && oy < v->pic_h[front];
 	uint32_t sg = 0, sk = 0;   // the picture line's group of 3 rows, and its line in the group (gba_scale_area_line)
+	uint32_t zd = 0, zr[2] = { 0, 0 }, zx = 0;   // zoomed (zd != 0): its rows, and its first column (0: 1.5x's area path)
 	if (pic) {
 		if (!v->in_pic) {
 			gba_pic_edge(v, true);
@@ -645,7 +763,10 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 			// (gba_scale_area_line). One not drawn yet holds the previous
 			// picture's top: show the last whole group's bottom row again
 			const uint32_t r = sg * 3u + ((oy & 3) == 3 ? 2u : (uint32_t)(oy & 3)), rd = v->rows_done;
-			if (v->on_front && r >= rd) {
+			if (v->zd && v->pic_h[front] == GBA_PIC_TALL) {   // zoomed: its own rows
+				zd = v->zd;
+				zx = gba_zoom_rows(v, (uint32_t)oy, zr);
+			} else if (v->on_front && r >= rd) {
 				v->tears++;
 				sg = rd >= 3u ? rd / 3u - 1u : 0u;
 				sk = 3u;
@@ -690,7 +811,8 @@ static bool __attribute__((noinline)) GBA_HOT(gba_scanout_line)(void)
 	if (bar_d) {
 		gba_video_bar(d, v->amb[front][bar_e], v->amb_mean[front][bar_e] | solid << 16, bar_d | bw << 8);
 	} else if (pic) {
-		gba_scale_area_line(d, v->rows[front][sg * 3u], sk);
+		if (zd) GBA_VIDEO_ZOOM_LINE(d, v->rows[front][zr[0]], v->rows[front][zr[1]], zx, GBA_ZS0 - zd);
+		else gba_scale_area_line(d, v->rows[front][sg * 3u], sk);
 		if (SMS_SCANLINE_DIM_PCT > 0 && crt && (oy & 1) && (crt_mode == CRT_SCANLINES || crt_mode == CRT_BOTH))
 			gba_video_dim(d);
 	} else {

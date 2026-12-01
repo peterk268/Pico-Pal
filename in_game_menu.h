@@ -447,6 +447,20 @@ static void ig_toggle_gba_tall_view(void) {
     g_gba_tall_view = !g_gba_tall_view;
 }
 
+static void ig_get_gba_zoom_text(char *out, size_t out_sz) {
+    static const char *names[3] = { "OFF", "1.5x", "2x" };
+    snprintf(out, out_sz, "%s", names[g_gba_zoom % 3]);
+}
+// Zoom (GBA = Emerald only): the overworld larger, the player in the middle --
+// 1.5x or 2x; zooms out while a message box or menu is up (gba_video.h). Tall
+// frames only, so its row shows only with 10:9 View on. Persisted in system.bin.
+static void ig_gba_zoom_next(void) {
+    g_gba_zoom = (uint8_t)((g_gba_zoom + 1) % 3);
+}
+static void ig_gba_zoom_prev(void) {
+    g_gba_zoom = (uint8_t)((g_gba_zoom + 2) % 3);
+}
+
 static void ig_get_tilt_dpad_text(char *out, size_t out_sz) {
     // "L/R+U/D" puts the row at exactly 130px, the most an unselected row can
     // show; anything longer clips.
@@ -808,7 +822,7 @@ static uint8_t menu_count = 0;
 
 // Max rows on any one page of the FULL in-game menu (allocation size: the one
 // buffer is rebuilt for whichever page is showing). The root page is the
-// largest -- 16 with ENABLE_ESP (More Options is 9). Bump if you add rows.
+// largest -- 16 with ENABLE_ESP (More Options is 10: GBA's 10:9 View + Zoom). Bump if you add rows.
 #define IG_MENU_MAX 16
 
 // --- Exit Game: one row, L/R picks what the exit does, A exits. ---
@@ -965,6 +979,12 @@ static int ig_build_menu_items(ig_menu_item_t *out, int out_max, menu_scope_t sc
     if (LIVE(MENU_PAGE_MORE) && g_emu_sys == EMU_SYS_GBA) IG_PUT(((ig_menu_item_t){
         "10:9 View          ", IG_ITEM_TOGGLE, ig_get_gba_tall_view_text,
         ig_toggle_gba_tall_view, ig_toggle_gba_tall_view, ig_toggle_gba_tall_view, IG_ACT_NONE }));
+    // Zoom: the overworld at 1.5x / 2x; only while 10:9 View is on (its
+    // gate: tall frames). Toggle column too ("Zoom" + 17 spaces
+    // = 78px, tools/menu_width.py; the floor is ~2px off at 3px a space).
+    if (LIVE(MENU_PAGE_MORE) && g_emu_sys == EMU_SYS_GBA && g_gba_tall_view) IG_PUT(((ig_menu_item_t){
+        "Zoom                 ", IG_ITEM_VALUE, ig_get_gba_zoom_text,
+        ig_gba_zoom_next, ig_gba_zoom_prev, ig_gba_zoom_next, IG_ACT_NONE }));
 #endif
     if (PREF(MENU_PAGE_MORE)) IG_PUT(((ig_menu_item_t){
         "CRT            ", IG_ITEM_VALUE, ig_get_crt_mode_text,
@@ -1307,6 +1327,7 @@ void in_game_menu() {
         ig_menu_item_t *it = &menu_items[*sel];
 
         // Adjust current item
+        const bool tall_view_was = g_gba_tall_view;   // (Zoom's row comes and goes with 10:9 View)
         if (left_edge && it->dec)  it->dec();
         if (right_edge && it->inc) it->inc();
 
@@ -1343,6 +1364,15 @@ void in_game_menu() {
             } else {
                 if (it->press_a) it->press_a();
             }
+        }
+
+        // 10:9 View toggled: the page again, with or without Zoom's row (below
+        // 10:9 View's, so the selection stays on the row just toggled)
+        if (g_gba_tall_view != tall_view_was) {
+            ig_menu_build_page(cur_page);
+            if (*sel >= menu_count) *sel = (uint8_t)(menu_count ? menu_count - 1 : 0);
+            const uint8_t max_pg = menu_count > IG_VISIBLE_ITEMS ? (uint8_t)(menu_count - IG_VISIBLE_ITEMS) : 0;
+            if (*pg > max_pg) *pg = max_pg;
         }
 
         // Redraw only if something changed

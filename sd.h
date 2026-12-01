@@ -7346,6 +7346,7 @@ typedef struct {
     // as 0 (zero-init), so each flag here must mean "not the default".
     uint8_t game_flags;
 #define SETTINGS_GAME_GBA_ORIGINAL 0x01  // !g_gba_tall_view (Emerald's 10:9 View off: the game's own 240x160)
+#define SETTINGS_GAME_GBA_ZOOM     0x06  // g_gba_zoom << 1 (Emerald's overworld Zoom: 0 off, 1 1.5x, 2 2x)
     // --- Display offset + battery monitoring (appended; tolerant read defaults
     // these for older files). ---
     uint8_t top_padding;       // vertical display offset, 0..TOP_PADDING_MAX, default TOP_PADDING (6)
@@ -7496,7 +7497,8 @@ static system_settings_t make_system_settings(uint16_t lcd_brightness,
         .night_start_hour = g_night_start_hour,
         .night_end_hour = g_night_end_hour,
         .night_warmth = night_warmth_setting,
-        .game_flags = (uint8_t)(g_gba_tall_view ? 0 : SETTINGS_GAME_GBA_ORIGINAL),
+        .game_flags = (uint8_t)((g_gba_tall_view ? 0 : SETTINGS_GAME_GBA_ORIGINAL) |
+                                ((g_gba_zoom << 1) & SETTINGS_GAME_GBA_ZOOM)),
         .top_padding = (uint8_t)(g_top_padding > TOP_PADDING_MAX ? TOP_PADDING_MAX : g_top_padding),
         .always_on = g_mp3_always_on ? 1 : 0,
         .bright_fmt = 1,   // brightness_* fields are level indices
@@ -7644,6 +7646,8 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     g_night_end_hour      = s.night_end_hour;
     night_warmth_setting  = s.night_warmth;
     g_gba_tall_view       = (s.game_flags & SETTINGS_GAME_GBA_ORIGINAL) == 0;
+    g_gba_zoom            = (uint8_t)((s.game_flags & SETTINGS_GAME_GBA_ZOOM) >> 1);
+    if (g_gba_zoom > 2) g_gba_zoom = 0;   // (3: no such zoom)
     g_top_padding         = s.top_padding;
     g_mp3_always_on       = (s.always_on != 0);
     g_idle_checkin        = (s.idle_flags & SETTINGS_IDLE_ENABLED) != 0;
@@ -7745,6 +7749,7 @@ static inline bool system_settings_equal(const system_settings_t *a, const syste
            a->night_start_hour   == b->night_start_hour &&
            a->night_end_hour     == b->night_end_hour &&
            a->night_warmth       == b->night_warmth &&
+           a->game_flags         == b->game_flags &&   // 10:9 View + Zoom (GBA): missing, a toggle alone was never written
            a->top_padding        == b->top_padding &&
            a->always_on          == b->always_on &&
            a->idle_flags         == b->idle_flags &&

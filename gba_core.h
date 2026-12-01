@@ -968,6 +968,19 @@ static void gba_core_run_frame(void)
 	// (the in-game menu's "10:9 View" OFF: the game's own 160 lines everywhere)
 	gba_ppu_tall = GBA_TALL_VIEW && g_gba_tall_view ? gba_em_tall(g) : (gba_ppu_tall_t){ 0, GBA_H };
 	if ((uint32_t)-gba_ppu_tall.top > (uint32_t)gba_vid.spare * GBA_FB_BAND) gba_ppu_tall = (gba_ppu_tall_t){ 0, GBA_H };
+#if GBA_TALL_VIEW
+	// the overworld zoom (the in-game menu's Zoom, gba_video.h): on tall frames
+	// with no window up, and back in only GBA_ZOOM_SETTLE frames after one
+	{
+		uint32_t clear = 0, want = 0;
+		if (g_gba_zoom && gba_ppu_tall.top < 0 && !gba_em_window_up(g)) {
+			clear = gba_vid.zoom_clear < GBA_ZOOM_SETTLE ? gba_vid.zoom_clear + 1u : GBA_ZOOM_SETTLE;
+			if (clear >= GBA_ZOOM_SETTLE) want = g_gba_zoom;
+		}
+		gba_vid.zoom_clear = (uint8_t)clear;
+		gba_vid.zoom_want = (uint8_t)want;
+	}
+#endif
 	if (gba_fskip) {
 		gba_fphase = !gba_fphase;
 		skip = !gba_fphase;
