@@ -646,7 +646,7 @@ static void gba_machine_free(void)
 // ---------------------------------------------------------------- the sound
 // The emulation runs on the audio clock, as every core in the games loop
 // does: each frame's 738 stereo samples go to the DAC, and core0 waits for
-// room for them. They are widened straight into the queue's chunks (below).
+// room for them. They are packed straight into the queue's chunks (below).
 //
 // The rate: 738 samples a frame at 44.1 kHz is 59.754 fps, 0.043% faster than
 // the panel's 59.728 (one frame every ~39 s to drop). 44,080 Hz is the closest
@@ -656,20 +656,44 @@ static void gba_machine_free(void)
 #define GBA_AUDIO_HZ     44080u
 #define GBA_SKIP_BACKLOG 40u      // lines core1 may still owe when a frame starts, else that frame isn't drawn
 
-// The queue: 4 half-frame chunks (2 frames, 33 ms) the DMA plays one after
-// another, restarted from its completion IRQ, so a single slow frame (a map
-// load, a wait for core1: 18-30 ms seen) doesn't run the DAC dry -- with the
-// loop's one buffer (i2s_dma_write), anything over 16.7 ms is a gap (a pop).
-// No new memory, all SRAM: the driver's dma_buf (two chunks), the games loop's
-// `stream` (one chunk exactly: GBA renders into it only for BT, when the queue
-// is idle) and gba_stage (idle once the card is read).
-#define GBA_AQ_N     4u
-#define GBA_AQ_WORDS (AUDIO_SAMPLES * I2S_DMA_WORDS_PER_FRAME / 2u)   // one chunk: half a frame
+// The queue: whole-frame chunks the DMA plays one after another, restarted
+// from its completion IRQ, so slow frames (map edges, warps, battle starts:
+// 23-36 ms seen) don't run the DAC dry -- with the loop's one buffer
+// (i2s_dma_write), anything over 16.7 ms is a gap. A gap is a pop: the I2S
+// PIO stalls on its empty FIFO, the DAC's clocks stop.
+//
+// A chunk holds a frame as packed 16-bit (left low, right high): 2,952 B. On
+// 32-bit I2S the DMA moves halfwords and the bus repeats each one in both
+// halves of the FIFO word (s << 16 | s: the low half is below the 16-bit
+// sample's LSB), so the same SRAM holds twice the sound of widened words.
+// No new memory, all SRAM: the driver's dma_buf (two frames on 32-bit I2S),
+// the games loop's `stream` (one: GBA renders into it only for BT, when the
+// queue is idle) and gba_stage (one, idle once the card is read): 4 frames.
+//
+// GBA_AQ_DEPTH frames queued at most = the sound's lag behind the picture
+// (core0 runs ahead of the DAC by that much): 4 = 67 ms, survives a single
+// frame up to ~67 ms or ~7 frames of 24 ms in a row; 3 = 50 ms if the lag
+// shows. Run dry, it plays again only once GBA_AQ_REFILL frames are queued:
+// starting on one frame while core0 is still slow would gap again a frame
+// later (a crackle) instead of once.
+#define GBA_AQ_N      4u                                     // chunks at most
+#define GBA_AQ_DEPTH  4u                                     // frames queued at most (<= the chunks there are)
+#define GBA_AQ_REFILL 2u                                     // frames queued before a dry queue plays again
+#define GBA_AQ_BYTES  (AUDIO_SAMPLES * 4u)                   // one chunk: a frame of packed 16-bit stereo
+#if USE_I2S_32BIT
+#define GBA_AQ_XFERS  (AUDIO_SAMPLES * 2u)                   // halfword transfers
+#define GBA_AQ_DSIZE  DMA_SIZE_16
+#else
+#define GBA_AQ_XFERS  AUDIO_SAMPLES                          // word transfers (the PIO takes a stereo pair a word)
+#define GBA_AQ_DSIZE  DMA_SIZE_32
+#endif
 #define GBA_AQ_IRQ   3u                                                 // DMA_IRQ_3 (0: scanvideo, 1: SD)
 #define GBA_AQ_WAIT_MAX_US 100000u   // no room for this long: the DMA stopped (sleep, I2S restarted): start over
 
 static bool gba_audio_ok;
 static uint32_t *gba_aq[GBA_AQ_N];
+static uint32_t gba_aq_n;                 // chunks this session (what the buffers hold)
+static uint32_t gba_aq_depth;             // min(GBA_AQ_DEPTH, gba_aq_n)
 static volatile uint32_t gba_aq_head;     // the chunk the DMA plays (or plays next)
 static volatile uint32_t gba_aq_count;    // chunks queued, the playing one included
 static volatile bool gba_aq_running;      // the DMA is on a chunk
@@ -681,37 +705,49 @@ static void __isr __not_in_flash_func(gba_aq_isr)(void)
 	const uint ch = i2s_config.dma_channel;
 	if (!dma_irqn_get_channel_status(GBA_AQ_IRQ, ch)) return;   // a shared line: not ours
 	dma_irqn_acknowledge_channel(GBA_AQ_IRQ, ch);
-	gba_aq_head = (gba_aq_head + 1u) % GBA_AQ_N;
+	gba_aq_head = (gba_aq_head + 1u) % gba_aq_n;
 	if (--gba_aq_count) {
-		dma_channel_transfer_from_buffer_now(ch, gba_aq[gba_aq_head], GBA_AQ_WORDS);
+		dma_channel_transfer_from_buffer_now(ch, gba_aq[gba_aq_head], GBA_AQ_XFERS);
 	} else {
 		gba_aq_running = false;
 		gba_audio_late++;
 	}
 }
 
+static void gba_aq_set_dsize(uint ch, enum dma_channel_transfer_size size)
+{
+	hw_write_masked(&dma_hw->ch[ch].al1_ctrl, (uint32_t)size << DMA_CH0_CTRL_TRIG_DATA_SIZE_LSB,
+	                DMA_CH0_CTRL_TRIG_DATA_SIZE_BITS);
+}
+
 static void gba_audio_start(const gba_t *g)
 {
-	gba_audio_ok = i2s_config.dma_buf != NULL && stream != NULL && (AUDIO_SAMPLES % 2u) == 0 &&
+	const uint32_t dma_bytes = i2s_config.dma_trans_count * 4u;   // dma_buf's size (i2s.c)
+	gba_audio_ok = i2s_config.dma_buf != NULL && stream != NULL && g->apu.spf == AUDIO_SAMPLES &&
 	               i2s_config.dma_trans_count == g->apu.spf * I2S_DMA_WORDS_PER_FRAME &&
-	               AUDIO_BUFFER_SIZE_BYTES >= GBA_AQ_WORDS * 4u && sizeof gba_stage >= GBA_AQ_WORDS * 4u;
+	               dma_bytes >= GBA_AQ_BYTES &&
+	               AUDIO_BUFFER_SIZE_BYTES >= GBA_AQ_BYTES && sizeof gba_stage >= GBA_AQ_BYTES;
 	if (!gba_audio_ok) return;
 	const uint ch = i2s_config.dma_channel;
 	dma_channel_wait_for_finish_blocking(ch);   // nothing of the last frame's left in flight
-	gba_aq[0] = (uint32_t *)i2s_config.dma_buf;
-	gba_aq[1] = (uint32_t *)i2s_config.dma_buf + GBA_AQ_WORDS;
-	gba_aq[2] = (uint32_t *)(void *)stream;
-	gba_aq[3] = (uint32_t *)(void *)gba_stage;
+	gba_aq_n = 0;
+	for (uint32_t o = 0; o + GBA_AQ_BYTES <= dma_bytes && gba_aq_n < GBA_AQ_N - 2u; o += GBA_AQ_BYTES)
+		gba_aq[gba_aq_n++] = (uint32_t *)((uint8_t *)i2s_config.dma_buf + o);
+	gba_aq[gba_aq_n++] = (uint32_t *)(void *)stream;
+	gba_aq[gba_aq_n++] = (uint32_t *)(void *)gba_stage;
+	gba_aq_depth = gba_aq_n < GBA_AQ_DEPTH ? gba_aq_n : GBA_AQ_DEPTH;
 	gba_aq_head = gba_aq_count = 0;
 	gba_aq_running = false;
 	i2s_set_sample_freq(&i2s_config, GBA_AUDIO_HZ, false);
+	gba_aq_set_dsize(ch, GBA_AQ_DSIZE);
+	hw_set_bits(&dma_hw->ch[ch].al1_ctrl, DMA_CH0_CTRL_TRIG_INCR_READ_BITS);
 	dma_irqn_acknowledge_channel(GBA_AQ_IRQ, ch);
 	irq_add_shared_handler(DMA_IRQ_0 + GBA_AQ_IRQ, gba_aq_isr, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
 	dma_irqn_set_channel_enabled(GBA_AQ_IRQ, ch, true);
 	irq_set_enabled(DMA_IRQ_0 + GBA_AQ_IRQ, true);   // on core0, which runs this
 }
 
-// Back to the loop's own audio path (i2s_dma_write, 44.1 kHz).
+// Back to the loop's own audio path (i2s_dma_write, 44.1 kHz, word transfers).
 static void gba_audio_stop(void)
 {
 	if (!gba_audio_ok) return;
@@ -721,35 +757,29 @@ static void gba_audio_stop(void)
 	irq_remove_handler(DMA_IRQ_0 + GBA_AQ_IRQ, gba_aq_isr);
 	dma_channel_abort(ch);
 	dma_irqn_acknowledge_channel(GBA_AQ_IRQ, ch);
+	gba_aq_set_dsize(ch, DMA_SIZE_32);
 	gba_aq_head = gba_aq_count = 0;
 	gba_aq_running = false;
 	i2s_set_sample_freq(&i2s_config, AUDIO_SAMPLE_RATE, false);
 	gba_audio_ok = false;
 }
 
-// n stereo samples into a chunk: the APU's pairs are (right, left) (SOUNDCNT
-// bit order), the DAC takes (left, right).
+// A frame into a chunk, packed (left low, right high): the APU's pairs are
+// (right, left) (SOUNDCNT bit order).
 static void gba_audio_fill(uint32_t *d, const int16_t *s, uint32_t n)
 {
-#if I2S_DMA_WORDS_PER_FRAME == 2
-	for (uint32_t i = 0; i < n; i++) {   // 32-bit I2S: one word per channel
-		d[2 * i] = (uint32_t)((int32_t)s[2 * i + 1] << 16);
-		d[2 * i + 1] = (uint32_t)((int32_t)s[2 * i] << 16);
-	}
-#else
-	for (uint32_t i = 0; i < n; i++)     // 16-bit I2S: left in the low half
+	for (uint32_t i = 0; i < n; i++)
 		d[i] = (uint16_t)s[2 * i + 1] | ((uint32_t)(uint16_t)s[2 * i] << 16);
-#endif
 }
 
-// One frame of sound into the queue: waits for room for its two chunks (this
-// paces the emulation to the audio clock; the wait fills scanlines, so core1
-// gets the time), starts the DMA if it had run dry.
+// One frame of sound into the queue: waits for room for it (this paces the
+// emulation to the audio clock; the wait fills scanlines, so core1 gets the
+// time), starts the DMA if it had run dry and enough is queued again.
 static void gba_audio_out(const gba_t *g)
 {
 	if (!gba_audio_ok) return;
 	const uint32_t t0 = time_us_32();
-	while (gba_aq_count > GBA_AQ_N - 2u) {
+	while (gba_aq_count >= gba_aq_depth) {
 		gba_scanout_service();
 		if (time_us_32() - t0 > GBA_AQ_WAIT_MAX_US) {   // the DMA isn't moving: start the queue over
 			const uint32_t ints = save_and_disable_interrupts();
@@ -764,16 +794,14 @@ static void gba_audio_out(const gba_t *g)
 	const uint32_t slack = time_us_32() - t0;
 	if (slack < gba_audio_slack_min) gba_audio_slack_min = slack;
 	uint32_t ints = save_and_disable_interrupts();
-	const uint32_t tail = (gba_aq_head + gba_aq_count) % GBA_AQ_N;   // head + count: the ISR keeps it
+	const uint32_t tail = (gba_aq_head + gba_aq_count) % gba_aq_n;   // head + count: the ISR keeps it
 	restore_interrupts(ints);
-	const uint32_t half = AUDIO_SAMPLES / 2u;
-	gba_audio_fill(gba_aq[tail], g->apu.buf, half);
-	gba_audio_fill(gba_aq[(tail + 1u) % GBA_AQ_N], g->apu.buf + 2u * half, half);
+	gba_audio_fill(gba_aq[tail], g->apu.buf, AUDIO_SAMPLES);
 	ints = save_and_disable_interrupts();
-	gba_aq_count += 2u;
-	if (!gba_aq_running) {
+	gba_aq_count++;
+	if (!gba_aq_running && gba_aq_count >= (GBA_AQ_REFILL < gba_aq_depth ? GBA_AQ_REFILL : gba_aq_depth)) {
 		gba_aq_running = true;
-		dma_channel_transfer_from_buffer_now(i2s_config.dma_channel, gba_aq[gba_aq_head], GBA_AQ_WORDS);
+		dma_channel_transfer_from_buffer_now(i2s_config.dma_channel, gba_aq[gba_aq_head], GBA_AQ_XFERS);
 	}
 	restore_interrupts(ints);
 }
