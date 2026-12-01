@@ -564,6 +564,15 @@ int  gba_bios_swi(gba_t *g, uint32_t num, int thumb); /* returns extra cycles */
 
 /* PPU (gba_ppu.c) */
 void gba_ppu_reset(void);                     /* gba_reset: the PPU's own state back to power-on */
+/* OAM's generation: bumped whenever g->oam itself changes (not the deferred
+ * PPU's back copy), so the PPU rebuilds its sprite candidates only then --
+ * one word compared a line instead of 128 (docs/gba-emerald.md, run 57). Every
+ * writer of g->oam calls gba_ppu_oam_touch: gba_ppu_sync's copy, mid-frame
+ * and non-deferred writes, the BIOS RAM reset, a state load. With the deferred
+ * PPU those all happen with the worker drained, so it never sees OAM change
+ * under a line it is drawing. */
+extern volatile uint32_t gba_ppu_oam_gen;
+static inline void gba_ppu_oam_touch(void) { gba_ppu_oam_gen = gba_ppu_oam_gen + 1u; }
 void gba_ppu_render_line(gba_t *g, int y);    /* capture + draw at once */
 void gba_ppu_capture_line(const gba_t *g, gba_ppu_line_t *ln, int y);
 void gba_ppu_draw_line(gba_t *g, const gba_ppu_line_t *ln);

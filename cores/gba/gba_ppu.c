@@ -17,7 +17,9 @@
 
 /* the line being drawn: its registers (DISPCNT..BLDY) and affine reference points */
 static const gba_ppu_line_t *ppl;
-static inline uint16_t lio16(uint32_t off) {
+/* always inlined: an out-of-line copy lands in flash, which core1 must not run
+ * (an optimize("Os") caller got one: tools/gba_host/core1_flash_check.py) */
+static inline __attribute__((always_inline)) uint16_t lio16(uint32_t off) {
 	return (uint16_t) (ppl->io[off] | (ppl->io[off + 1] << 8));
 }
 
@@ -38,9 +40,10 @@ static uint8_t  obj_win[GBA_W] GBA_BSS(obj_win);
  * have initialisers, so they stay in .data and gba_ppu_reset puts them back:
  * the arrays they describe are zeroed again by every session. */
 static int      obj_lo = 0, obj_hi = GBA_W;
-static uint32_t obj_shadow[128] GBA_BSS(obj_shadow);   /* OAM attributes 0-1 the candidate list was built from */
 static uint8_t  obj_cand[128] GBA_BSS(obj_cand);       /* entries that can appear on some line, in OAM order */
 static int      obj_ncand = -1;          /* -1: build on first use */
+static uint32_t obj_gen;                 /* the gba_ppu_oam_gen it was built from */
+volatile uint32_t gba_ppu_oam_gen;       /* gba.h */
 static int8_t   obj_top;                 /* the frame extent it was built for (gba_ppu_tall) */
 static uint8_t  obj_bot;
 static uint8_t  win_mask[GBA_W] GBA_BSS(win_mask);
@@ -73,8 +76,10 @@ static const uint8_t GBA_HOT(obj_hs)[16] = { 8, 16, 32, 64, 8, 8, 16, 32, 16, 32
  * (run 55's two cost ~1% of a frame more than memset; the M33 model). */
 #if defined(__GNUC__) && !defined(__clang__)
 #define PPU_NOCLONE noclone,   /* (GCC made a constant-argument copy of it) */
+#define PPU_SMALL optimize("Os"),   /* rare or once-a-frame code: size over speed (the code slice) */
 #else
 #define PPU_NOCLONE
+#define PPU_SMALL
 #endif
 static __attribute__((PPU_NOCLONE noinline)) void GBA_HOT(ppu_fill)(uint8_t *d, uint32_t v, uint32_t n) {
 	v = (v & 0xFFu) * 0x01010101u;
@@ -153,6 +158,36 @@ static inline int lp_any_free(uint32_t four) {   /* a byte of four == LP_BACKDRO
 }
 static inline int row4_opaque(uint32_t row) {    /* no 0 nibble: all 8 pixels opaque */
 	return ((row - 0x11111111u) & ~row & 0x88888888u) == 0;
+}
+
+/* Does text BG bg paint nothing on line y? True when its map row there --
+ * all 32 entries (64 with a 512-wide map) -- is zero (tile 0, palette 0, no
+ * flips) and tile 0's row is empty; entries past 64 KB count as transparent
+ * in the spans anyway. The row as paint_layer / paint_text work it out (the
+ * scroll, vertical mosaic, a 512-tall map's lower half). The field's BG0 (the
+ * text window) and a battle's unused layers are like that on most lines:
+ * 3,000-14,000 empty spans a frame, each a map and a tile fetch (run 57). Such
+ * a layer is left off the line (gba_ppu_draw_line): an empty layer changes
+ * nothing in either painter, the windows or the blend. */
+static __attribute__((PPU_SMALL PPU_NOCLONE noinline)) int GBA_HOT(text_line_empty)(const gba_t *g, int bg, int y) {
+	const uint16_t cnt = lio16(REG_BG0CNT + 2u * (uint32_t) bg);
+	const uint32_t vofs = lio16(REG_BG0HOFS + 4u * (uint32_t) bg + 2) & 0x1FF;
+	const uint32_t h = (cnt & 0x8000) ? 512 : 256, wide = (cnt & 0x4000) != 0;
+	int my = y;
+	if (cnt & 0x40) {
+		const int mv = ((lio16(REG_MOSAIC) >> 4) & 0xF) + 1;
+		my = y - y % mv;
+	}
+	const uint32_t yy = ((uint32_t) my + vofs) & (h - 1);
+	uint32_t ty = yy >> 3, row_a = ((cnt >> 8) & 31) * 0x800u;
+	if (ty >= 32) { row_a += wide ? 0x1000 : 0x800; ty -= 32; }
+	row_a += ty * 64u;
+	/* out at the first entry in use: a layer with something on the line (the
+	 * field's BG2, on every line) costs a load or two */
+	for (uint32_t k = 0; k < 64u; k += 4u)
+		if (vram32(g, row_a + k) | (wide ? vram32(g, row_a + 0x800u + k) : 0u)) return 0;
+	const uint32_t cb = ((cnt >> 2) & 3) * 0x4000u, py = yy & 7;
+	return !((cnt & 0x80) ? vram32(g, cb + py * 8u) | vram32(g, cb + py * 8u + 4u) : vram32(g, cb + py * 4u));
 }
 
 /* Text BG without mosaic: one map entry and one tile row per 8-pixel span;
@@ -415,21 +450,16 @@ static __attribute__((noinline)) void render_bitmap_bg(gba_t *g, int mode, int y
 
 /* ---------------------------------------------------------------- OBJs */
 /* The candidate list, from OAM attributes 0-1 (render_objs, below): rebuilt
- * only when they change, so at most about once a frame (OAM is written in
- * VBlank) -- for size, not speed (the code slice's budget). */
-#if defined(__GNUC__) && !defined(__clang__)
-#define PPU_SMALL optimize("Os"),
-#else
-#define PPU_SMALL
-#endif
+ * only when OAM changes, so about once a frame (it is written in VBlank) --
+ * for size, not speed (the code slice's budget). */
 static __attribute__((PPU_SMALL noinline)) void GBA_HOT(obj_cand_build)(const uint8_t *oam, int top, int bot) {
 	obj_ncand = 0;
 	obj_top = (int8_t) top;
 	obj_bot = (uint8_t) bot;
+	obj_gen = gba_ppu_oam_gen;
 	for (int i = 0; i < 128; ++i) {
 		uint32_t w01;
 		memcpy(&w01, oam + i * 8, 4);
-		obj_shadow[i] = w01;
 		uint16_t s0 = (uint16_t) w01, s1 = (uint16_t) (w01 >> 16);
 		if ((s0 & 0x300) == 0x200) continue;   /* disabled */
 		int hh = obj_hs[((s0 >> 12) & 0xC) | (s1 >> 14)];
@@ -462,19 +492,15 @@ static __attribute__((noinline)) void GBA_HOT(render_objs)(gba_t *g, int y) {
 	uint16_t mosaic = lio16(REG_MOSAIC);
 	int omh = ((mosaic >> 8) & 0xF) + 1, omv = ((mosaic >> 12) & 0xF) + 1;
 	/* Which entries can touch ANY line depends only on attributes 0-1 (the
-	 * first word of each entry). Every line checks those words against a
-	 * shadow -- so a mid-frame OAM write is still seen on the next line --
-	 * and rebuilds the candidate list only when one changed. */
+	 * first word of each entry): the candidate list is rebuilt when OAM has
+	 * changed since (gba_ppu_oam_gen, gba.h) -- so a mid-frame OAM write is
+	 * still seen on the next line. Runs 1-56 compared all 128 first words
+	 * against a shadow on every line instead: 80% of this function on a tall
+	 * frame (run 57). */
 	const uint8_t *oam = g->oam;
 	/* the frame's extent (gba_ppu_tall): which entries can show depends on it too */
 	const int top = ppl->tall_top, bot = ppl->tall_bot;
-	int same = obj_ncand >= 0 && obj_top == top && obj_bot == bot;
-	for (int i = 0; same && i < 128; ++i) {
-		uint32_t w01;
-		memcpy(&w01, oam + i * 8, 4);
-		same = w01 == obj_shadow[i];
-	}
-	if (!same) obj_cand_build(oam, top, bot);
+	if (obj_ncand < 0 || obj_top != top || obj_bot != bot || obj_gen != gba_ppu_oam_gen) obj_cand_build(oam, top, bot);
 	/* where OAM y stops meaning "below line 160" (gba.h GBA_PPU_TALL_SLACK) */
 	const int tall_split = bot == 160 ? 160 : bot - GBA_PPU_TALL_SLACK;
 	for (int k = 0; k < obj_ncand; ++k) {
@@ -899,6 +925,7 @@ void GBA_HOT(gba_ppu_draw_line)(gba_t *g, const gba_ppu_line_t *ln) {
 		if (text) {
 			/* the mosaic bit with a 1-pixel size is a no-op the overworld leaves on */
 			if (mos && mos_h) { render_text_bg(g, i, y); how[i] = 3; }
+			else if (text_line_empty(g, i, y)) bg_on[i] = 0;   /* paints nothing on this line */
 			else how[i] = 1;
 		} else if (affine) {
 			if (mos && mos_h) { render_affine_bg(g, i, y); how[i] = 3; }

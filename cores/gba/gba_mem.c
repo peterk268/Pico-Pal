@@ -30,6 +30,7 @@ static inline void vid_wr(gba_t *g, uint32_t r, uint32_t off, uint32_t v, int si
 	uint8_t *p = (r == 5 ? g->pal : r == 7 ? g->oam : g->vram) + off;
 	if (size == 4) st32(p, v);
 	else st16(p, (uint16_t) v);
+	if (r == 7) gba_ppu_oam_touch();
 }
 
 /* ROM bytes through the chunk map (gba.h); off < rom_size */

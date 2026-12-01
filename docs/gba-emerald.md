@@ -5351,3 +5351,58 @@ Rustboro from the user's state, walking around: **58.7-59.3 fps, `draw`
 their last rows are drawn and core1 finishes them ahead of the scanout, as
 designed (`tears 0`), not the "near 0" §23 guessed. Session SRAM peak +2,032 B
 (a state load) of the 6 KB reserve.
+
+## 24. Run 57 (2026-12-01): empty layers and the sprite cache
+The user, after run 56: "anything else like this that could get us
+substantial improvements" -- then "yes lets do it" to the two core1 items.
+
+### Found on the host (`ppu_m33/run_cap.sh`, a span-counting host build)
+- **Empty BG layers, walked span by span.** Per frame: Rustboro's BG0 (the
+  text window) paints nothing on any of its 216 rows (6,480 spans, each a map
+  and a tile fetch); BG1 88% empty spans. The user's battle: BG1 and BG2 paint
+  nothing on all 160 rows. Most of those lines have an all-zero map row.
+- **The sprite cache checked on every row.** `render_objs` compared all 128
+  OAM first words against a shadow per row to see OAM changes: 83% of the
+  function on a tall frame (~0.25 M instructions), ~25% in a battle.
+
+### Run 57 (`build/gba_run57`)
+- **`text_line_empty`** (`gba_ppu.c`): a text BG whose map row for the line is
+  all zero entries (all 32, or 64 when 512 wide; out at the first one in use)
+  with tile 0's row empty is left off the line in `gba_ppu_draw_line`. Exact:
+  an empty layer changes nothing in either painter, the windows or the blend;
+  the row is worked out as `paint_layer` / `paint_text` do (scroll, vertical
+  mosaic, a 512-tall map's lower half). `-Os` (code slice), early out.
+- **`gba_ppu_oam_gen`** (`gba.h`): bumped by every writer of `g->oam` --
+  `gba_ppu_sync`'s back-copy copy, mid-frame video writes (any region: rare),
+  the non-deferred write path, the BIOS RAM reset, a state load -- and
+  `render_objs` rebuilds its candidates only when it changed: one word a row
+  instead of 128. With the deferred PPU every such write happens with the
+  worker drained. The shadow array is gone (512 B of state slice). The M33
+  harnesses bump it per snapshot (a stale list otherwise: an early experiment
+  read 4.21 M for the send-out frame that way; the real figure is 4.44 M).
+- **Room:** `gba_timer_peek` to flash (core0; 0 calls a frame in the field, ~110
+  at a map load). `lio16` always inlined: with an `-Os` caller GCC put a copy
+  of it in flash -- `core1_flash_check.py` caught it.
+- **M33 model (instructions a frame):** Rustboro 2.53 → **2.19 M (−13%)**,
+  Route 117 2.55 → 2.20 M (−14%), the user's battle 2.63 → **2.03 M (−23%)**,
+  a battle send-out with alpha blending 4.88 → 4.44 M (−9%). Yields to the
+  scanout: tall 1,296 → 1,120 a frame, battle 1,120 → 648.
+- **Pixel-identical** against HEAD's PPU: every tall frame of the Rustboro Fly
+  (900) and the Route 117 → Mauville → Pokémon Center walk (2,372); the user's
+  battle (600); the wild battle with its blended send-out, deferred and drawn
+  at once (4,765 each); the room-exit walk drawn at once (2,372).
+- Code slice 44,480 B (344 under GB's), state slice smaller by the shadow's
+  512 B; `core1_flash_check.py` PASS; video_sim all scenarios PASS.
+
+**On hardware, check:** the overworld's `draw` (run 56: ~10.7 ms in
+Rustboro; expect ~9.5), battles' `draw` (run 56: 9-10 ms in the menu; expect
+~7.5-8) and the dips during battle animations (run 55: 53-54 fps windows);
+`missed lines` 0, `c1 gap` as before; sprites appearing / disappearing (a
+missed OAM change would show as a sprite a frame late or stuck).
+
+### Run 57 on hardware (2026-12-01)
+Rustboro from the user's state: **`draw` 8.1-9.3 ms** (run 56: 10.6-10.9;
+run 55: ~17.5), 58.6-59.3 fps, `tears 0`, `missed lines 0`, `c1 gap` 66-80
+µs. The slow frames left are core0's at map edges: avg 23-24 ms, of which
+`native` ~11 ms (16k XIP misses), `bios` ~4 ms, `apu` 2.3-3.4 ms; the worst
+(34-36 ms) are `native` 23-26 ms with 29-31k misses.
