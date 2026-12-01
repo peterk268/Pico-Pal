@@ -17,7 +17,13 @@ void gba_rec_uc_attach(gba_t *g);
 int gba_rec_uc_pp_stream(const uint8_t *rom, uint32_t rom_size, const char *recipe_path, const char *out_path);
 void gba_rec_uc_report(void);
 /* --rt/--pp totals since the start (zeros otherwise); m33 counts only with GBA_HOST_FRAME_PROF */
-typedef struct { uint64_t entries, interp, miss, swi, slow, m33, uc_ns; } gba_rec_uc_counts_t;
+typedef struct {
+	uint64_t entries, interp, miss, swi, slow, m33, uc_ns;
+	/* GBA_HOST_XIP: the modelled XIP cache's accesses, misses by kind
+	 * (code, blob, hash, img, romP, romF, ew, fill), write misses, write-backs */
+	int xip;
+	uint64_t xacc, xmiss[8], xwmiss, xwb, xfoot;
+} gba_rec_uc_counts_t;
 void gba_rec_uc_counts(gba_rec_uc_counts_t *c);
 
 #endif

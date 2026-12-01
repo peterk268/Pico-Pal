@@ -5448,3 +5448,69 @@ The user, after run 57: "nice lets do it" (the next item, the BIOS).
 **On hardware, check:** Fly arrivals and room exits: the `[GBA] worst` /
 `slow frames` lines' `bios` share (run 57: ~4 ms in slow frames, up to 15-22 ms
 in an arrival frame) and `underruns` in those windows.
+
+### Run 58 on hardware (2026-12-01)
+- `bios` in the slow frames' average: 1.5-3 ms (run 57: ~4). The worst
+  frames are still `native` 22.9-26.5 ms with 28.7-31.7k XIP misses (Fly
+  arrival, battle start).
+- Host gate: 44 PASS, 0 FAIL.
+
+## 26. Where core0's XIP misses come from (2026-12-01, host only, no firmware change)
+
+### The model (`GBA_HOST_XIP`, tools/gba_host/gba_rec_uc.c)
+The device's XIP cache (16 KB, 2-way, 8-byte lines, LRU, write-back for
+PSRAM) under the native code Unicorn runs (`--pp`): instruction fetches from
+the image (code, helper blob), data reads of the image (dispatch hash), ROM
+chunks (P/X = PSRAM, C/F = flash, from the load log's `chunks 0-F:`) and
+EWRAM pages (the first N of `gba_ewram_hot` in SRAM, the rest PSRAM). The C
+runtime between native runs isn't modelled, so on the device the counts are
+somewhat higher.
+- `GBA_HOST_XIP=PPPPPXCCCC.PCCX.:3` adds `| xip misses/accesses` per kind,
+  write misses, write-backs and `foot` (distinct image lines this frame) to
+  `GBA_HOST_FRAME_PROF`'s line.
+- `GBA_HOST_XIP_TOP=FROM,TO` prints those frames' misses by guest entry point
+  (from the dispatch hash), ROM 4 KB page and EWRAM page. `g->frame` = the fp
+  label - 1. Symbols: `arm-none-eabi-nm -n GBA/ref/pokeemerald/pokeemerald.elf`.
+- `GBA_HOST_XIP_PIN=N,F[,blob]` simulates pinning the N most-missed lines at
+  frame F.
+
+**It matches the device:** the Fly arrival's worst frame models at 30.4k
+misses (device 31.7k), the battle start at 27.4k (device 28.7k).
+
+### The worst frames: `MoveSaveBlocks_ResetHeap`, ~108 KB of PSRAM memcpy
+Every warp (`overworld.c` ResetMirageTowerAndSaveBlockPtrs), every battle
+start (`CB2_InitBattle`) and the CONTINUE load run it. It copies SaveBlock2,
+SaveBlock1 and PokemonStorage (~54 KB) into `gHeap`, moves the pointers by
+a random 0-124 bytes, and copies them back: six struct copies through libc
+`memcpy`, in translated code.
+- EWRAM pages 0-12 (`gHeap`) and 36-49 (the save blocks) miss exactly 1024
+  times each: every line, twice. Town Fly frame: 26.9k of 30.4k misses are
+  EWRAM, 13.4k of them write misses, plus 13k write-backs. Battle start: 24.3k
+  of 27.4k.
+- Every one of these runs on a black screen (after the fade / transition), so
+  it's one late frame, not a visible stutter.
+- **Possible fix, not built:** an exact C stand-in (an interpreter stub, like
+  `mix_pc`) that reads each save block once through an SRAM bounce buffer,
+  writes the heap copy, then shifts the block in place while its lines are
+  still cached. That's ~14k fills instead of ~27k, and none of `memcpy`'s
+  per-word XLATE. Estimated ~26 → ~15 ms of native time in that frame: it
+  stays one frame over, on a black screen. Low value.
+
+### Every other frame: capacity misses of a 43 KB flash footprint
+- Rustboro walking (600 frames): 6.9k misses/frame (code 4.7k, helpers 1.6k,
+  dispatch hash 0.4k, ROM 0.2k, EWRAM ~0). The frame touches **5,393 distinct
+  image lines (43 KB)** against a 16 KB cache, so each line is fetched ~1.25
+  times a frame: near the floor for that footprint.
+- The battle transition: 5.5-7.5k/frame; in the battle 12-15k (code 9-10k,
+  helpers ~3k, hash ~0.8k).
+- Spread thin: the top guest functions are the sprite/OAM code
+  (`AddSubspritesToOamBuffer` ~180 misses/frame, `UpdateObjectEventOffscreen`,
+  `CgbSound` ...). No hot spot.
+- **Pinning doesn't help:** pinning 128-1024 of the most-missed lines (helpers
+  only, or any) raised the misses 5-15% (7.2-8.0k vs 6.9k/frame). The cache is
+  capacity-bound, so every pinned way costs more than it saves.
+- What would help is a smaller footprint, and that's structural: denser
+  translated code, or hot code in SRAM (flash code can't BL to SRAM, ±16 MB).
+  The dispatch hash's ~0.4-0.9k misses/frame could go with an SRAM lookup
+  cache in `h_dispatch`. That changes the helper blob, so every user would
+  re-translate, all for ~0.2-0.4 ms/frame.
