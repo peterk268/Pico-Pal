@@ -109,12 +109,82 @@ static uint32_t arctan2(int32_t x, int32_t y) {
 #define BIOS_WIN 0x1000u
 static uint8_t bios_win[BIOS_WIN] GBA_BSS(bios_win);
 
+/* ---------------------------------------------------------------- fast paths
+ * (run 58) The decompressors and CpuSet / CpuFastSet read and write guest
+ * memory through pointers where it is plain memory -- ROM (past the GPIO bytes,
+ * inside the stored ROM), EWRAM, IWRAM -- instead of a call into gba_mem.c and
+ * a region switch per unit: the same values, read and written in the same
+ * order and units, and those regions have no side effects, so the guest sees
+ * exactly what the old path gave it. Everything else -- video memory (the
+ * deferred PPU's rules), I/O, the save chip, open bus, a chunk's fill, the
+ * BIOS -- takes gba_read8 / gba_write16 as before. A span stops at a ROM
+ * chunk's end, an EWRAM page's, the IWRAM mirror's. A load moves ~100 KB
+ * through these (an LZ77'd tileset, fills, OAM copies; docs/gba-emerald.md). */
+static const uint8_t *src_span(gba_t *g, uint32_t a, uint32_t *n) {
+	switch (a >> 24) {
+	case 0x2:
+		*n = GBA_EWRAM_PAGE - (a & (GBA_EWRAM_PAGE - 1u));
+		return gba_ewram_at(g, a);
+	case 0x3:
+		*n = 0x8000u - (a & 0x7FFFu);
+		return g->iwram + (a & 0x7FFFu);
+	case 0x8: case 0x9: case 0xA: case 0xB: case 0xC: case 0xD: {
+		const uint32_t off = a & 0x1FFFFFFu, c = off >> 20, i = off & (GBA_ROM_CHUNK - 1u);
+		const gba_rom_map_t *m = g->rom_map;
+		if (off < 0x100u || off >= g->rom_size || i >= m->len[c] || !m->ptr[c]) return NULL;   /* GPIO, open bus, fill */
+		const uint32_t to_end = g->rom_size - off, in_chunk = m->len[c] - i;
+		*n = in_chunk < to_end ? in_chunk : to_end;
+		return m->ptr[c] + i;
+	}
+	default:
+		return NULL;
+	}
+}
+static uint8_t *dst_span(gba_t *g, uint32_t a, uint32_t *n) {
+	switch (a >> 24) {
+	case 0x2:
+		*n = GBA_EWRAM_PAGE - (a & (GBA_EWRAM_PAGE - 1u));
+		return gba_ewram_at(g, a);
+	case 0x3:
+		*n = 0x8000u - (a & 0x7FFFu);
+		return g->iwram + (a & 0x7FFFu);
+	default:
+		return NULL;
+	}
+}
+
+/* the compressed stream, a byte at a time */
+typedef struct {
+	gba_t *g;
+	uint32_t a, n;   /* the next byte's address; bytes left at p */
+	const uint8_t *p;
+} bios_in_t;
+static inline uint8_t in_byte(bios_in_t *r) {
+	if (!r->n && !(r->p = src_span(r->g, r->a, &r->n))) {
+		r->n = 0;
+		return gba_read8(r->g, r->a++);
+	}
+	r->n--;
+	r->a++;
+	return *r->p++;
+}
+
+/* The decompressors stream their output: nothing is allocated. They used to
+ * malloc the whole output (up to 256 KB), unchecked; on the device the heap
+ * is full during a game, the 16 KB map tilesets got NULL, and the boot ROM's
+ * bytes were drawn as the grass (docs/gba-emerald.md, run 7). LZ77 looks back
+ * at most 4 KB, so a 4 KB window of the output is all it keeps.
+ * The guest sees the same writes in the same order as the buffered version:
+ * 16-bit units when dst is even (VRAM-safe), the odd last byte -- or every
+ * byte when dst is odd -- on its own (halfword read-modify-write for VRAM). */
 typedef struct {
 	gba_t   *g;
 	uint32_t dst, n;   /* n = bytes written to the guest so far */
 	int      vram16;
 	int      pend;     /* dst even: a low byte waiting for its high byte */
 	uint8_t  lo;
+	uint8_t *wp;       /* plain memory at dst + n, wn bytes of it (else the slow path) */
+	uint32_t wn;
 } bios_out_t;
 
 static void out_one(bios_out_t *w, uint8_t b) {
@@ -124,18 +194,33 @@ static void out_one(bios_out_t *w, uint8_t b) {
 		uint16_t old = gba_read16(w->g, h);
 		gba_write16(w->g, h, a & 1 ? (uint16_t) ((old & 0x00FF) | (b << 8)) : (uint16_t) ((old & 0xFF00) | b));
 	} else {
-		gba_write8(w->g, a, b);
+		uint32_t n;
+		uint8_t *p = dst_span(w->g, a, &n);
+		if (p) *p = b;
+		else gba_write8(w->g, a, b);
 	}
+	w->wn = 0;   /* (dst + n moved on by one: find the span again) */
 }
 
-static void out_byte(bios_out_t *w, uint8_t b) {
+static inline void out_byte(bios_out_t *w, uint8_t b) {
 	if (w->dst & 1) {
 		out_one(w, b);
 	} else if (!w->pend) {
 		w->lo = b;
 		w->pend = 1;
 	} else {
-		gba_write16(w->g, w->dst + w->n, (uint16_t) (w->lo | (b << 8)));
+		const uint16_t h = (uint16_t) (w->lo | (b << 8));
+		if (w->wn < 2u) {   /* (dst + n is even here: a halfword never straddles a span) */
+			w->wp = dst_span(w->g, w->dst + w->n, &w->wn);
+			if (!w->wp) w->wn = 0;
+		}
+		if (w->wn >= 2u) {
+			memcpy(w->wp, &h, 2);
+			w->wp += 2;
+			w->wn -= 2;
+		} else {
+			gba_write16(w->g, w->dst + w->n, h);
+		}
 		w->n += 2;
 		w->pend = 0;
 	}
@@ -160,13 +245,14 @@ static uint32_t lz77(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 		gba_host_log("LZ77 bad header %08x at %08x\n", hdr, src);
 		return 0;
 	}
-	bios_out_t w = { g, dst, 0, vram16, 0, 0 };
-	uint32_t s = src + 4, o = 0;
+	bios_out_t w = { g, dst, 0, vram16, 0, 0, NULL, 0 };
+	bios_in_t r = { g, src + 4, 0, NULL };
+	uint32_t o = 0;
 	while (o < size) {
-		uint8_t flags = gba_read8(g, s++);
+		uint8_t flags = in_byte(&r);
 		for (int b = 0; b < 8 && o < size; ++b, flags <<= 1) {
 			if (flags & 0x80) {
-				uint8_t b0 = gba_read8(g, s++), b1 = gba_read8(g, s++);
+				uint8_t b0 = in_byte(&r), b1 = in_byte(&r);
 				uint32_t len = (uint32_t) (b0 >> 4) + 3;
 				uint32_t disp = (((uint32_t) (b0 & 0xF) << 8) | b1) + 1;   /* 1..4096 */
 				for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
@@ -176,7 +262,7 @@ static uint32_t lz77(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 					out_byte(&w, v);
 				}
 			} else {
-				uint8_t v = gba_read8(g, s++);
+				uint8_t v = in_byte(&r);
 				bios_win[o++ & (BIOS_WIN - 1)] = v;
 				out_byte(&w, v);
 			}
@@ -193,20 +279,21 @@ static uint32_t rl(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 		gba_host_log("RL bad header %08x at %08x\n", hdr, src);
 		return 0;
 	}
-	bios_out_t w = { g, dst, 0, vram16, 0, 0 };
-	uint32_t s = src + 4, o = 0;
+	bios_out_t w = { g, dst, 0, vram16, 0, 0, NULL, 0 };
+	bios_in_t r = { g, src + 4, 0, NULL };
+	uint32_t o = 0;
 	while (o < size) {
-		uint8_t f = gba_read8(g, s++);
+		uint8_t f = in_byte(&r);
 		if (f & 0x80) {
 			uint32_t len = (uint32_t) (f & 0x7F) + 3;
-			uint8_t v = gba_read8(g, s++);
+			uint8_t v = in_byte(&r);
 			for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
 				out_byte(&w, v);
 			}
 		} else {
 			uint32_t len = (uint32_t) (f & 0x7F) + 1;
 			for (uint32_t k = 0; k < len && o < size; ++k, ++o) {
-				out_byte(&w, gba_read8(g, s++));
+				out_byte(&w, in_byte(&r));
 			}
 		}
 	}
@@ -214,36 +301,59 @@ static uint32_t rl(gba_t *g, uint32_t src, uint32_t dst, int vram16) {
 	return size;
 }
 
+/* count units of 2 or 4 bytes from src (or the value at src, fill) to dst,
+ * ascending, a unit at a time (an overlap copies as the BIOS's loop does):
+ * plain memory a span at a time, anything else through gba_mem.c */
+static void set_units(gba_t *g, uint32_t src, uint32_t dst, uint32_t count, int fill, uint32_t unit) {
+	const uint32_t v = unit == 4 ? gba_read32(g, src) : gba_read16(g, src);
+	uint32_t i = 0;
+	/* not plain memory at one end (OAM: the game's 1 KB copy every frame;
+	 * video, I/O): the old loop throughout, no span looked up per unit */
+	const uint32_t dr = dst >> 24, sr = src >> 24;
+	if ((dr != 2 && dr != 3) || (!fill && sr != 2 && sr != 3 && (sr < 8 || sr > 0xD))) {
+		for (; i < count; ++i) {
+			const uint32_t x = fill ? v : unit == 4 ? gba_read32(g, src + 4 * i) : gba_read16(g, src + 2 * i);
+			if (unit == 4) gba_write32(g, dst + 4 * i, x);
+			else gba_write16(g, dst + 2 * i, (uint16_t) x);
+		}
+		return;
+	}
+	while (i < count) {
+		uint32_t dn = 0, sn = ~0u;
+		uint8_t *d = dst_span(g, dst + unit * i, &dn);
+		const uint8_t *s = (d && !fill) ? src_span(g, src + unit * i, &sn) : NULL;
+		uint32_t k = d && (fill || s) ? (dn < sn ? dn : sn) / unit : 0;
+		if (k > count - i) k = count - i;
+		if (!k) {   /* one unit the old way */
+			const uint32_t x = fill ? v : unit == 4 ? gba_read32(g, src + 4 * i) : gba_read16(g, src + 2 * i);
+			if (unit == 4) gba_write32(g, dst + 4 * i, x);
+			else gba_write16(g, dst + 2 * i, (uint16_t) x);
+			++i;
+			continue;
+		}
+		if (unit == 4) {
+			if (fill) for (uint32_t j = 0; j < k; ++j) memcpy(d + 4 * j, &v, 4);
+			else for (uint32_t j = 0; j < k; ++j) { uint32_t x; memcpy(&x, s + 4 * j, 4); memcpy(d + 4 * j, &x, 4); }
+		} else {
+			const uint16_t v16 = (uint16_t) v;
+			if (fill) for (uint32_t j = 0; j < k; ++j) memcpy(d + 2 * j, &v16, 2);
+			else for (uint32_t j = 0; j < k; ++j) { uint16_t x; memcpy(&x, s + 2 * j, 2); memcpy(d + 2 * j, &x, 2); }
+		}
+		i += k;
+	}
+}
+
 static uint32_t cpu_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t ctl) {
 	uint32_t count = ctl & 0x1FFFFF;
 	int fill = (ctl >> 24) & 1;
-	if (ctl & (1u << 26)) {
-		src &= ~3u;
-		dst &= ~3u;
-		uint32_t v = gba_read32(g, src);
-		for (uint32_t i = 0; i < count; ++i) {
-			gba_write32(g, dst + 4 * i, fill ? v : gba_read32(g, src + 4 * i));
-		}
-	} else {
-		src &= ~1u;
-		dst &= ~1u;
-		uint16_t v = gba_read16(g, src);
-		for (uint32_t i = 0; i < count; ++i) {
-			gba_write16(g, dst + 2 * i, fill ? v : gba_read16(g, src + 2 * i));
-		}
-	}
+	if (ctl & (1u << 26)) set_units(g, src & ~3u, dst & ~3u, count, fill, 4);
+	else set_units(g, src & ~1u, dst & ~1u, count, fill, 2);
 	return count;
 }
 
 static uint32_t cpu_fast_set(gba_t *g, uint32_t src, uint32_t dst, uint32_t ctl) {
 	uint32_t count = ((ctl & 0x1FFFFF) + 7) & ~7u;
-	int fill = (ctl >> 24) & 1;
-	src &= ~3u;
-	dst &= ~3u;
-	uint32_t v = gba_read32(g, src);
-	for (uint32_t i = 0; i < count; ++i) {
-		gba_write32(g, dst + 4 * i, fill ? v : gba_read32(g, src + 4 * i));
-	}
+	set_units(g, src & ~3u, dst & ~3u, count, (ctl >> 24) & 1, 4);
 	return count;
 }
 
