@@ -7298,19 +7298,24 @@ typedef enum {
     APP_MUSIC    = 1,
     APP_ALARM    = 2,
     APP_PHOTOS   = 3,
-    APP_STEPS    = 4,
-    APP_GMETER   = 5,
-    APP_CART     = 6,
-    APP_TRANSFER = 7,
-    APP_SETTINGS = 8,
-    APP_COUNT    = 9
+    // Notes went in right after Photos (Peter, 2026-12-01) -- inserted, not
+    // appended, the same call as APP_CART: every app after it moved up one, so
+    // one boot per card reads a stale last_used_app / hidden-apps bit as the
+    // neighbouring app before re-saving. docs/notes-app.md §7.
+    APP_NOTES    = 4,
+    APP_STEPS    = 5,
+    APP_GMETER   = 6,
+    APP_CART     = 7,
+    APP_TRANSFER = 8,
+    APP_SETTINGS = 9,
+    APP_COUNT    = 10
 } launcher_app_t;
 
 // Display names, keyed by the enum above. Shared so the launcher carousel and
 // the Settings app's "Hide Apps" rows can never drift apart — add an app to the
 // enum and both screens pick the name up from here.
 static const char *const launcher_app_names[APP_COUNT] = {
-    "Games", "Music", "Alarm", "Photos", "Steps", "G-Meter", "Cart",
+    "Games", "Music", "Alarm", "Photos", "Notes", "Steps", "G-Meter", "Cart",
     "Transfer", "Settings"
 };
 
@@ -7661,8 +7666,9 @@ bool read_system_settings(uint16_t *lcd_brightness, uint16_t *button_brightness,
     // Clamp to real apps and force Settings visible: the launcher walks this mask
     // to build its carousel, so a bit for an app that no longer exists (or for
     // Settings itself) would hide a slot the user can't get back. Done on the
-    // RECOMBINED 16-bit value: `(1u << APP_COUNT) - 1` is 0x1FF once APP_CART
-    // exists, which does not fit the uint8_t halves and would truncate to 0xFF.
+    // RECOMBINED 16-bit value: `(1u << APP_COUNT) - 1` is 0x3FF now that Notes
+    // and Cart exist, which does not fit the uint8_t halves and would truncate
+    // to 0xFF.
     {
         const uint16_t mask = (uint16_t)(((1u << APP_COUNT) - 1u) & ~(1u << APP_SETTINGS));
         uint16_t hidden = (uint16_t)(s.hidden_apps | ((uint16_t)s.hidden_apps_hi << 8));
@@ -8895,6 +8901,10 @@ launcher_app_t run_launcher(void) {
     st->icon_data[APP_PHOTOS]    = launcher_icon_photos_png;
     st->icon_data_len[APP_PHOTOS] = launcher_icon_photos_png_len;
 #endif
+#ifdef HAVE_launcher_icon_notes_png
+    st->icon_data[APP_NOTES]     = launcher_icon_notes_png;
+    st->icon_data_len[APP_NOTES] = launcher_icon_notes_png_len;
+#endif
 #ifdef HAVE_launcher_icon_steps_png
     st->icon_data[APP_STEPS]     = launcher_icon_steps_png;
     st->icon_data_len[APP_STEPS] = launcher_icon_steps_png_len;
@@ -8924,6 +8934,7 @@ launcher_app_t run_launcher(void) {
     st->hint[APP_MUSIC]    = "Listen to music";
     st->hint[APP_ALARM]    = "Go to bed";
     st->hint[APP_PHOTOS]   = "View your pics";
+    st->hint[APP_NOTES]    = "Write it down";
     st->hint[APP_STEPS]    = "Take a walk";
     st->hint[APP_GMETER]   = "Drive your car";
     st->hint[APP_CART]     = "Dump a cartridge";
@@ -8955,6 +8966,7 @@ launcher_app_t run_launcher(void) {
     st->fallback_col[APP_MUSIC]    = 0x30A050;
     st->fallback_col[APP_ALARM]    = 0xD06030;
     st->fallback_col[APP_PHOTOS]   = 0xC71585;
+    st->fallback_col[APP_NOTES]    = 0xF2B01E;   // inside notes.png's gold gradient
     st->fallback_col[APP_STEPS]    = 0x00BFA5;
     st->fallback_col[APP_GMETER]   = 0x9040C0;
     st->fallback_col[APP_CART]     = 0x8D6E63;

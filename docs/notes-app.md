@@ -16,8 +16,8 @@ as I drew".
 | Phase | State | Notes |
 |---|---|---|
 | 0: design, icon, mockups | **DONE 2026-12-01** | This doc, revised with Peter's answers. `images/notes.png` from `tools/gen_notes_icon.py` (revised once: no margin line, shorter pad). Pixel-exact mockups from `tools/mockup_notes.py` → `docs/notes-app/`. |
-| 1: launcher slot + empty app | not started | Enum insert after Photos, icon embed, dispatch, Hide Apps row (§7). |
-| 2: storage + note model, host-tested | not started | `notes_model.h` (pure C) + `tools/notes_host/run_tests.sh` (§8). |
+| 1: launcher slot + empty app | **BUILT 2026-12-01, not HW-tested** | `APP_NOTES = 4`, icon embedded, `main.c` dispatch, Hide Apps row, `/notes` on fresh cards. `notes_app.h` opens to the empty chrome (top bar, white pane, bottom bar); B, the power switch and low battery exit home. Firmware builds clean. |
+| 2: storage + note model, host-tested | **DONE 2026-12-01 (host)** | `notes_model.h` + `notes_fs.h`; `tools/notes_host/run_tests.sh` passes 337 checks under ASan + UBSan against the real FatFs on a RAM disk. Two planted bugs were both caught. Nothing in it has run on the device yet. |
 | 3: picker | not started | §3. |
 | 4: editor (line select, date edit) | not started | §4. |
 | 5: on-screen keyboard | not started | §5. |
@@ -101,10 +101,20 @@ Coffee beans - the good ones from the market
 
 ### 2.4 Saving safely
 
-- **Write-then-swap:** write `<name>.tmp`, `f_sync`, unlink the old file, then
-  `f_rename` the `.tmp` over (FatFs `f_rename` won't replace an existing
-  target). If power dies between the unlink and the rename, the next scan finds
-  a `.tmp` with no matching `.txt` and renames it back. Nothing is lost.
+- **Write, mark, swap** (`notes_fs_save`). FatFs `f_rename` won't replace an
+  existing target, so:
+  1. write `<final>.part` and close it
+  2. rename it to `<final>.done`, which marks it complete
+  3. unlink the old file
+  4. rename `.done` → `<final>`
+- **Recovery:** `notes_fs_list()` cleans up the folder it lists. A `.part` is a
+  half-written save and is deleted. A `.done` is complete and is promoted,
+  replacing any old copy.
+- The only thing a crash can leave behind is a duplicate, never a loss: a crash
+  between steps 2 and 3 *while the title is changing* leaves the old-title file
+  beside the new one.
+- Only names ending `.txt.part` / `.txt.done` are touched, so a user's own
+  `.part` file is safe.
 - **When it saves:** leaving a note (B), the power switch going off, low
   battery, before any sleep, and an **autosave 30 s after the last edit** so a
   hang or watchdog reboot loses at most 30 s of typing. Unchanged notes are
@@ -128,8 +138,15 @@ Coffee beans - the good ones from the market
   in both modes, in name order.
 - The created date is the `@` line, because that's what the user sees and can
   edit. Folders and files without an `@` line use their FAT creation date.
-- The sort mode is remembered in `/notes/.notes` (a one-byte file, hidden
-  attribute). `system.bin` has no spare bytes left (see the Hide Apps memory).
+- The sort mode is remembered in `/notes/.notes` (a one-byte file).
+  - It's kept out of sight by its leading dot: the picker skips dot-names, and
+    so do Macs. The FAT hidden attribute isn't available (`FF_USE_CHMOD` is
+    0).
+  - `system.bin` has no spare bytes left (see the Hide Apps memory).
+- Re-saving a file that has no `@` line gives it a new FAT creation date
+  (every save writes a fresh file), so it moves up in Date sort. Notes made on
+  the device always carry their `@` line, so this only affects files written
+  on a computer.
 - The **Archive** folder (2.6) is pinned **last** in `/notes`, after every
   other folder and note, so it never crowds page 1.
 
@@ -146,8 +163,13 @@ Peter asked for this on 2026-12-01. It works the same way as Settings > Archive
   (recreating `Life` if it was deleted). This is deliberately different from
   `archive.h`, which always restores to the top folder: for games the folder
   doesn't matter, but for notes the folder *is* the category.
-- **Folders can be archived too:** one rename moves the whole folder.
-- Name collisions on either move get ` (2)`, as in 2.3.
+- **Folders can be archived too.** If the mirror folder already exists (a note
+  from `Life` was archived earlier), archiving `Life` **merges** into it, child
+  by child, instead of making `Life (2)`. Unarchiving merges back the same way.
+  Two *notes* with the same name get ` (2)`, as in 2.3.
+- When something leaves the archive, the folders it emptied are removed, up to
+  and including `Archive`. A folder holding only a Mac's `.DS_Store` counts as
+  empty.
 - In the picker, **Archive is an ordinary folder** you can enter and read
   (pinned last, with its name in grey). It's created on the first archive and
   removed again when it's empty. Notes inside it open as usual. The archive
@@ -203,7 +225,7 @@ border.
 |---|---|---|
 | `+` | a large `+` (the `UI_FONT_28` glyph, centred) | |
 | Note | the title, left, black; `LV_LABEL_LONG_CLIP` when idle, `ui_label_marquee()` when selected | `@Sun Nov 29th 2026`, right-aligned, grey `0x909090` |
-| Folder | folder glyph (`LV_SYMBOL_DIRECTORY`, amber) + name; Archive's glyph and name in grey | item count, right-aligned grey: `4 notes` (`1 note`) |
+| Folder | folder glyph (`LV_SYMBOL_DIRECTORY`, amber) + name; Archive's glyph and name in grey | note count, right-aligned grey: `4 notes` (`1 note`); notes directly inside, not subfolders |
 
 Title at the cell's y+1, date at y+11. That gives 2 px of air above the caps,
 2 px under the date, and descenders on line 1 never touch line 2.
@@ -287,6 +309,8 @@ Mockups 7, 8, 11 and 12.
   of needing five backspaces. Line 2 is **today's date from the RTC, set
   automatically**. Below it is one empty body line, so there's always somewhere
   to go.
+- **A new note nobody typed into is discarded**, not saved as `Untitled`.
+  (Changing only the date doesn't count as typing.)
 
 ### 4.2 Line select mode (keyboard hidden)
 
@@ -307,15 +331,24 @@ match the icon. The Notes menus use the same colour for their selected row.
 ### 4.3 Editing rules
 
 - **⏎** splits the line at the caret; the rest goes on a new line below and the
-  caret moves there. **On the title line, ⏎ jumps to the first body line**
-  instead, creating it if needed, because the `@` line must stay line 2.
-- **Backspace** at the start of a line joins it onto the line above, except the
-  first body line never joins into the `@` line, and an empty title does
-  nothing.
-- **↑ / ↓** (keyboard keys) move to the previous or next line, caret at its end.
-  **↓ on the last line appends a new empty line** (Peter's rule). This applies
-  to the keyboard's ↓ key only; the D-pad in line select mode does **not**
-  create lines, so browsing never leaves stray blanks.
+  caret moves there.
+- **On the title line, ⏎ goes to the body** instead, because the `@` line must
+  stay line 2. It lands on the first body line if that's empty; otherwise it
+  opens a new empty line above the body text.
+- **Backspace** at the start of a line joins it onto the line above.
+  Exceptions:
+  - The first body line never joins into the `@` line (or, in a file with no
+    `@` line, into the title).
+  - If that first body line is *empty* with lines below it, Backspace removes
+    it.
+  - An empty title does nothing.
+- **↑ / ↓** (keyboard keys) move to the previous or next line, caret at its
+  end, skipping the `@` line.
+- **↓ on the last line appends a new empty line** (Peter's rule), unless the
+  last line is already empty, so blanks can't pile up.
+  - This applies to the keyboard's ↓ key only. The D-pad in line select mode
+    does **not** create lines, so browsing never leaves stray blanks.
+  - Adding that line doesn't count as a change; the save trims it anyway.
 - **← / →** move the caret by one character. Characters are UTF-8 code points,
   not bytes: a note typed on a computer can contain `é`.
 - **Caret:** a 1 px black bar that blinks every 500 ms. The blink only toggles
@@ -431,8 +464,9 @@ over-pressing is harmless.
 - **Shift:** one-shot. Tap it again while it's armed for caps lock; tap again
   for off. The keys redraw in capitals while it's armed.
 - **Auto-capitals:** Shift arms itself at the start of the title, at the start
-  of every new line, and after `. `. Typing the shift key itself, or a
-  backspace, cancels the auto-arm for that position.
+  of every new line, and after a sentence end plus a space: `. `, `! ` or
+  `? ` (`note_autocap_here`). Typing the shift key itself, or a backspace,
+  cancels the auto-arm for that position.
 - **Shifted characters:** without these the layout has no apostrophe, so `I'm`
   and `don't` couldn't be typed. Shift changes these keys:
 
@@ -516,12 +550,29 @@ Rename reuses the folder-naming flow from 3.5, on the selected card.
 
 ## 8. Host tests
 
-The model is pure C with no LVGL or FatFs: `notes_model.h` holds the line
-buffer, word wrap (given a width function), caret and edit ops, UTF-8 stepping,
-`@` date parse/format and ordinals, filename sanitise and collision naming, and
-both sorts. It gets a host test like `tools/gg_host` and `tools/nes_host`:
-`tools/notes_host/run_tests.sh`. Width measurement can reuse the font parsing in
-`tools/mockup_notes.py`, which already matches LVGL's arithmetic.
+**Run `tools/notes_host/run_tests.sh` after any change to `notes_model.h` or
+`notes_fs.h`.** It takes a few seconds and exits 1 on a failure.
+
+- **`notes_model.h`** is pure C, with no LVGL, FatFs or hardware. It holds:
+  - the line buffer and its edit ops (`note_apply`, the one entry point for
+    every input source)
+  - UTF-8 stepping
+  - `@` date parse/format, weekday, ordinals and date-editor stepping
+  - filename sanitising and `(2)` collision naming
+  - auto-capitals and the Shift map
+  - the picker list and both sorts
+- **`notes_fs.h`** is the FatFs layer: list, read, crash-safe save, recovery,
+  folders, move, delete, archive/unarchive with merge, and the sort pref.
+- **The test** compiles both against the firmware's own FatFs (project
+  `ffconf.h` and the vendored creation-date delta) on a 16 MB RAM disk, with
+  ASan + UBSan. Beyond the per-rule checks it runs:
+  - a 200k random-op fuzz of the editor, checking every invariant after each
+    op plus a save/load round trip
+  - a 400-step random archive / unarchive / move / re-save shuffle that must
+    end with the exact same set of notes by content
+- **Word wrap is not in the model:** the editor breaks rows with LVGL's own
+  `_lv_txt_get_next_line()`, so its rows match what a wrapped label would
+  draw.
 
 ---
 

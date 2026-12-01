@@ -112,6 +112,7 @@ static bool sd_format_fat32(void) {
         alarm_write_readme_mounted();  // drop /alarm/README.txt (where sounds go)
         alarm_write_chime_mounted();   // and the built-in wake chime, /alarm/Chime.mp3
         f_mkdir(SETTINGS_DIR);     // system.bin / alarm.bin ("/settings")
+        f_mkdir(NOTES_ROOT);       // Notes app .txt files ("/notes")
         f_unmount(pSD->pcName);
     }
 

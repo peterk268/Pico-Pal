@@ -101,6 +101,9 @@
 // After sd.h (bars/launcher), step_counter.h (daily total), battery.h (pocket
 // sleep) and imu.h (pocket detect): the home-screen Steps / pedometer app.
 #include "step_app.h"
+// After sd.h (bars, launcher, mount retry) + battery.h: the home-screen Notes
+// app. Before sd_gate.h, whose fresh-card setup pre-creates NOTES_ROOT.
+#include "notes_app.h"
 // After alarm.h so the format flow can pre-create ALARM_AUDIO_DIR too.
 #include "sd_gate.h"
 #include "sd_handover.h"   /* SD bus lease phase-0 proof; needs sd.h's mount retry */
@@ -931,6 +934,8 @@ int main(void)
 		if (chosen == APP_GMETER) { underclock_cpu(true); donate_game_ram_to_heap(); run_gmeter_dashboard(); while (1) { tight_loop_contents(); } }
 		// Photos: full-screen SD screenshot/picture browser (B/Exit reboots home).
 		if (chosen == APP_PHOTOS) { donate_game_ram_to_heap(); run_photo_viewer(); while (1) { tight_loop_contents(); } }
+		// Notes: plain-text notes in /notes (B reboots home). docs/notes-app.md.
+		if (chosen == APP_NOTES)  { donate_game_ram_to_heap(); run_notes_app(); while (1) { tight_loop_contents(); } }
 		// Steps: pedometer dashboard (big daily total; sleeps in-pocket; B reboots home).
 		if (chosen == APP_STEPS)  { donate_game_ram_to_heap(); run_step_app(); while (1) { tight_loop_contents(); } }
 		// Settings: edit prefs, then B saves (system.bin + mp3.bin) and reboots.
