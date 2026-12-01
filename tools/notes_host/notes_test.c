@@ -799,6 +799,7 @@ static void test_fs_archive(void) {
     CHECK(notes_fs_list(NOTES_ROOT, &l));
     notes_list_sort(&l, false);
     CHECK(l.e[l.n - 1].kind == NOTES_KIND_ARCHIVE);
+    CHECK(l.e[l.n - 1].notes == 1);                      // counted inside Archive/Life
     notes_list_free(&l);
 
     // Archiving the folder itself MERGES into Archive/Life.

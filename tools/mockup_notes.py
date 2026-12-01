@@ -208,11 +208,18 @@ DOT_OFF = ["0BDB0", "B808B", "D000D", "B808B", "0BDB0"]
 
 
 # ----------------------------------------------------------------- chrome ----
+# The bars' labels are aligned 5 px inside each bar's CONTENT area, and the
+# default theme pads a bar by 13 px plus its 1 px border -- so on the device
+# the text runs from x = 19 to x = 141 (122 px for left + right together).
+BAR_TX0, BAR_TX1 = 19, 141
+
+
 def top_bar(img, title="Pico Pal", status="7:52PM  50%"):
     rect(img, 0, 0, W - 1, 19, BAR_BG)
     rect(img, 0, 19, W - 1, 19, BLACK)
-    F10.draw(img, 5, 4, title, BAR_FG)
-    F10.draw(img, W - 5 - F10.width(status), 4, status, BAR_FG)
+    sx = BAR_TX1 + 1 - F10.width(status)
+    F10.draw(img, BAR_TX0, 4, title, BAR_FG, clip=(BAR_TX0, 0, sx - 7, 19))
+    F10.draw(img, sx, 4, status, BAR_FG)
 
 
 def bottom_bar(img, left="", right="", pages=0, page=0):
@@ -226,14 +233,16 @@ def bottom_bar(img, left="", right="", pages=0, page=0):
             dots = DOT_ON if p == page else DOT_OFF
             col = BLACK if p == page else blend(WHITE, BLACK, 178)
             alpha_map(img, x0 + p * 7, 122, dots, col)
-    F10.draw(img, 5, 129, left, BAR_FG)
-    F10.draw(img, W - 5 - F10.width(right), 129, right, BAR_FG)
+    F10.draw(img, BAR_TX0, 129, left, BAR_FG)
+    F10.draw(img, BAR_TX1 + 1 - F10.width(right), 129, right, BAR_FG)
 
 
 def picker_bar(img, sort="Date", on_plus=False, pages=0, page=0):
     # Start sorts, Select opens the item menu. Select does nothing on the +
-    # cell, so its hint is hidden there.
-    bottom_bar(img, "Start: Sort " + sort, "" if on_plus else "Select: Menu", pages, page)
+    # cell, so its hint is hidden there. "Start: Sort Date" + "Select: Menu"
+    # is 140 px against the bar's 122, so the sort hint doesn't name the mode
+    # (Peter's pick). `sort` only changes the order the cards are drawn in.
+    bottom_bar(img, "Start: Sort", "" if on_plus else "Select: Menu", pages, page)
 
 
 def blank():
@@ -569,7 +578,7 @@ SCREENS = [
     ("picker", "1  Picker, page 1 (+ selected)", screen_picker),
     ("picker-new", "2  A on + : Note | Folder", screen_picker_new),
     ("picker-page2", "3  Page 2, note selected", screen_picker_page2),
-    ("picker-name-sort", "4  Sort Name: longest bottom bar", screen_picker_name_sort),
+    ("picker-name-sort", "4  Name sort, menu hint shown", screen_picker_name_sort),
     ("folder", "5  Inside a folder: its name on top", screen_folder),
     ("item-menu", "6  Select on a note: item menu", screen_item_menu),
     ("editor", "7  Open note: line select", screen_editor),
