@@ -1,0 +1,571 @@
+# Notes
+
+A home-screen app for quick notes (and maybe journaling) on plain `.txt` files,
+typed with the D-pad and four buttons on a new tiled on-screen keyboard. USB and
+Bluetooth keyboards follow on the v6 hardware.
+
+Sources: Peter's design pages "#147 Note Taking" (2026-08-28), "On Screen
+Keyboard" (2026-10-27 and 2026-10-29) and "Notes Selector" (2026-11-29), his
+written brief of 2026-12-01, and his answers to the first draft's questions the
+same day. **The design is settled; every point is listed under
+[Decisions](#decisions-2026-12-01).** Peter's verdict on the mockups: "exactly
+as I drew".
+
+## Status
+
+| Phase | State | Notes |
+|---|---|---|
+| 0: design, icon, mockups | **DONE 2026-12-01** | This doc, revised with Peter's answers. `images/notes.png` from `tools/gen_notes_icon.py` (revised once: no margin line, shorter pad). Pixel-exact mockups from `tools/mockup_notes.py` → `docs/notes-app/`. |
+| 1: launcher slot + empty app | not started | Enum insert after Photos, icon embed, dispatch, Hide Apps row (§7). |
+| 2: storage + note model, host-tested | not started | `notes_model.h` (pure C) + `tools/notes_host/run_tests.sh` (§8). |
+| 3: picker | not started | §3. |
+| 4: editor (line select, date edit) | not started | §4. |
+| 5: on-screen keyboard | not started | §5. |
+| 6: menu, delete/move, hardware pass | not started | §6. |
+| 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
+
+Keep this table current as phases land, and record anything found on the device.
+
+## Mockups
+
+![All Notes mockups](notes-app/mockups.png)
+
+Drawn by `tools/mockup_notes.py` at the real 160x144 with the real LVGL font
+files (it parses `ext/lvgl/src/font/lv_font_*.c` and uses LVGL's own advance and
+kerning maths), so text widths, key sizes and line counts are what the firmware
+will produce. The top and bottom bars are approximated and may sit a pixel off.
+Each screen is also saved on its own at 2x (what the panel shows) in
+`docs/notes-app/`. Re-run the script after any geometry change in this doc.
+
+---
+
+## 1. What it is
+
+- **Purpose:** quick notes, a to-do list, maybe a journal. Part of the "get away
+  from your phone" idea: a small, focused device you write on.
+- **Plain text.** Every note is a `.txt` file on the SD card, readable and
+  editable on any computer via USB or Wi-Fi Transfer. Before the v6 keyboards,
+  that is also the fast way to get long text onto the device.
+- **Very simple.** No rich text, no search, no sync in v1. Markdown and to-do
+  lists are later ideas (§9).
+
+## 2. Storage
+
+### 2.1 Where
+
+- Root folder **`/notes`**, lowercase like `music`, `alarm` and `settings`. The
+  app creates it on entry if it's missing, and `sd_boot_gate()` adds it next to
+  the other folders it makes on a freshly formatted card.
+- **Folders are real directories** under `/notes`. That's free from the
+  filesystem and shows up the same way on a computer. They can nest; the full
+  path is capped at `FF_MAX_LFN`.
+- The picker lists `*.txt` files and subdirectories. Anything whose name starts
+  with `.` is skipped (`.`, `..`, macOS `._` AppleDouble files, hidden files),
+  same as `photo_viewer.h:429` and `mp3.h:3488`.
+
+### 2.2 File format
+
+```
+Groceries
+@Sun Nov 29th 2026
+Milk, eggs, bread
+Coffee beans - the good ones from the market
+```
+
+- UTF-8. Line 1 is the **title**. Line 2 is the **created date**, written
+  `@<Wkd> <Mon> <D><st|nd|rd|th> <YYYY>`. Everything after that is the body.
+- The weekday is always derived from the date, never stored on its own, so it
+  can't disagree with it. (Nov 28 2026 is a Saturday, Nov 29 is a Sunday.)
+- **Reading** accepts LF or CRLF and skips a UTF-8 BOM. **Writing** uses LF and
+  ends the file with a single newline. Trailing empty lines are dropped on save.
+- A file dropped in from a computer **without** a parseable `@` line opens fine:
+  line 2 is then just a body line, and the picker shows the file's FAT creation
+  date in the same `@` format (from the vendored `fcrdate`/`fcrtime` FatFs delta
+  the Music sort already uses). The app never inserts an `@` line on its own.
+
+### 2.3 Filenames come from the title
+
+- On save the filename becomes `<title>.txt`. The picker reads the title from
+  line 1 of the file, not from the filename, so the filename only has to be
+  *valid*, not pretty.
+- Sanitising: drop FAT-illegal characters `\ / : * ? " < > |` and control
+  characters, collapse runs of spaces, trim leading and trailing spaces and
+  dots, cap at 64 bytes (cut at a UTF-8 boundary). Example: `Meeting: Q3?` →
+  `Meeting Q3.txt`.
+- An empty title (the placeholder never typed over) saves as `Untitled`.
+- Collision: if `<name>.txt` exists and isn't this note, use `<name> (2).txt`,
+  then `(3)` and so on. That's the same convention as Settings > Archive
+  (`archive.h`). Folders follow the same sanitise and collision rules without
+  the extension.
+- If the title changed since the file was opened, the save is also a rename.
+
+### 2.4 Saving safely
+
+- **Write-then-swap:** write `<name>.tmp`, `f_sync`, unlink the old file, then
+  `f_rename` the `.tmp` over (FatFs `f_rename` won't replace an existing
+  target). If power dies between the unlink and the rename, the next scan finds
+  a `.tmp` with no matching `.txt` and renames it back. Nothing is lost.
+- **When it saves:** leaving a note (B), the power switch going off, low
+  battery, before any sleep, and an **autosave 30 s after the last edit** so a
+  hang or watchdog reboot loses at most 30 s of typing. Unchanged notes are
+  never rewritten, so opening and reading a note doesn't touch its file.
+- The switch-off and low-battery paths copy `step_app.h`: save, then
+  `sd_settle_for_power_off()`, then `release_power()`. Any SD write must run at
+  full clock (`underclock_cpu(false)` first; see the Steps sleep gotcha in
+  `step_app.h`).
+- **Size cap:** a note is held in RAM while it's open. Cap it at **64 KB**
+  (about 10,000 words). A bigger file shows `Too large` in the picker's date
+  line and doesn't open.
+
+### 2.5 Listing and sorting
+
+- On entering a folder: `f_readdir`, and for each `.txt` read only the first
+  ~160 bytes to get the title and `@` date. That's one small read per file, a
+  few ms each, so 100 notes is well under half a second. No index file is needed
+  at these sizes. Cap at 512 entries per folder.
+- **Sort: Date** (default) = created date, **newest first**; ties by name.
+  **Sort: Name** = A to Z, case-insensitive. **Folders are listed before notes**
+  in both modes, in name order.
+- The created date is the `@` line, because that's what the user sees and can
+  edit. Folders and files without an `@` line use their FAT creation date.
+- The sort mode is remembered in `/notes/.notes` (a one-byte file, hidden
+  attribute). `system.bin` has no spare bytes left (see the Hide Apps memory).
+- The **Archive** folder (2.6) is pinned **last** in `/notes`, after every
+  other folder and note, so it never crowds page 1.
+
+### 2.6 Archive
+
+Peter asked for this on 2026-12-01. It works the same way as Settings > Archive
+(`archive.h`): **archiving is a move, not a hidden flag.**
+
+- **Archive** = `f_rename` the note into **`/notes/Archive/`**. A same-volume
+  rename only rewrites the directory entry, so it's instant for any size and
+  FatFs keeps the timestamps. The `@` date travels inside the file anyway.
+- **The folder structure is mirrored:** `/notes/Life/Groceries.txt` archives to
+  `/notes/Archive/Life/Groceries.txt`, so **Unarchive puts it back in `Life`**
+  (recreating `Life` if it was deleted). This is deliberately different from
+  `archive.h`, which always restores to the top folder: for games the folder
+  doesn't matter, but for notes the folder *is* the category.
+- **Folders can be archived too:** one rename moves the whole folder.
+- Name collisions on either move get ` (2)`, as in 2.3.
+- In the picker, **Archive is an ordinary folder** you can enter and read
+  (pinned last, with its name in grey). It's created on the first archive and
+  removed again when it's empty. Notes inside it open as usual. The archive
+  action there reads **Unarchive**.
+- Where the action lives: the item options in the picker and the editor menu
+  (§3.4, §6).
+- Not added to Settings > Archive: its flat one-folder list doesn't fit notes
+  with folders, and archiving belongs where the notes are.
+
+---
+
+## 3. Picker
+
+Mockups 1 to 6.
+
+### 3.1 Layout
+
+The standard ROM-picker chrome: `create_top_bar()` (time/battery with the
+step-count fade, same as the ROM picker) and `create_bottom_bar()`. The top
+bar's left label reads **`Pico Pal` at `/notes` and the folder's name inside a
+folder** (mockup 5), as `LV_LABEL_LONG_DOT` so a long name can't run into the
+clock.
+
+The body is the ROM list's **9 rows** (row = 11 px, the `UI_FONT_10` line
+height, starting at y = 22), split the way Peter drew it:
+
+| Rows | What |
+|---|---|
+| 0.5 | padding |
+| 2 | cell 1 (the `+` cell on page 1) |
+| 1 | gap |
+| 2 | cell 2 |
+| 1 | gap |
+| 2 | cell 3 |
+| 0.5 | padding |
+
+Cells: y = 27, 60, 93; 22 px tall; x = 6 to 153; radius 4; fill `0xF0F0F0`; no
+border.
+
+- **Page 1:** the `+` cell, then 2 items. **Every later page:** 3 items. The `+`
+  is only ever on page 1. Pages = `1 + ceil(max(0, n - 2) / 3)`.
+- **Page dots** in the bottom rule, reusing `ui_page_dots_create()` and
+  `ui_page_dots_update()` from the ROM picker as they are.
+- **Selection = a black 1 px outline with 1 px of air around the cell** (LVGL
+  `outline_width 1`, `outline_pad 1`, radius 6). It's the same mark as the
+  keyboard's selected tile, so "black outline = what you're on" holds across the
+  whole app. Peter's sketch used corner brackets; the outline is cheaper and
+  matches the keyboard.
+
+### 3.2 Cells
+
+| Cell | Line 1 | Line 2 |
+|---|---|---|
+| `+` | a large `+` (the `UI_FONT_28` glyph, centred) | |
+| Note | the title, left, black; `LV_LABEL_LONG_CLIP` when idle, `ui_label_marquee()` when selected | `@Sun Nov 29th 2026`, right-aligned, grey `0x909090` |
+| Folder | folder glyph (`LV_SYMBOL_DIRECTORY`, amber) + name; Archive's glyph and name in grey | item count, right-aligned grey: `4 notes` (`1 note`) |
+
+Title at the cell's y+1, date at y+11. That gives 2 px of air above the caps,
+2 px under the date, and descenders on line 1 never touch line 2.
+
+### 3.3 Bottom bar
+
+- Left: **`Start: Sort Date`**, which flips to **`Start: Sort Name`**. The
+  label shows the current mode. (Peter's pages had sorting on Select; he moved
+  it to Start so Select can open the item menu.)
+- Right: **`Select: Menu`**, hidden while the `+` cell is selected, where Select
+  does nothing.
+- Measured worst case (mockup 4): `Start: Sort Name` (82 px) + `Select: Menu`
+  (63 px) leaves 5 px between them. It fits; don't lengthen either label.
+
+### 3.4 Controls
+
+| Button | Action |
+|---|---|
+| Up / Down | move between cells; past the last cell, go to the next page's first (and the reverse); hold repeats via `menu_nav_next()` |
+| Left / Right | previous / next page |
+| A | `+` → the new-item chooser (3.5); note → open it (§4); folder → enter it |
+| B | up one folder; at `/notes`, back to the home screen |
+| Start | toggle the sort, re-sort, keep the cursor on the same item |
+| Select | the item menu for the selected note or folder (§6, mockup 6); nothing on `+` |
+
+Re-entering a folder or coming back from a note restores the cursor to that
+item.
+
+### 3.5 New note or folder (mockup 2)
+
+A on `+`: the `+` moves up to line 1 (10 px) and line 2 shows **`Note`  
+`Folder`**, with Note selected. Left/Right picks, A confirms, B cancels.
+
+The picked option is a **blue pill** (`0x1E88E5`, white text). That's the same
+two-level language as the keyboard: **black outline = outer focus (cell or
+tile), blue = inner focus (option or key).**
+
+- **Note** → opens the editor on a new note with the template (§4.1) and the
+  keyboard up on the title line.
+- **Folder** → the keyboard slides up over the bottom of the picker (the `+`
+  cell stays visible, since page 1's first cell sits above the keyboard tray),
+  and the cell's line 1 becomes the name field. ⏎ creates the folder and
+  selects it. **B with the name empty cancels**; otherwise B is backspace, as
+  everywhere on the keyboard.
+
+---
+
+## 4. Editor
+
+Mockups 7, 8, 11 and 12.
+
+### 4.1 Layout
+
+- Top bar: the standard one.
+- **Line 1, title:** `UI_FONT_10` in **faux bold**, left-aligned, one ordinary
+  11 px row. The 28 px Steps font was tried in the first mockups and only fits
+  about 8 characters, so Peter chose 10 px bold, with **no added flash**
+  (mockup 12):
+  - The label draws its text a **second time, 1 px to the right**, from its own
+    `LV_EVENT_DRAW_MAIN_END` handler:
+    - `lv_obj_init_draw_label_dsc()`
+    - shift the content area +1 x
+    - `lv_draw_label()`
+  - **Both passes use `letter_space 1`,** so the thickened strokes keep the
+    regular face's gaps.
+  - **`LV_EVENT_REFR_EXT_DRAW_SIZE` returns 1,** so the extra column is
+    invalidated with the label.
+  - The caret goes 1 px further right than on a regular line.
+  - Zero font data; one tiny event callback.
+- **Line 2, `@Sun Nov 29th 2026`:** right-aligned, 10 px, grey `0x909090`,
+  the same as on the picker cards. Red was tried 2026-12-01 and rejected
+  ("doesn't look good").
+- **Body:** `UI_FONT_10`, soft-wrapped at 150 px (5 px side margins), word
+  boundaries first, characters for a single word longer than the line.
+- A **"line"** always means a line of the *file* (a paragraph). If it wraps over
+  three screen rows, all three highlight together.
+- Bottom bar while the keyboard is hidden: **`A: Edit` / `B: Back`**. While the
+  keyboard is up, the keyboard **replaces** the bottom bar (§5.1).
+- **New-note template:** line 1 is empty and shows a grey (bold) **`Title`
+  placeholder**. It isn't real text, so the first keypress replaces it instead
+  of needing five backspaces. Line 2 is **today's date from the RTC, set
+  automatically**. Below it is one empty body line, so there's always somewhere
+  to go.
+
+### 4.2 Line select mode (keyboard hidden)
+
+Opening an existing note lands here, with the **keyboard hidden** and the title
+line selected.
+
+| Button | Action |
+|---|---|
+| Up / Down | move the highlighted line (hold repeats); the view scrolls to keep it on screen |
+| Left / Right | page up / page down (my default; not on Peter's pages) |
+| A | edit the line: keyboard up, caret at the **end** of the line. On the `@` line: date edit (4.4) |
+| B | save if changed, back to the picker |
+| Select | menu (§6) |
+
+The highlight is a **yellow highlighter, `0xFFE45C`**, with black text, to
+match the icon. The Notes menus use the same colour for their selected row.
+
+### 4.3 Editing rules
+
+- **⏎** splits the line at the caret; the rest goes on a new line below and the
+  caret moves there. **On the title line, ⏎ jumps to the first body line**
+  instead, creating it if needed, because the `@` line must stay line 2.
+- **Backspace** at the start of a line joins it onto the line above, except the
+  first body line never joins into the `@` line, and an empty title does
+  nothing.
+- **↑ / ↓** (keyboard keys) move to the previous or next line, caret at its end.
+  **↓ on the last line appends a new empty line** (Peter's rule). This applies
+  to the keyboard's ↓ key only; the D-pad in line select mode does **not**
+  create lines, so browsing never leaves stray blanks.
+- **← / →** move the caret by one character. Characters are UTF-8 code points,
+  not bytes: a note typed on a computer can contain `é`.
+- **Caret:** a 1 px black bar that blinks every 500 ms. The blink only toggles
+  the hidden flag; it never re-lays out the text (see the per-frame label lesson
+  in the Steps memory).
+- **Rendering:** only the rows on screen are LVGL objects, about 12 at most,
+  re-bound as the view scrolls. Never one label per paragraph for the whole
+  note.
+
+### 4.4 Date edit (mockup 11)
+
+A on the `@` line edits it in place, like Time & Battery (`run_settings_screen`
+in `sd.h`). This is a visible modal picker opened with A, so per the D-pad
+convention memory it's the one place where Left/Right moves and Up/Down changes:
+
+- Fields in display order: **month, day, year**. The weekday follows the date
+  and isn't a field.
+- Left/Right picks the field, Up/Down changes it (hold repeats), and the day
+  clamps to the month's length.
+- The selected field is a blue pill; the rest of the date stays grey.
+- **Start saves, B exits**, with the same `Start: Save` / `B: Exit` bottom bar
+  as Time & Battery.
+- No "set to today" shortcut: a new note already starts on today, and changing
+  it is just Up/Down and Left/Right (Peter: "it's fine").
+
+---
+
+## 5. On-screen keyboard
+
+Mockups 8 to 10. This is the core of the app, and the reason the whole thing
+works with a D-pad.
+
+### 5.1 Layout
+
+Eight tiles: four 3x1 number tiles on top, four 3x3 letter tiles below.
+
+```
+ 1 2 3    4 5 6    7 8 9    ← 0 →
+
+ Q W E    R T Y    U I O    P ! ?
+ A S D    F G H    J K L    : ⏎ ↑
+ Z X C    V B N    M , .    - ⇧ ↓
+```
+
+Geometry, all exact:
+
+| | px |
+|---|---|
+| key | 11 wide x 12 tall, 1 px between keys |
+| tile | 35 wide (3 keys) |
+| between tiles | 4 |
+| left / right margin | 4 → 4 + 4x35 + 3x4 + 4 = **160** |
+| tray | 59 tall, y = 85 to 143: 3 pad, 12 number row, 4 gap, 38 letters, 2 pad |
+
+- The tray **replaces the bottom bar** while it's up, which buys back almost
+  two lines of text. That leaves y = 20 to 84 for text: 5 rows of 11 px plus a
+  sliver. At the top of a note that's the title, the date and 3 body rows.
+- **Colours (Peter's):** grey tray (`0xB0B0B0`), white keys, black characters.
+  The selected tile gets a black outline (1 px, 1 px of air, radius 4). Inside a
+  tile, the selected key is blue (`0x1E88E5`) with a white character. Peter's
+  small sketch drew the blue key as an outline; the mockup uses a fill because
+  a 1 px outline on an 11 px key is hard to see. Easy to switch.
+- **Font:** `UI_FONT_10`, each character centred in its key. The 2026-10-29
+  page asked for "a new smaller monospace font for keys". The mockups show it
+  isn't needed: once every character is centred in its own key, proportional vs
+  monospace stops mattering, and the 10 px face fits an 11x12 key with room to
+  spare. Keys show **lowercase** when Shift is off and capitals when it's on.
+- **Symbols:** ←, →, ↑, ↓ and ⏎ are FontAwesome glyphs already compiled into
+  `UI_FONT_10` (`LV_SYMBOL_LEFT/RIGHT/UP/DOWN/NEW_LINE`). Shift has no glyph, so
+  it ships as a 7x7 `LV_IMG_CF_ALPHA_4BIT` image (hollow = off, solid = on),
+  the same technique as the page dots (`ui_page_dot_on_map` in `sd.h`). Mind
+  the recolor gotcha in the page-dots memory.
+- **One LVGL object for the whole keyboard,** drawn in its `LV_EVENT_DRAW_MAIN`
+  callback: 48 rects plus 48 glyphs. Not 96 objects. A focus change just
+  invalidates the old and new key areas.
+
+### 5.2 Two levels: tile select, then key select
+
+**Tile select ("macro" mode)**
+
+| Button | Action |
+|---|---|
+| D-pad | move between the 8 tiles; clamped, no wrap |
+| A | enter the tile with its **centre key** selected (`G`, `K`, `S`, `⏎`, `2`, `5`, `8`, `0`) |
+| B | backspace; hold repeats |
+| Start | space |
+| Select | menu (§6), opened on release (5.5) |
+
+**Key select (inside a tile)**
+
+| Button | Action |
+|---|---|
+| D-pad | move between the tile's keys, **clamped at the tile edge** |
+| A | type the key, then back to tile select **on the origin tile** |
+| Select + A | type the key and **stay** on it, for repeats (`ll`, `!!!`) |
+| B | back to tile select without typing |
+| Start | space, then back to tile select on the origin tile |
+
+### 5.3 The origin rule
+
+Whenever the keyboard opens, and **after every typed character**, focus returns
+to the **origin tile: R T Y / F G H / V B N**. So every key always has the same
+path, and muscle memory builds up. Peter's example: **P = Right, Right, A, Left,
+Up, A.** Two Rights reach the P tile, A lands on ⏎ in the centre, Left goes to
+`:`, Up goes to `P`, A types it.
+
+Clamping (rather than wrapping) inside a tile is what makes this work blind:
+pressing Left twice from the centre still lands on the left column, so
+over-pressing is harmless.
+
+### 5.4 Special keys
+
+- **Shift:** one-shot. Tap it again while it's armed for caps lock; tap again
+  for off. The keys redraw in capitals while it's armed.
+- **Auto-capitals:** Shift arms itself at the start of the title, at the start
+  of every new line, and after `. `. Typing the shift key itself, or a
+  backspace, cancels the auto-arm for that position.
+- **Shifted characters:** without these the layout has no apostrophe, so `I'm`
+  and `don't` couldn't be typed. Shift changes these keys:
+
+  | Key | 1 2 3 4 5 6 7 8 9 0 | `,` | `.` | `-` | `:` |
+  |---|---|---|---|---|---|
+  | + Shift | `! @ # $ % ^ & * ( )` | `'` | `"` | `/` | `;` |
+
+  The number row follows a US keyboard so it can be guessed. `!` and `?`
+  don't change.
+- **← → ↑ ↓ keep you in key select**, because cursor moves come in runs. Every
+  other key, Shift included, returns you to the origin tile.
+- **⏎, ↑, ↓:** see §4.3.
+
+### 5.5 Select: tap vs chord
+
+Select opens the menu **on release**, and only if A wasn't pressed while it was
+held. If A was pressed, that was a Select+A chord, and the release does nothing.
+
+### 5.6 Closing the keyboard
+
+B is backspace in tile select, so closing goes through the menu: **Select →
+`Hide Keyboard`, the first row** (Select, then A). That returns to line select
+on the same line. Leaving the note (B in line select) saves.
+
+### 5.7 Input layer (for the v6 keyboards)
+
+Every input source produces the same **edit ops**: `INSERT(codepoint)`,
+`BACKSPACE`, `NEWLINE`, `CARET_LEFT/RIGHT`, `LINE_UP/DOWN`, `SHIFT`. The
+on-screen keyboard is one producer. A USB or Bluetooth keyboard (§9) becomes a
+second producer, and the editor doesn't change.
+
+---
+
+## 6. Menu (Select)
+
+The shared menu list (`ui_menu_list_create`, `ig_menu_item_t`), sized
+**exactly** to its row count (see the menu-row-caps memory). The selected row
+uses the Notes yellow `0xFFE45C` (the per-app accent, like `IG_MENU_ACCENT`).
+The hints are the existing menus' `A: Select` / `B: Back` (mockup 6).
+
+| Where | Rows |
+|---|---|
+| Picker, Select on a note | `Archive` (`Unarchive` inside Archive), `Move to Folder ->`, `Delete` |
+| Picker, Select on a folder | `Rename`, `Archive` (`Unarchive`), `Move to Folder ->`, `Delete` |
+| Editor, Select | `Hide Keyboard` (only while it's up), `Archive Note` (`Unarchive Note` inside Archive), `Move to Folder ->`, `Delete Note` |
+
+Rename reuses the folder-naming flow from 3.5, on the selected card.
+
+- **Delete** asks first (A: Delete / B: Cancel).
+- **Move** lists the folders, plus `/notes` itself.
+- Deleting a folder needs it to be empty, or a second confirmation that names
+  how many notes go with it.
+
+---
+
+## 7. System integration
+
+- **Launcher slot:** `APP_NOTES = 4`, **right after Photos** (Peter,
+  2026-12-01). Steps → 5, G-Meter → 6, Cart → 7, Transfer → 8, Settings → 9,
+  `APP_COUNT` → 10. Inserted, not appended, on purpose; the same call Peter made
+  for Cart (see the hidden-apps-16bit memory). One boot per card reads a stale
+  `last_used_app` and hidden-apps bits shifted by one app, then re-saves. The
+  mask clamp `(1u << APP_COUNT) - 1` becomes `0x3FF`, which still fits the
+  16-bit two-byte field. **Do not touch offset 281.**
+- **Tables to extend:** `launcher_app_names[]` (`"Notes"`), the launcher
+  label/hint/`fallback_col` (`0xF2B01E`, inside the icon's gradient) and icon
+  wiring in `sd.h`; `embed(launcher_icon_notes_png "${IMG_DIR}/notes.png")` in
+  `tools/embed_pngs.cmake`; a `hide_app_rows[]` row in `settings_app.h`. Hide
+  Apps goes to 9 rows, still one screen.
+- **Dispatch (`main.c`):** `if (chosen == APP_NOTES) { donate_game_ram_to_heap(); run_notes_app(); while (1) ...; }`.
+  Header-only `notes_app.h`, like the other apps.
+- **RAM:** the Steps / G-Meter trick of reusing the idle GB framebuffers as
+  LVGL's buffers. The note buffer and the folder listing live on the heap (game
+  RAM is donated). Nothing big in `.bss`.
+- **Power:** power held and the watchdog armed for the whole session, like
+  every app. Switch-off and low battery save first (§2.4).
+  `night_profile_tick()` in the loop.
+- **Idle:** follow the system idle check-in. Saving comes before any sleep.
+
+---
+
+## 8. Host tests
+
+The model is pure C with no LVGL or FatFs: `notes_model.h` holds the line
+buffer, word wrap (given a width function), caret and edit ops, UTF-8 stepping,
+`@` date parse/format and ordinals, filename sanitise and collision naming, and
+both sorts. It gets a host test like `tools/gg_host` and `tools/nes_host`:
+`tools/notes_host/run_tests.sh`. Width measurement can reuse the font parsing in
+`tools/mockup_notes.py`, which already matches LVGL's arithmetic.
+
+---
+
+## 9. Later
+
+- **USB keyboard** (v6 OTG host) and **Bluetooth keyboard** (HID host on the
+  ESP32), both through the §5.7 op layer.
+- **Markdown:** `#` headings drawn bigger, and `- [ ]` / `- [x]` drawn as
+  checkboxes that A toggles. That's the to-do list. Files stay plain text.
+  Markdown needs `[` and `]`, which the keyboard doesn't have yet.
+- **To-do sync** with "Tasktic" (TickTick?) over Wi-Fi or BT via the ESP. Big:
+  HTTPS, auth, conflict handling.
+- **Propping it up** for typing ("on a stand or something?", 2026-08-28): an
+  accessory/mechanical question, not firmware. More relevant once physical
+  keyboards land.
+
+---
+
+## Decisions (2026-12-01)
+
+Peter's answers to the first draft, all folded into the sections above:
+
+1. **Closing the keyboard:** Select → menu → `Hide Keyboard` (first row).
+   **← → ↑ ↓ stay in their tile**; every other key returns to the origin.
+2. **Title:** 10 px, **faux bold with no added flash** (§4.1). Not 28 px or
+   20 px.
+3. **Shifted characters:** as in the §5.4 table.
+4. **Auto-capitals:** yes.
+5. **Keyboard replaces the bottom bar** while it's up: yes.
+6. **Selected line:** yellow highlighter `0xFFE45C`.
+7. **Picker:**
+   - Folders show an item count.
+   - The top bar shows the folder name inside a folder.
+   - **Start = sort** and **Select = item menu** (swapped from the pages),
+     hinted `Start: Sort Date` / `Select: Menu`.
+8. **Editor:**
+   - Hints `A: Edit` / `B: Back`.
+   - A new note gets today's date automatically.
+   - No "today" shortcut in date edit.
+   - The `@` date stays **grey**. Red was tried and rejected the same day.
+9. **Unarchive** goes back to the original folder.
+
+Icon, revised the same day: **no red margin line**, and the pad is 4 px
+shorter.
+
+Nothing is open. New questions found while building go here, with a proposal
+each.
