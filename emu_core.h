@@ -167,7 +167,7 @@ typedef struct emu_core {
 
 	// Optional (NULL = the loop's own path: audio_render into its buffer, then
 	// i2s_dma_write): play this frame's sound on the DAC itself, instead of
-	// audio_render + i2s_dma_write. GBA queues it (four half-frame chunks) so a
+	// audio_render + i2s_dma_write. GBA queues it (up to four frames) so a
 	// slow frame doesn't run the DAC dry, and fills scanlines while it waits
 	// for room. Not used while BT streams (the loop renders and sends, as for
 	// every core) or in battery save (audio_drain).

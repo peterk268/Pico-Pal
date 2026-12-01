@@ -5514,3 +5514,33 @@ a random 0-124 bytes, and copies them back: six struct copies through libc
   The dispatch hash's ~0.4-0.9k misses/frame could go with an SRAM lookup
   cache in `h_dispatch`. That changes the helper blob, so every user would
   re-translate, all for ~0.2-0.4 ms/frame.
+
+## 27. Run 59 (2026-12-01): a deeper sound queue
+The user: "gba clicks and pops in audio.. could be underruns".
+
+### Why
+- The DAC queue held 2 frames (4 half-frame chunks of widened 32-bit words,
+  33 ms). Runs 57-58 on hardware still have core0 frames of 23-24 ms at map
+  edges and 34-36 ms at warps / battle starts (§24-§26): one 36 ms frame, or
+  a few 24 ms ones in a row, runs it dry.
+- Dry = the I2S PIO stalls on its empty FIFO (autopull), the DAC's clocks
+  stop: a pop. Restarting on one frame while core0 was still slow ran dry
+  again a frame later: a crackle.
+
+### Run 59 (`build/gba_run59`, `gba_core.h` only, no `cores/gba` change)
+- Chunks are whole frames of packed 16-bit stereo (left low, right high,
+  2,952 B). On 32-bit I2S the DMA moves halfwords (`DMA_SIZE_16`, restored to
+  32 at session end); the bus repeats each in both halves of the FIFO word
+  (`s << 16 | s`, the low half below the 16-bit sample's LSB). The same SRAM
+  (dma_buf 2 + `stream` 1 + `gba_stage` 1) now holds **4 frames, 67 ms**.
+- `GBA_AQ_DEPTH` 4 (frames queued at most = the sound's lag behind the
+  picture, +33 ms vs before; 3 = 50 ms if the lag shows). Survives a single
+  frame up to ~67 ms or ~7 of 24 ms in a row.
+- `GBA_AQ_REFILL` 2: after running dry, plays again only once 2 frames are
+  queued, so a slow stretch is one gap, not one per frame.
+- core1_flash_check PASS; `gba_aq_isr` in SRAM.
+
+**On hardware, check:** L/R still right (the halfword DMA is new), no hiss or
+distortion; `underruns` in the `[GBA]` lines at warps, battle starts, Fly
+arrivals and map edges (before: up to 15-62 a window); whether the extra lag
+shows (menu beeps vs button presses).
