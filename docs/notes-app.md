@@ -18,8 +18,8 @@ as I drew".
 | 0: design, icon, mockups | **DONE 2026-12-01** | This doc, revised with Peter's answers. `images/notes.png` from `tools/gen_notes_icon.py` (revised once: no margin line, shorter pad). Pixel-exact mockups from `tools/mockup_notes.py` → `docs/notes-app/`. |
 | 1: launcher slot + empty app | **BUILT 2026-12-01, not HW-tested** | `APP_NOTES = 4`, icon embedded, `main.c` dispatch, Hide Apps row, `/notes` on fresh cards. `notes_app.h` opens to the empty chrome (top bar, white pane, bottom bar); B, the power switch and low battery exit home. Firmware builds clean. |
 | 2: storage + note model, host-tested | **DONE 2026-12-01 (host)** | `notes_model.h` + `notes_fs.h`; `tools/notes_host/run_tests.sh` passes 337 checks under ASan + UBSan against the real FatFs on a RAM disk. Two planted bugs were both caught. Nothing in it has run on the device yet. |
-| 3: picker | **BUILT 2026-12-01, not HW-tested** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Not wired yet: A on a note or on Note (phase 4), A on Folder (phase 5), Select (phase 6). Hints are `Start: Sort` / `Select: Menu` (§3.3). |
-| 4: editor (line select, date edit) | not started | §4. |
+| 3: picker | **BUILT 2026-12-01, not HW-tested** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Not wired yet: A on a note or on Note (phase 4), A on Folder (phase 5), Select (phase 6). Hints are `Select: Menu` / `Start: Sort` (§3.3). |
+| 4: editor (line select, date edit) | **BUILT 2026-12-01, not HW-tested** | §4 in `notes_app.h`. Covers A on a note, Note in the chooser, the faux-bold title, grey `@` date, word-wrapped lines (LVGL's own breaker), the yellow highlight, scrolling and paging, the date editor, and saving (B, Start in date edit, 30 s autosave, power switch / low battery). A blank new note is discarded. **Not wired yet: A on a text line (the keyboard, phase 5) and Select (phase 6).** |
 | 5: on-screen keyboard | not started | §5. |
 | 6: menu, delete/move, hardware pass | not started | §6. |
 | 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
@@ -245,9 +245,10 @@ Title at the cell's y+1, date at y+11. That gives 2 px of air above the caps,
 - **The designed `Start: Sort Date` + `Select: Menu` is 140 px and would
   overlap** (`Start: Sort Name` is 82 px). The first mockups drew the bars with
   5 px insets and hid this.
-- **Peter's pick (2026-12-01): left `Start: Sort` (50 px), right `Select: Menu`
-  (63 px)**, 9 px apart. The bar doesn't say which sort is on; the order of the
-  cards shows it. (Peter's pages had sorting on Select; he moved it to Start so
+- **Peter's pick (2026-12-01): left `Select: Menu` (63 px), right `Start: Sort`
+  (50 px)**, 9 px apart. Select is on the left because it's the left-most of
+  the two buttons. The bar doesn't say which sort is on; the order of the cards
+  shows it. (Peter's pages had sorting on Select; he moved it to Start so
   Select can open the item menu.)
 - `Select: Menu` is hidden while the `+` cell is selected, where Select does
   nothing.
@@ -331,14 +332,22 @@ line selected.
 
 | Button | Action |
 |---|---|
-| Up / Down | move the highlighted line (hold repeats); the view scrolls to keep it on screen |
-| Left / Right | page up / page down (my default; not on Peter's pages) |
-| A | edit the line: keyboard up, caret at the **end** of the line. On the `@` line: date edit (4.4) |
-| B | save if changed, back to the picker |
+| Up / Down | move the highlighted line (hold repeats); the view scrolls to keep it on screen. Stops at the first and last line: no wrap-around inside a note |
+| Left / Right | a screen (9 rows) up / down; the line it lands on goes to the top (my default; not on Peter's pages) |
+| A | edit the line: keyboard up, caret at the **end** of the line (phase 5). On the `@` line: date edit (4.4) |
+| B | save if changed, back to the picker, with the cursor on the note under its (possibly new) name |
 | Select | menu (§6) |
 
 The highlight is a **yellow highlighter, `0xFFE45C`**, with black text, to
 match the icon. The Notes menus use the same colour for their selected row.
+
+- **The screen:** nine whole rows, y = 22..123 on screen (the picker's body),
+  plus a 3 px sliver of the next row. Only the visible rows are built, as one
+  label each, and they're rebuilt on input, never per frame.
+- **When a save fails:** the bottom bar reads `Save failed` / `B: Retry` and
+  the note stays open. A later save that works (B, or the autosave) clears it.
+  A note that won't open leaves you in the picker with `SD read failed`, the
+  ROM picker's wording.
 
 ### 4.3 Editing rules
 
@@ -383,6 +392,11 @@ convention memory it's the one place where Left/Right moves and Up/Down changes:
 - The selected field is a blue pill; the rest of the date stays grey.
 - **Start saves, B exits**, with the same `Start: Save` / `B: Exit` bottom bar
   as Time & Battery.
+  - Start writes the note to the card at once, the way Time & Battery's Start
+    sets the clock at once.
+  - B drops the draft.
+  - On a new note nobody has typed into yet, nothing is written: it's still
+    blank (2.4, 4.1).
 - No "set to today" shortcut: a new note already starts on today, and changing
   it is just Up/Down and Left/Right (Peter: "it's fine").
 
@@ -619,8 +633,9 @@ Peter's answers to the first draft, all folded into the sections above:
    - Folders show an item count.
    - The top bar shows the folder name inside a folder.
    - **Start = sort** and **Select = item menu** (swapped from the pages),
-     hinted **`Start: Sort` / `Select: Menu`**. The first wording, `Start: Sort
-     Date`, didn't fit the bar's 122 px (§3.3).
+     hinted **`Select: Menu` (left) / `Start: Sort` (right)**, in the
+     buttons' physical order. The first wording, `Start: Sort Date`, didn't fit
+     the bar's 122 px (§3.3).
 8. **Editor:**
    - Hints `A: Edit` / `B: Back`.
    - A new note gets today's date automatically.

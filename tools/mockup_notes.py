@@ -242,7 +242,7 @@ def picker_bar(img, sort="Date", on_plus=False, pages=0, page=0):
     # cell, so its hint is hidden there. "Start: Sort Date" + "Select: Menu"
     # is 140 px against the bar's 122, so the sort hint doesn't name the mode
     # (Peter's pick). `sort` only changes the order the cards are drawn in.
-    bottom_bar(img, "Start: Sort", "" if on_plus else "Select: Menu", pages, page)
+    bottom_bar(img, "" if on_plus else "Select: Menu", "Start: Sort", pages, page)
 
 
 def blank():
@@ -371,6 +371,7 @@ def screen_item_menu():
 
 # ---------------------------------------------------------------- editor -----
 TEXT_X0, TEXT_X1 = 5, W - 6
+TEXT_Y0 = LIST_Y        # the editor's first row: the same body as the picker (y 22)
 
 
 def wrap(text, font, width):
@@ -396,22 +397,22 @@ def body_rows(body):
 
 def draw_note(img, title, date, body, sel, y_bottom, scroll=0,
               title_placeholder=False, caret_line=None, date_field=None):
-    """Title (bold 10 px) / right-aligned grey @date / wrapped body, from y=20
-    down, skipping `scroll` px. sel: 0 = title, 1 = date, 2+ = body index + 2."""
-    y = 20 - scroll
-    clip = (0, 20, W - 1, y_bottom)
+    """Title (bold 10 px) / right-aligned grey @date / wrapped body, from y=22
+    down from y=22, skipping `scroll` px. sel: 0 = title, 1 = date, 2+ = body index + 2."""
+    y = TEXT_Y0 - scroll
+    clip = (0, TEXT_Y0, W - 1, y_bottom)
     # title
     if sel == 0:
-        rect(img, 0, max(y, 20), W - 1, min(y + ROW - 1, y_bottom), HILITE)
-    if y + ROW > 20:
+        rect(img, 0, max(y, TEXT_Y0), W - 1, min(y + ROW - 1, y_bottom), HILITE)
+    if y + ROW > TEXT_Y0:
         end = bold10(img, TEXT_X0, y, title, GREY_TXT if title_placeholder else TXT, clip=clip)
         if caret_line == 0:
             caret(img, TEXT_X0 if title_placeholder else end + 1, y)
     y += ROW
     # @ date
     if sel == 1:
-        rect(img, 0, max(y, 20), W - 1, min(y + ROW - 1, y_bottom), HILITE)
-    if y + ROW > 20:
+        rect(img, 0, max(y, TEXT_Y0), W - 1, min(y + ROW - 1, y_bottom), HILITE)
+    if y + ROW > TEXT_Y0:
         parts = date_field or [(date, False)]
         x = TEXT_X1 - F10.width("".join(p for p, _ in parts))
         for text, on in parts:
@@ -424,9 +425,9 @@ def draw_note(img, title, date, body, sel, y_bottom, scroll=0,
         lines = wrap(para, F10, TEXT_X1 - TEXT_X0) if para else [""]
         h = ROW * len(lines)
         if sel == i + 2:
-            rect(img, 0, max(y, 20), W - 1, min(y + h - 1, y_bottom), HILITE)
+            rect(img, 0, max(y, TEXT_Y0), W - 1, min(y + h - 1, y_bottom), HILITE)
         for j, ln in enumerate(lines):
-            if y + ROW > 20 and y <= y_bottom:
+            if y + ROW > TEXT_Y0 and y <= y_bottom:
                 end = F10.draw(img, TEXT_X0, y, ln, TXT, clip=clip)
                 if caret_line == i + 2 and j == len(lines) - 1:
                     caret(img, end + 1, y)
@@ -525,7 +526,7 @@ TYPING = BODY[:-1] + ["Paper tow"]
 def typing_scroll():
     # Scroll so the line being typed sits on the last text row above the tray.
     content = 2 * ROW + body_rows(TYPING) * ROW
-    return max(0, content - (KB_Y - 20))
+    return max(0, content - (KB_Y - TEXT_Y0))
 
 
 def screen_kb_tiles():
