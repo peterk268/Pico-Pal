@@ -123,8 +123,9 @@ static inline int nu_pages(void) { return (nu_rows() + NOTES_PER_PAGE - 1) / NOT
 static inline int nu_page(void)  { return s_nu->sel / NOTES_PER_PAGE; }
 static inline bool nu_at_root(void) { return !nm_casecmp(s_nu->dir, NOTES_ROOT); }
 
-// The app's only way out: B, the power switch and a low battery all land here,
-// after the editor (if open) has saved. Unmount, let the card finish any write
+// The app's only way out: B, the power switch and a low battery all land here
+// (the last two via notes_lights_down + the save + notes_power_off). Unmount,
+// let the card finish any write
 // before Vcc can drop (sd_settle_for_power_off -- see
 // project_sd_poweroff_settle), drop the latch and reboot to the home screen.
 // On a switch-off, release_power() is the real power cut and the reboot only
@@ -138,6 +139,26 @@ static void notes_exit(void) {
     watchdog_disable();
     watchdog_reboot(0, 0, 0);
     while (1) tight_loop_contents();
+}
+
+// Switch off / low battery (§2.4): the lights go down FIRST, the way
+// gameplay's switch-off does it (main.c) -- button LEDs off at once, the
+// backlight off via set_sd_busy (core1 parks too; there's nothing left to
+// show), and the power LED left on as the "still saving" light until
+// release_power() drops the rail. Less abrupt than everything going out at
+// once at the end (Peter, 2026-12-01). The caller's save runs after this.
+static void notes_lights_down(void) {
+    decrease_button_brightness(MAX_BRIGHTNESS);
+    set_sd_busy(true);
+}
+
+// ...then today's step total, as every other power-off does (it lives in RAM;
+// the steps since its last save would be lost), and out. The panel is already
+// dark, which step_counter_save() needs.
+static void notes_power_off(void) {
+    step_counter_sample();
+    step_counter_save();
+    notes_exit();
 }
 
 // ----------------------------------------------------------------- buttons --
@@ -1027,7 +1048,7 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
     const char *err = NULL;
 
     while (true) {
-        if (nu_poll_system()) { ne_save(ed); notes_exit(); }
+        if (nu_poll_system()) { notes_lights_down(); ne_save(ed); notes_power_off(); }
         nu_btn_read(&cur, false);
         const bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
         const bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);
@@ -1044,7 +1065,7 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
             if (out & NK_OUT_MENU) {
                 static const char *const rows[] = { "Hide Keyboard" };
                 int r = nu_menu_run(rows, 1);
-                if (r == -2) { ne_save(ed); notes_exit(); }
+                if (r == -2) { notes_lights_down(); ne_save(ed); notes_power_off(); }
                 nu_btn_read(&cur, true);
                 prev = cur;
                 nk_resync(&cur);
@@ -1335,7 +1356,7 @@ void run_notes_app(void) {
     menu_nav_hold_t hold = {0};
 
     while (true) {
-        if (nu_poll_system()) notes_exit();
+        if (nu_poll_system()) { notes_lights_down(); notes_power_off(); }
         nu_btn_read(&cur, false);
         const bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
         const bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);

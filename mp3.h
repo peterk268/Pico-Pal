@@ -4371,6 +4371,14 @@ void mp3_save_shutdown(int current_track_index, uint64_t played_frames, drmp3_ui
     uint16_t temp_button_led = (g_mp3_inactive || g_mp3_dimmed) ? saved_button_brightness
                                                                 : button_led_duty_cycle;
 
+    // Button LEDs off first, as gameplay's switch-off does it (main.c) -- the
+    // brightness to persist was captured just above. They used to stay lit
+    // through the whole save and vanish with everything else at the cut. The
+    // backlight goes dark with the first save below (mp3_save_resume's
+    // shutdown_lcd, held by hold_sd_busy), and the power LED stays lit as the
+    // "still saving" light until release_power() drops the rail.
+    decrease_button_brightness(MAX_BRIGHTNESS);
+
     // Save resume info
     mp3_save_resume(current_track_index, final_position_ms, true, mp3_get_resume_offset(s, mp3));
 
