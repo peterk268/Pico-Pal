@@ -18,7 +18,7 @@ as I drew".
 | 0: design, icon, mockups | **DONE 2026-12-01** | This doc, revised with Peter's answers. `images/notes.png` from `tools/gen_notes_icon.py` (revised once: no margin line, shorter pad). Pixel-exact mockups from `tools/mockup_notes.py` → `docs/notes-app/`. |
 | 1: launcher slot + empty app | **BUILT 2026-12-01, not HW-tested** | `APP_NOTES = 4`, icon embedded, `main.c` dispatch, Hide Apps row, `/notes` on fresh cards. `notes_app.h` opens to the empty chrome (top bar, white pane, bottom bar); B, the power switch and low battery exit home. Firmware builds clean. |
 | 2: storage + note model, host-tested | **DONE 2026-12-01 (host)** | `notes_model.h` + `notes_fs.h`; `tools/notes_host/run_tests.sh` passes 337 checks under ASan + UBSan against the real FatFs on a RAM disk. Two planted bugs were both caught. Nothing in it has run on the device yet. |
-| 3: picker | not started | §3. |
+| 3: picker | **BUILT 2026-12-01, not HW-tested** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Not wired yet: A on a note or on Note (phase 4), A on Folder (phase 5), Select (phase 6). Hints are `Start: Sort` / `Select: Menu` (§3.3). |
 | 4: editor (line select, date edit) | not started | §4. |
 | 5: on-screen keyboard | not started | §5. |
 | 6: menu, delete/move, hardware pass | not started | §6. |
@@ -33,7 +33,9 @@ Keep this table current as phases land, and record anything found on the device.
 Drawn by `tools/mockup_notes.py` at the real 160x144 with the real LVGL font
 files (it parses `ext/lvgl/src/font/lv_font_*.c` and uses LVGL's own advance and
 kerning maths), so text widths, key sizes and line counts are what the firmware
-will produce. The top and bottom bars are approximated and may sit a pixel off.
+will produce. The bars' text sits where the device puts it: 19 px in from
+each edge (see §3.3). Before 2026-12-01 the script used 5 px, which made the
+first hint check wrong.
 Each screen is also saved on its own at 2x (what the panel shows) in
 `docs/notes-app/`. Re-run the script after any geometry change in this doc.
 
@@ -191,7 +193,11 @@ The standard ROM-picker chrome: `create_top_bar()` (time/battery with the
 step-count fade, same as the ROM picker) and `create_bottom_bar()`. The top
 bar's left label reads **`Pico Pal` at `/notes` and the folder's name inside a
 folder** (mockup 5), as `LV_LABEL_LONG_DOT` so a long name can't run into the
-clock.
+clock. The name's width is worked out at run time (`nu_fit_title`): it gets
+what the clock leaves, measured against the widest of the clock, the step
+count and the live label (which can carry a BT glyph), and it's re-measured on
+every clock refresh. That's about 54 px against `7:52PM  50%`, and less when
+the clock reads `12:52PM  100%+`.
 
 The body is the ROM list's **9 rows** (row = 11 px, the `UI_FONT_10` line
 height, starting at y = 22), split the way Peter drew it:
@@ -232,13 +238,19 @@ Title at the cell's y+1, date at y+11. That gives 2 px of air above the caps,
 
 ### 3.3 Bottom bar
 
-- Left: **`Start: Sort Date`**, which flips to **`Start: Sort Name`**. The
-  label shows the current mode. (Peter's pages had sorting on Select; he moved
-  it to Start so Select can open the item menu.)
-- Right: **`Select: Menu`**, hidden while the `+` cell is selected, where Select
-  does nothing.
-- Measured worst case (mockup 4): `Start: Sort Name` (82 px) + `Select: Menu`
-  (63 px) leaves 5 px between them. It fits; don't lengthen either label.
+- **The bar has 122 px for both hints.** Its labels sit 5 px inside the bar's
+  content area, and the default theme pads every bar by 13 px plus a 1 px
+  border, so text runs from x = 19 to x = 141. (The archive memory has the same
+  122 px.)
+- **The designed `Start: Sort Date` + `Select: Menu` is 140 px and would
+  overlap** (`Start: Sort Name` is 82 px). The first mockups drew the bars with
+  5 px insets and hid this.
+- **Peter's pick (2026-12-01): left `Start: Sort` (50 px), right `Select: Menu`
+  (63 px)**, 9 px apart. The bar doesn't say which sort is on; the order of the
+  cards shows it. (Peter's pages had sorting on Select; he moved it to Start so
+  Select can open the item menu.)
+- `Select: Menu` is hidden while the `+` cell is selected, where Select does
+  nothing.
 
 ### 3.4 Controls
 
@@ -607,7 +619,8 @@ Peter's answers to the first draft, all folded into the sections above:
    - Folders show an item count.
    - The top bar shows the folder name inside a folder.
    - **Start = sort** and **Select = item menu** (swapped from the pages),
-     hinted `Start: Sort Date` / `Select: Menu`.
+     hinted **`Start: Sort` / `Select: Menu`**. The first wording, `Start: Sort
+     Date`, didn't fit the bar's 122 px (§3.3).
 8. **Editor:**
    - Hints `A: Edit` / `B: Back`.
    - A new note gets today's date automatically.

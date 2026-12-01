@@ -32,6 +32,14 @@
 #include "ff.h"
 #include "notes_model.h"
 
+// Called once per directory entry in every walk (list, count, recover, delete,
+// archive merge), so a big folder can't outlast the device's 2 s watchdog. The
+// app defines it as watchdog_update() before including this file; the host
+// test leaves it empty.
+#ifndef NOTES_FS_TICK
+#define NOTES_FS_TICK() ((void)0)
+#endif
+
 #define NOTES_ROOT          "/notes"
 #define NOTES_ARCHIVE_NAME  "Archive"
 #define NOTES_ARCHIVE       NOTES_ROOT "/" NOTES_ARCHIVE_NAME
@@ -130,6 +138,7 @@ static FRESULT nfs_delete_node(char *path, FILINFO *fi, int depth) {
     size_t i = strlen(path);
     path[i++] = '/';
     for (;;) {
+        NOTES_FS_TICK();
         fr = f_readdir(&dj, fi);
         if (fr != FR_OK || !fi->fname[0]) break;
         size_t m = strlen(fi->fname);
@@ -150,10 +159,35 @@ static uint32_t nfs_visible_count(const char *dir, FILINFO *fi, bool notes_only)
     uint32_t n = 0;
     if (f_opendir(&dj, dir) != FR_OK) return 0;
     while (f_readdir(&dj, fi) == FR_OK && fi->fname[0]) {
+        NOTES_FS_TICK();
         if (fi->fname[0] == '.' || (fi->fattrib & (AM_HID | AM_SYS))) continue;
         if (notes_only && ((fi->fattrib & AM_DIR) || !notes_is_txt_name(fi->fname))) continue;
         n++;
     }
+    f_closedir(&dj);
+    return n;
+}
+
+// Notes anywhere below `path` (a NOTES_PATH_MAX buffer, extended and restored
+// in place like nfs_delete_node). For the Archive's card: archived notes sit in
+// mirror folders, so a top-level count would read "0 notes".
+static uint32_t nfs_count_notes_deep(char *path, FILINFO *fi, int depth) {
+    if (depth > NOTES_MAX_DEPTH) return 0;
+    DIR dj;
+    uint32_t n = 0;
+    if (f_opendir(&dj, path) != FR_OK) return 0;
+    size_t i = strlen(path);
+    path[i++] = '/';
+    while (f_readdir(&dj, fi) == FR_OK && fi->fname[0]) {
+        NOTES_FS_TICK();
+        if (fi->fname[0] == '.' || (fi->fattrib & (AM_HID | AM_SYS))) continue;
+        if (!(fi->fattrib & AM_DIR)) { n += notes_is_txt_name(fi->fname); continue; }
+        size_t m = strlen(fi->fname);
+        if (i + m >= NOTES_PATH_MAX) continue;
+        memcpy(path + i, fi->fname, m + 1);
+        n += nfs_count_notes_deep(path, fi, depth + 1);
+    }
+    path[--i] = '\0';
     f_closedir(&dj);
     return n;
 }
@@ -190,6 +224,7 @@ static void notes_fs_recover(const char *dir) {
     DIR dj;
     if (f_opendir(&dj, dir) == FR_OK) {
         while (f_readdir(&dj, &sc->fi) == FR_OK && sc->fi.fname[0]) {
+            NOTES_FS_TICK();
             const char *nm = sc->fi.fname;
             if (sc->fi.fattrib & AM_DIR) continue;
             if (!nfs_ends_with(nm, ".txt" NOTES_PART_EXT) && !nfs_ends_with(nm, ".txt" NOTES_DONE_EXT)) continue;
@@ -240,6 +275,7 @@ static bool notes_fs_list(const char *dir, notes_list_t *out) {
     if (f_opendir(&dj, dir) != FR_OK) { free(sc); return false; }
     bool ok = true;
     while (ok && out->n < NOTES_MAX_ENTRIES) {
+        NOTES_FS_TICK();
         if (f_readdir(&dj, &sc->fi) != FR_OK || !sc->fi.fname[0]) break;
         const char *nm = sc->fi.fname;
         if (nm[0] == '.' || (sc->fi.fattrib & (AM_HID | AM_SYS))) continue;
@@ -247,7 +283,10 @@ static bool notes_fs_list(const char *dir, notes_list_t *out) {
         if (sc->fi.fattrib & AM_DIR) {
             uint8_t kind = (at_root && !nm_casecmp(nm, NOTES_ARCHIVE_NAME)) ? NOTES_KIND_ARCHIVE
                                                                               : NOTES_KIND_FOLDER;
-            uint32_t cnt = nfs_join(sc->a, dir, nm) ? nfs_visible_count(sc->a, &sc->fi2, true) : 0;
+            uint32_t cnt = 0;
+            if (nfs_join(sc->a, dir, nm))
+                cnt = (kind == NOTES_KIND_ARCHIVE) ? nfs_count_notes_deep(sc->a, &sc->fi2, 0)
+                                                   : nfs_visible_count(sc->a, &sc->fi2, true);
             ok = notes_list_add(out, kind, nm, nm, strlen(nm), fat_key,
                                 (uint16_t)(cnt > 0xFFFF ? 0xFFFF : cnt), 0);
             continue;
@@ -444,6 +483,7 @@ static bool nfs_merge_into(const char *from_dir, const char *name, const char *t
         const bool opened = f_opendir(&dj, sc->a) == FR_OK;
         ok = opened;
         while (ok && f_readdir(&dj, &sc->fi) == FR_OK && sc->fi.fname[0]) {
+            NOTES_FS_TICK();
             size_t m = strlen(sc->fi.fname) + 1;
             if (used + m > cap) {
                 size_t nc = cap ? cap * 2 : 512;
