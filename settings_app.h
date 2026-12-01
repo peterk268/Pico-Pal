@@ -251,6 +251,7 @@ HIDE_APP_ROW(games,  APP_GAMES)
 HIDE_APP_ROW(music,  APP_MUSIC)
 HIDE_APP_ROW(alarm,  APP_ALARM)
 HIDE_APP_ROW(photos, APP_PHOTOS)
+HIDE_APP_ROW(notes,  APP_NOTES)
 HIDE_APP_ROW(steps,  APP_STEPS)
 HIDE_APP_ROW(gmeter, APP_GMETER)
 #if ENABLE_CART_PORT
@@ -268,6 +269,7 @@ static const hide_app_row_t hide_app_rows[] = {
     { APP_MUSIC,  hide_apps_get_music,  hide_apps_tog_music  },
     { APP_ALARM,  hide_apps_get_alarm,  hide_apps_tog_alarm  },
     { APP_PHOTOS, hide_apps_get_photos, hide_apps_tog_photos },
+    { APP_NOTES,  hide_apps_get_notes,  hide_apps_tog_notes  },
     { APP_STEPS,  hide_apps_get_steps,  hide_apps_tog_steps  },
     { APP_GMETER, hide_apps_get_gmeter, hide_apps_tog_gmeter },
     // File Transfer exists on every board: its USB transport is pure RP2350 +
