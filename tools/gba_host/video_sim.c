@@ -99,6 +99,8 @@ static void raw_scanline_finish(struct scanvideo_scanline_buffer *b) { (void) b;
 /* what a picture line reads, checked against the markers (below) */
 static void sim_scale_line(uint32_t *d, const uint16_t *r0, uint32_t k);
 #define gba_scale_area_line(d, r, k) sim_scale_line((d), (r), (k))
+static void sim_zoom_line(uint32_t *d, const uint16_t *p, const uint16_t *q, uint32_t x, uint32_t zs);
+#define GBA_VIDEO_ZOOM_LINE sim_zoom_line
 
 static void sim_cost(double us);
 /* the flash helpers: their time, and the rule that none runs with the scan
@@ -125,6 +127,7 @@ typedef struct {
 	int drain_line;      /* a mid-frame drain before this line's capture (0: none) */
 	int drain_every;     /* ...every n-th frame */
 	int qmi;             /* core0 streams through flash/PSRAM all frame (a map load): core1's flash code misses (SIM_MISS_US) */
+	int zoom;            /* the overworld zoom core0 asks for: 0 none, 1 1.5x, 2 2x, 3 none/1.5x/2x/1.5x every 25 frames */
 } phase_t;
 
 #define T_LINE   23.85
@@ -218,6 +221,11 @@ static void core0_frame_start(void) {
 	/* gba_core.h: the extent, plain if the rows above don't fit the spare bands; skipped if > 40 lines owed */
 	gba_ppu_tall = p->tall ? (gba_ppu_tall_t){ -28, 188 } : (gba_ppu_tall_t){ 0, 160 };
 	if ((uint32_t) -gba_ppu_tall.top > (uint32_t) gba_vid.spare * GBA_FB_BAND) gba_ppu_tall = (gba_ppu_tall_t){ 0, 160 };
+	{   /* gba_core.h: the zoom on tall frames (no windows here) */
+		static const uint8_t cyc[4] = { 0, 1, 2, 1 };
+		const int z = p->zoom == 3 ? cyc[(c0.frame_in_phase / 25) & 3] : p->zoom;
+		gba_vid.zoom_want = (uint8_t) (gba_ppu_tall.top < 0 ? z : 0);
+	}
 	c0.skip = d->cap_seq - d->done_seq > 40u;
 	if (c0.skip) c0.skipped++;
 	c0.line = 0;
@@ -485,6 +493,36 @@ static void sim_scale_line(uint32_t *dd, const uint16_t *r0, uint32_t k) {
 	}
 }
 
+/* a zoomed line (gba_video_zoom_line): the rows it reads, worked out here
+ * from the scale it was given (x 0: 1.5x's area path) */
+static long zoom_lines;
+static void sim_zoom_line(uint32_t *dd, const uint16_t *p, const uint16_t *q, uint32_t x, uint32_t zs) {
+	(void) dd;
+	const gba_vid_t *v = &gba_vid;
+	const int front = v->front;
+	zoom_lines++;
+	if (!slot_id[front]) return;
+	const uint32_t oy = (uint32_t) (cur_line - (int32_t) (g_top_padding + 1) - v->pic_off[front]), zd = GBA_ZS0 - zs;
+	uint32_t want[2];
+	if (!x) {
+		want[0] = GBA_Z15_Y0 + 2 * (oy / 3) + (oy % 3 == 2);
+		want[1] = GBA_Z15_Y0 + 2 * (oy / 3) + (oy % 3 != 0);
+	} else {
+		want[0] = want[1] = (GBA_ZOOM_Y0(zd) + oy * zs) >> 16;
+	}
+	const uint16_t *rr[2] = { p, q };
+	for (int i = 0; i < 2; i++) {
+		if (rr[i][0] != conv565[slot_id[front] & 0x7FFF]) {
+			st.stale++;
+			return;
+		}
+		if (want[i] > 215u || rr[i][1] != conv565[want[i] & 0x7FFF]) {
+			st.repeat++;
+			return;
+		}
+	}
+}
+
 /* ---------------------------------------------------------------- runs */
 static const phase_t sc_light[] = { { "overworld, light (40 us a row)", 1200, 1, 40, 7500, 0, 1 } };
 static const phase_t sc_heavy[] = { { "overworld, heavy (85 us a row)", 1200, 1, 85, 8500, 0, 1 } };
@@ -508,6 +546,15 @@ static const phase_t sc_spike[] = {   /* one frame whose rows stall (an XIP / lo
 	{ "-> Pokedex", 200, 0, 97, 8000, 0, 1 },
 	{ "-> overworld, heavy (rows ~110 us)", 300, 1, 100, 8500, 0, 1 },
 };
+/* the overworld zoom: easing in and out between none, 1.5x and 2x all the
+ * time (every 25 frames), light and heavy, a mid-frame write, the Pokedex */
+static const phase_t sc_zoom[] = {
+	{ "overworld zoomed 2x (light)", 200, 1, 40, 7500, 0, 1, 0, 2 },
+	{ "-> zoom cycling none/1.5x/2x every 25 frames (heavy)", 400, 1, 85, 8500, 0, 1, 0, 3 },
+	{ "-> the same + a mid-frame write at line 140 every 4th frame", 300, 1, 85, 8500, 140, 4, 0, 3 },
+	{ "-> Pokedex (plain: no zoom)", 100, 0, 97, 8000, 0, 1, 0, 3 },
+	{ "-> overworld 1.5x (light)", 200, 1, 45, 8000, 0, 1, 0, 1 },
+};
 static const phase_t sc_intro[] = { { "intro bike scene (plain, 115 us a row)", 900, 0, 115, 8000, 0, 1 } };
 /* A room exit (gba_host, Mauville's Pokemon Center: CB2 leaves CB2_Overworld
  * for 15 frames; GBA_HOST_FRAME_PROF: a 96 KB VRAM fill, 4 KB tile DMAs, 38
@@ -528,6 +575,7 @@ static const struct { const char *key; const phase_t *p; int n, hang_only; } sce
 	{ "light", sc_light, 1, 0 },   { "heavy", sc_heavy, 1, 0 },         { "drain", sc_drain, 1, 0 },
 	{ "drainlo", sc_drain_lo, 1, 0 }, { "dex", sc_dex, 4, 0 },          { "dexheavy", sc_dex_heavy, 3, 0 },
 	{ "spike", sc_spike, 5, 1 },   { "intro", sc_intro, 1, 0 },          { "warp", sc_warp, 5, 0 },
+	{ "zoom", sc_zoom, 5, 0 },
 };
 
 static void core1_entry(void) { gba_video_core1(); }
@@ -620,8 +668,11 @@ static int run(const phase_t *p, int n) {
 	printf("  %.1f s: %ld frames run, %u shown (%.1f fps), %u repeats, %u late flips, %ld not drawn, %ld underruns | core0 waits avg %.0f max %.0f us\n",
 	       secs, c0.frame, gba_vid.flips, gba_vid.flips / secs, gba_vid.repeats, gba_vid.late_flips, c0.skipped, c0.underruns,
 	       c0.wait_sum / (c0.frame ? c0.frame : 1), c0.wait_max);
-	printf("  lines: %ld filled, %ld red (%ld skipped; gba_video.h counted %u), %ld stale (other content), %ld repeated rows | tears counted %u | row_us %u\n",
+	printf("  lines: %ld filled, %ld red (%ld skipped; gba_video.h counted %u), %ld stale (other content), %ld repeated rows | tears counted %u | row_us %u",
 	       st.lines, st.red, st.missed_by_begin, gba_vid.missed, st.stale, st.repeat, gba_vid.tears, gba_vid.row_us);
+	if (zoom_lines) printf(" | zoomed lines %ld", zoom_lines);
+	printf("\n");
+	zoom_lines = 0;
 	printf("  core1: longest stretch without a line %.0f us", st.c1_gap_max);
 	for (int k = 0; k < 7; k++) if (st.gap_max_mask >> k & 1u) printf(" [%s]", sim_fl_names[k]);
 	if (sim_miss_us > 0) printf(" | flash misses %.0f us", st.fl_us);

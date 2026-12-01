@@ -560,6 +560,12 @@ static void run(uint16_t keys, long n) {
 			if (cb2 != last_cb2) printf("frame %lu: callback2 %08x\n", frames, cb2);
 			last_cb2 = cb2;
 		}
+		if (getenv("GBA_HOST_WIN")) {   /* log gba_em_window_up changes (the overworld zoom's test) */
+			static int last_win = -1;
+			const int win = gba_em_window_up(g);
+			if (win != last_win) printf("frame %lu: window %s\n", frames, win ? "up" : "none");
+			last_win = win;
+		}
 		if (tall_mode) {   /* this frame's extent, and its row 'top' at the table's start */
 			tall_now = gba_em_tall(g);
 			gba_ppu_tall = tall_now;

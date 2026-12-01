@@ -81,6 +81,7 @@ static inline int gba_em_patch_apply(uint8_t *buf, uint32_t base, uint32_t len) 
 }
 
 #ifdef GBA_CORE_H   /* (gba.h first: gba_t, gba_ppu_tall_t) */
+#include <stdbool.h>
 #include <string.h>
 #define GBA_EM_TALL_ABOVE_FIELD 28  /* the overworld's rows above line 0: the player centred (28 + 160 + 28) */
 /* The extent of the next frame: 240x216 on the screens that have more to
@@ -105,6 +106,23 @@ static inline gba_ppu_tall_t gba_em_tall(const gba_t *g) {
 		t.bot = (uint8_t) (216 - GBA_EM_TALL_ABOVE_FIELD);
 	}
 	return t;
+}
+
+/* Is a window up in the overworld -- a message box, the Start menu, a sign,
+ * the map-name popup? The field draws every window on BG0 and leaves its map
+ * at tile 0 otherwise (blank; palette bits set: 0xE000 in the field, 0 on
+ * other screens -- host log, GBA_HOST_WIN). The
+ * overworld zoom (gba_video.h) zooms out while one is up: they reach the
+ * screen's edges. Core0, once a frame: reads core1's VRAM unlocked, a frame
+ * late at worst. */
+static inline bool gba_em_window_up(const gba_t *g) {
+	if (!(gba_io16(g, REG_DISPCNT) & 0x0100u)) return false;   /* BG0 off */
+	const uint32_t cnt = gba_io16(g, REG_BG0CNT), sz = cnt >> 14;
+	const uint32_t *m = (const uint32_t *) (g->vram + ((cnt >> 8) & 31u) * 0x800u);
+	const uint32_t n = (0x800u / 4u) << (sz == 3u ? 2u : sz ? 1u : 0u);
+	for (uint32_t i = 0; i < n; i++)
+		if (m[i] & 0x03FF03FFu) return true;   /* any tile but 0 */
+	return false;
 }
 #endif
 

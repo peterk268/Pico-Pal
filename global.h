@@ -363,6 +363,11 @@ uint8_t g_resume_tilt = TILT_OFF;
 // only keep sprites that are already off screen. Default ON; persisted in
 // system.bin's game_flags (SETTINGS_GAME_GBA_ORIGINAL, set = OFF).
 bool g_gba_tall_view = true;
+// GBA (Emerald) "Zoom": the overworld shown larger, the player in the middle
+// (gba_video.h): 0 off, 1 1.5x, 2 2x. Tall frames only, so 10:9 View on; out
+// while a window is up. Default off; persisted in system.bin's game_flags
+// (SETTINGS_GAME_GBA_ZOOM).
+uint8_t g_gba_zoom = 0;
 // Poll the gyro often — a twist peak is short (~150ms); 40ms won't sample past it.
 #define IMU_MENU_GESTURE_POLL_US (40ULL * 1000ULL)     // poll the gyro this often
 
