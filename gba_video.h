@@ -150,7 +150,8 @@
 // frames (run 52 switched on every frame's exact test: the Pokedex arrows and
 // the intro's sky flipped the bars between blur and fill, the user's report).
 // Both bars or neither (the user, after run 53: one solid and one blurred
-// looked wrong): solid only while BOTH edge lines are one colour.
+// looked wrong): solid only while BOTH edge lines are one colour. With the
+// 10:9 View off, never solid: the blur only (the user, 2026-12-01).
 #define GBA_AMB_N       40u   // colour columns across (6 source pixels, 8 panel pixels each)
 #define GBA_AMB_ROWS    9u    // picture rows each edge's colours are averaged from...
 #define GBA_AMB_STEP    4u    // ...every 4th: 3 of them (core1, between scanlines)
@@ -457,6 +458,13 @@ static void __attribute__((noinline, optimize("Os"))) GBA_HOT(gba_video_ambient)
 			}
 			uint32_t w = v->sol_w;
 			w = w < v->sol_target ? w + 1u : (w > v->sol_target ? w - 1u : w);
+			// 10:9 View off: the blur only, never a solid bar (the user,
+			// 2026-12-01) -- and at once, no fade out of one left from the
+			// 10:9 View the menu just turned off
+			if (!(GBA_TALL_VIEW && g_gba_tall_view)) {
+				v->sol_target = 0;
+				w = 0;
+			}
 			v->sol_w = (uint8_t)w;
 			v->amb_w[f][0] = v->amb_w[f][1] = (uint8_t)w;
 			v->amb_solid[f][0] = v->sol_col[0];
