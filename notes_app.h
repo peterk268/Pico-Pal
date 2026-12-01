@@ -12,8 +12,9 @@
 //   phase 4  the editor (§4): open a note or start a new one, line select
 //            with the yellow highlight, the faux-bold title, word-wrapped
 //            lines, the @ date editor, saving (on B, autosave, power-off)
-// Still to come: the keyboard (phase 5: A on a text line, Folder in the
-// chooser) and the item menu (phase 6: Select).
+//   phase 5  the on-screen keyboard (§5): typing in the editor with a caret,
+//            Select -> "Hide Keyboard", and naming a new folder in the + card
+// Still to come: the item menu's Archive / Move / Delete / Rename (phase 6).
 //
 // Made of proven pieces, nothing new at the system level:
 //   * session = Photos': power latched + watchdog armed for the whole app, the
@@ -23,21 +24,24 @@
 //   * chrome = the ROM picker's: create_top_bar + create_bottom_bar in a
 //     default-padded container (zeroing that padding pushes the bars off-screen
 //     -- see step_app.h), ui_page_dots_* in the bottom rule, ui_label_marquee
-//     for the selected title, menu_nav_next for Up/Down with hold-to-repeat
+//     for the selected title, menu_nav_next for Up/Down with hold-to-repeat,
+//     draw_options_list for the menu
 //   * text = LVGL's own line breaker (_lv_txt_get_next_line), so the editor's
 //     rows are exactly the rows a wrapped label would draw
-//   * storage = notes_fs.h / notes_model.h, host-tested by
+//   * logic = notes_model.h (the note, its edit ops), notes_kb.h (the
+//     keyboard), notes_fs.h (the card) -- all three host-tested by
 //     tools/notes_host/run_tests.sh
 //
 // Header-only; run_notes_app() is dispatched from main.c and never returns.
 // Include AFTER sd.h, battery.h, rtc.h and in_game_menu.h (bars, power, LVGL
-// glue, the clock, pressed_edge, menu_nav_next).
+// glue, the clock, pressed_edge, menu_nav_next, draw_options_list).
 // ============================================================================
 
 // Every directory walk pets the watchdog per entry: a big folder must not
 // outlast WATCHDOG_TIMEOUT_MS (2 s) while it lists.
 #define NOTES_FS_TICK() watchdog_update()
 #include "notes_fs.h"
+#include "notes_kb.h"
 
 #ifndef NOTES_LOOP_MS
 #define NOTES_LOOP_MS 16
@@ -47,6 +51,7 @@
 // The body is the ROM list's nine 11 px rows, y = 22..120 on screen, split
 // 0.5 pad / cell 2 / gap 1 / cell 2 / gap 1 / cell 2 / 0.5 pad.
 #define NOTES_ROW          11
+#define NOTES_BODY_Y       22                            // screen y of the body's top
 #define NOTES_BODY_H       102                           // y 22..123, down to the bottom rule
 #define NOTES_CARD_X       6
 #define NOTES_CARD_W       (DISP_HOR_RES - 2 * NOTES_CARD_X)   // 148
@@ -60,8 +65,27 @@
 // ---- editor geometry (§4.1) -------------------------------------------------
 #define NE_TEXT_X          5                             // 5 px margins, 150 px of text
 #define NE_TEXT_W          (DISP_HOR_RES - 2 * NE_TEXT_X)
-#define NE_VIS_ROWS        (NOTES_BODY_H / NOTES_ROW)    // 9 whole rows (+ a 3 px sliver)
 #define NE_AUTOSAVE_US     (30ULL * 1000ULL * 1000ULL)   // §2.4: at most 30 s of typing lost
+#define NE_BLINK_US        (500ULL * 1000ULL)            // the caret's blink
+
+// ---- keyboard geometry (§5.1) -----------------------------------------------
+// 4 + 4 tiles x 35 + 3 gaps x 4 + 4 = 160 across; the tray is 61 tall and
+// takes the bottom bar's place: 3 pad, number row 12, 4 gap, 3 letter rows of
+// 12 with 1 px between, 4 pad. The bottom pad was 2 until the first hardware
+// run: a letter tile's outline then sat on the screen's last row, touching
+// the black bezel (Peter: "a touch of pixel ... so the black line is not
+// touching the black bezel"); 3 on the second, 4 at his ask after that.
+#define NK_KEY_W           11
+#define NK_KEY_H           12
+#define NK_KEY_GAP         1
+#define NK_TILE_W          (3 * NK_KEY_W + 2 * NK_KEY_GAP)
+#define NK_TILE_GAP        4
+#define NK_MARGIN          4
+#define NK_TRAY_H          61
+#define NK_TRAY_Y          (DISP_VER_RES - NK_TRAY_H)    // 83
+#define NK_NUM_Y           3                             // inside the tray
+#define NK_LET_Y           (NK_NUM_Y + NK_KEY_H + 4)
+#define NK_BODY_H          (NK_TRAY_Y - NOTES_BODY_Y)    // 61: the text above the tray (5 rows)
 
 #define NOTES_COL_CARD     0xF0F0F0
 #define NOTES_COL_TEXT     0x101010
@@ -69,6 +93,7 @@
 #define NOTES_COL_FOLDER   0xE0A000                      // folder glyph
 #define NOTES_COL_BLUE     0x1E88E5                      // inner focus (chooser, date field, keys)
 #define NOTES_COL_HILITE   0xFFE45C                      // the selected line: yellow highlighter
+#define NK_COL_TRAY        0xB0B0B0                      // Peter: grey tray, white keys, black text
 
 typedef struct {
     char            dir[NOTES_PATH_MAX];   // the folder on screen
@@ -78,13 +103,20 @@ typedef struct {
     bool            by_name;               // sort: false = Date, true = Name
     int             sel;                   // row: 0 = the + cell, row r = entry r - 1
     int             chooser;               // -1 closed, 0 = Note, 1 = Folder
-    lv_obj_t       *cont, *body, *title, *status, *bar, *hint_l, *hint_r;
+    bool            naming;                // typing a new folder's name in the + card
+    int             naming_done;           // 0 typing, 1 = create it, -1 = cancelled
+    note_doc_t      fname;                 // the folder name being typed (line 0)
+    lv_obj_t       *cont, *body, *title, *status, *bar, *hint_l, *hint_r, *tray;
     ui_page_dots_t *dots;
     int             bar_pages;             // page count the bar's dots were built for
     lv_coord_t      title_w;               // width last given to the top bar's left label
 } notes_ui_t;
 
 static notes_ui_t *s_nu;
+static nk_state_t  s_nk;                   // the keyboard: one, shared by the editor and the folder name
+static bool        s_nk_up;                // the tray is showing
+static lv_obj_t   *s_caret;                // the caret on screen (NULL = none), for the blink
+static uint64_t    s_caret_us;             // when it last blinked
 
 static inline int nu_rows(void)  { return (int)s_nu->list.n + 1; }
 static inline int nu_pages(void) { return (nu_rows() + NOTES_PER_PAGE - 1) / NOTES_PER_PAGE; }
@@ -127,6 +159,12 @@ static void nu_btn_read(nu_btn_t *s, bool force) {
 
 #define NU_PRESSED(prev, cur, f) pressed_edge((prev).f, (cur).f)
 
+// The keyboard logic (notes_kb.h) takes "held" booleans, not pin levels.
+static nk_input_t nu_to_nk(const nu_btn_t *b) {
+    nk_input_t i = { !b->up, !b->down, !b->left, !b->right, !b->a, !b->b, !b->start, !b->select };
+    return i;
+}
+
 // ------------------------------------------------------------------ widgets --
 
 static lv_obj_t *nu_label(lv_obj_t *parent, const char *text, uint32_t color) {
@@ -137,14 +175,225 @@ static lv_obj_t *nu_label(lv_obj_t *parent, const char *text, uint32_t color) {
     return l;
 }
 
+// A label holding s[0..len) -- a slice of a longer buffer. NUL-terminate it in
+// place for the copy lv_label_set_text makes, then put the byte back (never
+// writing to a terminator that is already there, e.g. a string literal's).
+static lv_obj_t *nu_label_n(lv_obj_t *parent, const char *s, uint32_t len, uint32_t color) {
+    char *p = (char *)s;
+    char keep = p[len];
+    if (keep) p[len] = '\0';
+    lv_obj_t *l = nu_label(parent, s, color);
+    if (keep) p[len] = keep;
+    return l;
+}
+
 static lv_coord_t nu_text_w(const char *s, lv_text_flag_t flag) {
     return lv_txt_get_width(s, (uint32_t)strlen(s), UI_FONT_10, 0, flag);
 }
 
+static lv_coord_t nu_text_wn(const char *s, uint32_t len, lv_coord_t ls) {
+    return len ? lv_txt_get_width(s, len, UI_FONT_10, ls, LV_TEXT_FLAG_NONE) : 0;
+}
+
+// The caret (§4.3): a 1 px black bar, one row's text height. Its blink only
+// flips the hidden flag -- never a relayout (the per-frame label lesson in
+// step_app.h).
+static void nu_caret(lv_obj_t *parent, lv_coord_t x, lv_coord_t y) {
+    lv_obj_t *c = lv_obj_create(parent);
+    lv_obj_remove_style_all(c);
+    lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(c, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+    lv_obj_set_size(c, 1, NOTES_ROW - 2);
+    lv_obj_set_pos(c, x, y + 1);
+    s_caret = c;
+    s_caret_us = time_us_64();
+}
+
+static void nu_caret_blink(void) {
+    if (!s_caret || time_us_64() - s_caret_us < NE_BLINK_US) return;
+    s_caret_us = time_us_64();
+    if (lv_obj_has_flag(s_caret, LV_OBJ_FLAG_HIDDEN)) lv_obj_clear_flag(s_caret, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_caret, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Every redraw of the body starts here: the caret dies with the clean.
+static void nu_body_clean(void) {
+    s_caret = NULL;
+    lv_obj_clean(s_nu->body);
+}
+
 static void nu_tick(void) {
+    nu_caret_blink();
     lv_tick_inc(NOTES_LOOP_MS);
     lv_timer_handler();
     sleep_ms(NOTES_LOOP_MS);
+}
+
+// ---------------------------------------------------------------- keyboard --
+//
+// The tray (§5.1) is ONE object that draws all 48 keys in its own draw event:
+// no per-key objects. It redraws only when the keyboard's state changes.
+
+// Shift, as 7-px alpha glyphs (UI_FONT_10 has none): hollow = off, solid =
+// on (tapped, or armed by auto-capitals), solid on a bar = caps lock.
+// ALPHA_4BIT, leftmost pixel in the high nibble, rows padded to whole bytes --
+// the page-dot technique (sd.h), recoloured per key at draw time.
+static const uint8_t nk_shift_off_map[] = {
+    0x00, 0x0F, 0x00, 0x00,   0x00, 0xF0, 0xF0, 0x00,   0x0F, 0x00, 0x0F, 0x00,
+    0xFF, 0x00, 0x0F, 0xF0,   0x00, 0xF0, 0xF0, 0x00,   0x00, 0xF0, 0xF0, 0x00,
+    0x00, 0xFF, 0xF0, 0x00,
+};
+static const uint8_t nk_shift_on_map[] = {
+    0x00, 0x0F, 0x00, 0x00,   0x00, 0xFF, 0xF0, 0x00,   0x0F, 0xFF, 0xFF, 0x00,
+    0xFF, 0xFF, 0xFF, 0xF0,   0x00, 0xFF, 0xF0, 0x00,   0x00, 0xFF, 0xF0, 0x00,
+    0x00, 0xFF, 0xF0, 0x00,
+};
+static const uint8_t nk_shift_lock_map[] = {
+    0x00, 0x0F, 0x00, 0x00,   0x00, 0xFF, 0xF0, 0x00,   0x0F, 0xFF, 0xFF, 0x00,
+    0xFF, 0xFF, 0xFF, 0xF0,   0x00, 0xFF, 0xF0, 0x00,   0x00, 0xFF, 0xF0, 0x00,
+    0x00, 0xFF, 0xF0, 0x00,   0xFF, 0xFF, 0xFF, 0xF0,
+};
+static const lv_img_dsc_t nk_shift_off_img = {
+    .header.cf = LV_IMG_CF_ALPHA_4BIT, .header.always_zero = 0, .header.w = 7, .header.h = 7,
+    .data_size = sizeof(nk_shift_off_map), .data = nk_shift_off_map,
+};
+static const lv_img_dsc_t nk_shift_on_img = {
+    .header.cf = LV_IMG_CF_ALPHA_4BIT, .header.always_zero = 0, .header.w = 7, .header.h = 7,
+    .data_size = sizeof(nk_shift_on_map), .data = nk_shift_on_map,
+};
+static const lv_img_dsc_t nk_shift_lock_img = {
+    .header.cf = LV_IMG_CF_ALPHA_4BIT, .header.always_zero = 0, .header.w = 7, .header.h = 8,
+    .data_size = sizeof(nk_shift_lock_map), .data = nk_shift_lock_map,
+};
+
+static inline lv_coord_t nk_tile_x(int tc) { return NK_MARGIN + tc * (NK_TILE_W + NK_TILE_GAP); }
+
+static void nk_draw_cb(lv_event_t *e) {
+    lv_obj_t *obj = lv_event_get_target(e);
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+    lv_area_t o;
+    lv_obj_get_coords(obj, &o);
+
+    lv_draw_rect_dsc_t key, sel;
+    lv_draw_rect_dsc_init(&key);
+    key.bg_color = lv_color_white();
+    key.bg_opa = LV_OPA_COVER;
+    key.radius = 2;
+    sel = key;
+    sel.bg_color = lv_color_hex(NOTES_COL_BLUE);
+    lv_draw_label_dsc_t ld;
+    lv_draw_label_dsc_init(&ld);
+    ld.font = UI_FONT_10;
+    ld.align = LV_TEXT_ALIGN_CENTER;
+
+    for (int tr = 0; tr < 2; tr++) {
+        for (int tc = 0; tc < NK_TILE_COLS; tc++) {
+            for (int kr = 0; kr < nk_tile_rows(tr); kr++) {
+                for (int kc = 0; kc < 3; kc++) {
+                    lv_area_t a;
+                    a.x1 = o.x1 + nk_tile_x(tc) + kc * (NK_KEY_W + NK_KEY_GAP);
+                    a.y1 = o.y1 + (tr == 0 ? NK_NUM_Y : NK_LET_Y + kr * (NK_KEY_H + NK_KEY_GAP));
+                    a.x2 = a.x1 + NK_KEY_W - 1;
+                    a.y2 = a.y1 + NK_KEY_H - 1;
+                    bool on = s_nk.in_key && s_nk.tr == tr && s_nk.tc == tc && s_nk.kr == kr && s_nk.kc == kc;
+                    lv_draw_rect(ctx, on ? &sel : &key, &a);
+                    lv_color_t col = on ? lv_color_white() : lv_color_hex(NOTES_COL_TEXT);
+                    const nk_key_t *k = nk_key_at(tr, tc, kr, kc);
+                    if (k->kind == NK_SHIFT) {
+                        const lv_img_dsc_t *img = s_nk.shift == NK_SHIFT_LOCK ? &nk_shift_lock_img
+                                                : s_nk.shift == NK_SHIFT_OFF  ? &nk_shift_off_img
+                                                                              : &nk_shift_on_img;
+                        lv_draw_img_dsc_t id;
+                        lv_draw_img_dsc_init(&id);
+                        id.recolor = col;
+                        id.recolor_opa = LV_OPA_COVER;      // alpha images take their colour from recolor
+                        lv_area_t ia = { a.x1 + 2, a.y1 + 2, a.x1 + 2 + 6, a.y1 + 2 + img->header.h - 1 };
+                        lv_draw_img(ctx, &id, &ia, img);
+                        continue;
+                    }
+                    char buf[8];
+                    const char *txt = buf;
+                    switch (k->kind) {
+                    case NK_LEFT:  txt = LV_SYMBOL_LEFT;     break;
+                    case NK_RIGHT: txt = LV_SYMBOL_RIGHT;    break;
+                    case NK_UP:    txt = LV_SYMBOL_UP;       break;
+                    case NK_DOWN:  txt = LV_SYMBOL_DOWN;     break;
+                    case NK_ENTER: txt = LV_SYMBOL_NEW_LINE; break;
+                    default: {
+                        int n = nm_utf8_encode(nk_key_cp(&s_nk, k), buf);
+                        buf[n > 0 ? n : 0] = '\0';
+                        break;
+                    }
+                    }
+                    ld.color = col;
+                    lv_area_t ta = a;
+                    ta.y2 = ta.y1 + NOTES_ROW - 1;           // one text row, at the key's top
+                    lv_draw_label(ctx, &ld, &ta, txt, NULL);
+                }
+            }
+        }
+    }
+
+    // The tile under focus: a 1 px black outline with 1 px of air (§5.1), the
+    // same mark as a selected card.
+    lv_draw_rect_dsc_t ol;
+    lv_draw_rect_dsc_init(&ol);
+    ol.bg_opa = LV_OPA_TRANSP;
+    ol.border_width = 1;
+    ol.border_color = lv_color_black();
+    ol.border_opa = LV_OPA_COVER;
+    ol.radius = 4;
+    lv_area_t t;
+    t.x1 = o.x1 + nk_tile_x(s_nk.tc) - 2;
+    t.x2 = t.x1 + NK_TILE_W + 3;
+    t.y1 = o.y1 + (s_nk.tr == 0 ? NK_NUM_Y : NK_LET_Y) - 2;
+    t.y2 = o.y1 + (s_nk.tr == 0 ? NK_NUM_Y + NK_KEY_H : NK_LET_Y + 3 * NK_KEY_H + 2 * NK_KEY_GAP) + 1;
+    lv_draw_rect(ctx, &ol, &t);
+}
+
+// The tray is a child of the SCREEN, not of the app's container. The
+// container is a theme "card", whose 2 px border is drawn AFTER its children
+// (border_post), so on any child it paints a light frame over the child's
+// edges -- invisible on the white UI, but a white line round the grey tray
+// (Peter, 2026-12-01: "remove that white lvgl line border ... around the
+// keyboard"). On the screen, created after the container, the tray draws
+// above that border; the border everywhere else is untouched.
+static void nk_tray_create(void) {
+    lv_obj_t *t = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(t);
+    lv_obj_clear_flag(t, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(t, DISP_HOR_RES, NK_TRAY_H);
+    lv_obj_set_pos(t, 0, NK_TRAY_Y);                     // screen pixels: flush with the bottom
+    lv_obj_set_style_bg_color(t, lv_color_hex(NK_COL_TRAY), 0);
+    lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(t, nk_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_add_flag(t, LV_OBJ_FLAG_HIDDEN);
+    s_nu->tray = t;
+}
+
+// The tray takes the bottom bar's place while it's up (§5.1), and the text
+// above it gets the room that's left.
+static void nk_show(bool up) {
+    s_nk_up = up;
+    if (up) {
+        lv_obj_clear_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
+        if (s_nu->bar) lv_obj_add_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_nu->tray);
+    } else {
+        lv_obj_add_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
+        if (s_nu->bar) lv_obj_clear_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_set_height(s_nu->body, up ? NK_BODY_H : NOTES_BODY_H);
+    lv_obj_invalidate(s_nu->tray);
+}
+
+// After a sub-screen ran its own loop: whatever is held now is not a press.
+static void nk_resync(const nu_btn_t *live) {
+    nk_input_t in = nu_to_nk(live);
+    s_nk.prev = in;
+    s_nk.sel_chord = in.select;
+    s_nk.rep = 0;
 }
 
 // One card in slot 0..2 of the page. The selection mark is an OUTLINE outside
@@ -183,8 +432,58 @@ static void nu_line2(lv_obj_t *card, const char *text) {
     lv_obj_align(l, LV_ALIGN_TOP_RIGHT, -NOTES_TEXT_X, NOTES_ROW);
 }
 
+// The Note | Folder pills on the + card's second line (§3.5). The picked one
+// is a blue pill (inner focus); both carry the same padding so the words
+// don't shift as the pill moves.
+static void nu_pills(lv_obj_t *c, int picked) {
+    static const char *const words[2] = { "Note", "Folder" };
+    for (int i = 0; i < 2; i++) {
+        bool on = (picked == i);
+        lv_obj_t *w = nu_label(c, words[i], on ? 0xFFFFFF : NOTES_COL_TEXT);
+        lv_obj_set_style_pad_hor(w, 4, 0);
+        if (on) {
+            lv_obj_set_style_bg_color(w, lv_color_hex(NOTES_COL_BLUE), 0);
+            lv_obj_set_style_bg_opa(w, LV_OPA_COVER, 0);
+            lv_obj_set_style_radius(w, 3, 0);
+        }
+        lv_coord_t tw = nu_text_w(words[i], LV_TEXT_FLAG_NONE);
+        lv_coord_t cx = NOTES_CARD_W * (1 + 2 * i) / 4;
+        lv_obj_set_pos(w, cx - tw / 2 - 4, NOTES_ROW - 1);
+    }
+}
+
+// A new folder's name being typed, on the + card's first line (§3.5): the
+// folder glyph, the name, the caret. A name too long for the card shows the
+// part around the caret.
+static void nu_name_field(lv_obj_t *c) {
+    lv_obj_t *icon = nu_label(c, LV_SYMBOL_DIRECTORY, NOTES_COL_FOLDER);
+    lv_obj_set_pos(icon, NOTES_TEXT_X, 1);
+    const lv_coord_t x0 = NOTES_TEXT_X + nu_text_w(LV_SYMBOL_DIRECTORY, LV_TEXT_FLAG_NONE) + 3;
+    const lv_coord_t avail = NOTES_CARD_W - NOTES_TEXT_X - x0 - 2;
+    const note_line_t *l = &s_nu->fname.ln[0];
+    const uint32_t caret = s_nu->fname.caret;
+    uint32_t start = 0, end = caret;
+    while (start < caret && nu_text_wn(l->s + start, caret - start, 0) > avail)
+        start = nm_utf8_next(l->s, l->len, start);
+    while (end < l->len) {
+        uint32_t nx = nm_utf8_next(l->s, l->len, end);
+        if (nu_text_wn(l->s + start, nx - start, 0) > avail) break;
+        end = nx;
+    }
+    if (end > start) {
+        lv_obj_t *t = nu_label_n(c, l->s + start, end - start, NOTES_COL_TEXT);
+        lv_obj_set_pos(t, x0, 1);
+    }
+    nu_caret(c, x0 + nu_text_wn(l->s + start, caret - start, 0), 1);
+}
+
 static void nu_plus_card(int slot, bool selected) {
     lv_obj_t *c = nu_card(slot, selected);
+    if (s_nu->naming) {
+        nu_name_field(c);
+        nu_pills(c, 1);
+        return;
+    }
     if (s_nu->chooser < 0) {
         // A big "+", centred on its glyph box (not its line box, which is 29 px
         // in a 22 px card).
@@ -200,25 +499,9 @@ static void nu_plus_card(int slot, bool selected) {
         lv_obj_align(l, LV_ALIGN_TOP_MID, 0, y);
         return;
     }
-    // The chooser (§3.5): a small + on line 1, "Note  Folder" on line 2. The
-    // picked one is a blue pill (inner focus); both carry the same padding so
-    // the words don't shift as the pill moves.
-    lv_obj_t *p = nu_label(c, "+", NOTES_COL_TEXT);
+    lv_obj_t *p = nu_label(c, "+", NOTES_COL_TEXT);   // the chooser: a small + above the pills
     lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 0);
-    static const char *const words[2] = { "Note", "Folder" };
-    for (int i = 0; i < 2; i++) {
-        bool on = (s_nu->chooser == i);
-        lv_obj_t *w = nu_label(c, words[i], on ? 0xFFFFFF : NOTES_COL_TEXT);
-        lv_obj_set_style_pad_hor(w, 4, 0);
-        if (on) {
-            lv_obj_set_style_bg_color(w, lv_color_hex(NOTES_COL_BLUE), 0);
-            lv_obj_set_style_bg_opa(w, LV_OPA_COVER, 0);
-            lv_obj_set_style_radius(w, 3, 0);
-        }
-        lv_coord_t tw = nu_text_w(words[i], LV_TEXT_FLAG_NONE);
-        lv_coord_t cx = NOTES_CARD_W * (1 + 2 * i) / 4;
-        lv_obj_set_pos(w, cx - tw / 2 - 4, NOTES_ROW - 1);
-    }
+    nu_pills(c, s_nu->chooser);
 }
 
 static void nu_entry_card(int slot, uint32_t i, bool selected) {
@@ -281,10 +564,11 @@ static void nu_sync_bar(void) {
     }
     ui_page_dots_update(s_nu->dots, (uint16_t)nu_page(), true);
     nu_update_hints();
+    if (s_nk_up) lv_obj_add_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);   // the tray has its place
 }
 
 static void nu_render(void) {
-    lv_obj_clean(s_nu->body);
+    nu_body_clean();
     int first = nu_page() * NOTES_PER_PAGE;
     for (int slot = 0; s_nu->mounted && slot < NOTES_PER_PAGE; slot++) {
         int row = first + slot;
@@ -353,22 +637,78 @@ static bool nu_poll_system(void) {
     return !gpio_read(GPIO_SW_OUT) || low_power_shutdown;
 }
 
+// The Notes menu (§6): the shared menu look (ui_menu_list_create +
+// draw_options_list, the yellow accent, "A: Select" / "B: Back") over the
+// body, with the bottom bar back for the hints. Returns the chosen row, -1 for
+// B, or -2 when the app has to shut down (the caller saves first).
+static int nu_menu_run(const char *const *rows, int count) {
+    if (count <= 0) return -1;
+    ig_menu_item_t *items = (ig_menu_item_t *)calloc((size_t)count, sizeof(ig_menu_item_t));
+    if (!items) return -1;
+    for (int i = 0; i < count; i++) {
+        items[i].label = rows[i];
+        items[i].type = IG_ITEM_ACTION;
+        items[i].action = IG_ACT_NONE;
+    }
+    const bool kb = s_nk_up;
+    if (kb) lv_obj_add_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
+    ui_page_dots_update(s_nu->dots, 0, false);
+    lv_obj_add_flag(s_nu->body, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *list = ui_menu_list_create(s_nu->cont);
+    lv_obj_move_background(list);                // under the bars, as in every menu
+    int sel = 0, page = 0;
+    draw_options_list(list, items, count, sel, page, NOTES_COL_HILITE);
+    lv_label_set_text(s_nu->hint_l, "A: Select");
+    lv_label_set_text(s_nu->hint_r, "B: Back");
+
+    nu_btn_t cur, prev;
+    nu_btn_read(&cur, true);
+    prev = cur;
+    menu_nav_hold_t hold = {0};
+    int result;
+    while (true) {
+        if (nu_poll_system()) { result = -2; break; }
+        nu_btn_read(&cur, false);
+        bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
+        bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
+        prev = cur;
+        int ns = menu_nav_next(&hold, sel, count, up_e, down_e, cur.up, cur.down);
+        if (ns != sel) {
+            sel = ns;
+            page = menu_nav_page(sel, page);
+            draw_options_list(list, items, count, sel, page, NOTES_COL_HILITE);
+        } else if (a_e) { result = sel; break; }
+        else if (b_e) { result = -1; break; }
+        nu_tick();
+    }
+    lv_obj_del(list);
+    free(items);
+    lv_obj_clear_flag(s_nu->body, LV_OBJ_FLAG_HIDDEN);
+    if (kb) {
+        lv_obj_clear_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
+    }
+    return result;
+}
+
 // =================================================================== editor ==
 //
 // §4. The note is a note_doc_t (notes_model.h); every change goes through
 // note_apply() or note_doc_set_date(), and `dirty` decides whether there is
 // anything to write. The screen is the picker's body, re-filled on every
 // input (never per frame): a yellow bar behind the selected line, then one
-// label per visible row.
+// label per visible row, then the caret when the keyboard is up.
 
 typedef struct {
     note_doc_t   doc;
     char         dir[NOTES_PATH_MAX];
     char         name[FF_MAX_LFN + 1];   // the file on the card; "" until a new note's first save
     bool         is_new;
+    bool         kb;                     // typing: the keyboard is up
     uint16_t    *rows;                   // wrapped rows per line
     uint32_t     rows_cap;
-    uint32_t     sel;                    // the highlighted line
+    uint32_t     sel;                    // the highlighted line (= doc.cur while typing)
     uint32_t     top;                    // first row on screen
     int          field;                  // date edit: -1 off, 0 month, 1 day, 2 year
     notes_date_t draft;                  // the date being edited
@@ -397,6 +737,8 @@ static void ne_bold_cb(lv_event_t *e) {
 static inline bool ne_is_title(uint32_t i) { return i == 0; }
 static inline lv_coord_t ne_ls(uint32_t i) { return ne_is_title(i) ? 1 : 0; }
 static inline lv_coord_t ne_wrap_w(uint32_t i) { return NE_TEXT_W - (ne_is_title(i) ? 1 : 0); }
+static inline uint32_t ne_vis_rows(const nu_ed_t *ed) { return (uint32_t)((ed->kb ? NK_BODY_H : NOTES_BODY_H) / NOTES_ROW); }
+static inline lv_coord_t ne_body_h(const nu_ed_t *ed) { return ed->kb ? NK_BODY_H : NOTES_BODY_H; }
 
 // Bytes in the next wrapped row of line `i` from offset `off` -- LVGL's own
 // breaker, so the rows match what a wrapped label would show. Always > 0.
@@ -447,21 +789,35 @@ static uint32_t ne_line_at_row(const nu_ed_t *ed, uint32_t row) {
     return ed->doc.n - 1;
 }
 
-// One row of text at body-y `y`. The row is a slice of the line's buffer:
-// NUL-terminate it in place for the copy lv_label_set_text makes, then put the
-// byte back (never touching a string literal's terminator).
-static void ne_row_label(const char *s, uint32_t len, lv_coord_t x, lv_coord_t y, uint32_t color, bool bold) {
-    char *p = (char *)s;
-    char keep = p[len];
-    if (keep) p[len] = '\0';
-    lv_obj_t *l = nu_label(s_nu->body, s, color);
-    if (keep) p[len] = keep;
+// Where the caret is: which wrapped row of its line, and its x. A caret
+// sitting exactly on a wrap belongs to the start of the next row (as LVGL
+// draws it); an empty title (the "Title" placeholder) has it at the start.
+static void ne_caret_pos(const nu_ed_t *ed, uint32_t *row_out, lv_coord_t *x_out) {
+    const note_doc_t *d = &ed->doc;
+    const uint32_t i = d->cur;
+    const note_line_t *l = &d->ln[i];
+    uint32_t off = 0, row = 0;
+    while (off < l->len) {
+        uint32_t n = ne_next_row(d, i, off);
+        if (d->caret < off + n || off + n >= l->len) break;
+        off += n;
+        row++;
+    }
+    lv_coord_t w = nu_text_wn(l->s + off, d->caret - off, ne_ls(i));
+    if (w && ne_is_title(i)) w += 1;            // the bold pass is 1 px wider
+    *row_out = row;
+    *x_out = NE_TEXT_X + w;
+}
+
+// One row of text at body-y `y`, bold for the title.
+static void ne_row_label(const char *s, uint32_t len, lv_coord_t y, uint32_t color, bool bold) {
+    lv_obj_t *l = nu_label_n(s_nu->body, s, len, color);
     if (bold) {
         lv_obj_set_style_text_letter_space(l, 1, 0);
         lv_obj_add_event_cb(l, ne_bold_cb, LV_EVENT_ALL, NULL);
         lv_obj_refresh_ext_draw_size(l);
     }
-    lv_obj_set_pos(l, x, y);
+    lv_obj_set_pos(l, NE_TEXT_X, y);
 }
 
 // The @ line, right-aligned grey. In date edit it's drawn in parts so the
@@ -499,27 +855,35 @@ static void ne_draw_line(const nu_ed_t *ed, uint32_t i, lv_coord_t y0) {
     if (note_is_date_line(d, i)) { ne_draw_date(ed, y0); return; }
     const bool bold = ne_is_title(i);
     if (bold && d->ln[0].len == 0) {             // a new note: the grey "Title" placeholder
-        ne_row_label("Title", 5, NE_TEXT_X, y0, NOTES_COL_GREY, true);
+        ne_row_label("Title", 5, y0, NOTES_COL_GREY, true);
         return;
     }
     uint32_t off = 0;
-    for (lv_coord_t y = y0; off < d->ln[i].len && y < NOTES_BODY_H; y += NOTES_ROW) {
+    const lv_coord_t bottom = ne_body_h(ed);
+    for (lv_coord_t y = y0; off < d->ln[i].len && y < bottom; y += NOTES_ROW) {
         uint32_t n = ne_next_row(d, i, off);
-        if (y + NOTES_ROW > 0) ne_row_label(d->ln[i].s + off, n, NE_TEXT_X, y, NOTES_COL_TEXT, bold);
+        if (y + NOTES_ROW > 0) ne_row_label(d->ln[i].s + off, n, y, NOTES_COL_TEXT, bold);
         off += n;
     }
 }
 
 static void ne_render(nu_ed_t *ed) {
-    lv_obj_clean(s_nu->body);
-    // Keep the highlighted line on screen (its first rows, if it's taller).
+    nu_body_clean();
+    const uint32_t vis = ne_vis_rows(ed);
+    if (ed->kb) ed->sel = ed->doc.cur;           // typing: the highlight follows the caret
+    // Keep the right thing on screen: the caret's row while typing, otherwise
+    // the highlighted line (its first rows, if it's taller than the screen).
+    uint32_t crow = 0;
+    lv_coord_t cx = NE_TEXT_X;
+    if (ed->kb) ne_caret_pos(ed, &crow, &cx);
     uint32_t first = ne_first_row(ed, ed->sel);
-    uint32_t span = ed->rows[ed->sel] < NE_VIS_ROWS ? ed->rows[ed->sel] : NE_VIS_ROWS;
-    if (first < ed->top) ed->top = first;
-    else if (first + span > ed->top + NE_VIS_ROWS) ed->top = first + span - NE_VIS_ROWS;
+    uint32_t want = ed->kb ? first + crow : first;
+    uint32_t span = ed->kb ? 1 : (ed->rows[ed->sel] < vis ? ed->rows[ed->sel] : vis);
+    if (want < ed->top) ed->top = want;
+    else if (want + span > ed->top + vis) ed->top = want + span - vis;
 
     uint32_t row = 0;
-    for (uint32_t i = 0; i < ed->doc.n && row <= ed->top + NE_VIS_ROWS; i++) {
+    for (uint32_t i = 0; i < ed->doc.n && row <= ed->top + vis; i++) {
         uint32_t r = ed->rows[i];
         if (row + r <= ed->top) { row += r; continue; }
         lv_coord_t y0 = (lv_coord_t)(((int32_t)row - (int32_t)ed->top) * NOTES_ROW);
@@ -535,6 +899,10 @@ static void ne_render(nu_ed_t *ed) {
         }
         ne_draw_line(ed, i, y0);
         row += r;
+    }
+    if (ed->kb) {
+        lv_coord_t cy = (lv_coord_t)(((int32_t)(first + crow) - (int32_t)ed->top) * NOTES_ROW);
+        nu_caret(s_nu->body, cx, cy);
     }
 }
 
@@ -587,6 +955,39 @@ static int ne_hold_step(menu_nav_hold_t *h, bool up_e, bool down_e, bool up, boo
     return h->dir;
 }
 
+// The keyboard's apply() for the editor: the op on the note, then the wrap
+// re-counted -- just the caret's line, or all of them when lines came or went.
+static bool ne_kb_apply(void *host, note_op_t op, uint32_t cp) {
+    nu_ed_t *ed = (nu_ed_t *)host;
+    const uint32_t n0 = ed->doc.n;
+    const bool was_dirty = ed->doc.dirty;
+    if (!note_apply(&ed->doc, op, cp)) return false;
+    if (ed->doc.n != n0) ne_relayout(ed);
+    else ed->rows[ed->doc.cur] = ne_count_rows(&ed->doc, ed->doc.cur);
+    if (ed->doc.dirty && !was_dirty) ed->edit_us = time_us_64();   // autosave counts from here
+    ed->sel = ed->doc.cur;
+    return true;
+}
+
+// Keyboard up (§5): the caret at the end of the highlighted line (or at the
+// start of a new note's title), the origin tile, Shift worked out.
+static void ne_kb_open(nu_ed_t *ed, const nu_btn_t *live) {
+    if (!note_doc_set_line(&ed->doc, ed->sel)) return;
+    ed->kb = true;
+    nk_show(true);
+    nk_input_t in = nu_to_nk(live);
+    nk_reset(&s_nk, &ed->doc, &in);
+    ne_render(ed);
+}
+
+static void ne_kb_close(nu_ed_t *ed) {
+    ed->kb = false;
+    ed->sel = ed->doc.cur;
+    nk_show(false);
+    ne_hints(ed, NULL);
+    ne_render(ed);
+}
+
 // Open `name` in `dir` (or a new note when NULL) and run the editor until B.
 // The note's file name afterwards goes to `out_name` ("" = a new note that was
 // discarded). False if the note couldn't be opened at all.
@@ -616,11 +1017,12 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
 
     ui_page_dots_update(s_nu->dots, 0, false);   // no pages in a note: hide the dots
     ne_hints(ed, NULL);
-    ne_render(ed);
 
     nu_btn_t cur, prev;
     nu_btn_read(&cur, true);
     prev = cur;                                  // the A that opened us is not a fresh press
+    if (ed->is_new) ne_kb_open(ed, &cur);        // §5: a new note opens with the keyboard up
+    else ne_render(ed);                          // an existing one doesn't, until A on a line
     menu_nav_hold_t hold = {0};
     const char *err = NULL;
 
@@ -633,7 +1035,23 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
         const bool start_e = NU_PRESSED(prev, cur, start);
         prev = cur;
 
-        if (ed->field >= 0) {
+        if (ed->kb) {
+            // ---- typing (§5). The keyboard owns every button.
+            nk_input_t in = nu_to_nk(&cur);
+            int out = nk_step(&s_nk, &in, time_us_64(), &ed->doc, ne_kb_apply, ed);
+            if (out & NK_OUT_TEXT) ne_render(ed);
+            if (out & NK_OUT_KB) lv_obj_invalidate(s_nu->tray);
+            if (out & NK_OUT_MENU) {
+                static const char *const rows[] = { "Hide Keyboard" };
+                int r = nu_menu_run(rows, 1);
+                if (r == -2) { ne_save(ed); notes_exit(); }
+                nu_btn_read(&cur, true);
+                prev = cur;
+                nk_resync(&cur);
+                if (r == 0) ne_kb_close(ed);
+                else ne_render(ed);
+            }
+        } else if (ed->field >= 0) {
             // ---- date edit (§4.4): a visible modal picker, so Left/Right move
             // between the fields and Up/Down change one, as in Time & Battery.
             int step = ne_hold_step(&hold, up_e, down_e, cur.up, cur.down);
@@ -658,18 +1076,19 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
             // ---- line select (§4.2). Up/Down stop at the ends (no wrap in a
             // note); Left/Right page by a screen; A edits; B saves and leaves.
             const uint32_t n = ed->doc.n;
+            const uint32_t vis = ne_vis_rows(ed);
             int ns = menu_nav_next(&hold, (int)ed->sel, (int)n, up_e && ed->sel > 0,
                                    down_e && ed->sel + 1 < n, cur.up, cur.down);
             if ((uint32_t)ns != ed->sel) { ed->sel = (uint32_t)ns; ne_render(ed); }
             else if (left_e || right_e) {
                 uint32_t row = ne_first_row(ed, ed->sel), total = ne_total_rows(ed);
-                if (right_e) row += NE_VIS_ROWS;
-                else row = (row > NE_VIS_ROWS) ? row - NE_VIS_ROWS : 0;
+                if (right_e) row += vis;
+                else row = (row > vis) ? row - vis : 0;
                 uint32_t to = ne_line_at_row(ed, row);
                 if (to != ed->sel) {
                     ed->sel = to;
                     uint32_t fr = ne_first_row(ed, to);
-                    uint32_t max_top = total > NE_VIS_ROWS ? total - NE_VIS_ROWS : 0;
+                    uint32_t max_top = total > vis ? total - vis : 0;
                     ed->top = fr < max_top ? fr : max_top;   // the page lands at the top
                     ne_render(ed);
                 }
@@ -680,8 +1099,10 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
                     hold.dir = 0;
                     ne_hints(ed, NULL);
                     ne_render(ed);
+                } else {
+                    hold.dir = 0;
+                    ne_kb_open(ed, &cur);        // A on a text line: type at its end
                 }
-                // A on a text line brings up the keyboard: phase 5.
             } else if (b_e) {
                 if (ne_save(ed)) break;
                 err = "Save failed";             // stay; B tries again
@@ -689,11 +1110,11 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
             }
         }
 
-        // Autosave (§2.4): 30 s after the note last changed.
+        // Autosave (§2.4): 30 s after the note first changed since its last save.
         if (ed->doc.dirty && time_us_64() - ed->edit_us >= NE_AUTOSAVE_US) {
             err = ne_save(ed) ? NULL : "Save failed";
             ed->edit_us = time_us_64();          // a failure retries 30 s later
-            if (ed->field < 0) ne_hints(ed, err);
+            if (!ed->kb && ed->field < 0) ne_hints(ed, err);
         }
         nu_tick();
     }
@@ -763,12 +1184,71 @@ static void nu_edit(const char *name) {
     char saved[FF_MAX_LFN + 1];
     char dir[NOTES_PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", s_nu->dir);
-    if (!nu_editor(dir, name, saved, sizeof(saved))) {
+    bool opened = nu_editor(dir, name, saved, sizeof(saved));
+    if (s_nk_up) nk_show(false);
+    if (!opened) {
         nu_render();
         lv_label_set_text(s_nu->hint_l, "SD read failed");
         return;
     }
     nu_open_dir(dir, saved);
+}
+
+// ---- naming a new folder (§3.5) ---------------------------------------------
+// The keyboard comes up over the bottom of the picker and the + card's first
+// line is the name field. ⏎ creates the folder; B on an EMPTY name cancels
+// (a held B that has just emptied the name doesn't -- only a fresh press);
+// otherwise B is backspace, as everywhere on the keyboard.
+
+static bool nu_fn_apply(void *host, note_op_t op, uint32_t cp) {
+    (void)host;
+    note_doc_t *d = &s_nu->fname;
+    switch (op) {
+    case NOTE_OP_NEWLINE: s_nu->naming_done = 1; return true;
+    case NOTE_OP_UP:
+    case NOTE_OP_DOWN:    return false;          // one line: nothing to move to
+    case NOTE_OP_BACKSPACE:
+        if (d->ln[0].len == 0) {
+            if (s_nk.rep != 1) s_nu->naming_done = -1;
+            return false;
+        }
+        break;
+    case NOTE_OP_INSERT:
+        if (d->ln[0].len >= NOTES_STEM_MAX) return false;   // the most a folder name keeps
+        break;
+    default: break;
+    }
+    return note_apply(d, op, cp);
+}
+
+static void nu_naming_start(const nu_btn_t *live) {
+    if (!note_doc_load(&s_nu->fname, "", 0)) return;   // a one-line doc: line 0 is the name
+    s_nu->naming = true;
+    s_nu->naming_done = 0;
+    s_nu->chooser = -1;
+    s_nu->sel = 0;
+    nk_show(true);
+    nk_input_t in = nu_to_nk(live);
+    nk_reset(&s_nk, &s_nu->fname, &in);
+    nu_render();
+}
+
+static void nu_naming_end(void) {
+    bool create = (s_nu->naming_done == 1);
+    char out[FF_MAX_LFN + 1] = "";
+    bool ok = !create || notes_fs_mkdir(s_nu->dir, s_nu->fname.ln[0].s, s_nu->fname.ln[0].len, out, sizeof(out));
+    note_doc_free(&s_nu->fname);
+    s_nu->naming = false;
+    s_nu->naming_done = 0;
+    nk_show(false);
+    if (create && ok) {
+        char dir[NOTES_PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", s_nu->dir);
+        nu_open_dir(dir, out);                   // the cursor on the new folder
+        return;
+    }
+    nu_render();
+    if (!ok) lv_label_set_text(s_nu->hint_l, "Save failed");
 }
 
 // ================================================================
@@ -839,6 +1319,7 @@ void run_notes_app(void) {
     lv_obj_set_height(s_nu->title, NOTES_ROW);
     s_nu->title_w = -1;                          // nu_fit_title sets the width
 
+    nk_tray_create();
     nu_open_dir(NOTES_ROOT, NULL);
 
     __atomic_store_n(&show_gui, true, __ATOMIC_RELEASE);
@@ -863,7 +1344,16 @@ void run_notes_app(void) {
         prev = cur;
         bool reseed = false;                     // a sub-screen ran its own loop
 
-        if (s_nu->chooser >= 0) {
+        if (s_nu->naming) {
+            // A new folder's name: the keyboard owns every button (no menu here).
+            nk_input_t in = nu_to_nk(&cur);
+            int out = nk_step(&s_nk, &in, time_us_64(), &s_nu->fname, nu_fn_apply, NULL);
+            if (s_nu->naming_done) nu_naming_end();
+            else {
+                if (out & NK_OUT_TEXT) nu_render();
+                if (out & NK_OUT_KB) lv_obj_invalidate(s_nu->tray);
+            }
+        } else if (s_nu->chooser >= 0) {
             // The Note | Folder chooser is modal: Left/Right pick, A takes it,
             // B backs out.
             if (left_e || right_e) {
@@ -871,10 +1361,13 @@ void run_notes_app(void) {
                 if (c != s_nu->chooser) { s_nu->chooser = c; nu_render(); }
             }
             if (a_e) {
-                bool note = (s_nu->chooser == 0);
-                s_nu->chooser = -1;
-                if (note) { nu_edit(NULL); reseed = true; }
-                else nu_render();                // Folder: named with the keyboard, phase 5
+                if (s_nu->chooser == 0) {
+                    s_nu->chooser = -1;
+                    nu_edit(NULL);
+                    reseed = true;
+                } else {
+                    nu_naming_start(&cur);
+                }
             } else if (b_e) {
                 s_nu->chooser = -1;
                 nu_render();

@@ -20,7 +20,7 @@ as I drew".
 | 2: storage + note model, host-tested | **DONE 2026-12-01 (host)** | `notes_model.h` + `notes_fs.h`; `tools/notes_host/run_tests.sh` passes 337 checks under ASan + UBSan against the real FatFs on a RAM disk. Two planted bugs were both caught. Nothing in it has run on the device yet. |
 | 3: picker | **BUILT 2026-12-01, not HW-tested** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Not wired yet: A on a note or on Note (phase 4), A on Folder (phase 5), Select (phase 6). Hints are `Select: Menu` / `Start: Sort` (§3.3). |
 | 4: editor (line select, date edit) | **BUILT 2026-12-01, not HW-tested** | §4 in `notes_app.h`. Covers A on a note, Note in the chooser, the faux-bold title, grey `@` date, word-wrapped lines (LVGL's own breaker), the yellow highlight, scrolling and paging, the date editor, and saving (B, Start in date edit, 30 s autosave, power switch / low battery). A blank new note is discarded. **Not wired yet: A on a text line (the keyboard, phase 5) and Select (phase 6).** |
-| 5: on-screen keyboard | not started | §5. |
+| 5: on-screen keyboard | **BUILT 2026-12-01, not HW-tested** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs Select+A, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard` closes it. |
 | 6: menu, delete/move, hardware pass | not started | §6. |
 | 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
 
@@ -283,6 +283,12 @@ tile), blue = inner focus (option or key).**
   and the cell's line 1 becomes the name field. ⏎ creates the folder and
   selects it. **B with the name empty cancels**; otherwise B is backspace, as
   everywhere on the keyboard.
+  - Only a *fresh* B press cancels: a held B that has just emptied the name
+    stops there instead of carrying on into a cancel.
+  - The name is capped at 64 bytes, the most a folder name keeps (2.3), and a
+    long name scrolls to keep the caret in view.
+  - Select does nothing while naming.
+  - If the card refuses, the bar reads `Save failed`.
 
 ---
 
@@ -427,10 +433,10 @@ Geometry, all exact:
 | tile | 35 wide (3 keys) |
 | between tiles | 4 |
 | left / right margin | 4 → 4 + 4x35 + 3x4 + 4 = **160** |
-| tray | 59 tall, y = 85 to 143: 3 pad, 12 number row, 4 gap, 38 letters, 2 pad |
+| tray | 61 tall, y = 83 to 143: 3 pad, 12 number row, 4 gap, 38 letters, 4 pad (2 until the first hardware run, which left a letter tile's outline touching the black bezel; then 3; 4 at Peter's ask) |
 
 - The tray **replaces the bottom bar** while it's up, which buys back almost
-  two lines of text. That leaves y = 20 to 84 for text: 5 rows of 11 px plus a
+  two lines of text. That leaves y = 22 to 82 for text: 5 rows of 11 px plus a
   sliver. At the top of a note that's the title, the date and 3 body rows.
 - **Colours (Peter's):** grey tray (`0xB0B0B0`), white keys, black characters.
   The selected tile gets a black outline (1 px, 1 px of air, radius 4). Inside a
@@ -450,6 +456,11 @@ Geometry, all exact:
 - **One LVGL object for the whole keyboard,** drawn in its `LV_EVENT_DRAW_MAIN`
   callback: 48 rects plus 48 glyphs. Not 96 objects. A focus change just
   invalidates the old and new key areas.
+- **The tray lives on the screen, not in the app's container.** The container
+  is a theme card, and its 2 px light-grey border is drawn *after* its children
+  (`border_post`). On the white UI that's invisible, but it framed the grey
+  tray in a white line (Peter, first hardware run). On the screen, the tray
+  draws above that border; the border elsewhere is unchanged.
 
 ### 5.2 Two levels: tile select, then key select
 
@@ -468,8 +479,8 @@ Geometry, all exact:
 | Button | Action |
 |---|---|
 | D-pad | move between the tile's keys, **clamped at the tile edge** |
-| A | type the key, then back to tile select **on the origin tile** |
-| Select + A | type the key and **stay** on it, for repeats (`ll`, `!!!`) |
+| A | type the key, then back to tile select **on the origin tile**, at once, on the press. **Hold A and the key repeats:** after 0.4 s the focus goes back onto it and it repeats every 250 ms (the same character it first typed; 150 ms was "a bit too fast"); letting go returns to the origin. Any other button within the 0.4 s cancels the repeat, so typing that rolls into the next press is unaffected (Peter asked, 2026-12-01) |
+| Select + A | type the key and **stay** on it, for repeats (`ll`, `!!!`). In tile select a Select+A does nothing, but it still counts as a chord, so no menu opens |
 | B | back to tile select without typing |
 | Start | space, then back to tile select on the origin tile |
 
@@ -487,12 +498,22 @@ over-pressing is harmless.
 
 ### 5.4 Special keys
 
-- **Shift:** one-shot. Tap it again while it's armed for caps lock; tap again
-  for off. The keys redraw in capitals while it's armed.
+- **Shift** has four states (`NK_SHIFT_*` in `notes_kb.h`). Tapping it goes
+  off → on → caps lock → off.
+  - **On:** capitals *and* the symbol layer below, for one key. Glyph: a
+    solid arrow.
+  - **Caps lock:** capitals until it's tapped again. Numbers stay numbers. Glyph:
+    a solid arrow on a bar.
+  - **Auto:** armed by auto-capitals, for one capital letter, with no symbols,
+    so a `3` at the start of a line stays a `3`. Glyph: a solid arrow.
+  - **Off:** a hollow arrow. The keys show capitals whenever Shift is on,
+    locked or auto.
 - **Auto-capitals:** Shift arms itself at the start of the title, at the start
-  of every new line, and after a sentence end plus a space: `. `, `! ` or
-  `? ` (`note_autocap_here`). Typing the shift key itself, or a backspace,
-  cancels the auto-arm for that position.
+  of every new line, and after a sentence end plus a space: `. `, `! ` or `? `
+  (`note_autocap_here`). Tapping Shift while it's auto-armed turns it off and
+  keeps it off at that spot. (The first draft also had Backspace cancel it.
+  Built: Backspace doesn't, so deleting back to a sentence start re-arms it,
+  as on a phone.)
 - **Shifted characters:** without these the layout has no apostrophe, so `I'm`
   and `don't` couldn't be typed. Shift changes these keys:
 
@@ -502,8 +523,19 @@ over-pressing is harmless.
 
   The number row follows a US keyboard so it can be guessed. `!` and `?`
   don't change.
-- **← → ↑ ↓ keep you in key select**, because cursor moves come in runs. Every
-  other key, Shift included, returns you to the origin tile.
+- **← → ↑ ↓ keep you in key select**, because cursor moves come in runs, and
+  **holding A on one repeats it** (the menus' 400 ms / 150 ms timing). Every
+  other key, Shift included, returns you to the origin tile. Holding B in tile
+  select repeats backspace the same way.
+  - The first hardware run saw no repeat on A. The logic repeats correctly in
+    a host replay at the device's loop rate. The likely cause is this board's
+    A contact chattering mid-hold (project_button_handoff_gate): one bounce
+    read as a release cancelled the hold and restarted the 400 ms wait.
+  - Fix: a "release" shorter than 40 ms (`NK_CHATTER_US`) is a bounce. The hold
+    goes on, and the contact closing again isn't a new press. A gap is measured
+    when the button closes again, so a loop that missed the gap can't turn a
+    real release into a bounce. Any other button ends the hold at once.
+  - **Not yet confirmed on hardware.**
 - **⏎, ↑, ↓:** see §4.3.
 
 ### 5.5 Select: tap vs chord
@@ -516,6 +548,12 @@ held. If A was pressed, that was a Select+A chord, and the release does nothing.
 B is backspace in tile select, so closing goes through the menu: **Select →
 `Hide Keyboard`, the first row** (Select, then A). That returns to line select
 on the same line. Leaving the note (B in line select) saves.
+
+- The menu uses the shared menu look (`draw_options_list`, the yellow accent,
+  `A: Select` / `B: Back`). While it's open, the tray steps aside and the
+  bottom bar comes back for the hints.
+- B in the menu returns to typing. In phase 5, `Hide Keyboard` is its only row;
+  phase 6 adds the note's own rows (§6).
 
 ### 5.7 Input layer (for the v6 keyboards)
 
@@ -587,6 +625,12 @@ Rename reuses the folder-naming flow from 3.5, on the selected card.
   - filename sanitising and `(2)` collision naming
   - auto-capitals and the Shift map
   - the picker list and both sorts
+- **`notes_kb.h`** is the keyboard's logic, also pure C: tiles, the origin
+  rule, clamping, the Shift states, auto-capitals with the veto, Select tap vs
+  Select+A, and the B / A hold repeats. The caller passes in button levels and
+  the time; every effect goes out through one `apply()` callback, so the
+  editor and the folder-name field each decide what an op means. The test
+  plays Peter's "P = Right, Right, A, Left, Up, A" and the rest key by key.
 - **`notes_fs.h`** is the FatFs layer: list, read, crash-safe save, recovery,
   folders, move, delete, archive/unarchive with merge, and the sort pref.
 - **The test** compiles both against the firmware's own FatFs (project

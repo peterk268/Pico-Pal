@@ -458,8 +458,8 @@ def screen_editor():
 KEY_W, KEY_H, KEY_GAP = 11, 12, 1
 TILE_W = 3 * KEY_W + 2 * KEY_GAP           # 35
 TILE_GAP, KB_MARGIN = 4, 4                 # 4 + 4*35 + 3*4 + 4 = 160
-KB_H = 59
-KB_Y = H - KB_H                            # 85
+KB_H = 61                                  # 3 pad, 12, 4, 38, 4 pad (2 px off the bezel)
+KB_Y = H - KB_H                            # 83
 NUM_Y = KB_Y + 3                           # number row
 LET_Y = NUM_Y + KEY_H + 4                  # first letter row
 

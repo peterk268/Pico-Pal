@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "notes_fs.h"
+#include "notes_kb.h"
 
 void ram_disk_reset(void);
 extern DWORD g_host_fattime;
@@ -905,6 +906,307 @@ static void test_fs_shuffle(void) {
     f_unmount("");
 }
 
+
+// ================================================================ keyboard ===
+
+static uint64_t s_now = 1000000;
+
+static bool kb_apply(void *host, note_op_t op, uint32_t cp) { return note_apply((note_doc_t *)host, op, cp); }
+
+static nk_input_t kb_in(char b) {
+    nk_input_t in;
+    memset(&in, 0, sizeof(in));
+    switch (b) {
+    case 'U': in.up = true; break;     case 'D': in.down = true; break;
+    case 'L': in.left = true; break;   case 'R': in.right = true; break;
+    case 'A': in.a = true; break;      case 'B': in.b = true; break;
+    case 'S': in.start = true; break;  case 'E': in.select = true; break;
+    default: break;
+    }
+    return in;
+}
+
+// Press and release one button (U D L R A B S=Start E=sElect) at a thumb's
+// pace: 40 ms down, 80 ms up -- slower than NK_CHATTER_US, as a real release is.
+static int kb_tap(nk_state_t *k, note_doc_t *d, char b) {
+    nk_input_t in = kb_in(b), rel = kb_in(0);
+    int out = nk_step(k, &in, s_now, d, kb_apply, d);
+    s_now += 40000;
+    out |= nk_step(k, &rel, s_now, d, kb_apply, d);
+    s_now += 80000;
+    out |= nk_step(k, &rel, s_now, d, kb_apply, d);
+    return out;
+}
+
+static int kb_seq(nk_state_t *k, note_doc_t *d, const char *seq) {
+    int out = 0;
+    for (; *seq; seq++) out |= kb_tap(k, d, *seq);
+    return out;
+}
+
+static bool at_origin(const nk_state_t *k) { return !k->in_key && k->tr == NK_ORIGIN_TR && k->tc == NK_ORIGIN_TC; }
+
+static void test_keyboard(void) {
+    section("keyboard: tiles, origin rule, shift, chord, repeats");
+    note_doc_t d;
+    nk_state_t k;
+    nk_input_t none = kb_in(0);
+
+    // A new note: the keyboard opens on the origin tile with Shift auto-armed.
+    note_doc_new(&d, D(2026, 12, 1));
+    nk_reset(&k, &d, &none);
+    CHECK(at_origin(&k) && k.shift == NK_SHIFT_AUTO);
+    // A goes in on the centre key (g); Right is h; A types it -- a capital, then back to the origin.
+    kb_seq(&k, &d, "ARA");
+    CHECK_STR(d.ln[0].s, "H");
+    CHECK(at_origin(&k) && k.shift == NK_SHIFT_OFF);
+    // Peter's example: P = Right, Right, A, Left, Up, A.
+    kb_seq(&k, &d, "RRALUA");
+    CHECK_STR(d.ln[0].s, "Hp");
+    CHECK(at_origin(&k));
+    // Over-pressing inside a tile is harmless: Left Left Left from the centre
+    // still lands on the left column.
+    kb_seq(&k, &d, "ALLLA");                         // f
+    CHECK_STR(d.ln[0].s, "Hpf");
+
+    // Clamping in tile select: Up twice is the number row; Left 5x is column 0.
+    kb_seq(&k, &d, "UULLLLL");
+    CHECK(!k.in_key && k.tr == 0 && k.tc == 0);
+    // A number tile opens on its middle key.
+    kb_seq(&k, &d, "A");
+    CHECK(k.in_key && k.kr == 0 && k.kc == 1);
+    kb_seq(&k, &d, "A");                             // 2
+    CHECK_STR(d.ln[0].s, "Hpf2");
+    CHECK(at_origin(&k));
+
+    // Start is space (tile select: stays in tile select).
+    kb_seq(&k, &d, "S");
+    CHECK_STR(d.ln[0].s, "Hpf2 ");
+    CHECK(at_origin(&k));
+    // B in tile select is backspace.
+    kb_seq(&k, &d, "B");
+    CHECK_STR(d.ln[0].s, "Hpf2");
+    // B inside a tile just steps back out.
+    kb_seq(&k, &d, "AB");
+    CHECK(at_origin(&k) && !strcmp(d.ln[0].s, "Hpf2"));
+    // Start inside a tile types a space and drops back to the origin.
+    kb_seq(&k, &d, "RAS");
+    CHECK(at_origin(&k) && !strcmp(d.ln[0].s, "Hpf2 "));
+
+    // Shift: once -> capitals AND symbols for one key.
+    kb_seq(&k, &d, "RRADA");                         // the shift key (row 3, middle)
+    CHECK(k.shift == NK_SHIFT_ONCE && at_origin(&k));
+    kb_seq(&k, &d, "ULALA");                         // 1 -> !
+    CHECK_STR(d.ln[0].s, "Hpf2 !");
+    CHECK(k.shift == NK_SHIFT_OFF);
+    // Shift twice = caps lock: letters stay capital, numbers stay numbers.
+    kb_seq(&k, &d, "RRADA");
+    kb_seq(&k, &d, "RRADA");
+    CHECK(k.shift == NK_SHIFT_LOCK);
+    kb_seq(&k, &d, "AA");                            // in on g, type it: G
+    kb_seq(&k, &d, "ULALA");                         // 1
+    CHECK_STR(d.ln[0].s, "Hpf2 !G1");
+    CHECK(k.shift == NK_SHIFT_LOCK);
+    kb_seq(&k, &d, "RRADA");                         // third tap: off
+    CHECK(k.shift == NK_SHIFT_OFF);
+
+    // ⏎ on the title goes to the body; a new line auto-arms Shift.
+    kb_seq(&k, &d, "RRAA");
+    CHECK(d.cur == 2 && d.caret == 0 && at_origin(&k) && k.shift == NK_SHIFT_AUTO);
+    // Auto-capitals never turn a number into a symbol.
+    kb_seq(&k, &d, "UAA");                           // 5
+    CHECK_STR(d.ln[2].s, "5");
+    // After ". " Shift arms itself; tapping Shift turns it off and it STAYS off there.
+    kb_seq(&k, &d, "RALDAS");                        // tile 2: centre k, Left j, Down m, A; space
+    CHECK_STR(d.ln[2].s, "5m ");
+    kb_seq(&k, &d, "RADRA");                         // '.' : tile 2, centre k, Down ',', Right '.'
+    CHECK_STR(d.ln[2].s, "5m .");
+    kb_seq(&k, &d, "S");
+    CHECK(k.shift == NK_SHIFT_AUTO);
+    kb_seq(&k, &d, "RRADA");                         // tap Shift: off, vetoed here
+    CHECK(k.shift == NK_SHIFT_OFF);
+    kb_seq(&k, &d, "AA");                            // g, lower case
+    CHECK_STR(d.ln[2].s, "5m . g");
+    kb_seq(&k, &d, "RRAULRA");                       // tile 3: centre ⏎, Up !, Left p, Right !, A
+    CHECK_STR(d.ln[2].s, "5m . g!");
+    kb_seq(&k, &d, "S");
+    CHECK(k.shift == NK_SHIFT_AUTO);                 // a new sentence end re-arms
+
+    // Select tapped alone asks for the menu (on release); Select+A doesn't.
+    CHECK(kb_tap(&k, &d, 'E') & NK_OUT_MENU);
+    kb_seq(&k, &d, "A");                             // into the origin tile, on g
+    {
+        nk_input_t sel = kb_in('E'), sela = kb_in('E');
+        sela.a = true;
+        int out = nk_step(&k, &sel, s_now, &d, kb_apply, &d);  s_now += 20000;
+        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 20000;   // A while Select held
+        out |= nk_step(&k, &sel, s_now, &d, kb_apply, &d);     s_now += 20000;
+        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 20000;   // and again
+        out |= nk_step(&k, &none, s_now, &d, kb_apply, &d);    s_now += 20000;   // release all
+        CHECK(!(out & NK_OUT_MENU));
+        CHECK(k.in_key && k.kr == 1 && k.kc == 1);   // stayed on the key
+    }
+    CHECK_STR(d.ln[2].s, "5m . g! Gg");              // first g auto-capital, the repeat not
+    kb_seq(&k, &d, "B");
+    CHECK(at_origin(&k));
+
+    // Holding B repeats backspace: one at once, then after 400 ms, then every 150 ms.
+    {
+        nk_input_t b = kb_in('B');
+        uint32_t len0 = d.ln[2].len;
+        nk_step(&k, &b, s_now, &d, kb_apply, &d);
+        CHECK(d.ln[2].len == len0 - 1);
+        nk_step(&k, &b, s_now + 300000, &d, kb_apply, &d);
+        CHECK(d.ln[2].len == len0 - 1);
+        nk_step(&k, &b, s_now + 400000, &d, kb_apply, &d);
+        CHECK(d.ln[2].len == len0 - 2);
+        nk_step(&k, &b, s_now + 550000, &d, kb_apply, &d);
+        CHECK(d.ln[2].len == len0 - 3);
+        nk_step(&k, &none, s_now + 600000, &d, kb_apply, &d);
+        nk_step(&k, &none, s_now + 900000, &d, kb_apply, &d);
+        CHECK(d.ln[2].len == len0 - 3);              // released: stops
+        s_now += 1000000;
+    }
+
+    // The cursor keys stay in their tile, and a held A repeats them.
+    kb_seq(&k, &d, "URRALA");                        // ← (number tile 3, left key)
+    CHECK(k.in_key && k.tr == 0 && k.tc == 3 && k.kc == 0);
+    uint32_t c0 = d.caret;
+    CHECK(c0 == d.ln[2].len - 1);
+    {
+        nk_input_t a = kb_in('A');
+        nk_step(&k, &a, s_now, &d, kb_apply, &d);
+        CHECK(d.caret == c0 - 1);
+        nk_step(&k, &a, s_now + 400000, &d, kb_apply, &d);
+        CHECK(d.caret == c0 - 2);
+        nk_step(&k, &none, s_now + 450000, &d, kb_apply, &d);
+        s_now += 500000;
+    }
+    CHECK(k.in_key);
+    // The same hold at the device's loop rate (16 ms), with the A contact
+    // chattering open for one loop mid-hold: still one hold -- no extra move
+    // from the bounce, and the repeat keeps its rhythm. (Its own note, with a
+    // line long enough that the caret never runs out of room.)
+    {
+        note_doc_t d2;
+        nk_state_t k2;
+        note_doc_load(&d2, "T\n@Tue Dec 1st 2026\nabcdefghijklmnopqrstuvwxyz", 46);
+        note_doc_set_line(&d2, 2);
+        nk_reset(&k2, &d2, &none);
+        k2.in_key = true; k2.tr = 0; k2.tc = 3; k2.kr = 0; k2.kc = 0;   // on the ← key
+        nk_input_t a = kb_in('A');
+        const uint32_t c1 = d2.caret;
+        uint64_t t = s_now;
+        int moves = 0;
+        for (int i = 0; i < 70; i++, t += 16000) {                        // ~1.1 s
+            uint32_t before = d2.caret;
+            nk_step(&k2, (i == 30) ? &none : &a, t, &d2, kb_apply, &d2);  // the bounce at 480 ms
+            if (d2.caret != before) moves++;
+        }
+        // Press at 0, repeats from 400 ms every 150-160 ms: 0, 400, 560, 720,
+        // 880, 1040 -> 6 moves. A bounce taken as a release + press would add
+        // one at the bounce and push the rest back.
+        CHECK(moves == 6 && d2.caret == c1 - 6);
+        nk_step(&k2, &none, t, &d2, kb_apply, &d2);
+        nk_step(&k2, &none, t + 60000, &d2, kb_apply, &d2);               // a real release (>= 40 ms)
+        CHECK(k2.rep == 0);
+        nk_step(&k2, &a, t + 120000, &d2, kb_apply, &d2);                 // a fresh press moves once more
+        CHECK(d2.caret == c1 - 7 && k2.in_key);
+        // A release the loop never saw (no step while it was up) is still a release.
+        nk_step(&k2, &none, t + 200000, &d2, kb_apply, &d2);
+        nk_step(&k2, &a, t + 300000, &d2, kb_apply, &d2);
+        CHECK(d2.caret == c1 - 8);
+        note_doc_free(&d2);
+        s_now = t + 1000000;
+    }
+    // Holding A on a letter repeats it -- and a tap is as snappy as ever: the
+    // focus is back on the origin tile the moment A goes down.
+    {
+        note_doc_t d3;
+        nk_state_t k3;
+        const char *src = "T\n@Tue Dec 1st 2026\nx";
+        note_doc_load(&d3, src, (uint32_t)strlen(src));
+        note_doc_set_line(&d3, 2);
+        nk_reset(&k3, &d3, &none);
+        nk_input_t a = kb_in('A');
+        uint64_t t = s_now;
+        nk_step(&k3, &a, t, &d3, kb_apply, &d3);            // into the origin tile, on g
+        nk_step(&k3, &none, t + 40000, &d3, kb_apply, &d3);
+        nk_step(&k3, &none, t + 120000, &d3, kb_apply, &d3);
+        t += 200000;
+        CHECK(k3.in_key && k3.kr == 1 && k3.kc == 1);
+        int typed = 0;
+        bool origin_after_press = false, on_key_while_repeating = true;
+        for (int i = 0; i < 70; i++, t += 16000) {         // hold ~1.1 s
+            uint32_t before = d3.ln[2].len;
+            nk_step(&k3, &a, t, &d3, kb_apply, &d3);
+            if (d3.ln[2].len != before) typed++;
+            if (i == 0) origin_after_press = at_origin(&k3);
+            if (i > 26 && !(k3.in_key && k3.tr == 1 && k3.tc == 1 && k3.kr == 1 && k3.kc == 1))
+                on_key_while_repeating = false;
+        }
+        CHECK(origin_after_press);                          // the snap: home on the press
+        CHECK(typed == 4 && on_key_while_repeating);        // 0, 400, 656, 912 ms (250 ms apart)
+        CHECK_STR(d3.ln[2].s, "xgggg");
+        nk_step(&k3, &none, t, &d3, kb_apply, &d3);
+        nk_step(&k3, &none, t + 60000, &d3, kb_apply, &d3);
+        CHECK(at_origin(&k3) && k3.rep == 0);               // let go: home again
+        t += 100000;
+
+        // Rolling straight into the next press (Right while A is still down)
+        // cancels the repeat, and Right moves from the origin as usual.
+        nk_step(&k3, &a, t, &d3, kb_apply, &d3);             // into the tile
+        nk_step(&k3, &none, t + 40000, &d3, kb_apply, &d3);
+        nk_step(&k3, &none, t + 120000, &d3, kb_apply, &d3);
+        t += 200000;
+        nk_step(&k3, &a, t, &d3, kb_apply, &d3);             // g, home
+        nk_input_t ar = a;
+        ar.right = true;
+        nk_step(&k3, &ar, t + 100000, &d3, kb_apply, &d3);   // Right, A still held
+        for (int i = 0; i < 40; i++) nk_step(&k3, &a, t + 120000 + i * 16000ULL, &d3, kb_apply, &d3);
+        CHECK_STR(d3.ln[2].s, "xggggg");                     // just the one g
+        CHECK(!k3.in_key && k3.tr == 1 && k3.tc == 2);       // Right moved from the origin
+        nk_step(&k3, &none, t + 900000, &d3, kb_apply, &d3);
+        nk_step(&k3, &none, t + 960000, &d3, kb_apply, &d3);
+        t += 1000000;
+
+        // Shift once + hold "1": the symbol repeats as itself.
+        k3.shift = NK_SHIFT_ONCE;
+        k3.in_key = true; k3.tr = 0; k3.tc = 0; k3.kr = 0; k3.kc = 0;   // on 1
+        for (int i = 0; i < 30; i++) nk_step(&k3, &a, t + i * 16000ULL, &d3, kb_apply, &d3);   // 0..464 ms
+        CHECK_STR(d3.ln[2].s, "xggggg!!");
+        nk_step(&k3, &none, t + 500000, &d3, kb_apply, &d3);
+        nk_step(&k3, &none, t + 560000, &d3, kb_apply, &d3);
+        t += 600000;
+
+        // Held ⏎ repeats too.
+        k3.in_key = true; k3.tr = 1; k3.tc = 3; k3.kr = 1; k3.kc = 1;   // on ⏎
+        uint32_t n0 = d3.n;
+        for (int i = 0; i < 30; i++) nk_step(&k3, &a, t + i * 16000ULL, &d3, kb_apply, &d3);
+        CHECK(d3.n == n0 + 2);
+        note_doc_free(&d3);
+        s_now = t + 1000000;
+    }
+    kb_seq(&k, &d, "RRA");                           // from ←: Right 0, Right →, A
+    CHECK(d.caret == c0 - 1 && k.in_key);
+    kb_seq(&k, &d, "B");
+    CHECK(!k.in_key && k.tr == 0 && k.tc == 3);      // B steps out, the tile stays put
+
+    note_doc_free(&d);
+
+    // A clean ↑ / ↓ check from a known spot.
+    note_doc_load(&d, "T\n@Tue Dec 1st 2026\nfirst\nsecond", 32);
+    note_doc_set_line(&d, 3);
+    nk_reset(&k, &d, &none);
+    kb_seq(&k, &d, "RRARA");                         // tile 3: centre ⏎, Right ↑
+    CHECK(d.cur == 2 && k.in_key);
+    kb_seq(&k, &d, "UA");                            // Up from ↑ is '?' : types it
+    CHECK_STR(d.ln[2].s, "first?");
+    kb_seq(&k, &d, "RRADRA");                        // ↓ (row 3, right)
+    CHECK(d.cur == 3 && k.in_key);
+    note_doc_free(&d);
+}
+
 int main(void) {
     test_dates();
     test_names();
@@ -914,6 +1216,7 @@ int main(void) {
     test_doc_fuzz();
     test_keyboard_rules();
     test_list_sort();
+    test_keyboard();
     test_fs_save();
     test_fs_recovery();
     test_fs_listing();
