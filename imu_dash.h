@@ -501,6 +501,10 @@ static void gmeter_update_ui(float gx, float gz, float gy) {
 // This takes over execution and runs the G-meter forever
 // (like your MP3 example). Reset device to exit.
 static inline void run_gmeter_dashboard(void) {
+    // No audio this whole app. Covers both ways in (launcher, hold-Down boot
+    // bypass); the power switch is the only way out, so boot restores the rail.
+    gpio_write(IOX_AUDIO_EN, 0);
+
     gmeter_ui_alloc();
 
     // Init IMU (safe to call even if already done elsewhere)

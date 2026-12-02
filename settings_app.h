@@ -598,6 +598,11 @@ static void settings_save_and_reboot(void) {
 // or the power switch cuts Vcc).
 // ================================================================
 void run_settings_app(void) {
+    // No audio this whole app. The Music/Game prefs pages only store values
+    // (their setters write the codec only under is_mp3_app / emu_active), and
+    // B reboots, so main() brings the rail and setup_dac() back up.
+    gpio_write(IOX_AUDIO_EN, 0);
+
     // Seed the audio prefs from mp3.bin so "Music Settings ->" shows the user's
     // real saved values (not boot defaults). is_mp3_app is false here, so the
     // codec is NOT touched — values only. SD-protected like the launcher reads.
