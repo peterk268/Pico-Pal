@@ -1312,6 +1312,7 @@ void run_photo_viewer(void) {
     // mounted until an exit path unmounts it. ---
     hold_power();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
+    gpio_write(IOX_AUDIO_EN, 0);        // no audio this whole app
 
     sd_card_t *pSD = sd_get_by_num(0);
     // Recovering mount: a card wedged by an earlier bus error is what made this
