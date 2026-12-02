@@ -6820,6 +6820,27 @@ static void rom_resume_forget(void) {
                                     crt_mode, battery_resume_pending, last_used_app, false);
 }
 
+// The picker's way out, for the power switch and for B. Persist system.bin if
+// a game session left it dirty (in-game menu edits survive Exit w/o Save into
+// here), then the step total and BT pairings, settle the card, drop the latch.
+// Mirrors the music switch-off (mp3.h main loop). On a switch-off release_power()
+// is the real power cut and the reboot only runs if Vcc didn't fall; on B the
+// switch is still on, so the reboot lands on the home screen -- the same way
+// Photos leaves (the launcher is only reachable through a fresh boot).
+static void rom_selector_leave(void) {
+    menu_power_off_save_settings();
+    step_counter_sample();
+    step_counter_save();
+#if ENABLE_ESP
+    bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
+#endif
+    sd_settle_for_power_off(); // let the card finish committing before Vcc drops
+    release_power();
+    sleep_ms(100);
+    watchdog_reboot(0, 0, 0); // switch-off: only if Vcc didn't drop; B: home screen
+    while (1) tight_loop_contents();
+}
+
 void rom_file_selector() {
     // Latch power + arm the watchdog for the WHOLE picker session (like gameplay
     // and music do). With the latch held, flipping the switch can't cut Vcc on
@@ -6994,6 +7015,9 @@ void rom_file_selector() {
     // sides from the live pin means a held A is already accounted for: no edge
     // until the user actually presses it again in here.
     a = prev_a = gpio_read(IOX_B_A);
+    // B leaves for the home screen, so it gets the same treatment: a B still
+    // down on the way in (pressed through an in-game menu, say) is not a press.
+    b = prev_b = gpio_read(IOX_B_B);
 
 	// sleep_ms(3000);
 	print_memory_usage();
@@ -7011,22 +7035,7 @@ void rom_file_selector() {
 		watchdog_update();   // power is latched for the whole picker session
 
 		// Switch flipped off: power is latched, so this is our software window.
-		// Persist system.bin if a game session left it dirty (in-game menu edits
-		// survive Exit w/o Save into here), then the step total, settle the card,
-		// drop the latch. Mirrors the music switch-off (mp3.h main loop).
-		if (!gpio_read(GPIO_SW_OUT)) {
-			menu_power_off_save_settings();
-			step_counter_sample();
-			step_counter_save();
-#if ENABLE_ESP
-			bt_devices_save_if_dirty();   // pairings/auto-connect edited this session
-#endif
-			sd_settle_for_power_off(); // let the card finish committing before Vcc drops
-			release_power();
-			// if we reach here, something went wrong
-			sleep_ms(100);
-			watchdog_reboot(0, 0, 0); // Force reboot
-		}
+		if (!gpio_read(GPIO_SW_OUT)) rom_selector_leave();
 
 		// The periodic timer flag fires regardless of ENABLE_BAT_MONITORING; we
 		// always consume it to tick the top-bar clock (RTC read), and only run
@@ -7179,6 +7188,21 @@ void rom_file_selector() {
             }
 		}
         if (!b && prev_b) {
+            if (show_settings) {
+                // The clock editor is a view inside the picker: B backs out of
+                // it (unsaved, like Select) rather than leaving the app.
+                show_settings = false;
+                draw_rom_list(list, filename, num_file, selected, page_start);
+                update_bottom_bar(hint_left, hint_right, show_settings);
+                ui_page_dots_update(page_dots, dots_page, !show_settings);
+            } else {
+                // Home screen, like Photos. A failed battery resume falls back
+                // into the picker with its one-shot flag still set (main.c only
+                // consumes it once the picker returns); consume it here too, or
+                // the save would boot straight back into that resume.
+                battery_resume_pending = false;
+                rom_selector_leave();
+            }
         }
         if (!down && prev_down) {
             if (show_settings) {
