@@ -14,7 +14,10 @@
 //            lines, the @ date editor, saving (on B, autosave, power-off)
 //   phase 5  the on-screen keyboard (§5): typing in the editor with a caret,
 //            Select -> "Hide Keyboard", and naming a new folder in the + card
-// Still to come: the item menu's Archive / Move / Delete / Rename (phase 6).
+//   phase 6  the Select menus (§6): Rename (folders), Archive / Unarchive,
+//            Move to Folder ->, Delete (asked first) -- in the picker and the
+//            editor; the night profile ticks inside the app
+// Still to come: the hardware pass, and the idle decision (doc: Decisions).
 //
 // Made of proven pieces, nothing new at the system level:
 //   * session = Photos': power latched + watchdog armed for the whole app, the
@@ -104,9 +107,11 @@ typedef struct {
     bool            by_name;               // sort: false = Date, true = Name
     int             sel;                   // row: 0 = the + cell, row r = entry r - 1
     int             chooser;               // -1 closed, 0 = Note, 1 = Folder
-    bool            naming;                // typing a new folder's name in the + card
-    int             naming_done;           // 0 typing, 1 = create it, -1 = cancelled
+    bool            naming;                // typing a folder's name: a new one in the + card, or a Rename
+    bool            renaming;              // ...the Rename of the selected folder (§6), on its own card
+    int             naming_done;           // 0 typing, 1 = create / rename it, -1 = cancelled
     note_doc_t      fname;                 // the folder name being typed (line 0)
+    char            rename_from[FF_MAX_LFN + 1];   // the folder being renamed, as it's called now
     lv_obj_t       *cont, *body, *title, *status, *bar, *hint_l, *hint_r, *tray;
     ui_page_dots_t *dots;
     int             bar_pages;             // page count the bar's dots were built for
@@ -574,11 +579,15 @@ static void nu_entry_card(int slot, uint32_t i, bool selected) {
         return;
     }
     bool arch = (e->kind == NOTES_KIND_ARCHIVE);
-    uint32_t text_col = arch ? NOTES_COL_GREY : NOTES_COL_TEXT;
-    lv_obj_t *icon = nu_label(c, LV_SYMBOL_DIRECTORY, arch ? NOTES_COL_GREY : NOTES_COL_FOLDER);
-    lv_obj_set_pos(icon, NOTES_TEXT_X, 1);
-    lv_coord_t iw = nu_text_w(LV_SYMBOL_DIRECTORY, LV_TEXT_FLAG_NONE);
-    nu_line1(c, NOTES_TEXT_X + iw + 3, title, text_col, selected);
+    if (selected && s_nu->renaming) {
+        nu_name_field(c);                        // Rename (§6): the new-folder name field, on this card
+    } else {
+        uint32_t text_col = arch ? NOTES_COL_GREY : NOTES_COL_TEXT;
+        lv_obj_t *icon = nu_label(c, LV_SYMBOL_DIRECTORY, arch ? NOTES_COL_GREY : NOTES_COL_FOLDER);
+        lv_obj_set_pos(icon, NOTES_TEXT_X, 1);
+        lv_coord_t iw = nu_text_w(LV_SYMBOL_DIRECTORY, LV_TEXT_FLAG_NONE);
+        nu_line1(c, NOTES_TEXT_X + iw + 3, title, text_col, selected);
+    }
     snprintf(buf, sizeof(buf), e->notes == 1 ? "1 note" : "%u notes", (unsigned)e->notes);
     nu_line2(c, buf);
 }
@@ -596,8 +605,11 @@ static void nu_update_hints(void) {
     // would overlap. Peter's pick (2026-12-01): "Select: Menu" (63 px) on the
     // LEFT -- Select is the left-most button -- and "Start: Sort" (50 px) on
     // the right. The bar doesn't name the sort; the order of the cards shows it.
-    // Select (the item menu) does nothing on the + cell, so it isn't offered there.
-    bool menu = s_nu->listed && s_nu->sel > 0 && s_nu->chooser < 0;
+    // Select (the item menu) does nothing on the + cell or on the Archive's own
+    // card (Rename / Archive / Move don't apply to it, and Delete would wipe the
+    // whole archive), so it isn't offered there.
+    bool menu = s_nu->listed && s_nu->sel > 0 && s_nu->chooser < 0 &&
+                s_nu->list.e[s_nu->sel - 1].kind != NOTES_KIND_ARCHIVE;
     lv_label_set_text(s_nu->hint_l, menu ? "Select: Menu" : "");
     lv_label_set_text(s_nu->hint_r, "Start: Sort");
 }
@@ -621,7 +633,9 @@ static void nu_sync_bar(void) {
 
 static void nu_render(void) {
     nu_body_clean();
-    int first = nu_page() * NOTES_PER_PAGE;
+    // While a folder is renamed its card leads the body, whatever slot it had:
+    // the keyboard covers the page's third card (the tray starts at y 83).
+    int first = s_nu->renaming ? s_nu->sel : nu_page() * NOTES_PER_PAGE;
     for (int slot = 0; s_nu->mounted && slot < NOTES_PER_PAGE; slot++) {
         int row = first + slot;
         if (row >= nu_rows()) break;
@@ -684,15 +698,42 @@ static bool nu_poll_system(void) {
 #endif
         update_status_label(s_nu->status);       // the bar's fade timer redraws it
         nu_fit_title();                          // the clock may have grown (12:59 -> 1:00)
+        // Day/night brightness follows the clock here too, as in games and
+        // Music (main.c ticks it on the same timer); the fade runs on its own
+        // timer, so this never blocks.
+        night_profile_tick(true);
     }
     return !gpio_read(GPIO_SW_OUT) || low_power_shutdown;
 }
 
+// A modal screen over the body (the menu, the Delete question): the body and
+// the keyboard tray step aside and the bottom bar comes back for its hints.
+// The page dots go too -- the picker's re-render brings them back. Returns
+// whether the tray was up, for nu_modal_end.
+static bool nu_modal_begin(void) {
+    const bool kb = s_nk_up;
+    if (kb) lv_obj_add_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
+    ui_page_dots_update(s_nu->dots, 0, false);
+    lv_obj_add_flag(s_nu->body, LV_OBJ_FLAG_HIDDEN);
+    return kb;
+}
+
+static void nu_modal_end(bool kb) {
+    lv_obj_clear_flag(s_nu->body, LV_OBJ_FLAG_HIDDEN);
+    if (kb) {
+        lv_obj_clear_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 // The Notes menu (§6): the shared menu look (ui_menu_list_create +
 // draw_options_list, the yellow accent, "A: Select" / "B: Back") over the
-// body, with the bottom bar back for the hints. Returns the chosen row, -1 for
-// B, or -2 when the app has to shut down (the caller saves first).
-static int nu_menu_run(const char *const *rows, int count) {
+// body, with the bottom bar back for the hints, the cursor starting on row
+// `start`. Returns the chosen row, -1 for B, or -2 when the app has to shut
+// down (the caller saves first). The hints are left as the menu's: the caller
+// redraws its own screen.
+static int nu_menu_run(const char *const *rows, int count, int start) {
     if (count <= 0) return -1;
     ig_menu_item_t *items = (ig_menu_item_t *)calloc((size_t)count, sizeof(ig_menu_item_t));
     if (!items) return -1;
@@ -701,14 +742,11 @@ static int nu_menu_run(const char *const *rows, int count) {
         items[i].type = IG_ITEM_ACTION;
         items[i].action = IG_ACT_NONE;
     }
-    const bool kb = s_nk_up;
-    if (kb) lv_obj_add_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
-    ui_page_dots_update(s_nu->dots, 0, false);
-    lv_obj_add_flag(s_nu->body, LV_OBJ_FLAG_HIDDEN);
+    const bool kb = nu_modal_begin();
     lv_obj_t *list = ui_menu_list_create(s_nu->cont);
     lv_obj_move_background(list);                // under the bars, as in every menu
-    int sel = 0, page = 0;
+    int sel = (start > 0 && start < count) ? start : 0;
+    int page = menu_nav_page(sel, 0);
     draw_options_list(list, items, count, sel, page, NOTES_COL_HILITE);
     lv_label_set_text(s_nu->hint_l, "A: Select");
     lv_label_set_text(s_nu->hint_r, "B: Back");
@@ -735,12 +773,84 @@ static int nu_menu_run(const char *const *rows, int count) {
     }
     lv_obj_del(list);
     free(items);
-    lv_obj_clear_flag(s_nu->body, LV_OBJ_FLAG_HIDDEN);
-    if (kb) {
-        lv_obj_clear_flag(s_nu->tray, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_nu->bar, LV_OBJ_FLAG_HIDDEN);
-    }
+    nu_modal_end(kb);
     return result;
+}
+
+// "Delete asks first" (§6): the question over the item's name, in the middle
+// of the body, with "A: Delete" / "B: Cancel" in the bar (A on the left: the
+// approved A-left / B-right pairing). The name is the one marquee on the
+// screen. 1 = delete, 0 = cancel, -2 = shut down (the caller saves first).
+#define NU_CONFIRM_Y  40                         // the two rows' top: centred in the 9-row body
+static int nu_confirm(const char *question, const char *name) {
+    const bool kb = nu_modal_begin();
+    lv_obj_t *p = lv_obj_create(s_nu->cont);
+    lv_obj_remove_style_all(p);
+    lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(p, DISP_HOR_RES, NOTES_BODY_H);
+    lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 7);     // exactly where the body is
+    const char *lines[2] = { question, name };
+    for (int k = 0; k < 2; k++) {
+        lv_obj_t *l = nu_label(p, lines[k], k ? NOTES_COL_GREY : NOTES_COL_TEXT);
+        lv_obj_set_size(l, NE_TEXT_W, NOTES_ROW);      // a fixed box: LONG_DOT / the marquee need it
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(l, NE_TEXT_X, NU_CONFIRM_Y + k * NOTES_ROW);
+        ui_label_marquee(l, k == 1, LV_LABEL_LONG_DOT);   // centred text: DOT when idle
+    }
+    lv_label_set_text(s_nu->hint_l, "A: Delete");
+    lv_label_set_text(s_nu->hint_r, "B: Cancel");
+
+    nu_btn_t cur, prev;
+    nu_btn_read(&cur, true);
+    prev = cur;                                  // the A that chose Delete is not a yes
+    int result;
+    while (true) {
+        if (nu_poll_system()) { result = -2; break; }
+        nu_btn_read(&cur, false);
+        bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
+        prev = cur;
+        if (a_e) { result = 1; break; }
+        if (b_e) { result = 0; break; }
+        nu_tick();
+    }
+    lv_obj_del(p);
+    nu_modal_end(kb);
+    return result;
+}
+
+// "Move to Folder ->" (§6): the folders the item can go to (from
+// notes_fs_move_targets) as a menu page. The "... ->" sub-page rule: B steps
+// back to the item menu. 1 = picked, its path in `to`; 0 = B; -2 = shut down.
+//
+// draw_options_list turns LVGL's recolor on, where '#' starts a colour
+// command -- a folder called "Q3 #2" would lose part of its name -- so the rows
+// carry '#' doubled, which recolor draws as one '#'.
+static int nu_pick_target(const notes_list_t *t, char *to, size_t cap) {
+    size_t total = 0;
+    for (uint32_t i = 0; i < t->n; i++) {
+        const char *s = notes_list_title(t, i);
+        total += strlen(s) + 1;
+        for (; *s; s++) total += (*s == '#');
+    }
+    char *pool = (char *)malloc(total ? total : 1);
+    const char **rows = (const char **)malloc((t->n ? t->n : 1) * sizeof(*rows));
+    int r = -1;
+    if (pool && rows) {
+        char *o = pool;
+        for (uint32_t i = 0; i < t->n; i++) {
+            rows[i] = o;
+            for (const char *s = notes_list_title(t, i); *s; s++) {
+                if (*s == '#') *o++ = '#';
+                *o++ = *s;
+            }
+            *o++ = '\0';
+        }
+        r = nu_menu_run(rows, (int)t->n, 0);
+        if (r >= 0) snprintf(to, cap, "%s", notes_list_name(t, (uint32_t)r));
+    }
+    free(pool);
+    free(rows);
+    return r >= 0 ? 1 : (r == -2 ? -2 : 0);
 }
 
 // =================================================================== editor ==
@@ -764,6 +874,8 @@ typedef struct {
     int          field;                  // date edit: -1 off, 0 month, 1 day, 2 year
     notes_date_t draft;                  // the date being edited
     uint64_t     edit_us;                // when the doc last became dirty (autosave)
+    char         move_to[NOTES_PATH_MAX];   // Move to Folder: the folder picked (kept here, not on the stack)
+    char         move_out[FF_MAX_LFN + 1];  // ...and the name it lands under
 } nu_ed_t;
 
 // The title is UI_FONT_10 in FAUX BOLD (§4.1, no font data): the label draws
@@ -1045,6 +1157,92 @@ static void ne_kb_close(nu_ed_t *ed) {
     ne_render(ed);
 }
 
+// Switch off / low battery with a note open: lights down, save, out (§2.4).
+static void ne_shutdown(nu_ed_t *ed) {
+    notes_lights_down();
+    ne_save(ed);
+    notes_power_off();
+}
+
+// The editor's menu (§6), from Select in line select or a Select tap while
+// typing: Hide Keyboard (while it's up), Archive Note (Unarchive Note inside
+// the Archive), Move to Folder ->, Delete Note. A new note nobody has typed
+// into isn't on the card and won't be, so it only offers Delete (which just
+// drops it, nothing to ask). Archive and Move take the note as it is now, so
+// they save first.
+//
+// True when the note has left this folder and the editor must close. `err` is
+// the editor's save error; `fail` gets a one-off "... failed" for the bar.
+enum { NE_ROW_HIDE_KB, NE_ROW_ARCHIVE, NE_ROW_MOVE, NE_ROW_DELETE };
+
+static bool ne_menu(nu_ed_t *ed, const char **err, const char **fail) {
+    *fail = NULL;
+    const bool in_arch = nfs_is_under(ed->dir, NOTES_ARCHIVE);
+    const bool real = ed->name[0] || !note_doc_is_blank(&ed->doc);
+    notes_list_t targets;
+    if (!real || !notes_fs_move_targets(ed->dir, NULL, &targets)) memset(&targets, 0, sizeof(targets));
+    const char *rows[4];
+    int act[4], n = 0;
+    if (ed->kb) { rows[n] = "Hide Keyboard"; act[n++] = NE_ROW_HIDE_KB; }
+    if (real)   { rows[n] = in_arch ? "Unarchive Note" : "Archive Note"; act[n++] = NE_ROW_ARCHIVE; }
+    if (targets.n) { rows[n] = "Move to Folder ->"; act[n++] = NE_ROW_MOVE; }
+    rows[n] = "Delete Note";
+    act[n++] = NE_ROW_DELETE;
+
+    bool gone = false;
+    int start = 0;
+    while (true) {
+        const int r = nu_menu_run(rows, n, start);
+        if (r == -2) ne_shutdown(ed);
+        if (r < 0) break;
+        if (act[r] == NE_ROW_HIDE_KB) { ne_kb_close(ed); break; }
+        if (act[r] == NE_ROW_DELETE) {
+            if (real) {
+                const int c = nu_confirm("Delete this note?", ed->doc.ln[0].len ? ed->doc.ln[0].s : NOTES_UNTITLED);
+                if (c == -2) ne_shutdown(ed);
+                if (c == 0) break;               // Cancel: back to the note
+                if (ed->name[0] && !notes_fs_delete(ed->dir, ed->name)) { *fail = "Delete failed"; break; }
+            }
+            gone = true;
+            break;
+        }
+        if (act[r] == NE_ROW_MOVE) {
+            const int p = nu_pick_target(&targets, ed->move_to, sizeof(ed->move_to));
+            if (p == -2) ne_shutdown(ed);
+            if (p == 0) { start = r; continue; }   // B: back to this menu, on Move
+        }
+        if (!ne_save(ed)) { *err = "Save failed"; break; }
+        *err = NULL;
+        bool ok;
+        if (act[r] == NE_ROW_MOVE) {
+            ok = notes_fs_move(ed->dir, ed->name, ed->move_to, ed->move_out, sizeof(ed->move_out));
+            if (!ok) *fail = "Move failed";
+        } else {
+            ok = in_arch ? notes_fs_unarchive(ed->dir, ed->name) : notes_fs_archive(ed->dir, ed->name);
+            if (!ok) *fail = in_arch ? "Unarchive failed" : "Archive failed";
+        }
+        gone = ok;
+        break;
+    }
+    notes_list_free(&targets);
+    if (gone) {                                  // nothing left here to save on the way out
+        ed->name[0] = '\0';
+        ed->doc.dirty = false;
+    }
+    return gone;
+}
+
+// Back from the menu with the note still open: the keyboard (if up) mustn't
+// see the A that closed the menu as a press; the bar shows the editor's hints,
+// or a one-off failure. The failures are at most 79 px, which fits beside
+// "B: Back" (36) in the bar's 122.
+static void ne_after_menu(nu_ed_t *ed, const nu_btn_t *live, const char *err, const char *fail) {
+    if (ed->kb) nk_resync(live);
+    ne_hints(ed, err);
+    if (fail) lv_label_set_text(s_nu->hint_l, fail);
+    ne_render(ed);
+}
+
 // Open `name` in `dir` (or a new note when NULL) and run the editor until B.
 // The note's file name afterwards goes to `out_name` ("" = a new note that was
 // discarded). False if the note couldn't be opened at all.
@@ -1084,29 +1282,29 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
     const char *err = NULL;
 
     while (true) {
-        if (nu_poll_system()) { notes_lights_down(); ne_save(ed); notes_power_off(); }
+        if (nu_poll_system()) ne_shutdown(ed);
         nu_btn_read(&cur, false);
         const bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
         const bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);
         const bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
-        const bool start_e = NU_PRESSED(prev, cur, start);
+        const bool start_e = NU_PRESSED(prev, cur, start), select_e = NU_PRESSED(prev, cur, select);
         prev = cur;
 
         if (ed->kb) {
-            // ---- typing (§5). The keyboard owns every button.
+            // ---- typing (§5). The keyboard owns every button; a Select TAP
+            // (not Select+A) asks for the menu.
             nk_input_t in = nu_to_nk(&cur);
             int out = nk_step(&s_nk, &in, time_us_64(), &ed->doc, ne_kb_apply, ed);
             if (out & NK_OUT_TEXT) ne_render(ed);
             if (out & NK_OUT_KB) lv_obj_invalidate(s_nu->tray);
             if (out & NK_OUT_MENU) {
-                static const char *const rows[] = { "Hide Keyboard" };
-                int r = nu_menu_run(rows, 1);
-                if (r == -2) { notes_lights_down(); ne_save(ed); notes_power_off(); }
+                const char *fail;
+                const bool gone = ne_menu(ed, &err, &fail);
                 nu_btn_read(&cur, true);
                 prev = cur;
-                nk_resync(&cur);
-                if (r == 0) ne_kb_close(ed);
-                else ne_render(ed);
+                if (gone) break;
+                hold.dir = 0;
+                ne_after_menu(ed, &cur, err, fail);
             }
         } else if (ed->field >= 0) {
             // ---- date edit (§4.4): a visible modal picker, so Left/Right move
@@ -1164,6 +1362,14 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
                 if (ne_save(ed)) break;
                 err = "Save failed";             // stay; B tries again
                 ne_hints(ed, err);
+            } else if (select_e) {
+                const char *fail;
+                const bool gone = ne_menu(ed, &err, &fail);
+                nu_btn_read(&cur, true);
+                prev = cur;
+                if (gone) break;
+                hold.dir = 0;
+                ne_after_menu(ed, &cur, err, fail);
             }
         }
 
@@ -1186,13 +1392,16 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
 // =================================================================== picker ==
 
 // List `dir` and show it. `keep` names the entry to put the cursor on (the
-// folder just left, a note just saved); NULL puts it on the + cell.
-static void nu_open_dir(const char *dir, const char *keep) {
+// folder just left, a note just saved); without it, or when it isn't there,
+// the cursor goes to row `fallback` (clamped) -- 0 is the + cell. `keep` must
+// not point into s_nu->list: the old list is freed before it's looked up.
+static void nu_open_dir_at(const char *dir, const char *keep, int fallback) {
     if (dir != s_nu->dir) snprintf(s_nu->dir, sizeof(s_nu->dir), "%s", dir);
     notes_list_free(&s_nu->list);
     s_nu->listed = s_nu->mounted && notes_fs_list(s_nu->dir, &s_nu->list);
     notes_list_sort(&s_nu->list, s_nu->by_name);
-    s_nu->sel = 0;
+    s_nu->sel = (fallback < nu_rows()) ? fallback : nu_rows() - 1;
+    if (s_nu->sel < 0) s_nu->sel = 0;
     if (keep && keep[0]) {
         int32_t i = notes_list_find(&s_nu->list, keep);
         if (i >= 0) s_nu->sel = (int)i + 1;
@@ -1202,8 +1411,30 @@ static void nu_open_dir(const char *dir, const char *keep) {
     nu_render();
 }
 
+static void nu_open_dir(const char *dir, const char *keep) { nu_open_dir_at(dir, keep, 0); }
+
+// List `dir` again after the card changed under it (a save, an archive, move,
+// delete or rename): the cursor on `keep` if it's there, else on the row it
+// was on (`fallback`), where the next item has moved up into the gap. If a
+// change inside the Archive pruned `dir` away, the nearest folder that's
+// still there is shown instead, the cursor on `keep` if it landed there (an
+// item unarchived to /notes), else on the + cell.
+static __attribute__((noinline)) void nu_relist(const char *dir_in, const char *keep, int fallback) {
+    typedef struct { char dir[NOTES_PATH_MAX], child[FF_MAX_LFN + 1]; } relist_t;   // heap, not stack
+    relist_t *r = (relist_t *)malloc(sizeof(relist_t));
+    if (!r) { nu_open_dir_at(dir_in, keep, fallback); return; }
+    snprintf(r->dir, sizeof(r->dir), "%s", dir_in);
+    if (s_nu->mounted && notes_fs_existing_dir(r->dir, r->child, sizeof(r->child))) fallback = 0;
+    nu_open_dir_at(r->dir, keep, fallback);
+    free(r);
+}
+
+// The picker's helpers below are noinline: each holds a path or two (up to
+// ~600 B), and inlined into run_notes_app they'd all sit on its stack for the
+// whole session (measured: 2968 B) instead of only while they run.
+
 // Start: flip the sort, remember it, keep the cursor on the same item.
-static void nu_toggle_sort(void) {
+static __attribute__((noinline)) void nu_toggle_sort(void) {
     char keep[FF_MAX_LFN + 1] = "";
     if (s_nu->sel > 0) snprintf(keep, sizeof(keep), "%s", notes_list_name(&s_nu->list, (uint32_t)(s_nu->sel - 1)));
     s_nu->by_name = !s_nu->by_name;
@@ -1217,14 +1448,14 @@ static void nu_toggle_sort(void) {
 }
 
 // A on a folder (or the Archive): go in.
-static void nu_enter(uint32_t i) {
+static __attribute__((noinline)) void nu_enter(uint32_t i) {
     char path[NOTES_PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/%s", s_nu->dir, notes_list_name(&s_nu->list, i));
     if (n > 0 && n < (int)sizeof(path)) nu_open_dir(path, NULL);
 }
 
 // B inside a folder: back up to the parent, cursor on the folder we were in.
-static void nu_go_up(void) {
+static __attribute__((noinline)) void nu_go_up(void) {
     char parent[NOTES_PATH_MAX], child[FF_MAX_LFN + 1];
     snprintf(parent, sizeof(parent), "%s", s_nu->dir);
     char *slash = strrchr(parent, '/');
@@ -1236,11 +1467,14 @@ static void nu_go_up(void) {
 
 // Run the editor on a note (`name`) or a new one (NULL), then come back to
 // this folder's list, re-read so the cursor lands on the note as saved (its
-// name follows its title). A note that wouldn't open says so, ROM-picker style.
-static void nu_edit(const char *name) {
+// name follows its title). A note that left from the editor's menu (archived,
+// moved, deleted) leaves the cursor on the row it had. A note that wouldn't
+// open says so, ROM-picker style.
+static __attribute__((noinline)) void nu_edit(const char *name) {
     char saved[FF_MAX_LFN + 1];
     char dir[NOTES_PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", s_nu->dir);
+    const int was = s_nu->sel;
     bool opened = nu_editor(dir, name, saved, sizeof(saved));
     if (s_nk_up) nk_show(false);
     if (!opened) {
@@ -1248,7 +1482,7 @@ static void nu_edit(const char *name) {
         lv_label_set_text(s_nu->hint_l, "SD read failed");
         return;
     }
-    nu_open_dir(dir, saved);
+    nu_relist(dir, saved, was);
 }
 
 // ---- naming a new folder (§3.5) ---------------------------------------------
@@ -1283,34 +1517,164 @@ static bool nu_fn_apply(void *host, note_op_t op, uint32_t cp) {
     return note_apply(d, op, cp);
 }
 
-static void nu_naming_start(const nu_btn_t *live) {
-    if (!note_doc_load(&s_nu->fname, "", 0)) return;   // a one-line doc: line 0 is the name
+// A new folder (`rename_i` < 0, in the + card) or Rename (§6: entry
+// `rename_i`, on its own card, the field starting as its current name with the
+// caret at the end). Rename follows the same rules: ⏎ renames, B on an empty
+// name cancels -- so hold B to clear the name, then tap B.
+static void nu_naming_start(const nu_btn_t *live, int rename_i) {
+    const char *init = (rename_i >= 0) ? notes_list_name(&s_nu->list, (uint32_t)rename_i) : "";
+    // A one-line doc: line 0 is the name.
+    if (!note_doc_load(&s_nu->fname, init, (uint32_t)strlen(init))) return;
+    snprintf(s_nu->rename_from, sizeof(s_nu->rename_from), "%s", init);
     s_nu->naming = true;
+    s_nu->renaming = (rename_i >= 0);
     s_nu->naming_done = 0;
     s_nu->chooser = -1;
-    s_nu->sel = 0;
+    s_nu->sel = s_nu->renaming ? rename_i + 1 : 0;
     nk_show(true);
     nk_input_t in = nu_to_nk(live);
     nk_reset(&s_nk, &s_nu->fname, &in);
     nu_render();
 }
 
-static void nu_naming_end(void) {
-    bool create = (s_nu->naming_done == 1);
+static __attribute__((noinline)) void nu_naming_end(void) {
+    const bool create = (s_nu->naming_done == 1), rename = s_nu->renaming;
+    const note_line_t *l = &s_nu->fname.ln[0];
     char out[FF_MAX_LFN + 1] = "";
-    bool ok = !create || notes_fs_mkdir(s_nu->dir, s_nu->fname.ln[0].s, s_nu->fname.ln[0].len, out, sizeof(out));
+    bool ok = true;
+    if (create)
+        ok = rename ? notes_fs_rename_folder(s_nu->dir, s_nu->rename_from, l->s, l->len, out, sizeof(out))
+                    : notes_fs_mkdir(s_nu->dir, l->s, l->len, out, sizeof(out));
     note_doc_free(&s_nu->fname);
     s_nu->naming = false;
+    s_nu->renaming = false;
     s_nu->naming_done = 0;
     nk_show(false);
     if (create && ok) {
         char dir[NOTES_PATH_MAX];
         snprintf(dir, sizeof(dir), "%s", s_nu->dir);
-        nu_open_dir(dir, out);                   // the cursor on the new folder
+        nu_open_dir(dir, out);                   // the cursor on the new (or renamed) folder
         return;
     }
     nu_render();
-    if (!ok) lv_label_set_text(s_nu->hint_l, "Save failed");
+    if (!ok) {
+        lv_label_set_text(s_nu->hint_l, rename ? "Rename failed" : "Save failed");
+        lv_label_set_text(s_nu->hint_r, "");     // the failure gets the bar (71 + 50 px won't fit 122)
+    }
+}
+
+// ---- the item menu (§6) -------------------------------------------------------
+// Select on a note: Archive (Unarchive inside the Archive), Move to Folder ->,
+// Delete. On a folder: Rename first. Nothing on the + cell or the Archive's
+// own card. Move is left out when there's nowhere to move to.
+
+// Picker shutdown: nothing open to save.
+static void nu_shutdown(void) {
+    notes_lights_down();
+    notes_power_off();
+}
+
+// The second Delete question for a folder that isn't empty: what goes with it.
+// Widest case "Delete 999 notes + 999 files?" is 143 px, inside the 150.
+static void nu_delete_more(char *q, size_t cap, uint32_t notes, uint32_t others) {
+    const char *ns = (notes == 1) ? "" : "s", *os = (others == 1) ? "" : "s";
+    if (notes && others) snprintf(q, cap, "Delete %lu note%s + %lu file%s?", (unsigned long)notes, ns,
+                                  (unsigned long)others, os);
+    else if (notes) snprintf(q, cap, "Delete %lu note%s too?", (unsigned long)notes, ns);
+    else snprintf(q, cap, "Delete %lu file%s too?", (unsigned long)others, os);
+}
+
+enum { NU_ROW_RENAME, NU_ROW_ARCHIVE, NU_ROW_MOVE, NU_ROW_DELETE };
+
+// The item menu's strings: copies, because the list is freed by the re-list at
+// the end. ~1.5 KB, so on the heap (8 KB core stacks).
+typedef struct {
+    char dir[NOTES_PATH_MAX], path[NOTES_PATH_MAX], to[NOTES_PATH_MAX];
+    char name[FF_MAX_LFN + 1], out[FF_MAX_LFN + 1], title[NOTES_TITLE_SHOWN + 1];
+} nu_item_strs_t;
+
+static __attribute__((noinline)) void nu_item_menu(void) {
+    const uint32_t i = (uint32_t)(s_nu->sel - 1);
+    const notes_entry_t *e = &s_nu->list.e[i];
+    if (e->kind == NOTES_KIND_ARCHIVE) return;
+    const bool folder = (e->kind == NOTES_KIND_FOLDER);
+    const bool in_arch = nfs_is_under(s_nu->dir, NOTES_ARCHIVE);
+    nu_item_strs_t *s = (nu_item_strs_t *)malloc(sizeof(nu_item_strs_t));
+    if (!s) return;
+    char *const dir = s->dir, *const name = s->name, *const title = s->title;
+    snprintf(dir, sizeof(s->dir), "%s", s_nu->dir);
+    snprintf(name, sizeof(s->name), "%s", notes_list_name(&s_nu->list, i));
+    snprintf(title, sizeof(s->title), "%s", notes_list_title(&s_nu->list, i));
+    notes_list_t targets;
+    if (!nfs_join(s->path, dir, name) || !notes_fs_move_targets(dir, folder ? s->path : NULL, &targets))
+        memset(&targets, 0, sizeof(targets));
+
+    const char *rows[4];
+    int act[4], n = 0;
+    if (folder) { rows[n] = "Rename"; act[n++] = NU_ROW_RENAME; }
+    rows[n] = in_arch ? "Unarchive" : "Archive";
+    act[n++] = NU_ROW_ARCHIVE;
+    if (targets.n) { rows[n] = "Move to Folder ->"; act[n++] = NU_ROW_MOVE; }
+    rows[n] = "Delete";
+    act[n++] = NU_ROW_DELETE;
+
+    const int was = s_nu->sel;
+    const char *fail = NULL;
+    bool changed = false, rename = false;
+    int start = 0;
+    while (true) {
+        const int r = nu_menu_run(rows, n, start);
+        if (r == -2) nu_shutdown();
+        if (r < 0) break;
+        if (act[r] == NU_ROW_RENAME) { rename = true; break; }
+        if (act[r] == NU_ROW_ARCHIVE) {
+            changed = in_arch ? notes_fs_unarchive(dir, name) : notes_fs_archive(dir, name);
+            if (!changed) fail = in_arch ? "Unarchive failed" : "Archive failed";
+            break;
+        }
+        if (act[r] == NU_ROW_MOVE) {
+            const int p = nu_pick_target(&targets, s->to, sizeof(s->to));
+            if (p == -2) nu_shutdown();
+            if (p == 0) { start = r; continue; }   // B: back to this menu, on Move
+            changed = notes_fs_move(dir, name, s->to, s->out, sizeof(s->out));
+            if (!changed) fail = "Move failed";
+            break;
+        }
+        // Delete: asked first; a folder that isn't empty is asked again, naming
+        // what goes with it (delete takes everything below).
+        int c = nu_confirm(folder ? "Delete this folder?" : "Delete this note?", title);
+        if (c == -2) nu_shutdown();
+        if (c == 1 && folder) {
+            uint32_t nn = 0, oo = 0;
+            if (notes_fs_count_contents(dir, name, &nn, &oo) && (nn || oo)) {
+                char q[48];
+                nu_delete_more(q, sizeof(q), nn, oo);
+                c = nu_confirm(q, title);
+                if (c == -2) nu_shutdown();
+            }
+        }
+        if (c == 1) {
+            changed = notes_fs_delete(dir, name);
+            if (!changed) fail = "Delete failed";
+        }
+        break;
+    }
+    notes_list_free(&targets);
+
+    if (rename) {
+        free(s);
+        nu_btn_t live;
+        nu_btn_read(&live, true);                // the A that chose Rename is not a key press
+        nu_naming_start(&live, (int)i);
+        return;
+    }
+    if (changed) nu_relist(dir, name, was);      // `name` only stays here when it's an unarchive to /notes
+    else nu_render();
+    free(s);
+    if (fail) {
+        lv_label_set_text(s_nu->hint_l, fail);
+        lv_label_set_text(s_nu->hint_r, "");     // up to 79 px: the failure gets the bar
+    }
 }
 
 // ================================================================
@@ -1428,7 +1792,7 @@ void run_notes_app(void) {
                     nu_edit(NULL);
                     reseed = true;
                 } else {
-                    nu_naming_start(&cur);
+                    nu_naming_start(&cur, -1);
                 }
             } else if (b_e) {
                 s_nu->chooser = -1;
@@ -1462,8 +1826,9 @@ void run_notes_app(void) {
                 nu_go_up();
             }
             else if (start_e && s_nu->listed) nu_toggle_sort();
-            else if (select_e) {
-                // Phase 6: the item menu (Archive / Move / Delete, Rename on folders).
+            else if (select_e && s_nu->listed && s_nu->sel > 0) {
+                nu_item_menu();                  // Archive / Move / Delete, Rename on folders (§6)
+                reseed = true;
             }
         } else if (b_e) {
             notes_exit();                        // no card: B is the only thing to do

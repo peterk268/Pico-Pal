@@ -843,6 +843,100 @@ static void test_fs_archive(void) {
     f_unmount("");
 }
 
+// The titles of a target list, joined with '|', for one-line comparisons.
+static const char *titles(const notes_list_t *l) {
+    static char buf[1024];
+    size_t o = 0;
+    buf[0] = '\0';
+    for (uint32_t i = 0; i < l->n && o < sizeof(buf) - 1; i++)
+        o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s%s", i ? "|" : "", notes_list_title(l, i));
+    return buf;
+}
+
+static void test_fs_item_menu(void) {
+    section("fs: item menu (move targets, delete counts, pruned folder)");
+    FATFS fs;
+    fresh_volume(&fs);
+    notes_fs_mkdirs("/notes/Life/Recipes/Cakes");
+    notes_fs_mkdirs("/notes/Life (2)");
+    notes_fs_mkdirs("/notes/work");
+    notes_fs_mkdirs("/notes/apple");
+    notes_fs_mkdirs("/notes/Archive/Life");
+    notes_fs_mkdirs("/notes/.hidden");
+    notes_fs_mkdirs("/notes/Life/Archive");            // an ordinary folder below the root
+    put_file("/notes/Loose.txt", "Loose\n");
+    notes_list_t t;
+
+    // From the root: every folder but the root and the Archive, in tree order
+    // (case-insensitive, a folder's subfolders before its next sibling).
+    CHECK(notes_fs_move_targets(NOTES_ROOT, NULL, &t));
+    CHECK_STR(titles(&t), "apple|Life|Life/Archive|Life/Recipes|Life/Recipes/Cakes|Life (2)|work");
+    CHECK_STR(notes_list_name(&t, 3), "/notes/Life/Recipes");
+    notes_list_free(&t);
+
+    // From inside Life: the root is offered, Life isn't, its subfolders are.
+    CHECK(notes_fs_move_targets("/notes/Life", NULL, &t));
+    CHECK_STR(titles(&t), "/notes|apple|Life/Archive|Life/Recipes|Life/Recipes/Cakes|Life (2)|work");
+    CHECK_STR(notes_list_name(&t, 0), NOTES_ROOT);
+    notes_list_free(&t);
+
+    // Moving the Life folder itself: nothing at or below Life.
+    CHECK(notes_fs_move_targets(NOTES_ROOT, "/notes/Life", &t));
+    CHECK_STR(titles(&t), "apple|Life (2)|work");
+    notes_list_free(&t);
+
+    // Moving Recipes out of Life: Life's other branches stay, Recipes' don't.
+    CHECK(notes_fs_move_targets("/notes/Life", "/notes/Life/Recipes", &t));
+    CHECK_STR(titles(&t), "/notes|apple|Life/Archive|Life (2)|work");
+    notes_list_free(&t);
+
+    // From inside the Archive: every real folder, the root included.
+    CHECK(notes_fs_move_targets("/notes/Archive/Life", NULL, &t));
+    CHECK_STR(titles(&t), "/notes|apple|Life|Life/Archive|Life/Recipes|Life/Recipes/Cakes|Life (2)|work");
+    notes_list_free(&t);
+
+    // A root with no folders but the Archive has nowhere to move to.
+    fresh_volume(&fs);
+    notes_fs_mkdirs(NOTES_ARCHIVE);
+    CHECK(notes_fs_move_targets(NOTES_ROOT, NULL, &t) && t.n == 0);
+    notes_list_free(&t);
+
+    // Delete counts: notes and other files anywhere below; dot-files and
+    // folders don't count.
+    notes_fs_mkdirs("/notes/Life/Recipes");
+    notes_fs_mkdirs("/notes/Empty/Sub");
+    put_file("/notes/Life/a.txt", "a\n");
+    put_file("/notes/Life/Recipes/b.TXT", "b\n");
+    put_file("/notes/Life/Recipes/pic.jpg", "x");
+    put_file("/notes/Life/.DS_Store", "mac");
+    put_file("/notes/Life/._a.txt", "junk");
+    uint32_t nn = 9, oo = 9;
+    CHECK(notes_fs_count_contents(NOTES_ROOT, "Life", &nn, &oo) && nn == 2 && oo == 1);
+    CHECK(notes_fs_count_contents(NOTES_ROOT, "Empty", &nn, &oo) && nn == 0 && oo == 0);
+    CHECK(notes_fs_count_contents(NOTES_ROOT, "Missing", &nn, &oo) && nn == 0 && oo == 0);
+
+    // The folder on screen pruned away: back up to the nearest one still there.
+    char dir[NOTES_PATH_MAX], child[FF_MAX_LFN + 1] = "";
+    notes_fs_mkdirs("/notes/Archive/Life/Old");
+    put_file("/notes/Archive/Life/Old/x.txt", "x\n");
+    CHECK(notes_fs_unarchive("/notes/Archive/Life/Old", "x.txt"));
+    CHECK(!exists(NOTES_ARCHIVE));
+    snprintf(dir, sizeof(dir), "/notes/Archive/Life/Old");
+    CHECK(notes_fs_existing_dir(dir, child, sizeof(child)));
+    CHECK_STR(dir, NOTES_ROOT);
+    CHECK_STR(child, NOTES_ARCHIVE_NAME);
+    snprintf(dir, sizeof(dir), "/notes/Life/Recipes");
+    CHECK(!notes_fs_existing_dir(dir, child, sizeof(child)));
+    CHECK_STR(dir, "/notes/Life/Recipes");
+    snprintf(dir, sizeof(dir), "/notes/Life/Gone/Deeper");
+    CHECK(notes_fs_existing_dir(dir, child, sizeof(child)));
+    CHECK_STR(dir, "/notes/Life");
+    CHECK_STR(child, "Gone");
+    snprintf(dir, sizeof(dir), NOTES_ROOT);
+    CHECK(!notes_fs_existing_dir(dir, child, sizeof(child)));
+    f_unmount("");
+}
+
 // Many random archive / unarchive / move / folder operations: the set of
 // notes (by content) must come out exactly as it went in.
 static void test_fs_shuffle(void) {
@@ -1222,6 +1316,7 @@ int main(void) {
     test_fs_listing();
     test_fs_folders();
     test_fs_archive();
+    test_fs_item_menu();
     test_fs_shuffle();
     printf("\n%d checks, %d failed\n", s_checks, s_fails);
     return s_fails ? 1 : 0;

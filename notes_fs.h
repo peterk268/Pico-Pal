@@ -168,28 +168,38 @@ static uint32_t nfs_visible_count(const char *dir, FILINFO *fi, bool notes_only)
     return n;
 }
 
-// Notes anywhere below `path` (a NOTES_PATH_MAX buffer, extended and restored
-// in place like nfs_delete_node). For the Archive's card: archived notes sit in
-// mirror folders, so a top-level count would read "0 notes".
-static uint32_t nfs_count_notes_deep(char *path, FILINFO *fi, int depth) {
-    if (depth > NOTES_MAX_DEPTH) return 0;
+// Notes and other files anywhere below `path` (a NOTES_PATH_MAX buffer,
+// extended and restored in place like nfs_delete_node). Dot-names and hidden /
+// system files don't count, and nor do the folders themselves.
+static void nfs_count_deep(char *path, FILINFO *fi, int depth, uint32_t *notes, uint32_t *others) {
+    if (depth > NOTES_MAX_DEPTH) return;
     DIR dj;
-    uint32_t n = 0;
-    if (f_opendir(&dj, path) != FR_OK) return 0;
+    if (f_opendir(&dj, path) != FR_OK) return;
     size_t i = strlen(path);
     path[i++] = '/';
     while (f_readdir(&dj, fi) == FR_OK && fi->fname[0]) {
         NOTES_FS_TICK();
         if (fi->fname[0] == '.' || (fi->fattrib & (AM_HID | AM_SYS))) continue;
-        if (!(fi->fattrib & AM_DIR)) { n += notes_is_txt_name(fi->fname); continue; }
+        if (!(fi->fattrib & AM_DIR)) {
+            if (notes_is_txt_name(fi->fname)) (*notes)++;
+            else (*others)++;
+            continue;
+        }
         size_t m = strlen(fi->fname);
         if (i + m >= NOTES_PATH_MAX) continue;
         memcpy(path + i, fi->fname, m + 1);
-        n += nfs_count_notes_deep(path, fi, depth + 1);
+        nfs_count_deep(path, fi, depth + 1, notes, others);
     }
     path[--i] = '\0';
     f_closedir(&dj);
-    return n;
+}
+
+// Notes anywhere below `path`. For the Archive's card: archived notes sit in
+// mirror folders, so a top-level count would read "0 notes".
+static uint32_t nfs_count_notes_deep(char *path, FILINFO *fi, int depth) {
+    uint32_t notes = 0, others = 0;
+    nfs_count_deep(path, fi, depth, &notes, &others);
+    return notes;
 }
 
 // After something leaves the archive, remove the folders it emptied, walking
@@ -530,6 +540,113 @@ static bool notes_fs_unarchive(const char *dir, const char *name) {
     bool ok = n > 0 && n < (int)sizeof(to) && notes_fs_mkdirs(to) && nfs_merge_into(dir, name, to, 0);
     if (ok) nfs_prune_archive(dir);
     return ok;
+}
+
+// --------------------------------------------------------------- item menu --
+// The helpers behind the picker's and the editor's Select menus (§6).
+
+// What deleting folder `name` in `dir` takes with it: the notes anywhere below
+// it, and the other files (a computer may have put pictures there). The
+// second Delete question names them, because delete removes everything below
+// -- a card's "4 notes" only counts the notes directly inside.
+static bool notes_fs_count_contents(const char *dir, const char *name, uint32_t *notes, uint32_t *others) {
+    *notes = *others = 0;
+    nfs_scratch_t *sc = (nfs_scratch_t *)malloc(sizeof(nfs_scratch_t));
+    if (!sc) return false;
+    bool ok = nfs_join(sc->a, dir, name);
+    if (ok) nfs_count_deep(sc->a, &sc->fi, 0, notes, others);
+    free(sc);
+    return ok;
+}
+
+// Tree order for the Move list: case-insensitive, with '/' sorting before every
+// other character, so a folder is followed by its own subfolders ("Life",
+// "Life/Recipes") before its next sibling ("Life (2)").
+static const char *s_nfs_tree_pool;
+
+static int nfs_tree_cmp(const void *pa, const void *pb) {
+    const char *a = s_nfs_tree_pool + ((const notes_entry_t *)pa)->name;
+    const char *b = s_nfs_tree_pool + ((const notes_entry_t *)pb)->name;
+    for (;; a++, b++) {
+        int ca = (*a == '/') ? 1 : (unsigned char)nm_lower(*a);
+        int cb = (*b == '/') ? 1 : (unsigned char)nm_lower(*b);
+        if (ca != cb || !ca) return ca - cb;
+    }
+}
+
+// Every folder below `path` that can take the item (see notes_fs_move_targets);
+// `path` is a NOTES_PATH_MAX buffer, extended and restored in place.
+static void nfs_collect_dirs(char *path, FILINFO *fi, int depth, const char *from_dir, const char *moving,
+                             notes_list_t *out, bool *ok) {
+    if (depth > NOTES_MAX_DEPTH) return;
+    DIR dj;
+    if (f_opendir(&dj, path) != FR_OK) return;
+    const bool at_root = nfs_is_root(path);
+    size_t i = strlen(path);
+    path[i++] = '/';
+    while (*ok && out->n < NOTES_MAX_ENTRIES && f_readdir(&dj, fi) == FR_OK && fi->fname[0]) {
+        NOTES_FS_TICK();
+        if (!(fi->fattrib & AM_DIR) || fi->fname[0] == '.' || (fi->fattrib & (AM_HID | AM_SYS))) continue;
+        if (at_root && !nm_casecmp(fi->fname, NOTES_ARCHIVE_NAME)) continue;   // it has its own action
+        size_t m = strlen(fi->fname);
+        if (i + m >= NOTES_PATH_MAX) continue;
+        memcpy(path + i, fi->fname, m + 1);
+        if (moving && nfs_is_under(path, moving)) continue;                     // not into itself
+        if (nm_casecmp(path, from_dir)) {                                       // where it is already
+            const char *label = path + strlen(NOTES_ROOT) + 1;
+            *ok = notes_list_add(out, NOTES_KIND_FOLDER, path, label, strlen(label), 0, 0, 0);
+        }
+        nfs_collect_dirs(path, fi, depth + 1, from_dir, moving, out, ok);
+    }
+    path[--i] = '\0';
+    f_closedir(&dj);
+}
+
+// "Move to Folder ->" (§6): the folders an item in `from_dir` can move to, in
+// tree order -- /notes itself first, then every folder, each followed by its
+// subfolders. Left out: the Archive and everything in it (Archive has its own
+// action), `from_dir` (it's there already), and when a FOLDER is moving
+// (`moving` = its full path, else NULL) that folder and everything below it.
+// Entry name = the full path; title = the row's text: "/notes", or the path
+// below /notes ("Life/Recipes").
+static bool notes_fs_move_targets(const char *from_dir, const char *moving, notes_list_t *out) {
+    memset(out, 0, sizeof(*out));
+    nfs_scratch_t *sc = (nfs_scratch_t *)malloc(sizeof(nfs_scratch_t));
+    if (!sc) return false;
+    bool ok = true;
+    if (!nfs_is_root(from_dir))
+        ok = notes_list_add(out, NOTES_KIND_FOLDER, NOTES_ROOT, NOTES_ROOT, strlen(NOTES_ROOT), 0, 0, 0);
+    if (ok) {
+        memcpy(sc->a, NOTES_ROOT, sizeof(NOTES_ROOT));
+        nfs_collect_dirs(sc->a, &sc->fi, 0, from_dir, moving, out, &ok);
+    }
+    free(sc);
+    if (!ok) { notes_list_free(out); return false; }
+    if (out->n > 1) {
+        s_nfs_tree_pool = out->pool;
+        qsort(out->e, out->n, sizeof(notes_entry_t), nfs_tree_cmp);
+        s_nfs_tree_pool = NULL;
+    }
+    return true;
+}
+
+// The folder on screen can disappear: a delete, move or unarchive inside the
+// Archive prunes the folders it empties (nfs_prune_archive), possibly the one
+// being shown. Cut `dir` back to the nearest folder that still exists, never
+// above /notes. True if it had to; `child` then holds the name of the vanished
+// folder directly under the one kept.
+static bool notes_fs_existing_dir(char *dir, char *child, size_t cap) {
+    bool moved = false;
+    FILINFO fi;
+    while (!nfs_is_root(dir)) {
+        if (f_stat(dir, &fi) == FR_OK && (fi.fattrib & AM_DIR)) break;
+        char *slash = strrchr(dir, '/');
+        if (!slash || slash == dir) break;
+        snprintf(child, cap, "%s", slash + 1);
+        *slash = '\0';
+        moved = true;
+    }
+    return moved;
 }
 
 // ------------------------------------------------------------------- prefs --
