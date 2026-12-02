@@ -7,13 +7,14 @@
 // Built so far:
 //   phase 1  the launcher slot and the app shell
 //   phase 3  the picker (§3): 3 cards a page, the + cell on page 1, page dots,
-//            Start = sort (remembered), folders in and out with the folder's
-//            name in the top bar, the Note | Folder chooser on +
+//            Start = sort (remembered), folders in and out (the top bar
+//            always reads "Pico Pal"), the Note | Folder chooser on +
 //   phase 4  the editor (§4): open a note or start a new one, line select
 //            with the yellow highlight, the faux-bold title, word-wrapped
 //            lines, the @ date editor, saving (on B, autosave, power-off)
 //   phase 5  the on-screen keyboard (§5): typing in the editor with a caret,
-//            Select -> "Hide Keyboard", and naming a new folder in the + card
+//            Select -> "Hide Keyboard" (or hold Select), and naming a new
+//            folder in the + card
 //   phase 6  the Select menus (§6): Rename (folders), Archive / Unarchive,
 //            Move to Folder ->, Delete (asked first) -- in the picker and the
 //            editor; the night profile ticks inside the app
@@ -112,10 +113,9 @@ typedef struct {
     int             naming_done;           // 0 typing, 1 = create / rename it, -1 = cancelled
     note_doc_t      fname;                 // the folder name being typed (line 0)
     char            rename_from[FF_MAX_LFN + 1];   // the folder being renamed, as it's called now
-    lv_obj_t       *cont, *body, *title, *status, *bar, *hint_l, *hint_r, *tray;
+    lv_obj_t       *cont, *body, *status, *bar, *hint_l, *hint_r, *tray;
     ui_page_dots_t *dots;
     int             bar_pages;             // page count the bar's dots were built for
-    lv_coord_t      title_w;               // width last given to the top bar's left label
 } notes_ui_t;
 
 static notes_ui_t *s_nu;
@@ -449,7 +449,7 @@ static void nk_show(bool up) {
 static void nk_resync(const nu_btn_t *live) {
     nk_input_t in = nu_to_nk(live);
     s_nk.prev = in;
-    s_nk.sel_chord = in.select;
+    s_nk.sel_spent = in.select;
     s_nk.rep = 0;
 }
 
@@ -646,44 +646,6 @@ static void nu_render(void) {
     nu_sync_bar();
 }
 
-// Inside a folder the top bar's left label shows the folder's name, which
-// shares the bar with the clock on the right. The clock can be 82 px
-// ("12:52PM  100%+"), the step count takes its place every few seconds, and
-// a BT glyph can lead it -- so the name gets whatever the widest of those
-// leaves (plus 6 px of air) and LONG_DOT cuts the rest. Re-run whenever the
-// clock's strings change. At /notes it's just "Pico Pal", as everywhere else.
-static void nu_fit_title(void) {
-    lv_coord_t w = LV_SIZE_CONTENT;
-    if (!nu_at_root()) {
-        lv_obj_update_layout(s_nu->title);
-        lv_area_t ta, sa;
-        lv_obj_get_coords(s_nu->title, &ta);
-        lv_obj_get_coords(s_nu->status, &sa);       // right-aligned: x2 doesn't move
-        lv_coord_t sw = nu_text_w(g_status_time_str, LV_TEXT_FLAG_NONE);
-        lv_coord_t s2 = nu_text_w(g_status_steps_str, LV_TEXT_FLAG_NONE);
-        lv_coord_t s3 = nu_text_w(lv_label_get_text(s_nu->status), LV_TEXT_FLAG_RECOLOR);
-        if (s2 > sw) sw = s2;
-        if (s3 > sw) sw = s3;
-        w = (lv_coord_t)(sa.x2 + 1 - sw - 6 - ta.x1);
-        if (w < 16) w = 16;
-    }
-    if (w != s_nu->title_w) {
-        s_nu->title_w = w;
-        lv_obj_set_width(s_nu->title, w);
-    }
-}
-
-// "Pico Pal" at /notes, the folder's own name inside one (§3.1).
-static void nu_set_title(void) {
-    const char *name = "Pico Pal";
-    if (!nu_at_root()) {
-        const char *slash = strrchr(s_nu->dir, '/');
-        name = slash ? slash + 1 : s_nu->dir;
-    }
-    lv_label_set_text(s_nu->title, name);
-    nu_fit_title();
-}
-
 // Battery tick and clock refresh, shared by every loop in the app. True when
 // the app must shut down (switch off / low battery): the caller runs
 // notes_lights_down, its save, then notes_power_off -- which is where a dead
@@ -697,7 +659,6 @@ static bool nu_poll_system(void) {
         process_bat_percent();
 #endif
         update_status_label(s_nu->status);       // the bar's fade timer redraws it
-        nu_fit_title();                          // the clock may have grown (12:59 -> 1:00)
         // Day/night brightness follows the clock here too, as in games and
         // Music (main.c ticks it on the same timer); the fade runs on its own
         // timer, so this never blocks.
@@ -1292,12 +1253,17 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
 
         if (ed->kb) {
             // ---- typing (§5). The keyboard owns every button; a Select TAP
-            // (not Select+A) asks for the menu.
+            // asks for the menu, Select HELD on its own hides the keyboard
+            // (the menu's Hide Keyboard without the menu). The Select still
+            // held after that is no press in line select (edges only).
             nk_input_t in = nu_to_nk(&cur);
             int out = nk_step(&s_nk, &in, time_us_64(), &ed->doc, ne_kb_apply, ed);
             if (out & NK_OUT_TEXT) ne_render(ed);
             if (out & NK_OUT_KB) lv_obj_invalidate(s_nu->tray);
-            if (out & NK_OUT_MENU) {
+            if (out & NK_OUT_HIDE) {
+                hold.dir = 0;
+                ne_kb_close(ed);
+            } else if (out & NK_OUT_MENU) {
                 const char *fail;
                 const bool gone = ne_menu(ed, &err, &fail);
                 nu_btn_read(&cur, true);
@@ -1407,7 +1373,6 @@ static void nu_open_dir_at(const char *dir, const char *keep, int fallback) {
         if (i >= 0) s_nu->sel = (int)i + 1;
     }
     s_nu->chooser = -1;
-    nu_set_title();
     nu_render();
 }
 
@@ -1736,14 +1701,6 @@ void run_notes_app(void) {
 
     lv_obj_t *top = create_top_bar(s_nu->cont, &s_nu->status);
     update_status_label(s_nu->status);
-    // create_top_bar's first child is its left label ("Pico Pal"). It shows the
-    // folder's name inside one, so it gets a width and a "..." for long names
-    // -- the height is pinned to one row because LONG_DOT only cuts a label
-    // whose height is fixed.
-    s_nu->title = lv_obj_get_child(top, 0);
-    lv_label_set_long_mode(s_nu->title, LV_LABEL_LONG_DOT);
-    lv_obj_set_height(s_nu->title, NOTES_ROW);
-    s_nu->title_w = -1;                          // nu_fit_title sets the width
 
     nk_tray_create();
     nu_open_dir(NOTES_ROOT, NULL);
@@ -1771,7 +1728,8 @@ void run_notes_app(void) {
         bool reseed = false;                     // a sub-screen ran its own loop
 
         if (s_nu->naming) {
-            // A new folder's name: the keyboard owns every button (no menu here).
+            // A new folder's name: the keyboard owns every button (no menu here,
+            // and a held Select does nothing: the keyboard is the only way out).
             nk_input_t in = nu_to_nk(&cur);
             int out = nk_step(&s_nk, &in, time_us_64(), &s_nu->fname, nu_fn_apply, NULL);
             if (s_nu->naming_done) nu_naming_end();

@@ -16,13 +16,14 @@
 //  z x c   v b n   m , .   - ⇧ ↓
 //
 // Tile select: the D-pad moves between tiles (clamped), A goes into the tile on
-// its centre key, B is backspace (hold repeats), Start is space, a Select TAP
-// asks for the menu. Key select: the D-pad moves inside the tile (clamped --
-// over-pressing is harmless, which is what lets you type without looking), A
-// types the key and drops back to the ORIGIN tile (r t y / f g h / v b n) so
-// every key always has the same path -- held, the key repeats -- Select+A
-// types and stays, B steps back out, Start types a space and drops back. The
-// cursor keys ← → ↑ ↓ keep you in the tile, and holding A on them repeats.
+// its centre key, B is backspace (hold repeats), Start is space. Key select:
+// the D-pad moves inside the tile (clamped -- over-pressing is harmless, which
+// is what lets you type without looking), A types the key and drops back to
+// the ORIGIN tile (r t y / f g h / v b n) so every key always has the same
+// path -- held, the key repeats -- B steps back out, Start types a space and
+// drops back. The cursor keys ← → ↑ ↓ keep you in the tile, and holding A on
+// them repeats. Either level: a Select TAP asks for the menu, Select HELD on
+// its own closes the keyboard (§5.5).
 // ============================================================================
 
 #include "notes_model.h"
@@ -41,6 +42,10 @@
 // thumb's release between quick taps (so rapid backspacing isn't merged).
 // Any OTHER button pressed meanwhile ends the hold at once.
 #define NK_CHATTER_US      (40ULL * 1000ULL)
+// Select held on its own this long closes the keyboard (Peter, 2026-12-02).
+// The same 450 ms as Music's Select-hold (SELECT_HOLD_JUMP_MS), so the two
+// holds feel alike; well clear of a tap, which opens the menu.
+#define NK_SELECT_HOLD_US  (450ULL * 1000ULL)
 
 enum { NK_CHAR, NK_LEFT, NK_RIGHT, NK_UP, NK_DOWN, NK_ENTER, NK_SHIFT };
 typedef struct { uint8_t kind; char ch; } nk_key_t;
@@ -89,7 +94,8 @@ typedef struct {
     uint8_t    shift;                   // NK_SHIFT_*
     bool       veto;                    // Shift tapped OFF an auto-arm here: don't re-arm here
     uint32_t   veto_line, veto_caret;
-    bool       sel_chord;               // A was pressed while Select was held
+    bool       sel_spent;               // this Select press is neither a tap nor a hold any more
+    uint64_t   sel_us;                  // when Select went down
     uint8_t    rep;                     // hold-repeat: 0 none, 1 = B backspace, 2 = A on a cursor
                                         // key, 3 = A still held after typing a key
     uint64_t   rep_due;
@@ -107,6 +113,7 @@ typedef bool (*nk_apply_fn)(void *host, note_op_t op, uint32_t cp);
 #define NK_OUT_KB    0x01   // the tray changed: redraw it
 #define NK_OUT_TEXT  0x02   // the text or the caret changed: redraw the text
 #define NK_OUT_MENU  0x04   // Select was tapped: open the menu
+#define NK_OUT_HIDE  0x08   // Select was held on its own: close the keyboard
 
 // What a character key types right now.
 static uint32_t nk_key_cp(const nk_state_t *k, const nk_key_t *key) {
@@ -135,7 +142,7 @@ static void nk_reset(nk_state_t *k, const note_doc_t *d, const nk_input_t *live)
     memset(k, 0, sizeof(*k));
     nk_origin(k);
     k->prev = *live;                        // whatever is held now is not a fresh press
-    k->sel_chord = live->select;            // nor is a Select released later
+    k->sel_spent = live->select;            // nor is a Select released or held later
     nk_auto(k, d);
 }
 
@@ -153,10 +160,9 @@ static void nk_shift_tap(nk_state_t *k, const note_doc_t *d) {
     }
 }
 
-// The focused key, pressed. `stay` = Select+A (keep the focus on the key).
-// `repeating` = a held A firing again on a cursor key.
+// The focused key, pressed. `repeating` = a held A firing again on a cursor key.
 static int nk_press_key(nk_state_t *k, uint64_t now, const note_doc_t *d, nk_apply_fn apply, void *host,
-                        bool stay, bool repeating) {
+                        bool repeating) {
     const nk_key_t *key = nk_key_at(k->tr, k->tc, k->kr, k->kc);
     int out = NK_OUT_KB;
     switch (key->kind) {
@@ -165,26 +171,24 @@ static int nk_press_key(nk_state_t *k, uint64_t now, const note_doc_t *d, nk_app
         const uint32_t cp = (key->kind == NK_CHAR) ? nk_key_cp(k, key) : 0;
         if (cp ? apply(host, NOTE_OP_INSERT, cp) : apply(host, NOTE_OP_NEWLINE, 0)) out |= NK_OUT_TEXT;
         if (k->shift == NK_SHIFT_ONCE || k->shift == NK_SHIFT_AUTO) k->shift = NK_SHIFT_OFF;
-        if (!stay) {
-            // Hold A to repeat the key (§5.2). The focus still jumps back to the
-            // origin on the PRESS, so a tap is exactly as snappy as before; only
-            // A still held after NK_REPEAT_DELAY_US brings it back onto this key
-            // and repeats what it typed (the same character, even if Shift has
-            // since dropped). Any other button before then cancels it, so typing
-            // that rolls straight into the next D-pad press is untouched.
-            k->rep = 3;
-            k->rep_due = now + NK_REPEAT_DELAY_US;
-            k->rep_gap = false;
-            k->rep_live = false;
-            k->rep_cp = cp;
-            k->rep_tr = k->tr; k->rep_tc = k->tc; k->rep_kr = k->kr; k->rep_kc = k->kc;
-            nk_origin(k);
-        }
+        // Hold A to repeat the key (§5.2). The focus still jumps back to the
+        // origin on the PRESS, so a tap is exactly as snappy as before; only
+        // A still held after NK_REPEAT_DELAY_US brings it back onto this key
+        // and repeats what it typed (the same character, even if Shift has
+        // since dropped). Any other button before then cancels it, so typing
+        // that rolls straight into the next D-pad press is untouched.
+        k->rep = 3;
+        k->rep_due = now + NK_REPEAT_DELAY_US;
+        k->rep_gap = false;
+        k->rep_live = false;
+        k->rep_cp = cp;
+        k->rep_tr = k->tr; k->rep_tc = k->tc; k->rep_kr = k->kr; k->rep_kc = k->kc;
+        nk_origin(k);
         break;
     }
     case NK_SHIFT:
         nk_shift_tap(k, d);
-        if (!stay) nk_origin(k);
+        nk_origin(k);
         break;
     default: {                              // ← → ↑ ↓: stay in the tile, hold to repeat
         static const note_op_t ops[] = { [NK_LEFT] = NOTE_OP_LEFT, [NK_RIGHT] = NOTE_OP_RIGHT,
@@ -267,24 +271,28 @@ static int nk_step(nk_state_t *k, const nk_input_t *in, uint64_t now, const note
         if (k->rep && !k->rep_gap && now >= k->rep_due) {
             k->rep_due = now + (k->rep == 3 ? NK_REPEAT_TYPED_US : NK_REPEAT_US);
             if (k->rep == 1) out |= nk_backspace(k, d, apply, host);
-            else if (k->rep == 2) out |= nk_press_key(k, now, d, apply, host, true, true);
+            else if (k->rep == 2) out |= nk_press_key(k, now, d, apply, host, true);
             else out |= nk_repeat_typed(k, d, apply, host);
         }
     }
 
-    // Select: a TAP opens the menu, on release, unless A went in while it was
-    // held -- that was a Select+A chord (§5.5).
-    if (NK_PRESS(select)) k->sel_chord = false;
-    if (NK_RELEASE(select) && !k->sel_chord) out |= NK_OUT_MENU;
-    if (a_e && in->select) {
-        k->sel_chord = true;
-        k->rep = 0;
-        k->rep_gap = false;
-        k->rep_live = false;
-        if (k->in_key) out |= nk_press_key(k, now, d, apply, host, true, false);
-        k->prev = *in;
-        return out;
+    // Select (§5.5): a TAP opens the menu, on release. HELD on its own for
+    // NK_SELECT_HOLD_US it closes the keyboard -- at once, while still held,
+    // like Music's Select-hold -- and the release after that is nothing. Any
+    // other button held with it makes it neither (that button still does its
+    // own thing below). A Select already down when the keyboard came up is
+    // neither either (nk_reset).
+    if (NK_PRESS(select)) { k->sel_spent = false; k->sel_us = now; }
+    if (in->select && !k->sel_spent) {
+        if (in->a || in->b || in->up || in->down || in->left || in->right || in->start) {
+            k->sel_spent = true;
+        } else if (now - k->sel_us >= NK_SELECT_HOLD_US) {
+            k->sel_spent = true;
+            k->prev = *in;
+            return out | NK_OUT_HIDE;
+        }
     }
+    if (NK_RELEASE(select) && !k->sel_spent) out |= NK_OUT_MENU;
 
     if (!k->in_key) {
         if (up_e && k->tr > 0) { k->tr--; out |= NK_OUT_KB; }
@@ -312,7 +320,7 @@ static int nk_step(nk_state_t *k, const nk_input_t *in, uint64_t now, const note
         else if (down_e && k->kr < rows - 1) { k->kr++; out |= NK_OUT_KB; }
         else if (left_e && k->kc > 0) { k->kc--; out |= NK_OUT_KB; }
         else if (right_e && k->kc < 2) { k->kc++; out |= NK_OUT_KB; }
-        else if (a_e) out |= nk_press_key(k, now, d, apply, host, false, false);
+        else if (a_e) out |= nk_press_key(k, now, d, apply, host, false);
         else if (b_e) { k->in_key = false; k->rep = 0; k->rep_live = false; out |= NK_OUT_KB; }
         else if (start_e) {
             if (apply(host, NOTE_OP_INSERT, ' ')) out |= NK_OUT_TEXT;

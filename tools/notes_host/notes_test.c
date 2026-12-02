@@ -1041,7 +1041,7 @@ static int kb_seq(nk_state_t *k, note_doc_t *d, const char *seq) {
 static bool at_origin(const nk_state_t *k) { return !k->in_key && k->tr == NK_ORIGIN_TR && k->tc == NK_ORIGIN_TC; }
 
 static void test_keyboard(void) {
-    section("keyboard: tiles, origin rule, shift, chord, repeats");
+    section("keyboard: tiles, origin rule, shift, select tap/hold, repeats");
     note_doc_t d;
     nk_state_t k;
     nk_input_t none = kb_in(0);
@@ -1126,23 +1126,72 @@ static void test_keyboard(void) {
     kb_seq(&k, &d, "S");
     CHECK(k.shift == NK_SHIFT_AUTO);                 // a new sentence end re-arms
 
-    // Select tapped alone asks for the menu (on release); Select+A doesn't.
+    // Select tapped alone asks for the menu (on release).
     CHECK(kb_tap(&k, &d, 'E') & NK_OUT_MENU);
+    // There's no Select+A chord any more (Peter, 2026-12-02: hold A repeats a
+    // key, smoother): A with Select held is plain A -- in, type, back to the
+    // origin -- and the Select is then neither a tap (no menu) nor a hold.
     kb_seq(&k, &d, "A");                             // into the origin tile, on g
     {
         nk_input_t sel = kb_in('E'), sela = kb_in('E');
         sela.a = true;
         int out = nk_step(&k, &sel, s_now, &d, kb_apply, &d);  s_now += 20000;
-        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 20000;   // A while Select held
+        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 40000;   // A while Select held: G
+        CHECK(at_origin(&k));
+        out |= nk_step(&k, &sel, s_now, &d, kb_apply, &d);     s_now += 80000;
+        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 40000;   // in, on g
+        out |= nk_step(&k, &sel, s_now, &d, kb_apply, &d);     s_now += 80000;
+        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 40000;   // g
+        out |= nk_step(&k, &sel, s_now, &d, kb_apply, &d);     s_now += 600000;  // Select on, past the hold
         out |= nk_step(&k, &sel, s_now, &d, kb_apply, &d);     s_now += 20000;
-        out |= nk_step(&k, &sela, s_now, &d, kb_apply, &d);    s_now += 20000;   // and again
-        out |= nk_step(&k, &none, s_now, &d, kb_apply, &d);    s_now += 20000;   // release all
-        CHECK(!(out & NK_OUT_MENU));
-        CHECK(k.in_key && k.kr == 1 && k.kc == 1);   // stayed on the key
+        out |= nk_step(&k, &none, s_now, &d, kb_apply, &d);    s_now += 100000;  // release all
+        out |= nk_step(&k, &none, s_now, &d, kb_apply, &d);    s_now += 100000;
+        CHECK(!(out & (NK_OUT_MENU | NK_OUT_HIDE)));
     }
-    CHECK_STR(d.ln[2].s, "5m . g! Gg");              // first g auto-capital, the repeat not
-    kb_seq(&k, &d, "B");
+    CHECK_STR(d.ln[2].s, "5m . g! Gg");              // first g auto-capital, the second not
     CHECK(at_origin(&k));
+
+    // Select HELD on its own closes the keyboard: at 450 ms, while still held,
+    // once, and the release after it opens no menu.
+    {
+        nk_input_t sel = kb_in('E');
+        const uint32_t len0 = d.ln[2].len;
+        int out = nk_step(&k, &sel, s_now, &d, kb_apply, &d);
+        out |= nk_step(&k, &sel, s_now + 449000, &d, kb_apply, &d);
+        CHECK(!(out & (NK_OUT_MENU | NK_OUT_HIDE)));
+        CHECK(nk_step(&k, &sel, s_now + 450000, &d, kb_apply, &d) & NK_OUT_HIDE);
+        out = nk_step(&k, &sel, s_now + 900000, &d, kb_apply, &d);
+        out |= nk_step(&k, &none, s_now + 950000, &d, kb_apply, &d);
+        CHECK(!(out & (NK_OUT_MENU | NK_OUT_HIDE)));
+        CHECK(d.ln[2].len == len0 && at_origin(&k));
+        s_now += 1000000;
+    }
+    // ...but not with another button joining in (Down here, which does nothing
+    // on the bottom tile row) -- and that Select's release is no tap either.
+    {
+        nk_input_t sel = kb_in('E'), seld = kb_in('E');
+        seld.down = true;
+        int out = nk_step(&k, &sel, s_now, &d, kb_apply, &d);
+        out |= nk_step(&k, &seld, s_now + 100000, &d, kb_apply, &d);
+        out |= nk_step(&k, &sel, s_now + 200000, &d, kb_apply, &d);
+        out |= nk_step(&k, &sel, s_now + 800000, &d, kb_apply, &d);
+        out |= nk_step(&k, &none, s_now + 850000, &d, kb_apply, &d);
+        CHECK(!(out & (NK_OUT_MENU | NK_OUT_HIDE)));
+        s_now += 1000000;
+    }
+    // ...nor with Select already down when the keyboard came up.
+    {
+        nk_input_t sel = kb_in('E');
+        nk_state_t k2;
+        nk_reset(&k2, &d, &sel);
+        int out = nk_step(&k2, &sel, s_now, &d, kb_apply, &d);
+        out |= nk_step(&k2, &sel, s_now + 1000000, &d, kb_apply, &d);
+        out |= nk_step(&k2, &none, s_now + 1050000, &d, kb_apply, &d);
+        CHECK(!(out & (NK_OUT_MENU | NK_OUT_HIDE)));
+        s_now += 1100000;
+    }
+    // A Select tap after all that still asks for the menu.
+    CHECK(kb_tap(&k, &d, 'E') & NK_OUT_MENU);
 
     // Holding B repeats backspace: one at once, then after 400 ms, then every 150 ms.
     {
