@@ -18,9 +18,9 @@ as I drew".
 | 0: design, icon, mockups | **DONE 2026-12-01** | This doc, revised with Peter's answers. `images/notes.png` from `tools/gen_notes_icon.py` (revised once: no margin line, shorter pad). Pixel-exact mockups from `tools/mockup_notes.py` → `docs/notes-app/`. |
 | 1: launcher slot + empty app | **BUILT 2026-12-01, not HW-tested** | `APP_NOTES = 4`, icon embedded, `main.c` dispatch, Hide Apps row, `/notes` on fresh cards. `notes_app.h` opens to the empty chrome (top bar, white pane, bottom bar); B, the power switch and low battery exit home. Firmware builds clean. |
 | 2: storage + note model, host-tested | **DONE 2026-12-01 (host)** | `notes_model.h` + `notes_fs.h`; `tools/notes_host/run_tests.sh` passes 337 checks under ASan + UBSan against the real FatFs on a RAM disk. Two planted bugs were both caught. Nothing in it has run on the device yet. |
-| 3: picker | **BUILT 2026-12-01; used in the phase 5 HW runs, no full pass yet** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Hints are `Select: Menu` / `Start: Sort` (§3.3). Select (the item menu) is phase 6. |
+| 3: picker | **BUILT 2026-12-01; used in the phase 5 HW runs, no full pass yet** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out (the top bar always reads `Pico Pal`, §3.1), and the Note/Folder chooser on `+`. Hints are `Select: Menu` / `Start: Sort` (§3.3). Select (the item menu) is phase 6. |
 | 4: editor (line select, date edit) | **BUILT 2026-12-01; used in the phase 5 HW runs, no full pass yet** | §4 in `notes_app.h`. Covers A on a note, Note in the chooser, the faux-bold title, grey `@` date, word-wrapped lines (LVGL's own breaker), the yellow highlight, scrolling and paging, the date editor, and saving (B, Start in date edit, 30 s autosave, power switch / low battery). A blank new note is discarded. Select in line select is phase 6. |
-| 5: on-screen keyboard | **BUILT 2026-12-01, 2 HW runs** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs Select+A, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard` closes it. HW run 1: "works surprisingly well"; the tray's white frame removed, bottom pad raised. HW run 2: hold-repeat on the cursor keys works (the chatter fix, §5.4); hold A on a typed key added (§5.2). |
+| 5: on-screen keyboard | **BUILT 2026-12-01, 2 HW runs** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs hold, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard`, or Select held, closes it. HW run 1: "works surprisingly well"; the tray's white frame removed, bottom pad raised. HW run 2: hold-repeat on the cursor keys works (the chatter fix, §5.4); hold A on a typed key added (§5.2). |
 | audit 2026-12-02 | **fixed, not HW-tested** | Before phase 6. (1) **Low battery** used to park straight from the poll, with the watchdog armed and nothing saved: the watchdog rebooted out of the park and up to 30 s of typing was lost. It now runs gameplay's sequence (§2.4). (2) ⏎ on an empty new-folder name made a folder called `Untitled`; it now does nothing (§3.5). (3) After `Hide Keyboard` (or a join), the editor could stay scrolled with blank rows under the note's end; the view is now held to the note (§4.2). |
 | 6: menu, delete/move, hardware pass | **BUILT 2026-12-02, not HW-tested** | §6, as built in §6.1. The item menus in the picker and the editor: Rename (the naming flow on the folder's own card), Archive / Unarchive, Move to Folder (a sub-page of target folders in tree order), Delete (asked first; a folder that isn't empty is asked twice, with deep counts). Also from the audit's decisions: the night profile ticks inside Notes (§7), and Select does nothing on the Archive's own card. New fs helpers are host-tested (431 checks). **Left for the hardware pass:** the idle decision (Decisions, open) and Peter's OK on the new wording. |
 | 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
@@ -207,13 +207,10 @@ Mockups 1 to 6.
 
 The standard ROM-picker chrome: `create_top_bar()` (time/battery with the
 step-count fade, same as the ROM picker) and `create_bottom_bar()`. The top
-bar's left label reads **`Pico Pal` at `/notes` and the folder's name inside a
-folder** (mockup 5), as `LV_LABEL_LONG_DOT` so a long name can't run into the
-clock. The name's width is worked out at run time (`nu_fit_title`): it gets
-what the clock leaves, measured against the widest of the clock, the step
-count and the live label (which can carry a BT glyph), and it's re-measured on
-every clock refresh. That's about 54 px against `7:52PM  50%`, and less when
-the clock reads `12:52PM  100%+`.
+bar's left label **always reads `Pico Pal`**: at `/notes`, inside a folder and
+in a note, as in every other app. (Peter, 2026-12-02: it used to show the
+folder's name inside a folder, mockup 5, and kept it in the editor; he didn't
+like seeing it. The run-time width fit, `nu_fit_title`, went with it.)
 
 The body is the ROM list's **9 rows** (row = 11 px, the `UI_FONT_10` line
 height, starting at y = 22), split the way Peter drew it:
@@ -502,7 +499,6 @@ Geometry, all exact:
 |---|---|
 | D-pad | move between the tile's keys, **clamped at the tile edge** |
 | A | type the key, then back to tile select **on the origin tile**, at once, on the press. **Hold A and the key repeats:** after 0.4 s the focus goes back onto it and it repeats every 250 ms (the same character it first typed; 150 ms was "a bit too fast"); letting go returns to the origin. Any other button within the 0.4 s cancels the repeat, so typing that rolls into the next press is unaffected (Peter asked, 2026-12-01) |
-| Select + A | type the key and **stay** on it, for repeats (`ll`, `!!!`). In tile select a Select+A does nothing, but it still counts as a chord, so no menu opens |
 | B | back to tile select without typing |
 | Start | space, then back to tile select on the origin tile |
 
@@ -561,15 +557,27 @@ over-pressing is harmless.
     works.
 - **⏎, ↑, ↓:** see §4.3.
 
-### 5.5 Select: tap vs chord
+### 5.5 Select: tap vs hold
 
-Select opens the menu **on release**, and only if A wasn't pressed while it was
-held. If A was pressed, that was a Select+A chord, and the release does nothing.
+- **Tap:** Select opens the menu **on release**.
+- **Hold on its own for 0.45 s:** the keyboard closes at once, while Select is
+  still held, the same as the menu's `Hide Keyboard`; letting go afterwards
+  does nothing. 0.45 s is Music's Select-hold (`SELECT_HOLD_JUMP_MS`), so the
+  two feel alike. (Peter, 2026-12-02.) While naming a folder, Select does
+  nothing, held or tapped (3.5).
+- **Any other button held with Select** makes it neither: no menu on release,
+  no hide. That button does what it always does.
+- A Select already down when the keyboard comes up (or when a menu closes)
+  counts as neither.
+- **The Select+A chord is gone** (Peter, 2026-12-02). It typed a key and stayed
+  on it, for `ll` or `!!!`; holding A on the key (5.2) does that more smoothly.
+  A with Select held is now just A.
 
 ### 5.6 Closing the keyboard
 
-B is backspace in tile select, so closing goes through the menu: **Select →
-`Hide Keyboard`, the first row** (Select, then A). That returns to line select
+B is backspace in tile select, so closing goes through Select: **hold it**
+(5.5), or tap it for the menu, where **`Hide Keyboard` is the first row**
+(Select, then A). That returns to line select
 on the same line. Leaving the note (B in line select) saves.
 
 - The menu uses the shared menu look (`draw_options_list`, the yellow accent,
@@ -715,7 +723,7 @@ The hints are the existing menus' `A: Select` / `B: Back` (mockup 6).
   - the picker list and both sorts
 - **`notes_kb.h`** is the keyboard's logic, also pure C: tiles, the origin
   rule, clamping, the Shift states, auto-capitals with the veto, Select tap vs
-  Select+A, and the B / A hold repeats. The caller passes in button levels and
+  Select held, and the B / A hold repeats. The caller passes in button levels and
   the time; every effect goes out through one `apply()` callback, so the
   editor and the folder-name field each decide what an op means. The test
   plays Peter's "P = Right, Right, A, Left, Up, A" and the rest key by key.
@@ -767,7 +775,8 @@ Peter's answers to the first draft, all folded into the sections above:
 6. **Selected line:** yellow highlighter `0xFFE45C`.
 7. **Picker:**
    - Folders show an item count.
-   - The top bar shows the folder name inside a folder.
+   - The top bar always reads `Pico Pal`, inside folders and notes too
+     (changed 2026-12-02; it used to show the folder name).
    - **Start = sort** and **Select = item menu** (swapped from the pages),
      hinted **`Select: Menu` (left) / `Start: Sort` (right)**, in the
      buttons' physical order. The first wording, `Start: Sort Date`, didn't fit
