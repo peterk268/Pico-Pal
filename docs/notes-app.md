@@ -22,7 +22,7 @@ as I drew".
 | 4: editor (line select, date edit) | **BUILT 2026-12-01; used in the phase 5 HW runs, no full pass yet** | §4 in `notes_app.h`. Covers A on a note, Note in the chooser, the faux-bold title, grey `@` date, word-wrapped lines (LVGL's own breaker), the yellow highlight, scrolling and paging, the date editor, and saving (B, Start in date edit, 30 s autosave, power switch / low battery). A blank new note is discarded. Select in line select is phase 6. |
 | 5: on-screen keyboard | **BUILT 2026-12-01, 2 HW runs** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs Select+A, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard` closes it. HW run 1: "works surprisingly well"; the tray's white frame removed, bottom pad raised. HW run 2: hold-repeat on the cursor keys works (the chatter fix, §5.4); hold A on a typed key added (§5.2). |
 | audit 2026-12-02 | **fixed, not HW-tested** | Before phase 6. (1) **Low battery** used to park straight from the poll, with the watchdog armed and nothing saved: the watchdog rebooted out of the park and up to 30 s of typing was lost. It now runs gameplay's sequence (§2.4). (2) ⏎ on an empty new-folder name made a folder called `Untitled`; it now does nothing (§3.5). (3) After `Hide Keyboard` (or a join), the editor could stay scrolled with blank rows under the note's end; the view is now held to the note (§4.2). |
-| 6: menu, delete/move, hardware pass | not started | §6, including its building notes. |
+| 6: menu, delete/move, hardware pass | **BUILT 2026-12-02, not HW-tested** | §6, as built in §6.1. The item menus in the picker and the editor: Rename (the naming flow on the folder's own card), Archive / Unarchive, Move to Folder (a sub-page of target folders in tree order), Delete (asked first; a folder that isn't empty is asked twice, with deep counts). Also from the audit's decisions: the night profile ticks inside Notes (§7), and Select does nothing on the Archive's own card. New fs helpers are host-tested (431 checks). **Left for the hardware pass:** the idle decision (Decisions, open) and Peter's OK on the new wording. |
 | 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
 
 Keep this table current as phases land, and record anything found on the device.
@@ -598,44 +598,75 @@ The hints are the existing menus' `A: Select` / `B: Back` (mockup 6).
 |---|---|
 | Picker, Select on a note | `Archive` (`Unarchive` inside Archive), `Move to Folder ->`, `Delete` |
 | Picker, Select on a folder | `Rename`, `Archive` (`Unarchive`), `Move to Folder ->`, `Delete` |
+| Picker, Select on the `+` cell or the Archive's own card | nothing, and `Select: Menu` is hidden (Decisions, 2026-12-02) |
 | Editor, Select | `Hide Keyboard` (only while it's up), `Archive Note` (`Unarchive Note` inside Archive), `Move to Folder ->`, `Delete Note` |
 
-Rename reuses the folder-naming flow from 3.5, on the selected card.
+- **`Move to Folder ->`** is left out when there's nowhere to move to (a root
+  with no folders but the Archive).
+- **A new note nobody has typed into** isn't on the card and won't be, so the
+  editor's menu offers only `Delete Note` (and `Hide Keyboard`). That drops the
+  note without asking, since there's nothing to lose.
+- **Select** opens the menu on a press in the picker and in line select; while
+  typing it's a Select tap, on release (§5.5).
 
-- **Delete** asks first (A: Delete / B: Cancel).
-- **Move** lists the folders, plus `/notes` itself.
-- Deleting a folder needs it to be empty, or a second confirmation that names
-  how many notes go with it.
+### 6.1 As built (2026-12-02, not HW-tested)
 
-### 6.1 Building notes (from the 2026-12-02 audit)
+- **Delete asks first.** The body shows two centred rows at y = 40 (the middle
+  of the 9-row body):
+  - the question in black: `Delete this note?` / `Delete this folder?`
+  - the item's title in grey, marqueed when it's long
 
-Traps the phase 6 code has to handle; none of them is a bug yet.
-
-- **The folder on screen can disappear.** Delete, Move and Unarchive inside
-  `Archive` prune the folders they empty, up to `Archive` itself
-  (`nfs_prune_archive`), and that can include the folder being shown. Re-list
-  the nearest folder that still exists, not the current one.
-- **Count deep for the delete confirmation.** A folder card's `4 notes` counts
-  only the notes directly inside (`nfs_visible_count`), but delete removes
-  everything below (`nfs_delete_node`). Name the deep count
-  (`nfs_count_notes_deep`).
-- **The Archive card itself.** `notes_fs` already refuses to rename, archive
-  or move it, but `notes_fs_delete` would wipe the whole archive. See the open
-  question under Decisions.
-- **Picker gotchas:**
-  - `nu_open_dir` frees the list before it reads `keep`: pass a copied name,
-    never one from the list.
-  - `nu_menu_run` leaves its own hints up and the page dots hidden, so the
-    picker must re-render after it.
-  - Rename reuses the naming flow, but that flow only draws on the `+` card
-    today.
+  The bar reads **`A: Delete` / `B: Cancel`** (47 + 46 px). Cancel goes back
+  to where you were.
+- **A folder that isn't empty is asked a second time,** naming what goes with
+  it:
+  - `Delete 12 notes too?` or `Delete 3 files too?`, or both:
+    `Delete 12 notes + 3 files?` (143 px at 999 + 999, inside the 150)
+  - The counts are deep (`notes_fs_count_contents`), because delete removes
+    everything below, while a folder card's `4 notes` only counts the notes
+    directly inside. "Files" are anything else a computer put there, such as
+    pictures.
+  - Dot-files (`.DS_Store`) and empty subfolders don't count: a folder holding
+    only those is asked once.
+- **`Move to Folder ->`** is a menu page (`notes_fs_move_targets`), with B
+  stepping back to the item menu like every `... ->` page:
+  - It lists `/notes` first, then every folder in tree order: case-insensitive,
+    with a folder's subfolders before its next sibling (`Life`,
+    `Life/Recipes`, `Life (2)`).
+  - It leaves out the Archive and everything in it, the folder the item is
+    already in, and, for a folder, the folder itself and everything below it.
+  - A `#` in a folder name is doubled for the row, because the menu list draws
+    with LVGL recolor on, where a single `#` starts a colour command.
+- **Rename** reuses the 3.5 naming flow, on the folder's own card:
+  - The renamed card leads the body for the duration, because the keyboard
+    covers the page's third card.
+  - The field starts as the folder's current name, caret at the end.
+  - ⏎ renames (an empty name does nothing), and B on an empty name cancels:
+    hold B to clear the name, then tap B.
+  - A clash takes ` (2)`, and at `/notes` the name `Archive` is reserved
+    (`notes_fs_rename_folder`).
 - **From the editor:**
-  - Archive and Move save first.
-  - Delete on a new note that was never saved just discards it.
-  - The menu's power-off return (-2) must still go through
-    `notes_lights_down` → save → `notes_power_off`.
-- **Move targets:** leave out `Archive` (it has its own action) and the moved
-  folder's own subtree (`notes_fs_move` refuses that anyway).
+  - Archive and Move save the note first.
+  - Archive, Move and Delete then close the editor, back to the list with the
+    cursor on the row the note had.
+  - A switch-off or low battery inside any of these screens still runs lights
+    down → save → power off.
+- **After any change** the list is re-read with the cursor on the row the item
+  had, so the next item takes it.
+  - When a change inside the Archive prunes away the folder on screen,
+    `notes_fs_existing_dir` backs up to the nearest folder still there.
+  - The cursor then lands on the item, if it came out there (an unarchive to
+    `/notes`), or else on the `+` cell.
+- **Failures** take the whole bar:
+  - In the picker, `Archive failed`, `Unarchive failed`, `Move failed`,
+    `Delete failed` or `Rename failed` (up to 79 px; it won't fit beside
+    `Start: Sort`, so that hint is blanked).
+  - In the editor the same messages sit beside `B: Back`. A save that fails
+    first reads `Save failed`.
+- **Stack:** the item menu's strings and the editor's Move buffers are on the
+  heap, and the picker's helpers are `noinline`. Inlined, they had put
+  `run_notes_app`'s frame at 2968 B for the whole session; it's 432 B now, and
+  the deepest Notes chain is about 3.5 KB of the 8 KB stack.
 
 ---
 
@@ -660,9 +691,12 @@ Traps the phase 6 code has to handle; none of them is a bug yet.
   RAM is donated). Nothing big in `.bss`.
 - **Power:** power held and the watchdog armed for the whole session, like
   every app. Switch-off and low battery save first (§2.4).
-  `night_profile_tick()` in the loop: **not built** (see Decisions, open).
+  `night_profile_tick(true)` runs on the battery tick (`nu_poll_system`), as
+  in `main.c`, so day/night brightness switches while Notes is open (built
+  2026-12-02).
 - **Idle:** follow the system idle check-in. Saving comes before any sleep.
-  **Not built**: Notes never sleeps or dims today (see Decisions, open).
+  **Not built**: Notes never sleeps or dims today. To be decided in the
+  phase 6 hardware pass (see Decisions, open).
 
 ---
 
@@ -686,7 +720,11 @@ Traps the phase 6 code has to handle; none of them is a bug yet.
   editor and the folder-name field each decide what an op means. The test
   plays Peter's "P = Right, Right, A, Left, Up, A" and the rest key by key.
 - **`notes_fs.h`** is the FatFs layer: list, read, crash-safe save, recovery,
-  folders, move, delete, archive/unarchive with merge, and the sort pref.
+  folders, move, delete, archive/unarchive with merge, and the sort pref. It
+  also holds the item menu's helpers (§6.1), all tested:
+  - the Move list, with its tree order and every exclusion
+  - the deep counts for the Delete question
+  - backing up from a folder the Archive pruned away
 - **The test** compiles both against the firmware's own FatFs (project
   `ffconf.h` and the vendored creation-date delta) on a 16 MB RAM disk, with
   ASan + UBSan. Beyond the per-rule checks it runs:
@@ -746,18 +784,26 @@ shorter.
 
 New questions found while building go here, with a proposal each.
 
-### Open (found in the 2026-12-02 audit)
+### Decided 2026-12-02 (from the audit; Peter: "go with your suggestions")
 
-1. **Day/night brightness inside Notes.** `night_profile_tick()` isn't
-   called, so the profile doesn't switch while Notes is open. Photos doesn't
-   call it either, and Steps only on waking from its sleep; games and Music
-   tick it. *Proposal:* call it
-   on the battery tick, the way `main.c` does. Late-night journaling is a
-   real use.
-2. **Idle in Notes.** Notes never sleeps or dims, so a note left open keeps
+1. **Day/night brightness inside Notes:** `night_profile_tick(true)` on the
+   battery tick, the way `main.c` does it. Late-night journaling is a real
+   use. Built (§7).
+2. **Select on the Archive card:** does nothing, and `Select: Menu` is
+   hidden, as on `+`. Rename, Archive and Move don't apply to it, and Delete
+   would wipe the whole archive. Built (§6).
+
+### Open
+
+1. **Idle in Notes.** Notes never sleeps or dims, so a note left open keeps
    the screen on until the battery dies (the autosave keeps the text safe).
-   *Proposal:* decide in the phase 6 hardware pass. The cheapest version is
-   the Music always-on dim-on-idle; a sleep would save first.
-3. **Select on the Archive card.** Rename, Archive and Move don't apply to
-   it, and Delete would wipe the whole archive. *Proposal:* Select does
-   nothing there, and `Select: Menu` is hidden, as on `+`.
+   *Proposal (accepted for now):* decide in the phase 6 hardware pass. The
+   cheapest version is the Music always-on dim-on-idle; a sleep would save
+   first.
+2. **Phase 6 wording, mine, for Peter to approve on the device:**
+   - the Delete questions `Delete this note?` / `Delete this folder?` /
+     `Delete 12 notes too?`
+   - `/notes` as the Move list's top row
+   - the `... failed` messages
+
+   All are measured to fit; none is in a mockup yet.
