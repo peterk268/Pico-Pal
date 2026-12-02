@@ -279,6 +279,20 @@ static bool g_save_to_sleep_backup = false;
 static bool g_sleep_backup_sav = false;
 static bool g_sleep_backup_sta = false;
 
+/* The rest of what a switch-off while PLAYING leaves: the picker's frame and
+ * the resume pointer (+ its tilt) on that game. Sleep moves neither -- Exit w/o
+ * Save must find them as they were -- so the nap writes them beside the real
+ * ones too:
+ *   <dir>/last_exit.rgb565        -> <dir>/sleep_exit.rgb565
+ *   system.bin's resume pointer   -> SLEEP_NAP_MARK_PATH (tilt byte + ROM name)
+ * The mark goes down LAST, so it means the nap's files are all on the card.
+ * The discard deletes both. A mark still there at boot is a nap the session
+ * never came back from (switched off asleep): sleep_nap_adopt() makes it the
+ * resume game, and sleep_backup_promote() moves its frame with its state. */
+#define ROM_SELECTOR_BG_NAME "last_exit.rgb565"
+#define SLEEP_EXIT_BG_NAME   "sleep_exit.rgb565"
+#define SLEEP_NAP_MARK_PATH  SETTINGS_DIR "/sleep_nap.bin"
+
 int build_save_path(const char *rom_filename, save_type_t type, int slot, char *out_path, size_t out_path_size) {
     static char folder[256];
     static char folder_name[256];
@@ -969,12 +983,36 @@ static void sleep_backup_discard(bool sav, bool sta, bool hold_sd_busy) {
         if (sta && build_save_path_from_flash(SAVE_STATE, path, PATH_MAX_LEN, 0) == 0)
             printf("I sleep backup %s: %s\n", path, f_unlink(path) == FR_OK ? "deleted" : "not there");
         g_save_to_sleep_backup = false;
+        if (sta) {
+            // The nap's frame and mark go with its state (SLEEP_NAP_MARK_PATH).
+            snprintf(path, PATH_MAX_LEN, "%s/%s", emu_dir(), SLEEP_EXIT_BG_NAME);
+            f_unlink(path);
+            f_unlink(SLEEP_NAP_MARK_PATH);
+        }
         f_unmount(pSD->pcName);
     }
     free(path);
     if (sav) g_sleep_backup_sav = false;
     if (sta) g_sleep_backup_sta = false;
     if (!hold_sd_busy) start_lcd(false, false);
+}
+
+// <dir>/sleep_exit.rgb565 -> <dir>/last_exit.rgb565, in the current system's
+// folder. Both buffers PATH_MAX_LEN. A wrong-sized one was cut short: dropped.
+static void sleep_frame_promote(char *from, char *to) {
+    static FILINFO fi;
+    watchdog_update();
+    snprintf(from, PATH_MAX_LEN, "%s/%s", emu_dir(), SLEEP_EXIT_BG_NAME);
+    snprintf(to, PATH_MAX_LEN, "%s/%s", emu_dir(), ROM_SELECTOR_BG_NAME);
+    if (f_stat(from, &fi) != FR_OK) return;   // none, or already promoted
+    if (fi.fsize != (FSIZE_t)EMU_FB_W * EMU_FB_H * sizeof(uint16_t)) {
+        f_unlink(from);
+        return;
+    }
+    f_unlink(to);
+    const FRESULT fr = f_rename(from, to);
+    printf("%s sleep frame promoted: %s -> %s (%s)\n",
+           fr == FR_OK ? "I" : "E", from, to, FRESULT_str(fr));
 }
 
 /* A sleep backup still on the card means the session that wrote it never came
@@ -993,8 +1031,11 @@ static void sleep_backup_promote(const char *rom_filename) {
     char *from = (char *)malloc(2 * PATH_MAX_LEN);
     if (!from) return;
     char *to = from + PATH_MAX_LEN;
+    bool sta_promoted = false;
 
     for (int i = 0; i < 2; i++) {
+        // Each pass is several card ops; at boot the watchdog is 750 ms.
+        watchdog_update();
         const save_type_t t = i ? SAVE_STATE : SAVE_BATTERY;
         g_save_to_sleep_backup = true;
         const int r1 = build_save_path(rom_filename, t, 0, from, PATH_MAX_LEN);
@@ -1012,7 +1053,13 @@ static void sleep_backup_promote(const char *rom_filename) {
         const FRESULT fr = f_rename(from, to);
         printf("%s sleep backup promoted: %s -> %s (%s)\n",
                fr == FR_OK ? "I" : "E", from, to, FRESULT_str(fr));
+        if (fr == FR_OK && t == SAVE_STATE) sta_promoted = true;
     }
+
+    // The nap's picker frame goes with its state -- for the resume game only:
+    // the picker shows the frame Start = Resume jumps to.
+    if (sta_promoted && last_filename_raw && strcmp(rom_filename, last_filename_raw) == 0)
+        sleep_frame_promote(from, to);
     free(from);
 }
 
@@ -2515,8 +2562,8 @@ cleanup:
 // always shows the most recent paused frame (matches the
 // Start = resume behavior).
 // ------------------------------------------------------------
-// Lives in the system's own folder: <dir>/last_exit.rgb565 (emu_core.h).
-#define ROM_SELECTOR_BG_NAME "last_exit.rgb565"
+// Lives in the system's own folder: <dir>/last_exit.rgb565 (emu_core.h), or
+// <dir>/sleep_exit.rgb565 for a nap (ROM_SELECTOR_BG_NAME, near the top).
 
 // The backdrop is always 160x144. A wider frame (Master System) is scaled down
 // to the full width at its own aspect (256x192 -> 160x120) and letterboxed.
@@ -2542,7 +2589,8 @@ bool write_last_exit_screen_rgb565(bool hold_sd_busy) {
         if (!hold_sd_busy) start_lcd(false, false);
         return false;
     }
-    snprintf(path, PATH_MAX_LEN, "%s/%s/%s", pSD->pcName, emu_dir(), ROM_SELECTOR_BG_NAME);
+    snprintf(path, PATH_MAX_LEN, "%s/%s/%s", pSD->pcName, emu_dir(),
+             g_save_to_sleep_backup ? SLEEP_EXIT_BG_NAME : ROM_SELECTOR_BG_NAME);
 
     // Output geometry: full width, height at the source's aspect, centred.
     int out_h = (src_h * EMU_FB_W) / src_w;
@@ -3333,6 +3381,15 @@ bool GAME_RAM_FUNC(load_cart_rom_file)(const char *filename, bool hold_sd_busy) 
         const bool ok = false;
 #endif
         f_close(&fil);
+        if (ok) {
+            // The same "set in stone" as every other system (below): a nap the
+            // last session never came back from (switched off asleep, crash,
+            // dead battery) left sleep.sav/sleep.sta, and they become the real
+            // save before the session reads one. The save paths need GBA's
+            // folder, hence g_emu_sys first.
+            g_emu_sys = EMU_SYS_GBA;
+            sleep_backup_promote(filename);
+        }
         f_unmount(pSD->pcName);
         if (!ok) {
             g_rom_load_why = why;
@@ -7876,6 +7933,135 @@ void save_system_settings_if_changed(uint16_t lcd_brightness, uint16_t button_br
                              hold_sd_busy);
         g_saved_settings = current;
     }
+}
+
+// The nap's mark (SLEEP_NAP_MARK_PATH, near the top): the game and its tilt,
+// what in_game_save_auto_state would have put in the resume pointer. Written
+// last by sleep's save, panel already down (hold_sd_busy contract).
+static void sleep_nap_mark_write(bool hold_sd_busy) {
+    shutdown_lcd(false, false);
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (active_rom_filename && active_rom_filename[0] &&
+        f_mount(&pSD->fatfs, pSD->pcName, 1) == FR_OK) {
+        FIL fil;
+        if (ensure_settings_dir() &&
+            f_open(&fil, SLEEP_NAP_MARK_PATH, FA_CREATE_ALWAYS | FA_WRITE) == FR_OK) {
+            const uint8_t tilt = g_tilt_dpad;
+            const UINT n = (UINT)strnlen(active_rom_filename, FILENAME_MAX_LEN - 1) + 1;   // with its NUL
+            UINT bw1 = 0, bw2 = 0;
+            f_write(&fil, &tilt, 1, &bw1);
+            f_write(&fil, active_rom_filename, n, &bw2);
+            f_close(&fil);
+            printf("%s sleep mark: %s\n", bw1 + bw2 == n + 1 ? "I" : "E", active_rom_filename);
+        }
+        f_unmount(pSD->pcName);
+    }
+    if (!hold_sd_busy) start_lcd(false, false);
+}
+
+// Boot, right after read_system_settings(): a nap mark still on the card is a
+// nap the session never came back from. Leave the card as a switch-off while
+// playing would have: the game's backups promoted (with its picker frame) and
+// the resume pointer + tilt on it -- written to system.bin NOW, since a later
+// power-off from some apps never writes it. Only for a game that then has a
+// state0.sta: Start = Resume always lands on one. system.bin is patched in
+// place (pointer + idle_flags only): save_system_settings() needs the panel
+// and core1, neither up yet. No LCD calls here.
+//
+// The boot watchdog is 750 ms and this is ~30 card ops, so it pets the dog
+// between steps (2026-12-02: unpetted, it rebooted mid-way, twice). Every step
+// is safe to run again, so the mark goes LAST: a boot cut short part way does
+// the rest next time. Except when this very step hung or faulted last boot --
+// then the mark is dropped unread, so a card that hangs here can't boot-loop.
+static void sleep_nap_adopt(bool settings_ok) {
+    if (!last_filename_raw) return;
+    sd_card_t *pSD = sd_get_by_num(0);
+    if (f_mount(&pSD->fatfs, pSD->pcName, 1) != FR_OK) return;
+
+    FIL fil;
+    if (f_open(&fil, SLEEP_NAP_MARK_PATH, FA_READ) != FR_OK) {   // the normal case: none
+        f_unmount(pSD->pcName);
+        return;
+    }
+    static uint8_t mark[1 + FILENAME_MAX_LEN];
+    UINT br = 0;
+    if (f_read(&fil, mark, sizeof(mark), &br) != FR_OK) br = 0;
+    f_close(&fil);
+    watchdog_update();
+
+    const char *rom = (const char *)mark + 1;
+    const bool retried_badly = g_boot_prev.stage == BS_SLEEP_NAP &&
+                               (g_boot_prev.kind == BOOT_PREV_HANG || g_boot_prev.kind == BOOT_PREV_FAULT);
+    if (retried_badly || br < 2 || !memchr(rom, 0, br - 1) || !rom[0]) {
+        f_unlink(SLEEP_NAP_MARK_PATH);
+        printf("W sleep mark %s -- dropped\n", retried_badly ? "hung last boot" : "unreadable");
+        f_unmount(pSD->pcName);
+        return;
+    }
+
+    const emu_sys_t prev_sys = g_emu_sys;
+    char *prev = (char *)malloc(FILENAME_MAX_LEN + 2 * PATH_MAX_LEN);
+    if (!prev) {
+        f_unmount(pSD->pcName);
+        return;
+    }
+    char *path = prev + FILENAME_MAX_LEN;
+    char *path2 = path + PATH_MAX_LEN;
+    memcpy(prev, last_filename_raw, FILENAME_MAX_LEN);
+
+    // The pointer first: the promote moves the frame only for the resume game.
+    strncpy(last_filename_raw, rom, FILENAME_MAX_LEN - 1);
+    last_filename_raw[FILENAME_MAX_LEN - 1] = '\0';
+    g_emu_sys = emu_sys_from_path(last_filename_raw);
+    sleep_backup_promote(last_filename_raw);
+    watchdog_update();
+
+    static FILINFO st;
+    const bool has_state = build_save_path(last_filename_raw, SAVE_STATE, 0, path, PATH_MAX_LEN) == 0 &&
+                           f_stat(path, &st) == FR_OK && st.fsize > 0;
+    watchdog_update();
+    if (!has_state) {
+        memcpy(last_filename_raw, prev, FILENAME_MAX_LEN);
+        printf("W sleep mark %s: no state0.sta -- resume pointer left alone\n", rom);
+    } else {
+        // A boot cut short after the state's rename but before the frame's
+        // leaves the frame behind: the promote above no longer sees the state
+        // move, so finish it here (a no-op when it already went).
+        sleep_frame_promote(path, path2);
+
+        const uint8_t tilt = mark[0];
+        g_resume_tilt = (tilt == TILT_OFF || tilt == TILT_STEER || tilt == TILT_STEER_UD) ? tilt : TILT_OFF;
+        const uint8_t tilt_bits = (uint8_t)((g_resume_tilt != TILT_OFF ? SETTINGS_TILT_RESUME : 0) |
+                                            (g_resume_tilt == TILT_STEER_UD ? SETTINGS_TILT_RESUME_UD : 0));
+        bool persisted = false;
+        watchdog_update();
+        if (settings_ok && f_open(&fil, SYSTEM_FILE_PATH, FA_READ | FA_WRITE) == FR_OK) {
+            const FSIZE_t size = f_size(&fil);
+            UINT bw = 0;
+            const FSIZE_t name_at = offsetof(system_settings_t, last_filename_raw);
+            const FSIZE_t flags_at = offsetof(system_settings_t, idle_flags);
+            if (size >= name_at + FILENAME_MAX_LEN && f_lseek(&fil, name_at) == FR_OK &&
+                f_write(&fil, last_filename_raw, FILENAME_MAX_LEN, &bw) == FR_OK && bw == FILENAME_MAX_LEN) {
+                memcpy(g_saved_settings.last_filename_raw, last_filename_raw, FILENAME_MAX_LEN);
+                persisted = true;
+                // The tilt bits only where the file has the byte (a short legacy
+                // file got its flags defaulted on read).
+                uint8_t flags = (uint8_t)((g_saved_settings.idle_flags &
+                                           ~(SETTINGS_TILT_RESUME | SETTINGS_TILT_RESUME_UD)) | tilt_bits);
+                if (size > flags_at && f_lseek(&fil, flags_at) == FR_OK &&
+                    f_write(&fil, &flags, 1, &bw) == FR_OK && bw == 1)
+                    g_saved_settings.idle_flags = flags;
+            }
+            f_close(&fil);
+        }
+        printf("I sleep mark adopted: resume -> %s%s\n", last_filename_raw,
+               persisted ? "" : " (system.bin not written: the next settings save does it)");
+    }
+    watchdog_update();
+    f_unlink(SLEEP_NAP_MARK_PATH);   // last: everything above is on the card
+    free(prev);
+    g_emu_sys = prev_sys;
+    f_unmount(pSD->pcName);
 }
 
 // --- ROM settings ---

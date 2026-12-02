@@ -1326,7 +1326,12 @@ static void gba_core_save_battery(bool hold_sd_busy)
 		uint8_t foot[GBA_RTC_FOOTER_SIZE];
 		gba_rtc_footer_save(g, foot);
 		if (gg_fil_write(j.fil, g->flash, GBA_FLASH_SIZE) && gg_fil_write(j.fil, foot, sizeof foot)) {
-			g->flash_ctl.dirty = 0;
+			// Only the REAL save.sav is caught up. Sleep's write went to
+			// sleep.sav (sd.h g_save_to_sleep_backup), which the next real
+			// save deletes once it has written save.sav -- clearing dirty here
+			// made that save a no-op, so the power-off after a nap threw the
+			// in-game save away.
+			if (!g_save_to_sleep_backup) g->flash_ctl.dirty = 0;
 			printf("I GBA .sav written: %s\n", j.path);
 		} else {
 			printf("E GBA .sav write failed: %s\n", j.path);
