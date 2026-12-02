@@ -65,6 +65,7 @@ enum {
 	BS_BOOT_LOG,     /* boot_log_flush() itself */
 	BS_ESP_SPI,      /* ESP SPI + BT bring-up */
 	BS_DISPATCH,     /* boot done: alarm resume, shortcuts, launcher, apps */
+	BS_SLEEP_NAP,    /* sleep_nap_adopt() -- runs right after BS_SETTINGS */
 	BS_COUNT
 };
 
@@ -72,6 +73,7 @@ static const char *const boot_stage_names[BS_COUNT] = {
 	"NONE", "CLOCK", "STDIO", "I2C", "RTC_WAKE", "BATTERY", "IOX", "LCD",
 	"CORE1", "ESP", "AUDIO_EN", "SETTINGS", "RTC_SET", "STEPS", "DAC", "I2S",
 	"LED_PWM", "LED_TIMER", "SD_GATE", "BOOT_LOG", "ESP_SPI", "DISPATCH",
+	"SLEEP_NAP",
 };
 
 void boot_stage_persist(uint8_t stage);   /* rtc.h; a no-op until I2C is up */

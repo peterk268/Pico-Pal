@@ -388,7 +388,10 @@ int main(void)
 	last_filename_init();
 	watchdog_update();
 	BOOT_STAGE(BS_SETTINGS);
-	read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode, &battery_resume_pending, &last_used_app);
+	const bool system_settings_ok = read_system_settings(&lcd_target_brightness, &button_target_brightness, &pwr_target_brightness, &manual_palette_selected, &wash_out_level, last_filename_raw, &auto_load_state, &crt_mode, &battery_resume_pending, &last_used_app);
+	// Switched off while a game slept: that nap becomes the resume game (sd.h).
+	BOOT_STAGE(BS_SLEEP_NAP);
+	sleep_nap_adopt(system_settings_ok);
 #if TIE_PWR_LED_TO_LCD
 	pwr_target_brightness = lcd_target_brightness;
 #endif

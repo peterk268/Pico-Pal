@@ -1449,9 +1449,11 @@ void in_game_menu() {
 }
 
 // Sleep's save: a crash backup, not a commit (sd.h g_save_to_sleep_backup).
-// The auto-state and the .sav go to sleep.sta / sleep.sav beside the real
-// files; the resume pointer and the picker backdrop stay where the last REAL
-// save put them, so Exit w/o Save after a nap leaves nothing behind.
+// The auto-state, the .sav and the picker frame go to sleep.sta / sleep.sav /
+// sleep_exit.rgb565 beside the real files, and the resume pointer to the nap
+// mark; the real ones stay where the last REAL save put them, so Exit w/o Save
+// after a nap leaves nothing behind. Switched off asleep, the next boot makes
+// them all real (sd.h sleep_nap_adopt).
 static void ig_save_sleep_backup(void) {
 #if ENABLE_CART_PORT
     // Play Cartridge: the save also lives on the cartridge, written back from
@@ -1465,9 +1467,11 @@ static void ig_save_sleep_backup(void) {
     g_save_to_sleep_backup = true;
     g_core->save_state(0, true);
     g_core->save_battery(true);
+    write_last_exit_screen_rgb565(true);
     g_save_to_sleep_backup = false;
     g_sleep_backup_sta = true;
     g_sleep_backup_sav = true;
+    sleep_nap_mark_write(true);   // last: the mark means the nap above is all down
 }
 
 // Prototype is declared above (near in_game_menu) for ig_idle_checkin's use.
