@@ -18,10 +18,11 @@ as I drew".
 | 0: design, icon, mockups | **DONE 2026-12-01** | This doc, revised with Peter's answers. `images/notes.png` from `tools/gen_notes_icon.py` (revised once: no margin line, shorter pad). Pixel-exact mockups from `tools/mockup_notes.py` → `docs/notes-app/`. |
 | 1: launcher slot + empty app | **BUILT 2026-12-01, not HW-tested** | `APP_NOTES = 4`, icon embedded, `main.c` dispatch, Hide Apps row, `/notes` on fresh cards. `notes_app.h` opens to the empty chrome (top bar, white pane, bottom bar); B, the power switch and low battery exit home. Firmware builds clean. |
 | 2: storage + note model, host-tested | **DONE 2026-12-01 (host)** | `notes_model.h` + `notes_fs.h`; `tools/notes_host/run_tests.sh` passes 337 checks under ASan + UBSan against the real FatFs on a RAM disk. Two planted bugs were both caught. Nothing in it has run on the device yet. |
-| 3: picker | **BUILT 2026-12-01, not HW-tested** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Not wired yet: A on a note or on Note (phase 4), A on Folder (phase 5), Select (phase 6). Hints are `Select: Menu` / `Start: Sort` (§3.3). |
-| 4: editor (line select, date edit) | **BUILT 2026-12-01, not HW-tested** | §4 in `notes_app.h`. Covers A on a note, Note in the chooser, the faux-bold title, grey `@` date, word-wrapped lines (LVGL's own breaker), the yellow highlight, scrolling and paging, the date editor, and saving (B, Start in date edit, 30 s autosave, power switch / low battery). A blank new note is discarded. **Not wired yet: A on a text line (the keyboard, phase 5) and Select (phase 6).** |
-| 5: on-screen keyboard | **BUILT 2026-12-01, not HW-tested** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs Select+A, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard` closes it. |
-| 6: menu, delete/move, hardware pass | not started | §6. |
+| 3: picker | **BUILT 2026-12-01; used in the phase 5 HW runs, no full pass yet** | §3 in `notes_app.h`. Covers cards, paging, page dots, Start to sort (remembered), folders in and out with the name in the top bar, and the Note/Folder chooser on `+`. Hints are `Select: Menu` / `Start: Sort` (§3.3). Select (the item menu) is phase 6. |
+| 4: editor (line select, date edit) | **BUILT 2026-12-01; used in the phase 5 HW runs, no full pass yet** | §4 in `notes_app.h`. Covers A on a note, Note in the chooser, the faux-bold title, grey `@` date, word-wrapped lines (LVGL's own breaker), the yellow highlight, scrolling and paging, the date editor, and saving (B, Start in date edit, 30 s autosave, power switch / low battery). A blank new note is discarded. Select in line select is phase 6. |
+| 5: on-screen keyboard | **BUILT 2026-12-01, 2 HW runs** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs Select+A, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard` closes it. HW run 1: "works surprisingly well"; the tray's white frame removed, bottom pad raised. HW run 2: hold-repeat on the cursor keys works (the chatter fix, §5.4); hold A on a typed key added (§5.2). |
+| audit 2026-12-02 | **fixed, not HW-tested** | Before phase 6. (1) **Low battery** used to park straight from the poll, with the watchdog armed and nothing saved: the watchdog rebooted out of the park and up to 30 s of typing was lost. It now runs gameplay's sequence (§2.4). (2) ⏎ on an empty new-folder name made a folder called `Untitled`; it now does nothing (§3.5). (3) After `Hide Keyboard` (or a join), the editor could stay scrolled with blank rows under the note's end; the view is now held to the note (§4.2). |
+| 6: menu, delete/move, hardware pass | not started | §6, including its building notes. |
 | 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
 
 Keep this table current as phases land, and record anything found on the device.
@@ -118,13 +119,28 @@ Coffee beans - the good ones from the market
 - Only names ending `.txt.part` / `.txt.done` are touched, so a user's own
   `.part` file is safe.
 - **When it saves:** leaving a note (B), the power switch going off, low
-  battery, before any sleep, and an **autosave 30 s after the last edit** so a
-  hang or watchdog reboot loses at most 30 s of typing. Unchanged notes are
-  never rewritten, so opening and reading a note doesn't touch its file.
-- The switch-off and low-battery paths copy `step_app.h`: save, then
-  `sd_settle_for_power_off()`, then `release_power()`. Any SD write must run at
-  full clock (`underclock_cpu(false)` first; see the Steps sleep gotcha in
-  `step_app.h`).
+  battery, before any sleep, and an **autosave 30 s after the first edit since
+  the last save** so a hang or watchdog reboot loses at most 30 s of typing.
+  (Counting from the *last* edit would never save during steady typing.)
+  Unchanged notes are never rewritten, so opening and reading a note doesn't
+  touch its file.
+- **Switch-off:** button LEDs off, backlight off (`set_sd_busy`), the save and
+  the step total with only the power LED lit, then `sd_settle_for_power_off()`
+  and `release_power()`, so the power LED goes out last (`notes_lights_down`,
+  `notes_power_off`).
+- **Low battery** is gameplay's sequence (`main.c`):
+  - the system's `Battery low` screen first, while the backlight is still on (`shutdown_screen`)
+  - then the same lights down, save and step total
+  - then `release_power()`, `watchdog_disable()`, `shutdown_peripherals(true)` and `battery_dead_park()`
+
+  With the switch still on, the release doesn't drop the rail, so the device
+  parks until the switch goes off or a charger turns up. **Never call
+  `battery_dead_park()` from a polling loop:** it sleeps 50 s at a time, so the
+  save and `watchdog_disable()` must come first. Until the 2026-12-02 audit
+  Notes did call it from its poll, and the watchdog rebooted the device out of
+  the park before anything was saved.
+- Any SD write must run at full clock (`underclock_cpu(false)` first; see the
+  Steps sleep gotcha in `step_app.h`).
 - **Size cap:** a note is held in RAM while it's open. Cap it at **64 KB**
   (about 10,000 words). A bigger file shows `Too large` in the picker's date
   line and doesn't open.
@@ -285,6 +301,9 @@ tile), blue = inner focus (option or key).**
   everywhere on the keyboard.
   - Only a *fresh* B press cancels: a held B that has just emptied the name
     stops there instead of carrying on into a cancel.
+  - **⏎ with the name empty does nothing.** Otherwise it made a folder called
+    `Untitled`, and ⏎ is the P tile's centre key, one stray A away. A blank
+    new note isn't saved either (4.1).
   - The name is capped at 64 bytes, the most a folder name keeps (2.3), and a
     long name scrolls to keep the caret in view.
   - Select does nothing while naming.
@@ -350,6 +369,9 @@ match the icon. The Notes menus use the same colour for their selected row.
 - **The screen:** nine whole rows, y = 22..123 on screen (the picker's body),
   plus a 3 px sliver of the next row. Only the visible rows are built, as one
   label each, and they're rebuilt on input, never per frame.
+- **The view stays on the note:** it never leaves blank rows under the note's
+  last line while part of the note is scrolled off above. This matters after
+  `Hide Keyboard`, when 5 rows become 9, and after a join shortens the note.
 - **When a save fails:** the bottom bar reads `Save failed` / `B: Retry` and
   the note stays open. A later save that works (B, or the autosave) clears it.
   A note that won't open leaves you in the picker with `SD read failed`, the
@@ -535,7 +557,8 @@ over-pressing is harmless.
     goes on, and the contact closing again isn't a new press. A gap is measured
     when the button closes again, so a loop that missed the gap can't turn a
     real release into a bounce. Any other button ends the hold at once.
-  - **Not yet confirmed on hardware.**
+  - **Confirmed on hardware** (second run, 2026-12-01): the cursor-key repeat
+    works.
 - **⏎, ↑, ↓:** see §4.3.
 
 ### 5.5 Select: tap vs chord
@@ -584,6 +607,36 @@ Rename reuses the folder-naming flow from 3.5, on the selected card.
 - Deleting a folder needs it to be empty, or a second confirmation that names
   how many notes go with it.
 
+### 6.1 Building notes (from the 2026-12-02 audit)
+
+Traps the phase 6 code has to handle; none of them is a bug yet.
+
+- **The folder on screen can disappear.** Delete, Move and Unarchive inside
+  `Archive` prune the folders they empty, up to `Archive` itself
+  (`nfs_prune_archive`), and that can include the folder being shown. Re-list
+  the nearest folder that still exists, not the current one.
+- **Count deep for the delete confirmation.** A folder card's `4 notes` counts
+  only the notes directly inside (`nfs_visible_count`), but delete removes
+  everything below (`nfs_delete_node`). Name the deep count
+  (`nfs_count_notes_deep`).
+- **The Archive card itself.** `notes_fs` already refuses to rename, archive
+  or move it, but `notes_fs_delete` would wipe the whole archive. See the open
+  question under Decisions.
+- **Picker gotchas:**
+  - `nu_open_dir` frees the list before it reads `keep`: pass a copied name,
+    never one from the list.
+  - `nu_menu_run` leaves its own hints up and the page dots hidden, so the
+    picker must re-render after it.
+  - Rename reuses the naming flow, but that flow only draws on the `+` card
+    today.
+- **From the editor:**
+  - Archive and Move save first.
+  - Delete on a new note that was never saved just discards it.
+  - The menu's power-off return (-2) must still go through
+    `notes_lights_down` → save → `notes_power_off`.
+- **Move targets:** leave out `Archive` (it has its own action) and the moved
+  folder's own subtree (`notes_fs_move` refuses that anyway).
+
 ---
 
 ## 7. System integration
@@ -607,8 +660,9 @@ Rename reuses the folder-naming flow from 3.5, on the selected card.
   RAM is donated). Nothing big in `.bss`.
 - **Power:** power held and the watchdog armed for the whole session, like
   every app. Switch-off and low battery save first (§2.4).
-  `night_profile_tick()` in the loop.
+  `night_profile_tick()` in the loop: **not built** (see Decisions, open).
 - **Idle:** follow the system idle check-in. Saving comes before any sleep.
+  **Not built**: Notes never sleeps or dims today (see Decisions, open).
 
 ---
 
@@ -690,5 +744,20 @@ Peter's answers to the first draft, all folded into the sections above:
 Icon, revised the same day: **no red margin line**, and the pad is 4 px
 shorter.
 
-Nothing is open. New questions found while building go here, with a proposal
-each.
+New questions found while building go here, with a proposal each.
+
+### Open (found in the 2026-12-02 audit)
+
+1. **Day/night brightness inside Notes.** `night_profile_tick()` isn't
+   called, so the profile doesn't switch while Notes is open. Photos doesn't
+   call it either, and Steps only on waking from its sleep; games and Music
+   tick it. *Proposal:* call it
+   on the battery tick, the way `main.c` does. Late-night journaling is a
+   real use.
+2. **Idle in Notes.** Notes never sleeps or dims, so a note left open keeps
+   the screen on until the battery dies (the autosave keeps the text safe).
+   *Proposal:* decide in the phase 6 hardware pass. The cheapest version is
+   the Music always-on dim-on-idle; a sleep would save first.
+3. **Select on the Archive card.** Rename, Archive and Move don't apply to
+   it, and Delete would wipe the whole archive. *Proposal:* Select does
+   nothing there, and `Select: Menu` is hidden, as on `+`.

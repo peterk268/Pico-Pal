@@ -18,8 +18,9 @@
 //
 // Made of proven pieces, nothing new at the system level:
 //   * session = Photos': power latched + watchdog armed for the whole app, the
-//     card mounted once with sd_mount_retry(), ONE exit path for B, the power
-//     switch and low battery (notes_exit, = photo_shutdown_and_reboot)
+//     card mounted once with sd_mount_retry(), ONE exit path for B and the
+//     power switch (notes_exit, = photo_shutdown_and_reboot); a dead battery
+//     takes gameplay's path instead (notes_power_off: save, then park)
 //   * RAM = the Steps / G-Meter trick: LVGL draws into the idle GB framebuffers
 //   * chrome = the ROM picker's: create_top_bar + create_bottom_bar in a
 //     default-padded container (zeroing that padding pushes the bars off-screen
@@ -123,13 +124,12 @@ static inline int nu_pages(void) { return (nu_rows() + NOTES_PER_PAGE - 1) / NOT
 static inline int nu_page(void)  { return s_nu->sel / NOTES_PER_PAGE; }
 static inline bool nu_at_root(void) { return !nm_casecmp(s_nu->dir, NOTES_ROOT); }
 
-// The app's only way out: B, the power switch and a low battery all land here
-// (the last two via notes_lights_down + the save + notes_power_off). Unmount,
-// let the card finish any write
-// before Vcc can drop (sd_settle_for_power_off -- see
-// project_sd_poweroff_settle), drop the latch and reboot to the home screen.
-// On a switch-off, release_power() is the real power cut and the reboot only
-// runs if Vcc didn't fall.
+// The way out for B and the power switch (the switch via notes_lights_down +
+// the save + notes_power_off; a dead battery parks in notes_power_off instead).
+// Unmount, let the card finish any write before Vcc can drop
+// (sd_settle_for_power_off -- see project_sd_poweroff_settle), drop the latch
+// and reboot to the home screen. On a switch-off, release_power() is the real
+// power cut and the reboot only runs if Vcc didn't fall.
 static void notes_exit(void) {
     sd_card_t *pSD = sd_get_by_num(0);
     f_unmount(pSD->pcName);
@@ -147,7 +147,14 @@ static void notes_exit(void) {
 // show), and the power LED left on as the "still saving" light until
 // release_power() drops the rail. Less abrupt than everything going out at
 // once at the end (Peter, 2026-12-01). The caller's save runs after this.
+// A dead battery first shows the system's "Battery low" screen while the
+// backlight is still on -- gameplay's order (main.c: "need this before
+// everything else because sd busy will shut off lcd"). That tears LVGL down;
+// nothing in the app draws again after this.
 static void notes_lights_down(void) {
+#if ENABLE_BAT_MONITORING
+    if (low_power_shutdown) shutdown_screen(1500);
+#endif
     decrease_button_brightness(MAX_BRIGHTNESS);
     set_sd_busy(true);
 }
@@ -155,9 +162,33 @@ static void notes_lights_down(void) {
 // ...then today's step total, as every other power-off does (it lives in RAM;
 // the steps since its last save would be lost), and out. The panel is already
 // dark, which step_counter_save() needs.
+//
+// A dead battery ends in gameplay's tail (main.c) instead of a reboot: with the
+// switch still on, release_power() doesn't drop the rail (the latch is an OR),
+// so the device parks in battery_dead_park() until the switch goes off (the
+// rail drops) or a charger turns up (process_bat_percent reboots). The park
+// sleeps 50 s at a time, so it must come AFTER the save, the release,
+// watchdog_disable() and shutdown_peripherals() -- it used to run straight
+// from nu_poll_system(), before any of them: the armed watchdog rebooted the
+// device out of the park and the note's unsaved typing was lost.
 static void notes_power_off(void) {
     step_counter_sample();
     step_counter_save();
+#if ENABLE_BAT_MONITORING
+    if (low_power_shutdown) {
+        sd_card_t *pSD = sd_get_by_num(0);
+        f_unmount(pSD->pcName);
+        sd_settle_for_power_off();
+        release_power();
+        sleep_ms(1);
+        watchdog_disable();
+        shutdown_peripherals(true);
+        sleep_ms(10);
+        battery_dead_park();
+        watchdog_reboot(0, 0, 0);               // only reached on the way out of the park
+        while (1) tight_loop_contents();
+    }
+#endif
     notes_exit();
 }
 
@@ -639,9 +670,11 @@ static void nu_set_title(void) {
     nu_fit_title();
 }
 
-// Battery tick, clock refresh and the dead-battery park, shared by every loop
-// in the app. True when the app must shut down (switch off / low battery);
-// the caller saves first if it has something open.
+// Battery tick and clock refresh, shared by every loop in the app. True when
+// the app must shut down (switch off / low battery): the caller runs
+// notes_lights_down, its save, then notes_power_off -- which is where a dead
+// battery parks. Never park from here: battery_dead_park() needs the save done
+// and the watchdog off first.
 static bool nu_poll_system(void) {
     watchdog_update();
     if (battery_task_flag) {
@@ -652,9 +685,6 @@ static bool nu_poll_system(void) {
         update_status_label(s_nu->status);       // the bar's fade timer redraws it
         nu_fit_title();                          // the clock may have grown (12:59 -> 1:00)
     }
-#if ENABLE_BAT_MONITORING
-    battery_dead_park();
-#endif
     return !gpio_read(GPIO_SW_OUT) || low_power_shutdown;
 }
 
@@ -902,6 +932,12 @@ static void ne_render(nu_ed_t *ed) {
     uint32_t span = ed->kb ? 1 : (ed->rows[ed->sel] < vis ? ed->rows[ed->sel] : vis);
     if (want < ed->top) ed->top = want;
     else if (want + span > ed->top + vis) ed->top = want + span - vis;
+    // ...and never leave blank rows under the note's end while some of it is
+    // scrolled off above: hiding the keyboard turns 5 rows into 9, and a join
+    // makes the note shorter. Only ever lowers `top`, so what the lines above
+    // just put on screen stays there (want + span <= total).
+    const uint32_t total = ne_total_rows(ed), max_top = total > vis ? total - vis : 0;
+    if (ed->top > max_top) ed->top = max_top;
 
     uint32_t row = 0;
     for (uint32_t i = 0; i < ed->doc.n && row <= ed->top + vis; i++) {
@@ -1219,13 +1255,18 @@ static void nu_edit(const char *name) {
 // The keyboard comes up over the bottom of the picker and the + card's first
 // line is the name field. ⏎ creates the folder; B on an EMPTY name cancels
 // (a held B that has just emptied the name doesn't -- only a fresh press);
-// otherwise B is backspace, as everywhere on the keyboard.
+// otherwise B is backspace, as everywhere on the keyboard. ⏎ on an empty name
+// does nothing: it would make a folder called "Untitled", and ⏎ is the P
+// tile's centre key, one stray A away (a blank new note isn't saved either).
 
 static bool nu_fn_apply(void *host, note_op_t op, uint32_t cp) {
     (void)host;
     note_doc_t *d = &s_nu->fname;
     switch (op) {
-    case NOTE_OP_NEWLINE: s_nu->naming_done = 1; return true;
+    case NOTE_OP_NEWLINE:
+        if (d->ln[0].len == 0) return false;
+        s_nu->naming_done = 1;
+        return true;
     case NOTE_OP_UP:
     case NOTE_OP_DOWN:    return false;          // one line: nothing to move to
     case NOTE_OP_BACKSPACE:
