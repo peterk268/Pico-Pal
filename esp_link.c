@@ -1707,8 +1707,8 @@ void esp_link_cart_bringup_test(void)
     if (esp_link_cart_peek(0x0104, sizeof(hdr), 0, hdr)) {
         printf("[esp_link]   peek 0x0104:");
         for (unsigned i = 0; i < sizeof(hdr); i++) printf(" %02X", hdr[i]);
-        printf("\n[esp_link]   (expect "
-               "the logo)\n");
+        printf("\n[esp_link]   (a seated cart reads the start of its logo here, "
+               "the same 16 bytes in every cart; the ESP checks all 48 by CRC32)\n");
     }
 #endif /* ESP_CART_PROBE_TEST */
 

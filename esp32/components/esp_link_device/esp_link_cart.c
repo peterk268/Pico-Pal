@@ -1494,10 +1494,23 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
 
 /* --------------------------------------------------------------- probe -- */
 
-/* The 48 bytes at 0x0104.  A cartridge that does not match these is either
- * absent, not seated, or not being read correctly -- and since there is no
- * detect pin, this IS the presence test. */
-static const uint8_t k_logo[48] = { 0 /* the logo's bytes are not published */ };
+/* The Nintendo logo, the 48 bytes at 0x0104.  A cartridge that does not match
+ * it is either absent, not seated, or not being read correctly -- and since
+ * there is no detect pin, this IS the presence test.
+ *
+ * Matched by its CRC32 (crc32_update below, zlib's), never stored: the
+ * firmware carries no Nintendo bytes (docs/gba-emerald-legal.md section 3).
+ * A misread that still matches is a 1-in-2^32 chance, far under the bus
+ * errors this check exists to catch. */
+#define GB_LOGO_LEN    48u
+#define GB_LOGO_CRC32  0x46195417u
+
+static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len);
+
+static bool gb_logo_ok(const uint8_t *p)
+{
+    return ~crc32_update(0xFFFFFFFFu, p, GB_LOGO_LEN) == GB_LOGO_CRC32;
+}
 
 /* ------------------------------------------------------------ bus tune -- *
  *
@@ -1530,10 +1543,10 @@ static uint32_t tune_div_hz(unsigned n)
 
 static bool tune_logo_reads(void)
 {
-    uint8_t buf[sizeof(k_logo)];
+    uint8_t buf[GB_LOGO_LEN];
     for (unsigned pass = 0; pass < CART_TUNE_PASSES; ++pass) {
         cart_read_block(0x0104, sizeof(buf), buf, false);
-        if (memcmp(buf, k_logo, sizeof(buf)) != 0) {
+        if (!gb_logo_ok(buf)) {
             return false;
         }
     }
@@ -1661,7 +1674,7 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
         hdr[i] = cart_read((uint16_t)(0x0100u + i), false);
     }
 
-    out->logo_ok = (memcmp(&hdr[0x04], k_logo, sizeof(k_logo)) == 0) ? 1 : 0;
+    out->logo_ok = gb_logo_ok(&hdr[0x04]) ? 1 : 0;
     out->cgb_flag       = hdr[0x43];
     out->cart_type      = hdr[0x47];
     out->rom_size_code  = hdr[0x48];
@@ -1752,10 +1765,12 @@ int32_t esp_link_cart_probe(esp_link_cart_info_t *out)
 }
 
 #if CART_RAIL_SPLIT
-/* The first eight bytes of the logo at 0x04. The whole 156 would be a stronger
- * match but adds nothing the complement and the fixed byte do not already
- * catch on a bus that is reading at all. */
-static const uint8_t k_gba_logo_head[8] = { 0 /* the logo's bytes are not published */ };
+/* The first eight bytes of the logo at 0x04, matched by CRC32 as the GB logo
+ * is (gb_logo_ok). The whole 156 would be a stronger match but adds nothing
+ * the complement and the fixed byte do not already catch on a bus that is
+ * reading at all. */
+#define GBA_LOGO_HEAD_LEN    8u
+#define GBA_LOGO_HEAD_CRC32  0xCABF248Au
 #endif
 
 int32_t esp_link_cart_gba_probe(esp_link_cart_gba_info_t *out)
@@ -1790,12 +1805,12 @@ int32_t esp_link_cart_gba_probe(esp_link_cart_gba_info_t *out)
     }
     out->complement_calc = (uint8_t)(chk - 0x19u);
 
-    out->logo_ok = 1;
-    for (unsigned i = 0; i < sizeof(k_gba_logo_head); ++i) {
-        if (GBA_B(0x04u + i) != k_gba_logo_head[i]) {
-            out->logo_ok = 0;
-        }
+    uint8_t logo[GBA_LOGO_HEAD_LEN];
+    for (unsigned i = 0; i < GBA_LOGO_HEAD_LEN; ++i) {
+        logo[i] = GBA_B(0x04u + i);
     }
+    out->logo_ok =
+        ~crc32_update(0xFFFFFFFFu, logo, GBA_LOGO_HEAD_LEN) == GBA_LOGO_HEAD_CRC32;
 #undef GBA_B
     out->hdr_ok = out->logo_ok && out->fixed_96 == 0x96u &&
                   out->complement == out->complement_calc;

@@ -7,6 +7,9 @@
 #ifndef GBA_EMERALD_H
 #define GBA_EMERALD_H
 
+#include <stdint.h>
+#include "gba_pp.h"   /* gba_pp_crc32: the patches' checks */
+
 #define GBA_EM_IDLE_PC  0x080008C6u   /* WaitForVBlank's poll loop head (ldrh r1, [r2, #0x1c]): a halt */
 #define GBA_EM_TWAIT_PC 0x082E6DCCu   /* AgbRFU_checkID's timer wait (three instructions that branch back to themselves) */
 #define GBA_EM_FPROG_PC 0x082E212Eu   /* ProgramFlashSector_MX's byte loop head (ldrh r0, [r6]) */
@@ -26,10 +29,17 @@
  * halfword each, in place (an immediate), so nothing moves and the recipe's
  * code is the same code. Applied to the ROM's bytes before the image is
  * translated (gba_load.h gba_translate, gba_host) and to the ROM the game
- * runs from (its chunk in RAM: gba_load.h, gba_host), each only if the
- * halfword there is still the clean ROM's. Our bytes at the game's
- * addresses, like the recipe. The image's key includes them
- * (gba_em_patch_crc), so a change retranslates once.
+ * runs from (its chunk in RAM: gba_load.h, gba_host). Our bytes at the game's
+ * addresses, like the recipe. The image's key includes the table, so a change
+ * retranslates once.
+ *
+ * The check: the 16 aligned bytes around each patch must be the clean ROM's,
+ * as a CRC-32 (gba_pp_crc32) with every patched halfword in them read as 0.
+ * So the firmware holds none of the game's bytes, not even the 2-byte
+ * instructions it replaces (docs/gba-emerald-legal.md §3), and a ROM that is
+ * already patched still matches (the patched halfwords aren't in the CRC).
+ * Each window lies inside one buffer: callers pass the ROM from a 1 MB-aligned
+ * base (gba_core.h chunks) or from its start (gba_load.h, gba_host).
  *
  * The culling: on a 160-line GBA an object is hidden once it is past y 176
  * below or above the screen by about its height; a sprite's 8-bit OAM y
@@ -44,22 +54,36 @@
  * Each function tests its own point of the sprite: Offscreen the bottom
  * (y + height < -36), SpriteInvisibility the top + height/4 (< -60: a
  * 32-tall sprite's bottom above -36, the same line). */
+#define GBA_EM_PATCH_WIN 16u   /* the checked window: the 16 aligned bytes around a patch */
 typedef struct {
-	uint32_t addr;
-	uint16_t from, to;
+	uint32_t addr;   /* the halfword */
+	uint32_t to;     /* our instruction there (a halfword) */
+	uint32_t win;    /* CRC-32 of the clean ROM's window, patched halfwords as 0 */
 } gba_em_patch_t;
 static const gba_em_patch_t gba_em_patches[] = {
-	{ 0x080965F0u, 0x0000u, 0x28B3u },   /* UpdateObjectEventOffscreen: cmp r0, #179 (y >= 180: off) */
-	{ 0x080965F8u, 0x0000u, 0x2124u },   /* ...: movs r1, #36 (bottom < -36: off) */
-	{ 0x08097AA6u, 0x0000u, 0x28B3u },   /* UpdateObjectEventSpriteInvisibility: y >= 180: off */
-	{ 0x08097AAEu, 0x0000u, 0x213Cu },   /* ...: movs r1, #60 (top + height/4 < -60: off) */
+	{ 0x080965F0u, 0x28B3u, 0x1E3ACA5Cu },   /* UpdateObjectEventOffscreen: cmp r0, #179 (y >= 180: off) */
+	{ 0x080965F8u, 0x2124u, 0x1E3ACA5Cu },   /* ...: movs r1, #36 (bottom < -36: off) */
+	{ 0x08097AA6u, 0x28B3u, 0x14899917u },   /* UpdateObjectEventSpriteInvisibility: y >= 180: off */
+	{ 0x08097AAEu, 0x213Cu, 0x14899917u },   /* ...: movs r1, #60 (top + height/4 < -60: off) */
 };
 #define GBA_EM_PATCHES (sizeof gba_em_patches / sizeof gba_em_patches[0])
 
+/* Does the window at w (in buf) hold the clean ROM's bytes, the patched
+ * halfwords aside? */
+static inline int gba_em_patch_win_ok(const uint8_t *buf, uint32_t base, uint32_t w, uint32_t want) {
+	uint8_t b[GBA_EM_PATCH_WIN];
+	for (unsigned k = 0; k < GBA_EM_PATCH_WIN; ++k) b[k] = buf[w - base + k];
+	for (unsigned i = 0; i < GBA_EM_PATCHES; ++i) {
+		const uint32_t a = gba_em_patches[i].addr;
+		if (a >= w && a < w + GBA_EM_PATCH_WIN) b[a - w] = b[a - w + 1] = 0;
+	}
+	return gba_pp_crc32(0, b, GBA_EM_PATCH_WIN) == want;
+}
+
 /* Apply the patches that fall in buf, which holds the ROM's bytes from ROM
  * address base (0x08000000 + offset) on, len of them. The number applied
- * (patches outside buf are left for another call); -1 if one's halfword
- * isn't the clean ROM's (nothing changed then). */
+ * (patches outside buf are left for another call); -1 if a patch's window
+ * isn't the clean ROM's, or isn't all in buf (nothing changed then). */
 static inline int gba_em_patch_apply(uint8_t *buf, uint32_t base, uint32_t len) {
 	int n = 0;
 	for (int pass = 0; pass < 2; ++pass) {   /* (check all, then write: all or nothing) */
@@ -67,9 +91,10 @@ static inline int gba_em_patch_apply(uint8_t *buf, uint32_t base, uint32_t len) 
 			const gba_em_patch_t *p = &gba_em_patches[i];
 			if (p->addr < base || p->addr + 2u > base + len) continue;
 			uint8_t *h = buf + (p->addr - base);
-			const uint16_t cur = (uint16_t) (h[0] | h[1] << 8);
 			if (pass == 0) {
-				if (cur != p->from && cur != p->to) return -1;
+				const uint32_t w = p->addr & ~(GBA_EM_PATCH_WIN - 1u);
+				if (w < base || w + GBA_EM_PATCH_WIN > base + len) return -1;
+				if (!gba_em_patch_win_ok(buf, base, w, p->win)) return -1;
 			} else {
 				h[0] = (uint8_t) p->to;
 				h[1] = (uint8_t) (p->to >> 8);
