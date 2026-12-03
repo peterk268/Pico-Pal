@@ -1,0 +1,21 @@
+# In-game SAVE from a battery save in the repo root (run_tests.sh passes --sav):
+# Continue, START -> SAVE (6th row) -> YES -> overwrite YES, wait for "saved
+# the game", write the save chip out, then walk. Exercises the flash program
+# loop stub (gba.h fprog_pc): run_tests.sh compares it with the real loop.
+hold - 300
+tap START 4 60
+hold - 240
+tap START 1 120
+tap A 1 240
+hold - 120
+tap START 1 30
+tap DOWN 5 12
+tap A 1 60
+tap A 1 90
+tap A 1 30
+hold - 300
+savout tools/gba_host/out/save_chip.bin
+tap B 1 30
+hold RIGHT 40
+hold DOWN 30
+hold - 200

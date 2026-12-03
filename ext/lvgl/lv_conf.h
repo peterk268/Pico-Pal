@@ -49,7 +49,7 @@
 #define LV_MEM_CUSTOM 0
 #if LV_MEM_CUSTOM == 0
     /*Size of the memory available for `lv_mem_alloc()` in bytes (>= 2kB)*/
-    #define LV_MEM_SIZE (48U * 1024U)          /*[bytes]*/
+    #define LV_MEM_SIZE (16U * 1024U)          /*[bytes]*/  /* measured peak ~6.8KB (in-game menu); 16KB = ~2.3x margin, frees 32KB SRAM */
 
     /*Set an address for the memory pool instead of allocating it as a normal array. Can be in external SRAM too.*/
     #define LV_MEM_ADR 0     /*0: unused*/
@@ -78,7 +78,7 @@
  *====================*/
 
 /*Default display refresh period. LVG will redraw changed areas with this period time*/
-#define LV_DISP_DEF_REFR_PERIOD 30      /*[ms]*/
+#define LV_DISP_DEF_REFR_PERIOD 60      /*[ms]*/
 
 /*Input device read period in milliseconds*/
 #define LV_INDEV_DEF_READ_PERIOD 30     /*[ms]*/
@@ -359,19 +359,69 @@
  *   FONT USAGE
  *===================*/
 
+/*---------------------------------------------------------------------------
+ * UI FACE TRIAL -- one line swaps the whole UI face, both the 10px list/menu
+ * font and the 28px big-number font (Steps, Alarm clock):
+ *
+ *   0 = Montserrat Medium   -- the shipping face, always the way back
+ *   1 = Rubik Medium        -- tried 2026-09-16, REJECTED (too bold, not fun,
+ *                              harder to scan). Kept in-tree, just switched off.
+ *   2 = Nunito Sans Medium  -- wght 500, humanist with rounded terminals
+ *   3 = Nunito Sans Regular -- wght 400, same face one step lighter. REJECTED
+ *                              unflashed: anything lighter stops showing at 2x.
+ *   4 = Nunito Sans Medium, SHARPENED -- same face and geometry as 2, with the
+ *                              glyph alpha ramp pushed through a contrast curve
+ *                              (tools/font_sharpen.py) so fewer edge pixels land
+ *                              as soft 2x2 grey blocks on the doubled panel.
+ *                              ~4% MORE ink, so it does not thin the face.
+ *                              REJECTED: reads grainy, loses the smoothness.
+ *   5 = Nunito Sans Medium 11px -- a whole size step up, line_height 13.
+ *                              Affordable because Nunito is narrow: same row
+ *                              density as Montserrat 10, but x-height 6 and
+ *                              cap 8, and ~17% of letter ink lands fully
+ *                              opaque instead of ~3%. Menus have the room
+ *                              (9 rows * 13 = 117px of the list's 124px).
+ *                              REJECTED: reads way too big.
+ *   6 = Nunito (ROUNDED family, not Nunito Sans) -- 4.5% narrower again,
+ *                              same x-height/cap. Metrically close to 2 but
+ *                              NOT compatible: column padding differs.
+ *
+ * Every trial face is built from the SAME ranges/opts as Montserrat 10 and is
+ * pinned to line_height 11 / base_line 2, so nothing in the UI layout moves
+ * between them. Faces live in src/font/lv_font_<face>.c and only the selected
+ * one is compiled. Re-run cmake after adding a new face file (lvgl globs src).
+ *-------------------------------------------------------------------------*/
+#define UI_FACE 2
+
+#define UI_FACE_MONTSERRAT   0
+#define UI_FACE_RUBIK        1
+#define UI_FACE_NUNITO_MED   2
+#define UI_FACE_NUNITO_REG   3
+#define UI_FACE_NUNITO_SHARP 4
+#define UI_FACE_NUNITO_11    5
+#define UI_FACE_NUNITO_RND   6
+
 /*Montserrat fonts with ASCII range and some symbols using bpp = 4
  *https://fonts.google.com/specimen/Montserrat*/
 #define LV_FONT_MONTSERRAT_8  0
+#if UI_FACE == UI_FACE_MONTSERRAT
+#define LV_FONT_MONTSERRAT_10 1
+#else
 #define LV_FONT_MONTSERRAT_10 0
+#endif
 #define LV_FONT_MONTSERRAT_12 0
-#define LV_FONT_MONTSERRAT_14 1
+#define LV_FONT_MONTSERRAT_14 0
 #define LV_FONT_MONTSERRAT_16 0
 #define LV_FONT_MONTSERRAT_18 0
 #define LV_FONT_MONTSERRAT_20 0
 #define LV_FONT_MONTSERRAT_22 0
 #define LV_FONT_MONTSERRAT_24 0
 #define LV_FONT_MONTSERRAT_26 0
+#if UI_FACE == UI_FACE_MONTSERRAT
+#define LV_FONT_MONTSERRAT_28 1   /* Steps app: big "steps today" number */
+#else
 #define LV_FONT_MONTSERRAT_28 0
+#endif
 #define LV_FONT_MONTSERRAT_30 0
 #define LV_FONT_MONTSERRAT_32 0
 #define LV_FONT_MONTSERRAT_34 0
@@ -396,10 +446,84 @@
 /*Optionally declare custom fonts here.
  *You can use these fonts as default font too and they will be available globally.
  *E.g. #define LV_FONT_CUSTOM_DECLARE   LV_FONT_DECLARE(my_font_1) LV_FONT_DECLARE(my_font_2)*/
+/*The fallback chain has a face-matched twin: lv_font_intl_nunito_10 is drawn
+ *from Nunito so accented letters, curly quotes and dashes stop mixing faces.
+ *Exactly one of the two intl fonts compiles, and lv_font_jp_10 sits after
+ *either one.*/
+#define LV_FONT_NUNITO_ANY     (UI_FACE == UI_FACE_NUNITO_MED || UI_FACE == UI_FACE_NUNITO_REG || UI_FACE == UI_FACE_NUNITO_SHARP || UI_FACE == UI_FACE_NUNITO_11)
+#define LV_FONT_INTL_10              (!LV_FONT_NUNITO_ANY && UI_FACE != UI_FACE_NUNITO_RND)
+#define LV_FONT_INTL_NUNITO_10       (UI_FACE == UI_FACE_NUNITO_MED || UI_FACE == UI_FACE_NUNITO_REG || UI_FACE == UI_FACE_NUNITO_RND)
+#define LV_FONT_INTL_NUNITO_SHARP_10 (UI_FACE == UI_FACE_NUNITO_SHARP)
+#define LV_FONT_NUNITO_11            (UI_FACE == UI_FACE_NUNITO_11)
+#define LV_FONT_INTL_NUNITO_11       (UI_FACE == UI_FACE_NUNITO_11)
+#define LV_FONT_NUNITOR_10           (UI_FACE == UI_FACE_NUNITO_RND)
+#define LV_FONT_NUNITOR_28           (UI_FACE == UI_FACE_NUNITO_RND)
+
+/*Only the selected trial face is compiled; the others self-disable via these.*/
+#define LV_FONT_RUBIK_10          (UI_FACE == UI_FACE_RUBIK)
+#define LV_FONT_RUBIK_28          (UI_FACE == UI_FACE_RUBIK)
+#define LV_FONT_NUNITO_MEDIUM_10  (UI_FACE == UI_FACE_NUNITO_MED)
+#define LV_FONT_NUNITO_REGULAR_10 (UI_FACE == UI_FACE_NUNITO_REG)
+#define LV_FONT_NUNITO_SHARP_10   (UI_FACE == UI_FACE_NUNITO_SHARP)
+#define LV_FONT_NUNITO_28         LV_FONT_NUNITO_ANY
+/*A real 20px rendering of the 10px Medium face for the native 320x288 screens
+ *(HOME_HIRES / PHOTOS_HIRES in settings.h). OFF: tried 2026-11-27 and rejected
+ *("the font looks different") -- those screens draw UI_FONT_10 with every
+ *pixel doubled instead (ui_font_10x2, gpu.h), which looks exactly like before.
+ *1 = build it and use it there (only for the face it was drawn from).*/
+#define UI_FONT_20_NATIVE 0
+#define LV_FONT_NUNITO_MEDIUM_20  (UI_FONT_20_NATIVE && UI_FACE == UI_FACE_NUNITO_MED)
+
+#if UI_FACE == UI_FACE_RUBIK
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_rubik_10) LV_FONT_DECLARE(lv_font_rubik_28)
+#elif UI_FACE == UI_FACE_NUNITO_MED && LV_FONT_NUNITO_MEDIUM_20
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_medium_10) LV_FONT_DECLARE(lv_font_nunito_28) LV_FONT_DECLARE(lv_font_nunito_medium_20)
+#elif UI_FACE == UI_FACE_NUNITO_MED
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_medium_10) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_REG
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_regular_10) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_SHARP
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_sharp_10) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_11
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunito_11) LV_FONT_DECLARE(lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_RND
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(lv_font_nunitor_10) LV_FONT_DECLARE(lv_font_nunitor_28)
+#else
 #define LV_FONT_CUSTOM_DECLARE
+#endif
+
+/*Project-wide handles for the UI faces. Every call site uses these instead of
+ *naming a face directly, so UI_FACE above is the single switch.*/
+#if UI_FACE == UI_FACE_RUBIK
+#define UI_FONT_10 (&lv_font_rubik_10)
+#define UI_FONT_28 (&lv_font_rubik_28)
+#elif UI_FACE == UI_FACE_NUNITO_MED
+#define UI_FONT_10 (&lv_font_nunito_medium_10)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_REG
+#define UI_FONT_10 (&lv_font_nunito_regular_10)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_SHARP
+#define UI_FONT_10 (&lv_font_nunito_sharp_10)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_11
+#define UI_FONT_10 (&lv_font_nunito_11)
+#define UI_FONT_28 (&lv_font_nunito_28)
+#elif UI_FACE == UI_FACE_NUNITO_RND
+#define UI_FONT_10 (&lv_font_nunitor_10)
+#define UI_FONT_28 (&lv_font_nunitor_28)
+#else
+#define UI_FONT_10 (&lv_font_montserrat_10)
+#define UI_FONT_28 (&lv_font_montserrat_28)
+#endif
+
+/*UI_FONT_10 rendered at twice the resolution (UI_FONT_20_NATIVE above).*/
+#if LV_FONT_NUNITO_MEDIUM_20
+#define UI_FONT_20 (&lv_font_nunito_medium_20)
+#endif
 
 /*Always set a default font*/
-#define LV_FONT_DEFAULT &lv_font_montserrat_14
+#define LV_FONT_DEFAULT UI_FONT_10
 
 /*Enable handling large font and/or fonts with a lot of characters.
  *The limit depends on the font size, font face and bpp.
@@ -452,7 +576,7 @@
 /*Support bidirectional texts. Allows mixing Left-to-Right and Right-to-Left texts.
  *The direction will be processed according to the Unicode Bidirectional Algorithm:
  *https://www.w3.org/International/articles/inline-bidi-markup/uba-basics*/
-#define LV_USE_BIDI 0
+#define LV_USE_BIDI 1
 #if LV_USE_BIDI
     /*Set the default direction. Supported values:
     *`LV_BASE_DIR_LTR` Left-to-Right
@@ -463,7 +587,7 @@
 
 /*Enable Arabic/Persian processing
  *In these languages characters should be replaced with an other form based on their position in the text*/
-#define LV_USE_ARABIC_PERSIAN_CHARS 0
+#define LV_USE_ARABIC_PERSIAN_CHARS 1
 
 /*==================
  *  WIDGET USAGE
@@ -477,13 +601,13 @@
 
 #define LV_USE_BTN        1
 
-#define LV_USE_BTNMATRIX  1
+#define LV_USE_BTNMATRIX  0
 
-#define LV_USE_CANVAS     1
+#define LV_USE_CANVAS     0
 
-#define LV_USE_CHECKBOX   1
+#define LV_USE_CHECKBOX   0
 
-#define LV_USE_DROPDOWN   1   /*Requires: lv_label*/
+#define LV_USE_DROPDOWN   0   /*Requires: lv_label*/
 
 #define LV_USE_IMG        1   /*Requires: lv_label*/
 
@@ -493,23 +617,23 @@
     #define LV_LABEL_LONG_TXT_HINT 1  /*Store some extra info in labels to speed up drawing of very long texts*/
 #endif
 
-#define LV_USE_LINE       1
+#define LV_USE_LINE       0
 
-#define LV_USE_ROLLER     1   /*Requires: lv_label*/
+#define LV_USE_ROLLER     0   /*Requires: lv_label*/
 #if LV_USE_ROLLER
     #define LV_ROLLER_INF_PAGES 7 /*Number of extra "pages" when the roller is infinite*/
 #endif
 
-#define LV_USE_SLIDER     1   /*Requires: lv_bar*/
+#define LV_USE_SLIDER     0   /*Requires: lv_bar*/
 
-#define LV_USE_SWITCH     1
+#define LV_USE_SWITCH     0
 
 #define LV_USE_TEXTAREA   1   /*Requires: lv_label*/
 #if LV_USE_TEXTAREA != 0
     #define LV_TEXTAREA_DEF_PWD_SHOW_TIME 1500    /*ms*/
 #endif
 
-#define LV_USE_TABLE      1
+#define LV_USE_TABLE      0
 
 /*==================
  * EXTRA COMPONENTS
@@ -518,9 +642,9 @@
 /*-----------
  * Widgets
  *----------*/
-#define LV_USE_ANIMIMG    1
+#define LV_USE_ANIMIMG    0
 
-#define LV_USE_CALENDAR   1
+#define LV_USE_CALENDAR   0
 #if LV_USE_CALENDAR
     #define LV_CALENDAR_WEEK_STARTS_MONDAY 0
     #if LV_CALENDAR_WEEK_STARTS_MONDAY
@@ -534,39 +658,39 @@
     #define LV_USE_CALENDAR_HEADER_DROPDOWN 1
 #endif  /*LV_USE_CALENDAR*/
 
-#define LV_USE_CHART      1
+#define LV_USE_CHART      0
 
-#define LV_USE_COLORWHEEL 1
+#define LV_USE_COLORWHEEL 0
 
-#define LV_USE_IMGBTN     1
+#define LV_USE_IMGBTN     0
 
-#define LV_USE_KEYBOARD   1
+#define LV_USE_KEYBOARD   0
 
-#define LV_USE_LED        1
+#define LV_USE_LED        0
 
 #define LV_USE_LIST       1
 
-#define LV_USE_MENU       1
+#define LV_USE_MENU       0
 
-#define LV_USE_METER      1
+#define LV_USE_METER      0
 
-#define LV_USE_MSGBOX     1
+#define LV_USE_MSGBOX     0
 
-#define LV_USE_SPAN       1
+#define LV_USE_SPAN       0
 #if LV_USE_SPAN
     /*A line text can contain maximum num of span descriptor */
     #define LV_SPAN_SNIPPET_STACK_SIZE 64
 #endif
 
-#define LV_USE_SPINBOX    1
+#define LV_USE_SPINBOX    0
 
-#define LV_USE_SPINNER    1
+#define LV_USE_SPINNER    0
 
-#define LV_USE_TABVIEW    1
+#define LV_USE_TABVIEW    0
 
-#define LV_USE_TILEVIEW   1
+#define LV_USE_TILEVIEW   0
 
-#define LV_USE_WIN        1
+#define LV_USE_WIN        0
 
 /*-----------
  * Themes
@@ -587,10 +711,10 @@
 #endif /*LV_USE_THEME_DEFAULT*/
 
 /*A very simple theme that is a good starting point for a custom theme*/
-#define LV_USE_THEME_BASIC 1
+#define LV_USE_THEME_BASIC 0
 
 /*A theme designed for monochrome displays*/
-#define LV_USE_THEME_MONO 1
+#define LV_USE_THEME_MONO 0
 
 /*-----------
  * Layouts
@@ -600,7 +724,7 @@
 #define LV_USE_FLEX 1
 
 /*A layout similar to Grid in CSS.*/
-#define LV_USE_GRID 1
+#define LV_USE_GRID 0
 
 /*---------------------
  * 3rd party libraries
@@ -742,7 +866,7 @@
 *==================*/
 
 /*Enable the examples to be built with the library*/
-#define LV_BUILD_EXAMPLES 1
+#define LV_BUILD_EXAMPLES 0
 
 /*===================
  * DEMO USAGE

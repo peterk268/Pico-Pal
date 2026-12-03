@@ -28,12 +28,35 @@ specific language governing permissions and limitations under the License.
 #define TRACE_PRINTF printf  // task_printf
 
 void sd_spi_go_high_frequency(sd_card_t *pSD) {
-    uint actual = spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->baud_rate);
+    pSD->spi->claimed_baud = pSD->spi->baud_rate;
+    uint actual = spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->claimed_baud);
     TRACE_PRINTF("%s: Actual frequency: %lu\n", __FUNCTION__, (long)actual);
 }
 void sd_spi_go_low_frequency(sd_card_t *pSD) {
-    uint actual = spi_set_baudrate(pSD->spi->hw_inst, 400 * 1000); // Actual frequency: 398089
+    pSD->spi->claimed_baud = 400 * 1000; // Actual frequency: 398089
+    uint actual = spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->claimed_baud);
     TRACE_PRINTF("%s: Actual frequency: %lu\n", __FUNCTION__, (long)actual);
+}
+
+// LOCAL CHANGE RP2350-GBC: re-take the bus clock before every SD transaction.
+//
+// spi0 is shared with the LCD and the ESP32 link (SD_SPI == LCD_SPI == ESP_SPI
+// in gpio.h). The SD driver programs its divider exactly ONCE, in sd_init() via
+// sd_spi_go_high_frequency() -- but esp_link_spi.c's esp_spi_claim_format()
+// calls spi_set_baudrate(ESP_SPI_BAUD_HINT) on EVERY ESP transaction and never
+// restores it. So the first BT/ESP round trip silently dropped the card from
+// 24.3MHz to 10MHz for the rest of the session, and the ROM picker now services
+// the BT auto-connect sweep in its browse loop -- i.e. a game launched after
+// browsing loaded its ROM over a 10MHz bus.
+//
+// Re-claiming here (instead of restoring inside the ESP driver) keeps the
+// invariant with the owner of the requirement: any future bus user -- IR, cart
+// dumping -- is covered without having to know the SD's rate. Two register
+// writes, once per transaction, not per byte.
+static void sd_spi_claim_bus(sd_card_t *pSD) {
+    if (pSD->spi->claimed_baud) {
+        spi_set_baudrate(pSD->spi->hw_inst, pSD->spi->claimed_baud);
+    }
 }
 
 static void sd_spi_lock(sd_card_t *pSD) {
@@ -45,7 +68,7 @@ static void sd_spi_unlock(sd_card_t *pSD) {
 
 // Would do nothing if pSD->ss_gpio were set to GPIO_FUNC_SPI.
 static void sd_spi_select(sd_card_t *pSD) {
-    gpio_write(pSD->ss_gpio, 0);
+    gpio_write(pSD->ss_gpio, 1);
     // A fill byte seems to be necessary, sometimes:
     uint8_t fill = SPI_FILL_CHAR;
     spi_write_blocking(pSD->spi->hw_inst, &fill, 1);
@@ -53,7 +76,7 @@ static void sd_spi_select(sd_card_t *pSD) {
 }
 
 static void sd_spi_deselect(sd_card_t *pSD) {
-    gpio_write(pSD->ss_gpio, 1);
+    gpio_write(pSD->ss_gpio, 0);
     LED_OFF();
     /*
     MMC/SDC enables/disables the DO output in synchronising to the SCLK. This
@@ -73,6 +96,12 @@ void sd_spi_deselect_pulse(sd_card_t *pSD) {
 }
 void sd_spi_acquire(sd_card_t *pSD) {
     sd_spi_lock(pSD);
+    // LOCAL CHANGE RP2350-GBC: fresh transaction, fresh verdict. Anything the
+    // previous one failed on has already been reported and recovered from.
+    pSD->spi_bus_error = false;
+    // Before the select, which already clocks a fill byte: take the bus back
+    // from whatever the last user (ESP link) left the divider at.
+    sd_spi_claim_bus(pSD);
     sd_spi_select(pSD);
 }
 
@@ -83,26 +112,49 @@ void sd_spi_release(sd_card_t *pSD) {
 
 bool sd_spi_transfer(sd_card_t *pSD, const uint8_t *tx, uint8_t *rx,
                      size_t length) {
-    return spi_transfer(pSD->spi, tx, rx, length);
+    bool success = spi_transfer(pSD->spi, tx, rx, length);
+    if (!success) pSD->spi_bus_error = true;
+    return success;
 }
 
 uint8_t sd_spi_write(sd_card_t *pSD, const uint8_t value) {
     // TRACE_PRINTF("%s\n", __FUNCTION__);
     uint8_t received = SPI_FILL_CHAR;
 #if 0
-    int num = spi_write_read_blocking(pSD->spi->hw_inst, &value, &received, 1);    
+    int num = spi_write_read_blocking(pSD->spi->hw_inst, &value, &received, 1);
     myASSERT(1 == num);
 #else
-    bool success = spi_transfer(pSD->spi, &value, &received, 1);
-    myASSERT(success);
+    // LOCAL CHANGE RP2350-GBC: was myASSERT(success). my_assert_func() disables
+    // interrupts and spins on bkpt forever, so ONE transient bus error -- even
+    // one every layer above is written to retry -- became an unrecoverable hang
+    // and a watchdog reboot (a boot loop, observed while the launcher was
+    // decoding homescreen/bg.png). Record it on the card instead and let the
+    // existing timeout/retry paths in sd_card.c do their job. `received` is
+    // deliberately left at SPI_FILL_CHAR, but no caller should trust it: the
+    // flag, not the byte, is what says the transfer happened.
+    if (!spi_transfer(pSD->spi, &value, &received, 1)) {
+        pSD->spi_bus_error = true;
+        return SPI_FILL_CHAR;
+    }
 #endif
     return received;
 }
 
 void sd_spi_send_initializing_sequence(sd_card_t * pSD) {
-    bool old_ss = gpio_get(pSD->ss_gpio);
+    // LOCAL CHANGE RP2350-GBC: was gpio_get(), the SDK's read of an RP2350 pad.
+    // ss_gpio here is IOX_SD_CS = 58, an IO-EXPANDER pin, and gpio_get(58) reads
+    // bit 26 of SIO GPIO_HI_IN -- the QSPI flash clock, not this pin at all, and
+    // idle low. So old_ss came back 0 (DESELECTED on this active-high select)
+    // and the restore below left the card deselected: the CMD0 that follows
+    // went nowhere, all three of sd_cmd()'s tries at it, and sd_go_idle_state()
+    // only reached the card after its 100 ms retry re-selected it. That is the
+    // "first CMD0 is always lost" measured on every card init -- boot, and every
+    // remount after an ESP lease. gpio_read() is the project's read-back for
+    // expander pins (the state gpio_write() caches), and both callers run with
+    // the card selected, so this now restores SELECTED.
+    bool old_ss = gpio_read(pSD->ss_gpio);
     // Set DI and CS high and apply 74 or more clock pulses to SCLK:
-    gpio_write(pSD->ss_gpio, 1);
+    gpio_write(pSD->ss_gpio, 0);
     uint8_t ones[10];
     memset(ones, 0xFF, sizeof ones);
     absolute_time_t timeout_time = make_timeout_time_ms(1);

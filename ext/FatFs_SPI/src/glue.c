@@ -28,9 +28,18 @@ specific language governing permissions and limitations under the License.
 #include "hw_config.h"
 #include "my_debug.h"
 #include "sd_card.h"
+#include "hardware/watchdog.h"
 
 #define TRACE_PRINTF(fmt, args...)
 //#define TRACE_PRINTF printf  // task_printf
+
+// Set by the SD format flow (sd_gate.h) while f_mkfs() is running. f_mkfs clears
+// the whole FAT area by issuing many bounded disk_write() calls, which on a big
+// card can run for several seconds — longer than the gameplay watchdog timeout.
+// We can't pet the dog from inside the monolithic f_mkfs(), so we do it here once
+// per write while the format is active. Default false -> zero effect on normal
+// saves/reads.
+volatile bool g_sd_format_active = false;
 
 /*-----------------------------------------------------------------------*/
 /* Get Drive Status                                                      */
@@ -111,6 +120,7 @@ DRESULT disk_write(BYTE pdrv, /* Physical drive nmuber to identify the drive */
     TRACE_PRINTF(">>> %s\n", __FUNCTION__);
     sd_card_t *p_sd = sd_get_by_num(pdrv);
     if (!p_sd) return RES_PARERR;
+    if (g_sd_format_active) watchdog_update();  // keep the dog fed during f_mkfs
     int rc = sd_write_blocks(p_sd, buff, sector, count);
     return sdrc2dresult(rc);
 }

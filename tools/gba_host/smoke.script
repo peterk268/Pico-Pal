@@ -1,0 +1,10 @@
+# gba_host smoke test: same input as tools/gba_recipe/trace/smoke.script, own
+# screenshot names, so the two can be compared side by side.
+hold - 900
+shot tools/gba_host/out/smoke_0900.ppm
+hold - 1500
+shot tools/gba_host/out/smoke_2400.ppm
+tap START 1 60
+shot tools/gba_host/out/smoke_title_start.ppm
+tap START 1 90
+shot tools/gba_host/out/smoke_menu.ppm

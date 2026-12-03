@@ -1,0 +1,16 @@
+# Screen-only test ROMs (GG/tests/sms): <md5 of the final picture> <frames> <rom> [script in tools/gg_host/tests]
+# Re-record with tools/gg_host/run_tests.sh --update after LOOKING at the pictures.
+f84275e448d4089d6e28136c302be92a 690 VDPTEST.sms vdptest.txt
+2499ec60b5141efc666971319a82afcb 1090 VDPTEST.sms vdptest.txt
+6252b2537395f1dc92ba12291960d31a 1490 VDPTEST.sms vdptest.txt
+2ce767bc9dccb125f73924b924b5d9bf 1890 VDPTEST.sms vdptest.txt
+0d0d9b4e4526d4dcfbdd6a5e4f611f9b 2290 VDPTEST.sms vdptest.txt
+11898a191f222e5c6a0beb76a6fddfe4 600 PFR_Detect200.sms
+eedce5ec46a3aaf36a33e2058314c166 600 Porttest.sms
+9e1a7206f7638931c6cee9562985c720 600 SMSTestSuite.sms
+bc56a246a16b7567628686529b00b283 600 TEST.SMS
+5e716d22cb825fb6a87c64cb959027c1 600 VCounterTest-SMS-1.00_TEST.SMS
+691d8c66d69392dfbd6e74d75f23d6fd 600 VCounterTest-SMS-1.00_TEST.SMS vcounter.txt
+057880fab2bbef34f1497721ef60ddcf 600 bgtest.sms
+9b38d630fbb1f4f218bf15e5c824a0c0 600 sms-sound-test.sms
+9801b8bbd395ac2f7f67b182e68fa681 600 smspal.sms

@@ -1,0 +1,71 @@
+# Wild battle from a battery save in the repo root (run_tests.sh passes --sav).
+# Continue, pace in the tall grass on the bike until an encounter, fight with move 1.
+hold - 300
+tap START 4 60
+hold - 240
+tap START 1 120
+tap A 1 240
+hold - 120
+hold LEFT 8
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold RIGHT 16
+tap B 1 4
+hold LEFT 16
+tap B 1 4
+hold - 120
+shot tools/gba_host/out/battle_start.ppm
+tap A 1 40
+tap A 1 40
+tap A 12 30
+tap A 1 40
+tap A 1 40
+tap A 12 30
+tap A 1 40
+tap A 1 40
+tap A 12 30
+tap A 1 40
+tap A 1 40
+tap A 12 30
+tap A 1 40
+tap A 1 40
+tap A 12 30
+tap A 1 40
+tap A 1 40
+tap A 12 30
+shot tools/gba_host/out/battle_end.ppm

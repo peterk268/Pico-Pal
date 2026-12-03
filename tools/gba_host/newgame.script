@@ -1,0 +1,72 @@
+# New game from a blank save: intro, title, Birch's speech, naming, truck.
+# Screenshots land in tools/gba_host/out/ng_*.ppm so the route can be checked.
+hold - 300
+tap START 1 120          # skip the intro to the title
+tap START 1 120          # title -> main menu (NEW GAME / OPTION)
+tap A 1 120              # NEW GAME
+tap A 250 8              # Birch's speech, BOY, name (fills, cursor jumps to OK), confirm
+shot tools/gba_host/out/ng_02.ppm
+tap A 150 8
+shot tools/gba_host/out/ng_03.ppm
+hold - 600               # in the moving truck
+hold RIGHT 64            # walk out of the truck
+tap A 160 10             # Mom's greeting, walk into the house, movers, Mom inside
+shot tools/gba_host/out/ng_05.ppm
+tap START 1 30           # start menu: BAG / name / SAVE / OPTION / EXIT
+tap DOWN 2 10
+tap A 1 60               # SAVE -> "Would you like to save the game?"
+tap A 1 400              # YES -> writes the flash save
+shot tools/gba_host/out/ng_06_saved.ppm
+tap A 2 30
+tap START 1 30
+tap UP 2 10
+tap A 1 90               # BAG
+tap RIGHT 4 30           # every pocket
+tap DOWN 3 10
+shot tools/gba_host/out/ng_07_bag.ppm
+tap B 1 90
+tap DOWN 1 10
+tap A 1 90               # trainer card
+shot tools/gba_host/out/ng_08_card.ppm
+tap A 1 60               # flip the card
+tap B 2 90
+tap DOWN 2 10
+tap A 1 60               # OPTION
+tap RIGHT 1 10
+tap DOWN 1 10
+tap RIGHT 1 10
+shot tools/gba_host/out/ng_09_option.ppm
+tap B 1 60
+tap B 2 30
+shot tools/gba_host/out/ng_10.ppm
+# Deterministic wander: talk through scenes, walk every direction, poke menus.
+tap A 60 10
+hold UP 96
+tap A 30 10
+hold RIGHT 64
+hold UP 64
+tap A 40 10
+hold LEFT 96
+hold DOWN 64
+tap A 40 10
+hold DOWN 96
+tap A 40 10
+hold RIGHT 128
+hold UP 128
+tap A 40 10
+hold LEFT 64
+hold UP 160
+tap A 60 10
+shot tools/gba_host/out/ng_11.ppm
+tap START 1 30
+tap A 1 90
+tap B 2 60
+hold DOWN 128
+hold LEFT 128
+tap A 40 10
+hold UP 256
+tap A 60 10
+hold RIGHT 64
+hold UP 256
+tap A 60 10
+shot tools/gba_host/out/ng_12.ppm
