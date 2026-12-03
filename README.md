@@ -1,4 +1,9 @@
-# Pico Pal
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/pico-pal-logo-white.svg">
+    <img alt="Pico Pal" src="docs/brand/pico-pal-logo-black.svg" width="320">
+  </picture>
+</h1>
 
 A pocket handheld for games and music, built on the RP2350.
 
@@ -51,8 +56,8 @@ up to microSD.
 | Battery | 1500 mAh, user-replaceable; up to 20 hours of play |
 | Size | 134 × 78 × 27 mm, 160 g |
 
-The schematic and bill of materials will be published in
-[hardware/](hardware/). PCB layout files are not open source.
+The schematic and bill of materials are in [hardware/](hardware/). PCB
+layout files are not open source.
 
 ## What's in this repository
 
@@ -81,16 +86,15 @@ on the co-processor. With ESP-IDF's environment active:
 
 ```bash
 cd esp32/esp-link
-idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=62 -DCART_RAIL_SPLIT=1 build
+idf.py -DCART_RAIL_SPLIT=1 -DESP_LINK_BT_ENABLE=1 build
 ```
 
-All three flags must match the RP2350 firmware you're building:
-- `ESP_LINK_FW_MAJOR` and `ESP_LINK_FW_MINOR` are
-  `ESP_LINK_FW_EXPECTED_MAJOR` and `ESP_LINK_FW_EXPECTED_MINOR` in
-  [settings_esp_link.h](settings_esp_link.h). An image older than that is
-  never installed.
-- `CART_RAIL_SPLIT` is `BOARD_CART_RAIL_SPLIT` in [board_rev.h](board_rev.h):
-  1 for the production board. The RP2350 build stops if they disagree.
+- `CART_RAIL_SPLIT` must match `BOARD_CART_RAIL_SPLIT` in
+  [board_rev.h](board_rev.h): 1 for the production board. The RP2350 build
+  stops if they disagree.
+- `ESP_LINK_BT_ENABLE=1` turns on Bluetooth audio.
+- The firmware version comes from [esp_link_version.h](esp_link_version.h),
+  which both builds read. Bump it there whenever the ESP32 firmware changes.
 
 See [esp32/README.md](esp32/README.md) for more on the co-processor.
 
