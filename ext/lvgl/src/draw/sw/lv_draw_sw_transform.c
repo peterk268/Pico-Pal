@@ -125,6 +125,22 @@ void lv_draw_sw_transform(lv_draw_ctx_t * draw_ctx, const lv_area_t * dest_area,
         int32_t xs_ups = xs1_ups + 0x80;
         int32_t ys_ups = ys1_ups + 0x80;
 
+        /* LOCAL CHANGE RP2350-GBC (re-apply on re-vendor): nearest-neighbour
+         * zoom samples the source at the dest pixel's CENTRE. Stock LVGL maps
+         * the dest pixel's left edge and then rounds by half a SOURCE pixel
+         * (+0x80), which puts the zoomed picture one dest pixel up and left of
+         * where the box says: a full-screen 2x screenshot in Photos lost half
+         * its first row/column off the panel edge and left a 1px black line
+         * down the right and along the bottom. Centre sampling lands it exactly
+         * (2x = 2x2 blocks on the box; 4:3 the same 1-2-1 pattern, in phase).
+         * Only for angle 0 with antialias off -- the 320x288 home screen icons
+         * and Photos screenshots (UI_HIRES), the only users of that path; the
+         * antialiased path (and so everything else) is untouched. */
+        if(draw_dsc->antialias == 0 && tr_dsc.angle == 0) {
+            xs_ups = xs1_ups + tr_dsc.zoom / 2;
+            ys_ups = ys1_ups + tr_dsc.zoom / 2;
+        }
+
         if(draw_dsc->antialias == 0) {
             switch(cf) {
                 case LV_IMG_CF_TRUE_COLOR_ALPHA:

@@ -31,10 +31,16 @@ void spi_dma_isr();
 static spi_t spis[]={
     {
         .hw_inst=SD_SPI,
-        .miso_gpio=GPIO_SD_MISO,
-        .mosi_gpio=GPIO_SD_MOSI,
-        .sck_gpio=GPIO_SD_SCK,
-        .baud_rate=12500*1000,
+        .miso_gpio=GPIO_SPI0_MISO,
+        .mosi_gpio=GPIO_SPI0_MOSI,
+        .sck_gpio=GPIO_SPI0_SCK,
+        .baud_rate=25*1000*1000,   // SPI-mode default-speed ceiling; clk_peri=340MHz -> actual 340/14 = 24.3MHz
+        // 24.3MHz is at the SD default-speed ceiling with ~zero timing margin;
+        // the RP2350 default 4mA/slow-slew edges are marginal there (rare CRC
+        // errors -> music stall/watchdog). 8mA + fast slew (spi.c) sharpens them.
+        .set_drive_strength=true,
+        .mosi_gpio_drive_strength=GPIO_DRIVE_STRENGTH_8MA,
+        .sck_gpio_drive_strength=GPIO_DRIVE_STRENGTH_8MA,
         .dma_isr=spi_dma_isr
     }
 };
@@ -43,7 +49,7 @@ static sd_card_t sd_cards[]={
     {
         .pcName="0:",
         .spi=&spis[0],
-        .ss_gpio=IOX_SD_nCS,
+        .ss_gpio=IOX_SD_CS,
         .use_card_detect=false,
         .m_Status=STA_NOINIT
     }

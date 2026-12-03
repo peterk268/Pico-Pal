@@ -164,6 +164,7 @@ specific language governing permissions and limitations under the License.
 #include <string.h>
 //
 #include "pico/mutex.h"
+#include "hardware/watchdog.h"  // pet the dog during the bounded init busy-waits
 //
 #include "hw_config.h"  // Hardware Configuration of the SPI and SD Card "objects"
 #include "my_debug.h"
@@ -338,6 +339,10 @@ static uint8_t sd_cmd_spi(sd_card_t *pSD, cmdSupported cmd, uint32_t arg) {
     // (NCR), 0 to 8 bytes for SDC
     for (int i = 0; i < 0x10; i++) {
         response = sd_spi_write(pSD, SPI_FILL_CHAR);
+        // LOCAL CHANGE RP2350-GBC: a byte that never came off the bus is not a
+        // response. Without this the loop would eventually see a 0x00 from a
+        // dead bus and report R1 success for a command the card never got.
+        if (pSD->spi_bus_error) return 0xFF;
         // Got the response
         if (!(response & R1_RESPONSE_RECV)) {
             break;
@@ -354,6 +359,14 @@ static bool sd_wait_ready(sd_card_t *pSD, int timeout) {
     absolute_time_t timeout_time = make_timeout_time_ms(timeout);
     do {
         resp = sd_spi_write(pSD, 0xFF);
+        // LOCAL CHANGE RP2350-GBC: this loop reads "anything but 0x00" as the
+        // card releasing DO, i.e. READY -- and sd_spi_write() returns 0xFF when
+        // the bus failed. Bail on the flag so a dead bus can never be mistaken
+        // for a ready card (which would send us straight into a block transfer).
+        if (pSD->spi_bus_error) {
+            DBG_PRINTF("%s: SPI bus error\r\n", __FUNCTION__);
+            return false;
+        }
     } while (resp == 0x00 &&
              0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
 
@@ -373,10 +386,24 @@ static void sd_unlock(sd_card_t *pSD) {
     mutex_exit(&pSD->mutex);
 }
 
+// LOCAL CHANGE RP2350-GBC: open-ended "stream" transfers (see sd_stream_read /
+// sd_stream_write below). A stream is a CMD18/CMD25 left OPEN between calls, so
+// state has to outlive one transaction. Only ever touched under the card mutex.
+typedef enum { SD_STREAM_NONE = 0, SD_STREAM_READ, SD_STREAM_WRITE } sd_stream_mode_t;
+static sd_card_t        *s_stream_sd   = NULL;
+static sd_stream_mode_t  s_stream_mode = SD_STREAM_NONE;
+static uint64_t          s_stream_next = 0;   // the LBA that would continue it
+static int sd_stream_close_locked(sd_card_t *pSD);
+
 // Locks the SD card and acquires its SPI
 static void sd_acquire(sd_card_t *pSD) {
     sd_lock(pSD);
     sd_spi_acquire(pSD);
+    // LOCAL CHANGE RP2350-GBC: every ordinary transaction starts by finishing an
+    // open stream. A command sent into the middle of a CMD25 is data to the card,
+    // so this is what makes a forgotten stream harmless instead of corrupting.
+    if (s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD)
+        sd_stream_close_locked(pSD);
 }
 static void sd_release(sd_card_t *pSD) {
     sd_unlock(pSD);
@@ -447,7 +474,15 @@ static const char *cmd2str(const cmdSupported cmd) {
 }
 #endif
 
-#define SD_COMMAND_TIMEOUT 2000 /*!< Timeout in ms for response */
+// LOCAL CHANGE RP2350-GBC: was a single 2000ms timeout. A healthy card
+// responds in us..ms (spec read timeout Nac max = 100ms) while the system
+// watchdog is 2000ms and is NOT fed inside the driver, so a single wedged
+// transaction could stall past the watchdog and reboot the device. Keep every
+// in-driver wait well under 2s so a bad transaction fails fast and gets
+// retried (see sd_read_blocks) instead of rebooting or livelocking playback.
+#define SD_COMMAND_TIMEOUT 250 /*!< ms: read start-token wait (spec max 100ms) */
+#define SD_BUSY_TIMEOUT 500    /*!< ms: ready-before-command, R1b busy, post-write programming (spec write max 250ms) */
+#define SD_INIT_TIMEOUT 2000   /*!< ms: ACMD41 init polling only (cards may take ~1s; watchdog is fed in that loop) */
 
 static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
                   bool isAcmd, uint32_t *resp) {
@@ -458,7 +493,7 @@ static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
 
     // No need to wait for card to be ready when sending the stop command
     if (CMD12_STOP_TRANSMISSION != cmd) {
-        if (false == sd_wait_ready(pSD, SD_COMMAND_TIMEOUT)) {
+        if (false == sd_wait_ready(pSD, SD_BUSY_TIMEOUT)) {
             DBG_PRINTF("%s:%d: Card not ready yet\r\n", __FILE__, __LINE__);
         }
     }
@@ -468,7 +503,7 @@ static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
         if (isAcmd) {
             response = sd_cmd_spi(pSD, CMD55_APP_CMD, 0x0);
             // Wait for card to be ready after CMD55
-            if (false == sd_wait_ready(pSD, SD_COMMAND_TIMEOUT)) {
+            if (false == sd_wait_ready(pSD, SD_BUSY_TIMEOUT)) {
                 DBG_PRINTF("%s:%d: Card not ready yet\r\n", __FILE__, __LINE__);
             }
         }
@@ -531,7 +566,7 @@ static int sd_cmd(sd_card_t *pSD, const cmdSupported cmd, uint32_t arg,
             break;
         case CMD12_STOP_TRANSMISSION:  // Response R1b
         case CMD38_ERASE:
-            sd_wait_ready(pSD, SD_COMMAND_TIMEOUT);
+            sd_wait_ready(pSD, SD_BUSY_TIMEOUT);
             break;
         case CMD13_SEND_STATUS:  // Response R2
             response <<= 8;
@@ -649,9 +684,16 @@ static uint32_t sd_go_idle_state(sd_card_t *pSD) {
             break;
         }
         sd_release(pSD);
+        // With no card, none of the 10 retries hit R1_IDLE_STATE, so this loop
+        // busy-waits ~1s — longer than the 750ms startup watchdog that's armed
+        // during the first boot mount. Pet it each iteration (the loop count is
+        // bounded, so this can't mask a real hang) so a missing card reaches the
+        // SD gate instead of rebooting -> boot loop.
+        watchdog_update();
         busy_wait_us(100 * 1000);
         sd_acquire(pSD);
     }
+    watchdog_update();
     return response;
 }
 
@@ -763,14 +805,34 @@ static bool sd_wait_token(sd_card_t *pSD, uint8_t token) {
 
     const uint32_t timeout = SD_COMMAND_TIMEOUT;  // Wait for start token
     absolute_time_t timeout_time = make_timeout_time_ms(timeout);
+#if SD_PROFILE
+    // LOCAL CHANGE RP2350-GBC: this is the prime suspect for the ~120us/sector
+    // that isn't SPI clocking -- in a CMD18 multi-block stream it's the card
+    // fetching its next page, which nothing on the host side can speed up.
+    const uint32_t prof_tok_t0 = time_us_32();
+#define SD_PROF_TOK_END() (sd_prof_token_us += time_us_32() - prof_tok_t0)
+#else
+#define SD_PROF_TOK_END() ((void)0)
+#endif
     do {
         if (token == sd_spi_write(pSD, SPI_FILL_CHAR)) {
+            SD_PROF_TOK_END();
             return true;
+        }
+        // LOCAL CHANGE RP2350-GBC: fail fast on a dead bus instead of spinning
+        // out the full 250ms start-token window (which the retry layer above
+        // would then repeat 3x, for 750ms of dog-feeding under a 2s watchdog).
+        if (pSD->spi_bus_error) {
+            DBG_PRINTF("sd_wait_token: SPI bus error\r\n");
+            SD_PROF_TOK_END();
+            return false;
         }
     } while (0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
     DBG_PRINTF("sd_wait_token: timeout\r\n");
+    SD_PROF_TOK_END();
     return false;
 }
+#undef SD_PROF_TOK_END
 
 #define SPI_START_BLOCK \
     (0xFE) /*!< For Single Block Read/Write and Multiple Block Read */
@@ -790,6 +852,14 @@ static int sd_read_bytes(sd_card_t *pSD, uint8_t *buffer, uint32_t length) {
     // Read the CRC16 checksum for the data block
     crc = (sd_spi_write(pSD, SPI_FILL_CHAR) << 8);
     crc |= sd_spi_write(pSD, SPI_FILL_CHAR);
+
+    // LOCAL CHANGE RP2350-GBC: a byte-at-a-time read off a failed bus fills the
+    // buffer with SPI_FILL_CHAR and, with crc_on false, would return success on
+    // it. The CRC check below only catches this when CRCs are enabled.
+    if (pSD->spi_bus_error) {
+        DBG_PRINTF("%s: SPI bus error\r\n", __FUNCTION__);
+        return SD_BLOCK_DEVICE_ERROR_NO_RESPONSE;
+    }
 
 #if SD_CRC_ENABLED
     if (crc_on) {
@@ -828,7 +898,27 @@ static int sd_read_block(sd_card_t *pSD, uint8_t *buffer, uint32_t length) {
     if (crc_on) {
         uint32_t crc_result;
         // Compute and verify checksum
-        crc_result = crc16((void *)buffer, length);
+#if SD_PROFILE
+        // 512 table lookups per block. Note `buffer` may be PSRAM, so this loop
+        // reads back over QMI -- one reason to measure it rather than assume.
+        const uint32_t prof_crc_t0 = time_us_32();
+#endif
+        // LOCAL CHANGE RP2350-GBC: prefer the CRC the DMA sniffer already computed during
+        // the transfer -- the software crc16 below is 512 table lookups and was measured
+        // at 19.6us per block, which is pure CPU time we do not need to spend.
+        uint16_t sniffed;
+        if (spi_sniffed_crc16(buffer, length, &sniffed)) {
+            crc_result = sniffed;
+        } else {
+            // Fallback: checksum the SRAM staging copy when there is one. (Worth little
+            // on its own -- measured 19.6 -> 18.6us -- because the cost is the loop, not
+            // the memory; the block is cache-warm from the memcpy that just wrote it.)
+            const uint8_t *crc_src = spi_staged_copy_of(buffer, length);
+            crc_result = crc16((void *)(crc_src ? crc_src : buffer), length);
+        }
+#if SD_PROFILE
+        sd_prof_crc_us += time_us_32() - prof_crc_t0;
+#endif
         if ((uint16_t)crc_result != crc) {
             DBG_PRINTF("%s: Invalid CRC received 0x%" PRIx16
                        " result of computation 0x%" PRIx16 "\r\n",
@@ -886,14 +976,68 @@ static int in_sd_read_blocks(sd_card_t *pSD, uint8_t *buffer,
     return rd_status ? rd_status : status;
 }
 
+// LOCAL CHANGE RP2350-GBC: at 24MHz a rare bus bit error surfaces as a
+// CRC/token failure (CRC is on, so it's detected, not silent) — but a single
+// transient error used to fail the whole f_read, which the audio decoders
+// treat as EOF (track silently ends). Retry the transfer before reporting up.
+// Deselect between attempts to resync the card, and pet the watchdog so
+// stacked driver timeouts across attempts can't outrun the 2s system watchdog.
+#define SD_READ_ATTEMPTS 3
+
 int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
                    uint32_t ulSectorCount) {
     sd_acquire(pSD);
     TRACE_PRINTF("sd_read_blocks(0x%p, 0x%llx, 0x%lx)\r\n", buffer,
                  ulSectorNumber, ulSectorCount);
-    int status = in_sd_read_blocks(pSD, buffer, ulSectorNumber, ulSectorCount);
+    int status;
+    for (int attempt = 1;; ++attempt) {
+        status = in_sd_read_blocks(pSD, buffer, ulSectorNumber, ulSectorCount);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status || SD_READ_ATTEMPTS <= attempt)
+            break;
+        // Only bus-level failures are worth retrying; parameter/state errors
+        // are deterministic.
+        if (SD_BLOCK_DEVICE_ERROR_NO_RESPONSE != status &&
+            SD_BLOCK_DEVICE_ERROR_CRC != status &&
+            SD_BLOCK_DEVICE_ERROR_NO_DEVICE != status)
+            break;
+        DBG_PRINTF("sd_read_blocks: error %d (sector %llu x%lu), attempt %d/%d\r\n",
+                   status, ulSectorNumber, (unsigned long)ulSectorCount, attempt,
+                   SD_READ_ATTEMPTS);
+        watchdog_update();
+        // LOCAL CHANGE RP2350-GBC: a CS pulse alone does NOT resynchronize a
+        // card we abandoned mid-data-phase. When spi_transfer() times out on an
+        // RX FIFO overrun (ror=1) the card is still clocking out the rest of its
+        // 512-byte block; the next CMD17 lands in that stream and the card
+        // answers "No response", then "Illegal command R1=0x05". 74+ clocks with
+        // CS HIGH is what lets it finish and return to the command state.
+        sd_spi_send_initializing_sequence(pSD);
+        sd_spi_deselect_pulse(pSD);
+    }
+    // LOCAL CHANGE RP2350-GBC: if every attempt failed on the bus, the card is
+    // wedged and nothing below us will ever un-wedge it -- observed as a whole
+    // boot with no SD at all (default wallpaper, "No games found", Photos
+    // reporting no card), cured only by a power cycle. Drop the driver's cached
+    // "initialized" state so the next f_mount() runs disk_initialize() and
+    // redoes the full CMD0/CMD8/ACMD41 bring-up, which is exactly what the
+    // reboot was doing for us. See sd_mount_retry() in sd.h for the retry that
+    // makes use of this.
+    if (SD_BLOCK_DEVICE_ERROR_NONE != status &&
+        (SD_BLOCK_DEVICE_ERROR_NO_RESPONSE == status ||
+         SD_BLOCK_DEVICE_ERROR_CRC == status ||
+         SD_BLOCK_DEVICE_ERROR_NO_DEVICE == status)) {
+        DBG_PRINTF("sd_read_blocks: bus wedged, forcing re-init on next mount\r\n");
+        pSD->m_Status |= STA_NOINIT;
+    }
     sd_release(pSD);
     return status;
+}
+
+// LOCAL CHANGE RP2350-GBC: let the project layer force a full card bring-up.
+// Used by sd_mount_retry() (sd.h) between mount attempts, so a card that came
+// up wedged gets CMD0/ACMD41 again instead of FatFs re-reading the FAT off it
+// forever (sd_init() returns immediately unless STA_NOINIT is set).
+void sd_mark_uninitialized(sd_card_t *pSD) {
+    pSD->m_Status |= STA_NOINIT;
 }
 
 static uint8_t sd_write_block(sd_card_t *pSD, const uint8_t *buffer,
@@ -910,8 +1054,17 @@ static uint8_t sd_write_block(sd_card_t *pSD, const uint8_t *buffer,
 
 #if SD_CRC_ENABLED
     if (crc_on) {
-        // Compute CRC
-        crc = crc16((void *)buffer, length);
+        // LOCAL CHANGE RP2350-GBC: take the CRC the DMA sniffer computed on the
+        // TX channel during the transfer above (spi.c), same as the read path --
+        // the software crc16 is 19.6us of table lookups per block. A wrong value
+        // cannot slip through: the card checks it and answers "CRC error" (0x0B)
+        // instead of SPI_DATA_ACCEPTED, so the write fails loudly.
+        uint16_t sniffed;
+        if (ret && spi_sniffed_crc16(buffer, length, &sniffed)) {
+            crc = sniffed;
+        } else {
+            crc = crc16((void *)buffer, length);
+        }
     }
 #endif
 
@@ -923,7 +1076,7 @@ static uint8_t sd_write_block(sd_card_t *pSD, const uint8_t *buffer,
     response = sd_spi_write(pSD, SPI_FILL_CHAR);
 
     // Wait for last block to be written
-    if (false == sd_wait_ready(pSD, SD_COMMAND_TIMEOUT)) {
+    if (false == sd_wait_ready(pSD, SD_BUSY_TIMEOUT)) {
         DBG_PRINTF("%s:%d: Card not ready yet\r\n", __FILE__, __LINE__);
     }
     return (response & SPI_DATA_RESPONSE_MASK);
@@ -1022,6 +1175,173 @@ int sd_write_blocks(sd_card_t *pSD, const uint8_t *buffer,
     return status;
 }
 
+// ============================================================================
+// LOCAL CHANGE RP2350-GBC: STREAM TRANSFERS (USB mass storage).
+//
+// sd_read_blocks / sd_write_blocks open and close a multi-block command on every
+// call. USB MSC calls in 4 KB chunks, so a 1 MB file copy became 256 separate
+// CMD25 + Stop Tran + CMD13 transactions -- and each Stop Tran makes the card
+// commit an 8-sector fragment, which is the slowest thing SD flash does.
+//
+// A stream leaves the CMD18 / CMD25 OPEN between calls. The next call continues
+// it if it starts exactly where the last one ended; anything else (another LBA,
+// the other direction, ANY ordinary sd_* transaction via sd_acquire) closes it
+// first. The card therefore sees one long sequential write per file, which is
+// what it is built for.
+//
+// CS is released between calls (SdFat does the same with readData/writeData):
+// spi0 is shared with the LCD and ESP, and a card left SELECTED while they talk
+// would take their bytes as data. A deselected card simply waits -- nothing
+// moves without SCK.
+//
+// DURABILITY: every block's busy is waited out in sd_write_block(), so an open
+// write stream holds no un-acknowledged data. The caller still closes on host
+// sync / eject / idle so the card's final commit is not left to chance.
+// ============================================================================
+
+static int sd_stream_close_locked(sd_card_t *pSD) {
+    const sd_stream_mode_t mode = s_stream_mode;
+    s_stream_mode = SD_STREAM_NONE;
+    s_stream_sd   = NULL;
+    int status = SD_BLOCK_DEVICE_ERROR_NONE;
+    if (SD_STREAM_READ == mode) {
+        // R1b: sd_cmd waits out the busy.
+        status = sd_cmd(pSD, CMD12_STOP_TRANSMISSION, 0x0, false, 0);
+    } else if (SD_STREAM_WRITE == mode) {
+        // Exactly in_sd_write_blocks()'s tail: Stop Tran token, deselect pulse,
+        // then CMD13 -- whose sd_cmd() first waits out the commit busy.
+        sd_spi_write(pSD, SPI_STOP_TRAN);
+        uint32_t stat = 0;
+        sd_spi_deselect_pulse(pSD);
+        status = sd_cmd(pSD, CMD13_SEND_STATUS, 0, false, &stat);
+    }
+    return status;
+}
+
+static inline uint64_t sd_stream_addr(sd_card_t *pSD, uint64_t lba) {
+    // SDSC (CCS=0) is byte-addressed; SDHC/SDXC block-addressed.
+    return (SDCARD_V2HC == pSD->card_type) ? lba : lba * _block_size;
+}
+
+// Never let an open CMD18 run off the end of the card: the card reads ahead,
+// and the CMD12 that finally stops it would come back with OUT_OF_RANGE.
+static void sd_stream_close_at_end(sd_card_t *pSD) {
+    if (s_stream_mode != SD_STREAM_NONE && s_stream_next >= pSD->sectors)
+        sd_stream_close_locked(pSD);
+}
+
+int sd_stream_read(sd_card_t *pSD, uint8_t *buffer, uint64_t lba, uint32_t count) {
+    if (lba + count > pSD->sectors) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (pSD->m_Status & (STA_NOINIT | STA_NODISK)) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (0 == count) return SD_BLOCK_DEVICE_ERROR_NONE;
+
+    sd_lock(pSD);
+    sd_spi_acquire(pSD);   // NOT sd_acquire(): that would close the stream
+
+    int status = SD_BLOCK_DEVICE_ERROR_NONE;
+    const bool continues = (s_stream_sd == pSD && SD_STREAM_READ == s_stream_mode &&
+                            s_stream_next == lba);
+    if (!continues) {
+        if (s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD)
+            status = sd_stream_close_locked(pSD);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status)
+            status = sd_cmd(pSD, CMD18_READ_MULTIPLE_BLOCK, sd_stream_addr(pSD, lba),
+                            false, 0);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
+            s_stream_sd   = pSD;
+            s_stream_mode = SD_STREAM_READ;
+            s_stream_next = lba;
+        }
+    }
+    while (SD_BLOCK_DEVICE_ERROR_NONE == status && count) {
+        int rc = sd_read_block(pSD, buffer, _block_size);
+        if (rc) { status = rc; break; }
+        buffer += _block_size;
+        --count;
+        ++s_stream_next;
+    }
+    if (SD_BLOCK_DEVICE_ERROR_NONE != status) {
+        // Abandon the stream and resync the card the way sd_read_blocks' retry
+        // does; the caller falls back to sd_read_blocks for the real retries.
+        if (SD_STREAM_READ == s_stream_mode && s_stream_sd == pSD) {
+            s_stream_mode = SD_STREAM_NONE;
+            s_stream_sd   = NULL;
+            sd_cmd(pSD, CMD12_STOP_TRANSMISSION, 0x0, false, 0);
+        }
+        sd_spi_send_initializing_sequence(pSD);
+        sd_spi_deselect_pulse(pSD);
+    } else {
+        sd_stream_close_at_end(pSD);
+    }
+    sd_release(pSD);
+    return status;
+}
+
+int sd_stream_write(sd_card_t *pSD, const uint8_t *buffer, uint64_t lba,
+                    uint32_t count) {
+    if (lba + count > pSD->sectors) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (pSD->m_Status & (STA_NOINIT | STA_NODISK)) return SD_BLOCK_DEVICE_ERROR_PARAMETER;
+    if (0 == count) return SD_BLOCK_DEVICE_ERROR_NONE;
+
+    sd_lock(pSD);
+    sd_spi_acquire(pSD);   // NOT sd_acquire(): that would close the stream
+
+    int status = SD_BLOCK_DEVICE_ERROR_NONE;
+    const bool continues = (s_stream_sd == pSD && SD_STREAM_WRITE == s_stream_mode &&
+                            s_stream_next == lba);
+    if (!continues) {
+        if (s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD)
+            status = sd_stream_close_locked(pSD);
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
+            // No ACMD23 pre-erase: the length is unknown up front, and it is
+            // only a hint. Same deselect pulse in_sd_write_blocks() gives CMD25.
+            sd_spi_deselect_pulse(pSD);
+            status = sd_cmd(pSD, CMD25_WRITE_MULTIPLE_BLOCK, sd_stream_addr(pSD, lba),
+                            false, 0);
+        }
+        if (SD_BLOCK_DEVICE_ERROR_NONE == status) {
+            s_stream_sd   = pSD;
+            s_stream_mode = SD_STREAM_WRITE;
+            s_stream_next = lba;
+        }
+    }
+    while (SD_BLOCK_DEVICE_ERROR_NONE == status && count) {
+        uint8_t response = sd_write_block(pSD, buffer, SPI_START_BLK_MUL_WRITE, _block_size);
+        if (response != SPI_DATA_ACCEPTED || pSD->spi_bus_error) {
+            DBG_PRINTF("Stream Block Write failed: 0x%x\r\n", response);
+            status = SD_BLOCK_DEVICE_ERROR_WRITE;
+            break;
+        }
+        buffer += _block_size;
+        --count;
+        ++s_stream_next;
+    }
+    if (SD_BLOCK_DEVICE_ERROR_NONE != status) {
+        // Close what we opened (Stop Tran + CMD13) so the card is back in the
+        // command state for whatever the caller does about the error.
+        if (SD_STREAM_WRITE == s_stream_mode && s_stream_sd == pSD)
+            sd_stream_close_locked(pSD);
+    } else {
+        sd_stream_close_at_end(pSD);
+    }
+    sd_release(pSD);
+    return status;
+}
+
+bool sd_stream_is_open(sd_card_t *pSD) {
+    return s_stream_mode != SD_STREAM_NONE && s_stream_sd == pSD;
+}
+
+int sd_stream_close(sd_card_t *pSD) {
+    if (!sd_stream_is_open(pSD)) return SD_BLOCK_DEVICE_ERROR_NONE;
+    sd_lock(pSD);
+    sd_spi_acquire(pSD);
+    int status = sd_stream_is_open(pSD) ? sd_stream_close_locked(pSD)
+                                        : SD_BLOCK_DEVICE_ERROR_NONE;
+    sd_release(pSD);
+    return status;
+}
+
 static int sd_init_medium(sd_card_t *pSD) {
     int32_t status = SD_BLOCK_DEVICE_ERROR_NONE;
     uint32_t response, arg;
@@ -1084,9 +1404,10 @@ static int sd_init_medium(sd_card_t *pSD) {
      * card is still initializing. "0" indicates completion of initialization.
      * The host repeatedly issues ACMD41 until this bit is set to "0".
      */
-    absolute_time_t timeout_time = make_timeout_time_ms(SD_COMMAND_TIMEOUT);
+    absolute_time_t timeout_time = make_timeout_time_ms(SD_INIT_TIMEOUT);
     do {
         status = sd_cmd(pSD, ACMD41_SD_SEND_OP_COND, arg, true, &response);
+        watchdog_update();  // bounded by SD_INIT_TIMEOUT; keep the boot dog fed
     } while (response & R1_IDLE_STATE &&
              0 < absolute_time_diff_us(get_absolute_time(), timeout_time));
 
@@ -1153,6 +1474,12 @@ int sd_init(sd_card_t *pSD) {
     }
     // Initialize the member variables
     pSD->card_type = SDCARD_NONE;
+    // LOCAL CHANGE RP2350-GBC: a full bring-up resets the card, which ends any
+    // stream it had open -- forget ours rather than try to stop a dead one.
+    if (s_stream_sd == pSD) {
+        s_stream_mode = SD_STREAM_NONE;
+        s_stream_sd   = NULL;
+    }
 
     sd_spi_acquire(pSD);
 
@@ -1190,6 +1517,36 @@ int sd_init(sd_card_t *pSD) {
     // Return the disk status
     return pSD->m_Status;
 }
+
+// Wait until the card has finished its internal programming and reports ready.
+//
+// sd_cmd() already calls sd_wait_ready() before issuing any command, so a
+// successful CMD13 (SEND_STATUS) implies the busy (DO) line has been released
+// and the card is done programming the last write. We poll it until ready or
+// the timeout elapses. Intended to be called right before cutting power so the
+// card's FTL commit isn't interrupted mid-flight (which corrupts the FAT).
+//
+// Returns true if the card confirmed ready, false on timeout / no card.
+bool sd_card_wait_idle(sd_card_t *pSD, int timeout_ms) {
+    if (!pSD) return false;
+    // Nothing pending if the card was never initialized or isn't present.
+    if (pSD->m_Status & (STA_NOINIT | STA_NODISK)) return true;
+
+    sd_acquire(pSD);
+    bool idle = false;
+    absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+    do {
+        uint32_t resp = 0;
+        if (SD_BLOCK_DEVICE_ERROR_NONE ==
+            sd_cmd(pSD, CMD13_SEND_STATUS, 0x0, false, &resp)) {
+            idle = true;
+            break;
+        }
+    } while (0 < absolute_time_diff_us(get_absolute_time(), deadline));
+    sd_release(pSD);
+    return idle;
+}
+
 bool sd_init_driver() {
     static bool initialized;
     auto_init_mutex(sd_init_driver_mutex);

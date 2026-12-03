@@ -1,0 +1,15 @@
+# Fuse per-instruction tests (GG/tests/fuse) the Z80 is known to differ on,
+# and why it does not matter. tools/gg_host/z80_test --fuse ... -k this file.
+#
+# HALT: we leave PC on the next instruction while halted; Fuse keeps it on the
+# HALT. Both push the same return address when the interrupt comes, so no
+# program can tell (an NMI or IRQ is the only way out of HALT).
+76
+# BIT n,(HL): bits 3/5 of F come from MEMPTR (WZ), which this version of the
+# test files cannot set (12 registers, no MEMPTR), so the expected values
+# assume a different starting MEMPTR. zexall's "bit n,(<ix,iy>+1)" and our
+# MEMPTR tracking agree; undocumented bits no SMS / GG game reads.
+cb4e
+cb5e
+cb6e
+cb76

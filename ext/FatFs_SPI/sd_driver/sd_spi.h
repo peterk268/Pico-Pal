@@ -37,6 +37,10 @@ provided to eliminate power-up synchronization problems.
 */
 void sd_spi_send_initializing_sequence(sd_card_t * pSD);
 
+void gpio_write(uint8_t gpio_num, bool value);
+// LOCAL CHANGE RP2350-GBC: gpio_write()'s read-back twin (gpio.h). ss_gpio is an
+// IO-expander pin number, which the SDK's gpio_get() cannot read.
+bool gpio_read(uint8_t gpio_num);
 #endif
 
 /* [] END OF FILE */

@@ -1,0 +1,12 @@
+# The user's trainer battle (a device save state: state1.sta in the repo root,
+# converted by tools/gba_host/state_conv/run.sh into the path below): dismiss
+# the text, walk LEFT into the swimmer's line of sight, then her Swirl
+# transition (an HBlank IRQ on every line, ~56 frames from about frame 16386).
+# run_tests.sh converts the state and runs this when state1.sta is there.
+load tools/gba_host/out/trainer.state
+hold - 20
+tap B 4 40
+hold LEFT 150
+hold - 100
+tap A 1 50
+hold - 56

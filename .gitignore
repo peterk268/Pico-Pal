@@ -1,1 +1,51 @@
 build
+.claude
+__pycache__
+*.pyc
+.DS_Store
+
+# Game ROMs: never commit (copyrighted; the repo is public)
+*.gg
+*.nes
+*.sms
+*.gb
+*.gbc
+*.smc
+*.sfc
+*.gba
+*.sav
+
+# Host harness binaries
+/tools/gg_host/gg_host
+/tools/nes_host/nes_host
+/tools/gg_host/z80_test
+
+# NES test ROMs + logs (tools/nes_host --test; fetched, not ours)
+/NES/tests/
+
+# GBA reference sources (pret decomp, agbcc, pokeemerald-rp2350): local
+# measurement/recipe input only, never committed or shipped (docs/gba-emerald.md)
+/GBA/ref/
+# Emerald recipe outputs + mGBA coverage traces (tools/gba_recipe)
+/tools/gba_recipe/out/
+# GBA host harness binary + screenshots
+/tools/gba_host/gba_host
+/tools/gba_host/video_sim
+/tools/gba_host/out/
+
+# GG / SMS test files (tools/gg_host/run_tests.sh; fetched, not ours)
+/GG/tests/
+
+# Campaign video sources + renders (large media, not for git)
+campaign_video/
+
+# Save states hold the game's RAM (its art and code): never commit them
+*.sta
+
+# A separate, local-only git repo for files that stay out of the public one:
+# campaign drafts and media, the legal brief, old firmware builds.
+/private/
+# Their old locations, in case anything still writes there
+/docs/campaign/
+/docs/gba-emerald-legal.md
+/flashed/

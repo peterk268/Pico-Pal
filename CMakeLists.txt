@@ -15,15 +15,27 @@ if(WIN32)
 else()
     set(USERHOME $ENV{HOME})
 endif()
-set(sdkVersion 2.1.0)
+set(sdkVersion 2.2.0)
 set(toolchainVersion 13_3_Rel1)
-set(picotoolVersion 2.1.0)
+set(picotoolVersion 2.2.0-a4)
 set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
 if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
 set(PICO_BOARD solderparty_rp2350_stamp_xl CACHE STRING "Board type")
+
+# the following enables the system malloc/free to be wrapped
+set(SKIP_PICO_MALLOC 1)
+# the following enables wrapping in sparkfun_pico builds
+set(SFE_PICO_ALLOC_WRAP 1)
+# the following enables the system malloc/free to be wrapped during compilation
+add_definitions(-DSFE_PICO_ALLOC_WRAP)
+
+
+# board_rev.h rides in pico/config.h so SDK/extras sources see the board too:
+# pico-extras' scanvideo.c takes PICO_SCANVIDEO_ALT_SYNC_PIN_ORDER from it.
+list(APPEND PICO_CONFIG_HEADER_FILES ${CMAKE_CURRENT_LIST_DIR}/board_rev.h)
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)
@@ -37,17 +49,256 @@ project(RP2350_GBC C CXX ASM)
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
 
-add_subdirectory(ext/FatFs_SPI)
-add_subdirectory(ext/lvgl)
-
 # Add executable. Default name is the project name, version 0.1
 
-add_executable(RP2350_GBC 
-            main.c 
-            mk_ili9225.c 
-            ext/minigb_apu/minigb_apu.c 
-            ext/i2s/i2s.c
+set(RP2350_GBC_APP_SOURCES
+    main.c
+    ext/minigb_apu/minigb_apu.c
+    ext/i2s/i2s.c
+    esp_link.c
+    esp_link_spi.c
+    esp_serial_flasher_port.c
+    # Apple Lossless (ALAC) decode path — Apache-2.0 reference decoder (decode
+    # only) + a C shim. Driven by inc/m4a.h (MP4 demuxer). See inc/alac_shim.h.
+    ext/alac/alac_shim.cpp
+    ext/alac/ALACDecoder.cpp
+    ext/alac/ALACBitUtilities.c
+    ext/alac/EndianPortable.c
+    ext/alac/ag_dec.c
+    ext/alac/dp_dec.c
+    ext/alac/matrix_dec.c
+    # AAC-LC decode path — Helix AAC decoder (RPSL, decode only, NO SBR/HE-AAC:
+    # patent-clean AAC-LC) + a C shim. Driven by inc/m4a.h. See inc/aac_shim.h
+    # and LICENSE (the project's GPL carries a linking exception for these RPSL
+    # files). The sbr*.c files are deliberately NOT compiled.
+    ext/aac/aac_shim.c
+    ext/aac/aacdec.c
+    ext/aac/aactabs.c
+    ext/aac/bitstream.c
+    ext/aac/buffers.c
+    ext/aac/dequant.c
+    ext/aac/decelmnt.c
+    ext/aac/huffmanaac.c
+    ext/aac/hufftabs.c
+    ext/aac/imdct.c
+    ext/aac/noiseless.c
+    ext/aac/pns.c
+    ext/aac/stproc.c
+    ext/aac/tns.c
+    ext/aac/trigtabs.c
+    ext/aac/dct4.c
+    ext/aac/fft.c
+    ext/aac/filefmt.c
+    # Baseline JPEG decode (photo viewer + .jpg wallpapers) — TJpgDec R0.03,
+    # vendored from ext/lvgl/src/extra/libs/sjpg with LVGL's LV_USE_SJPG gate
+    # removed and its own tjpgdcnf.h (RGB565 out, descaling on). LVGL's own
+    # SJPG decoder stays disabled; jpeg.h drives TJpgDec directly.
+    ext/tjpgd/tjpgd.c
+    # Game Gear / Master System core (docs/multi-core-roadmap.md Phase 1):
+    # SMS Plus video/system hardware (GPL-2+, via pico-smsplus, GPLv3), our Z80
+    # (superzazu/z80, MIT, modified) and our own SN76489 PSG + platform glue.
+    # Hot code and state go in the GG slice of the game-only RAM region.
+    ext/smsplus/sms.c
+    ext/smsplus/vdp.c
+    ext/smsplus/render.c
+    ext/smsplus/loadrom.c
+    ext/z80/z80.c
+    cores/gg/gg_psg.c
+    cores/gg/gg_system.c
+    # NES core (docs/multi-core-roadmap.md): CPU semantics + mappers derived
+    # from agnes (MIT, ext/agnes); scanline PPU, APU and glue ours. Hot code and
+    # state go in the NES slice of the game-only RAM region.
+    cores/nes/nes_cpu.c
+    cores/nes/nes_ppu.c
+    cores/nes/nes_mapper.c
+    cores/nes/nes_apu.c
+    cores/nes/nes_system.c
+    # GBA = Pokemon Emerald via on-device static recompilation (docs/gba-emerald.md):
+    # all in-house. Used with ENABLE_GBA (gba_core.h) or GBA_BENCH (gba_bench.h);
+    # unreferenced otherwise, so --gc-sections drops it from normal builds.
+    # gba_rec.c + gba_recipe.c are the translator (first launch only: flash).
+    cores/gba/gba_rec.c
+    cores/gba/gba_recipe.c
+    cores/gba/gba_cpu.c
+    cores/gba/gba_mem.c
+    cores/gba/gba_io.c
+    cores/gba/gba_bios.c
+    cores/gba/gba_ppu.c
+    cores/gba/gba_cart.c
+    cores/gba/gba_state.c
+    cores/gba/gba_apu.c
+    cores/gba/gba_rt.c
+    cores/gba/gba_pp.c
+    cores/gba/gba_mix.c
+    cores/gba/gba_rt_m33.S
 )
+
+add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
+
+pico_set_linker_script(RP2350_GBC ${CMAKE_CURRENT_LIST_DIR}/linker_custom.ld)
+
+add_subdirectory(ext/FatFs_SPI)
+add_subdirectory(ext/lvgl)
+add_subdirectory(ext/sparkfun_pico)
+set(PICO_HDMI_RUNTIME_MODES ON CACHE BOOL "Use runtime video mode switching" FORCE)
+add_subdirectory(ext/pico_hdmi)
+
+# --- ESP32 co-processor link: esp-serial-flasher (UART, MD5, custom port) ---
+set(PORT USER_DEFINED)
+set(SERIAL_FLASHER_INTERFACE_UART true)
+set(MD5_ENABLED 1)
+add_subdirectory(ext/esp-serial-flasher)
+
+# Embed the ESP-IDF images (bootloader + partition-table + app) as C arrays so
+# the RP2350 can BOTH first-install a blank ESP and update the app over the
+# GPIO0 strap. Generated at CONFIGURE time. Any missing .bin emits a 0-size stub
+# so the RP2350 still builds (the bring-up test then skips whatever it can't
+# flash).
+#
+# CMAKE_CONFIGURE_DEPENDS below is what makes "configure time" safe: without it
+# a plain `ninja` after rebuilding esp32/esp-link silently re-embeds the STALE
+# array, and the version gate in esp_link.c then flashes an image older than
+# ESP_LINK_FW_EXPECTED_MINOR, reboots to verify, reads the same old version back
+# and flashes again -- forever. Listing the .bin files as configure
+# dependencies makes ninja re-run cmake whenever one of them changes.
+set(ESP_IMG_DIR ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build)
+set(ESP_TESTAPP_HDR ${CMAKE_BINARY_DIR}/esp_link_testapp_image.h)
+# name / path pairs, flashed at their standard single-app offsets.
+set(_esp_imgs
+    "esp_link_bootloader=${ESP_IMG_DIR}/bootloader/bootloader.bin"
+    "esp_link_parttable=${ESP_IMG_DIR}/partition_table/partition-table.bin"
+    "esp_link_testapp=${ESP_IMG_DIR}/esp-link.bin")
+foreach(_pair IN LISTS _esp_imgs)
+    string(REPLACE "=" ";" _kv ${_pair})
+    list(GET _kv 1 _file)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_file})
+endforeach()
+# Embedded COMPRESSED (zlib): the ESP32 ROM inflates them as it writes
+# (FLASH_DEFL_*, esp_link_flash_region), which saves ~530 KB of RP2350 flash on
+# the app and sends a third less over the UART. The script also stamps the MD5s
+# esp_link.c checks (tools/embed_esp_images.py has the list). CMake can't
+# deflate; Python is needed by ESP-IDF anyway.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tools/embed_esp_images.py)
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/embed_esp_images.py ${ESP_TESTAPP_HDR} ${_esp_imgs}
+    OUTPUT_VARIABLE _esp_embed_out
+    RESULT_VARIABLE _esp_embed_rc)
+if(NOT _esp_embed_rc EQUAL 0)
+    message(FATAL_ERROR "tools/embed_esp_images.py failed (${_esp_embed_rc})")
+endif()
+message(STATUS "${_esp_embed_out}")
+
+# Cart name database: inc/cart_name_db.h (tools/gen_cart_name_db.py) stays the
+# source of truth; the firmware compiles a packed copy made here -- names
+# byte-pair encoded, 16-bit offsets, ~104 KB less flash. The packer decodes
+# every name back and fails the configure on any difference.
+set(CART_DB_PACKED_HDR ${CMAKE_BINARY_DIR}/cart_name_db_packed.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_LIST_DIR}/inc/cart_name_db.h ${CMAKE_CURRENT_LIST_DIR}/tools/pack_cart_name_db.py)
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/pack_cart_name_db.py
+            ${CMAKE_CURRENT_LIST_DIR}/inc/cart_name_db.h ${CART_DB_PACKED_HDR}
+    OUTPUT_VARIABLE _cart_db_out
+    RESULT_VARIABLE _cart_db_rc)
+if(NOT _cart_db_rc EQUAL 0)
+    message(FATAL_ERROR "tools/pack_cart_name_db.py failed (${_cart_db_rc})")
+endif()
+message(STATUS "${_cart_db_out}")
+
+# Emerald's recipe (docs/gba-emerald.md §8, §18): the code addresses the
+# on-device translator needs (addresses and flags only, no game bytes), made
+# on the PC by tools/gba_recipe/run_gate.sh and committed. Embedded as a C
+# array; missing = a 0-size stub, and a build with ENABLE_GBA stops at
+# gba_load.h's #error. Rewritten only when it changes (configure_file
+# COPYONLY), so a reconfigure doesn't recompile.
+set(GBA_RECIPE_FILE ${CMAKE_CURRENT_LIST_DIR}/cores/gba/emerald_usa.recipe)
+set(GBA_RECIPE_HDR ${CMAKE_BINARY_DIR}/gba_recipe_data.h)
+if(EXISTS ${GBA_RECIPE_FILE})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GBA_RECIPE_FILE})
+    file(READ ${GBA_RECIPE_FILE} _gba_rc_hex HEX)
+    string(LENGTH "${_gba_rc_hex}" _gba_rc_len)
+    math(EXPR _gba_rc_len "${_gba_rc_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _gba_rc_arr "${_gba_rc_hex}")
+else()
+    set(_gba_rc_len 0)
+    set(_gba_rc_arr "0")
+endif()
+file(WRITE ${GBA_RECIPE_HDR}.tmp
+     "// generated by CMakeLists.txt from cores/gba/emerald_usa.recipe\n#define GBA_RECIPE_LEN ${_gba_rc_len}u\nstatic const unsigned char gba_recipe_bin[] = { ${_gba_rc_arr} };\n")
+configure_file(${GBA_RECIPE_HDR}.tmp ${GBA_RECIPE_HDR} COPYONLY)
+message(STATUS "gba: recipe embedded, ${_gba_rc_len} bytes")
+
+# What VERSION the embedded app actually is, so the version gate can compare
+# against the image in its hand instead of against ESP_LINK_FW_EXPECTED_MINOR
+# alone. Read from the image itself: an ESP-IDF app starts its first segment
+# with esp_app_desc_t at file offset 0x20 (magic 0xABCD5432), whose version
+# string at 0x30 the ESP build sets from esp_link_version.h ("1.62"). So this
+# is what the .bin was actually built as, stale or not.
+# 0.0 means "could not tell" and the gate treats it as "trust the constant",
+# i.e. exactly the old behaviour.
+set(ESP_IMG_FW_MAJOR 0)
+set(ESP_IMG_FW_MINOR 0)
+set(_esp_cache ${ESP_IMG_DIR}/CMakeCache.txt)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_esp_cache})
+if(EXISTS ${ESP_IMG_DIR}/esp-link.bin)
+    file(READ ${ESP_IMG_DIR}/esp-link.bin _esp_magic OFFSET 32 LIMIT 4 HEX)
+    file(READ ${ESP_IMG_DIR}/esp-link.bin _esp_ver OFFSET 48 LIMIT 32 HEX)
+    # "<digits>.<digits>\0" in hex: every digit is 0x30-0x39, the dot 0x2e.
+    if(_esp_magic STREQUAL "3254cdab" AND
+       _esp_ver MATCHES "^((3[0-9])+)2e((3[0-9])+)00")
+        # Copy both captures first: string(REGEX ...) resets CMAKE_MATCH_*.
+        set(_esp_maj_hex ${CMAKE_MATCH_1})
+        set(_esp_min_hex ${CMAKE_MATCH_3})
+        string(REGEX REPLACE "3([0-9])" "\\1" ESP_IMG_FW_MAJOR "${_esp_maj_hex}")
+        string(REGEX REPLACE "3([0-9])" "\\1" ESP_IMG_FW_MINOR "${_esp_min_hex}")
+    endif()
+endif()
+file(APPEND ${ESP_TESTAPP_HDR}
+     "const uint8_t  esp_link_testapp_fw_major = ${ESP_IMG_FW_MAJOR};\n")
+file(APPEND ${ESP_TESTAPP_HDR}
+     "const uint8_t  esp_link_testapp_fw_minor = ${ESP_IMG_FW_MINOR};\n")
+message(STATUS "esp_link: embedded app reports itself as fw ${ESP_IMG_FW_MAJOR}.${ESP_IMG_FW_MINOR}")
+
+# The version this firmware requires: the same esp_link_version.h. Warn here,
+# at build time, when the embedded image is older; on the device the version
+# gate refuses to install it.
+set(_esp_ver_h ${CMAKE_CURRENT_LIST_DIR}/esp_link_version.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_esp_ver_h})
+file(STRINGS ${_esp_ver_h} _esp_want REGEX "^#define ESP_LINK_FW_VERSION_(MAJOR|MINOR) +[0-9]+")
+if(_esp_want MATCHES "MAJOR +([0-9]+)")
+    set(_esp_want_major ${CMAKE_MATCH_1})
+    if(_esp_want MATCHES "MINOR +([0-9]+)")
+        set(_esp_want_minor ${CMAKE_MATCH_1})
+        math(EXPR _esp_img_v "${ESP_IMG_FW_MAJOR} * 256 + ${ESP_IMG_FW_MINOR}")
+        math(EXPR _esp_want_v "${_esp_want_major} * 256 + ${_esp_want_minor}")
+        if(_esp_img_v GREATER 0 AND _esp_img_v LESS _esp_want_v)
+            message(WARNING "esp_link: the embedded ESP image is "
+                "${ESP_IMG_FW_MAJOR}.${ESP_IMG_FW_MINOR}, but esp_link_version.h "
+                "says ${_esp_want_major}.${_esp_want_minor}. Rebuild esp32/esp-link "
+                "(idf.py build); until then the device won't install it.")
+        endif()
+    endif()
+endif()
+
+# Which BOARD the embedded app was built for. CART_RAIL_SPLIT moves the ESP's
+# fat-pipe CS and cart pins (esp32/.../esp_link_cart.h), so an image for the
+# other board is not just stale but wrong; esp_link.c compares this against
+# board_rev.h BOARD_CART_RAIL_SPLIT and fails the build on a mismatch. Read from
+# the same CMakeCache as the version, where an idf.py -D persists. Never set
+# there = the default, 0. No app image at all = -1, nothing to compare.
+set(ESP_IMG_RAIL_SPLIT 0)
+if(NOT EXISTS ${ESP_IMG_DIR}/esp-link.bin)
+    set(ESP_IMG_RAIL_SPLIT -1)
+elseif(EXISTS ${_esp_cache})
+    file(STRINGS ${_esp_cache} _rs REGEX "^CART_RAIL_SPLIT:[^=]*=")
+    if(_rs)
+        string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_RAIL_SPLIT "${_rs}")
+    endif()
+endif()
+file(APPEND ${ESP_TESTAPP_HDR}
+     "#define ESP_LINK_TESTAPP_RAIL_SPLIT ${ESP_IMG_RAIL_SPLIT}\n")
+message(STATUS "esp_link: embedded app built for CART_RAIL_SPLIT=${ESP_IMG_RAIL_SPLIT}")
 
 pico_set_program_name(RP2350_GBC "RP2350_GBC")
 pico_set_program_version(RP2350_GBC "0.1")
@@ -56,21 +307,129 @@ pico_set_program_version(RP2350_GBC "0.1")
 pico_generate_pio_header(RP2350_GBC ${CMAKE_CURRENT_LIST_DIR}/ext/i2s/audio_i2s.pio)
 
 # Modify the below lines to enable/disable output over UART/USB
-pico_enable_stdio_uart(RP2350_GBC 0)
+pico_enable_stdio_uart(RP2350_GBC 1)
 pico_enable_stdio_usb(RP2350_GBC 1)
 
-target_include_directories(RP2350_GBC PRIVATE inc ext/minigb_apu ext/i2s)
+# `usb` MUST stay ahead of the SDK's own include dir: usb/tusb_config.h shadows
+# pico_stdio_usb/include/tusb_config.h, which compiles to nothing once we link
+# tinyusb_device (see the comment at the top of usb/tusb_config.h).
+target_include_directories(RP2350_GBC BEFORE PRIVATE usb inc ext/minigb_apu ext/i2s ext/tjpgd ${CMAKE_BINARY_DIR})
+
+# Embed launcher icons + default background from images/*.png into a generated
+# header. Drop PNGs (games.png, music.png, alarm.png, gmeter.png, wallpaper.png)
+# into images/ and rebuild — they are baked into the firmware (no SD card
+# needed). wallpaper.png is the built-in default background, shown when the SD
+# card has neither /homescreen/bg.png (day) nor /homescreen/bg_night.png (night).
+# 8-bit RGB or RGBA PNGs; icons ~64x64, bg 160x144.
+set(LAUNCHER_ASSETS_H ${CMAKE_BINARY_DIR}/launcher_assets.h)
+file(GLOB LAUNCHER_PNGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/images/*.png)
+# Generate once at configure time so the header always exists for the first build.
+execute_process(COMMAND ${CMAKE_COMMAND}
+    -DOUT=${LAUNCHER_ASSETS_H}
+    -DIMG_DIR=${CMAKE_CURRENT_LIST_DIR}/images
+    -P ${CMAKE_CURRENT_LIST_DIR}/tools/embed_pngs.cmake)
+# Regenerate at build time whenever a PNG (or the generator) changes.
+add_custom_command(OUTPUT ${LAUNCHER_ASSETS_H}
+    COMMAND ${CMAKE_COMMAND}
+        -DOUT=${LAUNCHER_ASSETS_H}
+        -DIMG_DIR=${CMAKE_CURRENT_LIST_DIR}/images
+        -P ${CMAKE_CURRENT_LIST_DIR}/tools/embed_pngs.cmake
+    DEPENDS ${LAUNCHER_PNGS} ${CMAKE_CURRENT_LIST_DIR}/tools/embed_pngs.cmake
+    COMMENT "Embedding launcher PNGs from images/")
+add_custom_target(launcher_assets DEPENDS ${LAUNCHER_ASSETS_H})
+add_dependencies(RP2350_GBC launcher_assets)
+
+# Mirror USE_I2S_32BIT from settings.h as a compile definition so i2s.h/c can
+# see it without including settings.h (which is not header-guarded and has
+# function definitions). Keep these in sync if changing the default.
+target_compile_definitions(RP2350_GBC PRIVATE USE_I2S_32BIT=1)
+
+# I2S clock divider mode. 1 = integer-locked (jitter-free MCLK, pitch error +0.39% @44.1k /
+# +1.73% @48k with the per-track 300MHz switch). 0 = fractional-divider experiment: ~exact
+# pitch (±0.005%) at both rates at a fixed 340MHz, no clock switch, but the sigma-delta
+# divider puts ~3ns of jitter on MCLK — listen for a raised noise floor before adopting.
+# See the table + notes above I2S_INTEGER_LOCKED_CLOCKS in ext/i2s/i2s.c.
+target_compile_definitions(RP2350_GBC PRIVATE I2S_INTEGER_LOCKED_CLOCKS=0)
+
+# 1 = report every allocation that FAILS or that silently spills from SRAM into
+# PSRAM (>=16KB), from inside the malloc wrappers in ext/sparkfun_pico. Both are
+# invisible otherwise: the allocator is SRAM-first and spills on its own, so the
+# caller gets a valid pointer and never learns its buffer went to the slow pool.
+# This is what catches the music PCM double-buffer landing half in PSRAM, or the
+# screenshot palette/staging buffers failing on a fragmented heap. Costs nothing
+# on the success path (the pool walk runs only when a line is printed).
+target_compile_definitions(RP2350_GBC PRIVATE SFE_ALLOC_TRACE=1)
 
 
 # Add the standard library to the build
 target_link_libraries(RP2350_GBC
         FatFs_SPI
         lvgl
+        flasher
+        pico_hdmi
         pico_stdlib pico_stdio pico_bootrom pico_multicore pico_stdio  pico_multicore
+        # get_rand_32() (RP2350 TRNG) for the Wi-Fi transfer password.
+        pico_rand
         hardware_clocks hardware_pio hardware_vreg hardware_pio hardware_pwm
         hardware_sync hardware_pll hardware_spi hardware_irq hardware_dma hardware_flash hardware_i2c pico_aon_timer hardware_powman
         hardware_sleep hardware_adc
-        pico_binary_info)
+        pico_binary_info
+        pico_scanvideo_dpi
+        # USB mass storage for the File Transfer app's USB mode (usb_msc.h).
+        # Linking this defines LIB_TINYUSB_DEVICE, which flips every
+        # PICO_STDIO_USB_* default below to "the app drives TinyUSB itself" --
+        # hence the explicit re-enables.
+        tinyusb_device
+        sparkfun_pico)
+
+target_compile_options(RP2350_GBC PRIVATE
+    $<$<CONFIG:Release>:-O3>
+    # walnut_cgb.h's dual-fetch / 16-/32-bit DMA fast paths do wide loads/stores
+    # by casting uint8_t* buffers to uint16_t*/uint32_t*, which violates strict
+    # aliasing. Disable TBAA so these are safe at -O3 + LTO (the RP2350/Cortex-M33
+    # handles the unaligned accesses natively). See inc/walnut_cgb.h.
+    -fno-strict-aliasing
+)
+
+# -g1 = line tables only. addr2line on crash PCs and the .dis source interleave
+# still work; what goes is gdb seeing locals/types. Worth ~4 s of main.c's ~18 s
+# unity compile (var-tracking + DWARF output). Turn OFF (-DDEBUG_LINE_TABLES_ONLY=OFF)
+# for a gdb session. Comes after CMAKE_C_FLAGS_RELEASE's -g, so it wins.
+option(DEBUG_LINE_TABLES_ONLY "Release: emit line-table-only debug info (-g1) for faster builds" ON)
+if(DEBUG_LINE_TABLES_ONLY)
+    target_compile_options(RP2350_GBC PRIVATE $<$<CONFIG:Release>:-g1>)
+endif()
+
+option(ENABLE_APP_LTO "Enable app-only link-time optimization in Release builds" ON)
+if(ENABLE_APP_LTO)
+    set_source_files_properties(${RP2350_GBC_APP_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "$<$<CONFIG:Release>:-flto>"
+    )
+    # -ffunction-sections -fdata-sections HERE too: LTO's final codegen (the
+    # ltrans objects) takes its options from the link line, and without these it
+    # emits one plain .rodata/.text per partition. Then linker_custom.ld's
+    # .flash_assets patterns (.rodata.<exact array name>) match nothing, every
+    # big asset lands after the code and moves whenever the code changes, and
+    # `picotool load -u` rewrites ~3 MB on every flash. --gc-sections also gets
+    # per-function granularity back.
+    target_link_options(RP2350_GBC PRIVATE
+        $<$<CONFIG:Release>:-flto -ffunction-sections -fdata-sections>
+    )
+endif()
+
+# Linking tinyusb_device tells pico_stdio_usb that the application is using
+# TinyUSB directly, which silently turns OFF everything USB stdio needs. We take
+# over exactly one of those things -- the descriptors, so an MSC interface can be
+# appended (usb_msc.h) -- and hand the rest straight back, so USB serial and
+# picotool's BOOTSEL reset keep working exactly as they did before.
+# PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS is deliberately left at its new default
+# of 0: that is what stops stdio_usb_descriptors.c colliding with ours.
+target_compile_definitions(RP2350_GBC PRIVATE
+        PICO_STDIO_USB_ENABLE_TINYUSB_INIT=1
+        PICO_STDIO_USB_ENABLE_IRQ_BACKGROUND_TASK=1
+        PICO_STDIO_USB_ENABLE_RESET_VIA_BAUD_RATE=1
+        PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=1
+)
 
 target_compile_definitions(RP2350_GBC PRIVATE
         PARAM_ASSERTIONS_DISABLE_ALL=1
@@ -80,7 +439,37 @@ target_compile_definitions(RP2350_GBC PRIVATE
         PICO_PRINTF_SUPPORT_FLOAT=1
         PICO_PRINTF_SUPPORT_EXPONENTIAL=0
         PICO_PRINTF_SUPPORT_LONG_LONG=1
-        PICO_PRINTF_SUPPORT_PTRDIFF_T=0)
+        PICO_PRINTF_SUPPORT_PTRDIFF_T=0
+        DR_FLAC_NO_PICTURE_METADATA_MALLOC=1
+        # Helix AAC (ext/aac): use the standard C library (malloc/free/memcpy)
+        # instead of its Arduino "hlxclib" shims. HELIX_FEATURE_AUDIO_CODEC_AAC_SBR
+        # is intentionally NOT defined → AAC-LC only, no SBR object files.
+        USE_DEFAULT_STDLIB=1
+
+        PICO_STACK_SIZE=0x2000
+        PICO_CORE1_STACK_SIZE=0x2000
+        PICO_USE_STACK_GUARDS=1
+        # SCAN VIDEO
+        PICO_SCANVIDEO_ENABLE_DEN_PIN=1
+
+        PICO_SCANVIDEO_ENABLE_CLOCK_PIN=1
+        PICO_SCANVIDEO_COLOR_PIN_COUNT=16
+        PICO_SCANVIDEO_COLOR_PIN_BASE=25
+
+        PICO_SCANVIDEO_DPI_PIXEL_RCOUNT=5
+        PICO_SCANVIDEO_DPI_PIXEL_GCOUNT=6
+        PICO_SCANVIDEO_DPI_PIXEL_BCOUNT=5
+
+        PICO_SCANVIDEO_DPI_PIXEL_RSHIFT=0u
+        PICO_SCANVIDEO_DPI_PIXEL_GSHIFT=5u
+        PICO_SCANVIDEO_DPI_PIXEL_BSHIFT=11u
+
+        PICO_SCANVIDEO_PIXEL_RSHIFT=0u
+        PICO_SCANVIDEO_PIXEL_GSHIFT=5u
+        PICO_SCANVIDEO_PIXEL_BSHIFT=11u
+
+        PICO_SCANVIDEO_SYNC_PIN_BASE=41
+)
 
 function(pico_add_verbose_dis_output TARGET)
     add_custom_command(TARGET ${TARGET} POST_BUILD
@@ -90,4 +479,3 @@ function(pico_add_verbose_dis_output TARGET)
 endfunction()
     
 pico_add_extra_outputs(RP2350_GBC)
-

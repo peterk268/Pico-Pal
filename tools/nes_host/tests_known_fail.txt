@@ -1,0 +1,28 @@
+# Protocol tests that FAIL today, and why. Not gated: run_tests.sh reports
+# them as "known" so a change (one starting to pass) shows up.
+# Paths relative to NES/tests.
+
+# RTS / one-byte opcodes' dummy fetch of the next byte: only visible when
+# executing code out of the PPU registers. No game does.
+cpu_exec_space/test_cpu_exec_space_ppuio.nes
+
+# Interrupt hijacking (NMI during BRK / IRQ), IRQ vs DMA, the taken-branch
+# IRQ delay: sub-instruction CPU timing. The CPU runs whole instructions.
+cpu_interrupts_v2/cpu_interrupts.nes
+cpu_interrupts_v2/rom_singles/2-nmi_and_brk.nes
+cpu_interrupts_v2/rom_singles/3-nmi_and_irq.nes
+cpu_interrupts_v2/rom_singles/4-irq_and_dma.nes
+cpu_interrupts_v2/rom_singles/5-branch_delays_irq.nes
+
+# The OLD MMC3 revision / MMC6 counter behaviour: the opposite of
+# 5-MMC3.nes (gated), which is what nearly every game was made with.
+mmc3_test_2/rom_singles/6-MMC3_alt.nes
+mmc3_test/6-MMC6.nes
+
+# OAM decay / open-bus decay over time: analog effects.
+oam_stress/oam_stress.nes
+ppu_open_bus/ppu_open_bus.nes
+
+# DMC DMA stealing cycles from OAM DMA: not modelled (DMC fetches are free).
+sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes
+sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes

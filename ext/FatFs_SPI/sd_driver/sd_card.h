@@ -53,6 +53,14 @@ typedef struct {
     mutex_t mutex;
     FATFS fatfs;
     bool mounted;
+    // LOCAL CHANGE RP2350-GBC: sticky "the SPI bus failed during this
+    // transaction" flag. Set by sd_spi_write()/sd_spi_transfer() when
+    // spi_transfer() returns false, cleared by sd_spi_acquire() at the top of
+    // each transaction. Needed because a byte read off a dead bus has no safe
+    // substitute value: 0xFF makes sd_wait_ready() declare the card READY, and
+    // 0x00 makes sd_cmd() read a failed command as R1 success. The flag is the
+    // out-of-band signal those two use instead of guessing from the byte.
+    bool spi_bus_error;
 } sd_card_t;
 
 #define SD_BLOCK_DEVICE_ERROR_NONE 0
@@ -78,12 +86,28 @@ typedef struct {
 
 bool sd_init_driver();
 int sd_init(sd_card_t *pSD);
+// LOCAL CHANGE RP2350-GBC: drop the cached "initialized" state so the next
+// f_mount()/disk_initialize() redoes the full card bring-up. See sd_card.c.
+void sd_mark_uninitialized(sd_card_t *pSD);
 int sd_write_blocks(sd_card_t *pSD, const uint8_t *buffer,
                     uint64_t ulSectorNumber, uint32_t blockCnt);
 int sd_read_blocks(sd_card_t *pSD, uint8_t *buffer, uint64_t ulSectorNumber,
                    uint32_t ulSectorCount);
+// LOCAL CHANGE RP2350-GBC: open-ended multi-block transfers for USB MSC. The
+// CMD18/CMD25 stays open between calls and continues when the next call starts
+// at the LBA the last one ended on; anything else closes it first, and so does
+// every ordinary sd_* transaction. Close explicitly on host sync/eject/idle.
+// See sd_card.c.
+int sd_stream_read(sd_card_t *pSD, uint8_t *buffer, uint64_t lba, uint32_t count);
+int sd_stream_write(sd_card_t *pSD, const uint8_t *buffer, uint64_t lba,
+                    uint32_t count);
+int sd_stream_close(sd_card_t *pSD);
+bool sd_stream_is_open(sd_card_t *pSD);
 bool sd_card_detect(sd_card_t *pSD);
 uint64_t sd_sectors(sd_card_t *pSD);
+// Poll the card until it reports ready (done programming) or timeout_ms elapses.
+// Returns true if ready was confirmed. Call before cutting power after a write.
+bool sd_card_wait_idle(sd_card_t *pSD, int timeout_ms);
 
 #ifdef __cplusplus
 }

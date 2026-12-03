@@ -1,0 +1,13 @@
+# Boot to the title and main menu with timing-tolerant input (the intro ignores
+# a press that lands during a palette fade, and our frame pacing differs from
+# mGBA's by a few frames). Run in both: gba_host and pp_trace_run.
+hold - 600
+shot tools/gba_host/out/title_0600.ppm
+tap START 4 60           # skip the intro
+hold - 240
+shot tools/gba_host/out/title_title.ppm
+tap START 1 120          # title -> NEW GAME / OPTION
+shot tools/gba_host/out/title_menu.ppm
+tap A 1 150              # NEW GAME
+tap A 6 45               # Birch's speech
+shot tools/gba_host/out/title_birch.ppm
