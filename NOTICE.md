@@ -27,8 +27,7 @@ be distributed. Add this clause alongside the project's GPL grant:
 > exception to your version of the program, but you are not obligated to do so.
 
 This keeps your code GPL and open for users to tinker with, while letting the
-firmware ship with the RPSL decoder. There are no third-party *pure*-GPL
-libraries in this tree that would block it (see inventory below).
+firmware ship with the RPSL decoder.
 
 ## Bundled components
 

@@ -1499,7 +1499,7 @@ int32_t esp_link_cart_selftest(esp_link_cart_selftest_t *out)
  * there is no detect pin, this IS the presence test.
  *
  * Matched by its CRC32 (crc32_update below, zlib's), never stored: the
- * firmware carries no Nintendo bytes (docs/gba-emerald-legal.md section 3).
+ * firmware carries no Nintendo bytes.
  * A misread that still matches is a 1-in-2^32 chance, far under the bus
  * errors this check exists to catch. */
 #define GB_LOGO_LEN    48u
