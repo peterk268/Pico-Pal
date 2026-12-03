@@ -282,10 +282,10 @@ session** (the slice swap).
 ## 9. Paperwork
 
 - [NOTICE.md](../NOTICE.md) table row; vendoring README; roadmap status.
-- Campaign: the "Plays" row of
-  [comparison-table.md](campaign/comparison-table.md) and the trademark
-  footer/rules in [campaign/README.md](campaign/README.md) (name the system
-  only to state compatibility; no characters or screenshots of its games).
+- Campaign (`docs/campaign/`, kept out of git): the "Plays" row of
+  `comparison-table.md` and the trademark footer/rules in its `README.md`
+  (name the system only to state compatibility; no characters or screenshots
+  of its games).
 
 ---
 

@@ -9,8 +9,6 @@ next up".
 **2026-11-27: the on-device translator (§18, run 40).** The first launch
 makes the image from the user's ROM; `GBA/emerald.pp` is no longer needed.
 Companion doc: `docs/gba-dumping.md` (cartridge side, phases P0–P3).
-Legal position and how the game runs, in plain English:
-[gba-emerald-legal.md](gba-emerald-legal.md).
 
 ---
 
@@ -106,7 +104,6 @@ much harder.
 - **As legal as possible.** The firmware ships **no Nintendo-derived code or
   data**. Every byte of the game comes from the user's own ROM file or their own
   cartridge. That rules out shipping a build of the pret decompilation (see §1).
-  The full reasoning: [gba-emerald-legal.md](gba-emerald-legal.md).
 - **Everything happens on the Pico Pal.** No PC step for the user.
 - **PSRAM-first storage.** Put as much of the ROM data as fits in PSRAM. Code
   stays in flash (house rule: no executing from PSRAM).
@@ -178,8 +175,7 @@ Nintendo's SDK sound engine, so we'd recompile the ROM's own m4a instead.
    - the functions to replace with HLE (BIOS calls).
 
    It is built once on a PC, using the decomp's symbol map as a guide. Function
-   addresses are facts about the ROM, not expression. (Not legal advice; see
-   [gba-emerald-legal.md](gba-emerald-legal.md).)
+   addresses are facts about the ROM, not expression.
 3. **Our own runtime**: `ppu.c`, `bios.c`, the GBA I/O emulation, saves and the
    clock.
 
@@ -4774,8 +4770,8 @@ and weather sprites (rain/snow cover 160 rows).
      footprints...) hide a sprite at y ≥ 216 (was 176: NPCs now show in the
      whole bottom strip) and once its bottom is above y -8 (was -16): a
      32-tall sprite above the screen reads OAM y 216+, never 160-215.
-     `cmp r0,#215` at `0x080965F0` / `0x08097AA6`, `movs r1,#8`
-     at `0x080965F8` / `0x08097AAE`. The spawn window already reaches
+     The top test is at `0x080965F0` / `0x08097AA6` (now `cmp r0, #215`), the
+     bottom one at `0x080965F8` / `0x08097AAE` (now `movs r1, #8`). The spawn window already reaches
      `pos.y + 16` (enough).
   2. **One place per sprite in a tall frame** (`gba_ppu.c`): OAM y below
      `tall_bot - 8` (`GBA_PPU_TALL_SLACK`) is below line 160, the rest above
@@ -4912,11 +4908,11 @@ patches".
 ### The culling patches, for the centred extent (`gba_em_patches`)
 - The PPU reads OAM y below 180 (`188 - GBA_PPU_TALL_SLACK`) as below line
   160, the rest as above.
-- `UpdateObjectEventOffscreen`: `cmp r0, #179` (top at y ≥ 180: off)
+- `UpdateObjectEventOffscreen`: now `cmp r0, #179` (top at y ≥ 180: off)
   and `movs r1, #36` (bottom above -36: off). A 32-tall sprite still
   shown above then has its top ≥ -68 = OAM y 188.
 - `UpdateObjectEventSpriteInvisibility` tests top + height/4, not the bottom:
-  `cmp #179`, `movs #60` (the same line for a 32-tall sprite).
+  now `cmp #179`, `movs #60` (the same line for a 32-tall sprite).
 - The spawn window (`TrySpawnObjectEvents`: map rows `pos.y .. pos.y + 16`)
   already covers the centred view (its top is at `pos.y + 0.75` at rest,
   `pos.y - 0.25` at worst while stepping): no patch.

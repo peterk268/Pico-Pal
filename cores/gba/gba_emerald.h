@@ -36,7 +36,7 @@
  * The check: the 16 aligned bytes around each patch must be the clean ROM's,
  * as a CRC-32 (gba_pp_crc32) with every patched halfword in them read as 0.
  * So the firmware holds none of the game's bytes, not even the 2-byte
- * instructions it replaces (docs/gba-emerald-legal.md §3), and a ROM that is
+ * instructions it replaces, and a ROM that is
  * already patched still matches (the patched halfwords aren't in the CRC).
  * Each window lies inside one buffer: callers pass the ROM from a 1 MB-aligned
  * base (gba_core.h chunks) or from its start (gba_load.h, gba_host).

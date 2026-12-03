@@ -38,3 +38,13 @@ __pycache__
 
 # Campaign video sources + renders (large media, not for git)
 campaign_video/
+
+# Kept on disk, out of the public repo
+# Save states hold the game's RAM (its art and code): never commit them
+*.sta
+# Campaign drafts and media (unannounced price, plans, ~80 MB)
+/docs/campaign/
+# Legal analysis for the lawyer
+/docs/gba-emerald-legal.md
+# Old firmware builds (debug info carries local paths)
+/flashed/
