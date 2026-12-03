@@ -45,3 +45,7 @@ campaign_video/
 # A separate, local-only git repo for files that stay out of the public one:
 # campaign drafts and media, the legal brief, old firmware builds.
 /private/
+# Their old locations, in case anything still writes there
+/docs/campaign/
+/docs/gba-emerald-legal.md
+/flashed/
