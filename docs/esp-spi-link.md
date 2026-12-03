@@ -167,9 +167,11 @@ version so a changed slave gets reflashed (see `settings_esp_link.h` and
 
 ```bash
 cd esp32/esp-link
-idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_FW_MINOR=<N> build
+idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 build
 cd ../../build && cmake .. && ninja        # re-embed + build the RP2350
 ```
+
+(The version comes from `esp_link_version.h`; bump it there for any ESP change.)
 
 `ESP_LINK_SPI_SLAVE_ENABLE=0` builds a slave-OFF image (isolates the slave from
 SD-bus issues). `ESP_SPI_BRINGUP_TEST=0` (RP2350) disables the boot-time ECHO

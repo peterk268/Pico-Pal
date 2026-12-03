@@ -5,8 +5,8 @@
  * reboot-to-download). Everything co-processor (SPI high-speed data, IR,
  * wireless, SD-bus handoff) comes later and builds on this.
  *
- * Version is reported to the RP2350 via GET_INFO. Build a distinct image to
- * make a successful reflash visible:  idf.py -DESP_LINK_FW_MINOR=2 build
+ * Version is reported to the RP2350 via GET_INFO. It is set in
+ * esp_link_version.h in the repo root, and nowhere else.
  */
 
 #include <stddef.h>   /* NULL */
@@ -14,17 +14,14 @@
 #include "esp_link_device.h"
 #include "esp_link_spi.h"
 #include "esp_link_bt.h"
+#include "esp_link_version.h"
 
-#ifndef ESP_LINK_FW_MAJOR
-#define ESP_LINK_FW_MAJOR 1
-#endif
-#ifndef ESP_LINK_FW_MINOR
-#define ESP_LINK_FW_MINOR 0
-#endif
+#define ESP_LINK_FW_MAJOR ESP_LINK_FW_VERSION_MAJOR
+#define ESP_LINK_FW_MINOR ESP_LINK_FW_VERSION_MINOR
 
 /* Start the high-speed SPI slave. Gated so we can build a slave-OFF image to
  * isolate shared-spi0-bus contention with the SD card:
- *   idf.py -DESP_LINK_SPI_SLAVE_ENABLE=0 -DESP_LINK_FW_MINOR=4 build   */
+ *   idf.py -DESP_LINK_SPI_SLAVE_ENABLE=0 build   */
 #ifndef ESP_LINK_SPI_SLAVE_ENABLE
 #define ESP_LINK_SPI_SLAVE_ENABLE 1
 #endif
@@ -32,7 +29,7 @@
 /* Phase 0 feasibility gate: bring up the BT Classic A2DP source. Default OFF so
  * normal images link the stack (bigger binary) but never start it — identical
  * runtime behaviour to before. Build the BT test image with:
- *   idf.py -DESP_LINK_BT_ENABLE=1 -DESP_LINK_FW_MINOR=12 build   */
+ *   idf.py -DESP_LINK_BT_ENABLE=1 build   */
 #ifndef ESP_LINK_BT_ENABLE
 #define ESP_LINK_BT_ENABLE 0
 #endif

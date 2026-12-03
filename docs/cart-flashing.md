@@ -512,15 +512,14 @@ field to that struct is a protocol break** and costs a lockstep firmware bump on
 both chips — see `ESP_LINK_FW_EXPECTED_MINOR` and the stale-image gate in
 `esp_link.c`. Prefer new stage-flag bits over new fields.
 
-Version discipline: any ESP change needs `ESP_LINK_FW_MINOR` bumped **and**
-`ESP_LINK_FW_EXPECTED_MINOR` raised to match, or the console sees "same version,
-up to date" and never flashes the new image. Build with:
+Version discipline: any ESP change needs `ESP_LINK_FW_VERSION_MINOR` bumped in
+`esp_link_version.h` (both builds read it, since 2026-12-03), or the console sees "same
+version, up to date" and never flashes the new image. Build with:
 
 ```
 export PATH=/usr/local/anaconda3/bin:$PATH    # the 3.10 env IDF expects
 . ~/esp/esp-idf/export.sh
-cd esp32/esp-link && idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=<N> \
-    -DESP_LINK_SPI_SLAVE_ENABLE=1 -DCART_SPLIT_MISO=1 build
+cd esp32/esp-link && idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DCART_SPLIT_MISO=1 build
 cd ../../build && cmake .. && ninja      # cmake, not ninja alone — see §9.1.2
 ```
 

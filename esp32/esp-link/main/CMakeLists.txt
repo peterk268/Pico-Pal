@@ -1,13 +1,7 @@
+# esp_link_proto exposes the repo root, where esp_link_version.h sets the
+# firmware version (see ../CMakeLists.txt).
 idf_component_register(SRCS "esp_link_main.c"
-                       REQUIRES esp_link_device)
-
-# Optional version override:  idf.py -DESP_LINK_FW_MINOR=2 build
-if(DEFINED ESP_LINK_FW_MAJOR)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_FW_MAJOR=${ESP_LINK_FW_MAJOR})
-endif()
-if(DEFINED ESP_LINK_FW_MINOR)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE ESP_LINK_FW_MINOR=${ESP_LINK_FW_MINOR})
-endif()
+                       REQUIRES esp_link_device esp_link_proto)
 
 # Isolate SD-bus contention: build a slave-OFF image with
 #   idf.py -DESP_LINK_SPI_SLAVE_ENABLE=0 build

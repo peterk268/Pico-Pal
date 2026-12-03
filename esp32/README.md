@@ -40,16 +40,19 @@ Key config (in `esp-link/sdkconfig.defaults`):
 
 ```bash
 cd esp32/esp-link
-idf.py set-target esp32      # first time only
-idf.py build                 # -> build/esp-link.bin
+idf.py -DCART_RAIL_SPLIT=1 -DESP_LINK_BT_ENABLE=1 build    # -> build/esp-link.bin
 ```
 
-Build a **version-bumped proof image** (makes a successful reflash visible
-via GET_INFO, fw goes 1.0 → 1.2):
+The committed `sdkconfig` already targets the ESP32, so there's no
+`idf.py set-target` step (it would regenerate `sdkconfig`). `CART_RAIL_SPLIT`
+must match `BOARD_CART_RAIL_SPLIT` in `board_rev.h`; the top-level README
+has the details.
 
-```bash
-idf.py -DESP_LINK_FW_MINOR=2 build
-```
+The firmware **version** is set in `esp_link_version.h` in the repo root, and
+nowhere else. Bump `ESP_LINK_FW_VERSION_MINOR` there for any ESP change: the
+ESP build compiles it in and stamps it into `esp-link.bin`, and the RP2350
+build reads it back from the image to decide whether the device should
+install it.
 
 ## First-time install (one-time, ROM bootloader)
 
@@ -75,9 +78,8 @@ this one-time manual step and is the firmware-independent brick-proof path.
 The RP2350 bring-up test flashes an embedded copy of `build/esp-link.bin`:
 
 ```bash
-cd esp32/esp-link && idf.py -DESP_LINK_FW_MINOR=2 build
-cd ../../build && cmake ..        # picks up build/esp-link.bin, regenerates the C array
-cmake --build .
+cd esp32/esp-link && idf.py build
+cd ../.. && cmake --build build   # re-runs cmake when esp-link.bin changes, regenerating the C array
 ```
 
 If the bin is absent the RP2350 still builds; the bring-up test just verifies
