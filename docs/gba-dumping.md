@@ -46,9 +46,9 @@ U5 does (`esp_link_cart.c` `gba_read_rom`). P0.6 checks this.
 
 ## P0. Foundation bring-up on the real v6 (the gate for everything below)
 
-Build: ESP `idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=61
--DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 -DESP_LINK_IR_ENABLE=0
--DCART_SPLIT_MISO=1 -DCART_RAIL_SPLIT=1 build`, then the console with
+Build: ESP `idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1
+-DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 -DCART_RAIL_SPLIT=1 build` (the
+version comes from `esp_link_version.h`), then the console with
 `BOARD_REV_6 1`, `BOARD_V6_MOCKUP 0`. The console's cmake must print
 `embedded app built for CART_RAIL_SPLIT=1`.
 

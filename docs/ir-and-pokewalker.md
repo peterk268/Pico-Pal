@@ -874,8 +874,9 @@ not the identical Mewtwo" wording on the confirmation screen.
 7. **Do not promise real-GBC two-way IR** on this hardware revision. Say
    "transmit only" and mean it.
 8. **ESP feature flags:** always pass every `-D` on every `idf.py build`, and
-   bump `ESP_LINK_FW_MINOR` + `ESP_LINK_FW_EXPECTED_MINOR` together, or the
-   version gate silently ships stale ESP firmware.
+   bump `ESP_LINK_FW_VERSION_MINOR` in `esp_link_version.h` for any ESP change
+   (both builds read it), or the version gate silently ships stale ESP
+   firmware.
 9. **`ENABLE_ESP` stays 1 in the working tree** while developing this. Do not
    revert it (see `project_esp_link`).
 
@@ -1406,17 +1407,16 @@ Phase 1 only:
 ```sh
 # ESP firmware — pass EVERY flag explicitly, every time (CMakeCache persists them)
 cd esp32/esp-link && . ~/esp/esp-idf/export.sh
-idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 \
-       -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=<N> build
+idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1 build
 
 # re-embed into the Pico image
 cd ../../build && cmake .. && ninja
 ```
 
-Bump the ESP's `-DESP_LINK_FW_MINOR` **and** `ESP_LINK_FW_EXPECTED_MINOR` in
-`settings_esp_link.h` together or the version gate will not reflash. **Currently
-both are 21.** The gate compares version NUMBERS, not image content — changing
-ESP code without bumping will silently ship the old firmware.
+Bump `ESP_LINK_FW_VERSION_MINOR` in `esp_link_version.h` (both builds read it)
+or the version gate will not reflash. The gate compares version NUMBERS, not
+image content — changing ESP code without bumping will silently ship the old
+firmware.
 
 ### Facts established on hardware — do not re-derive
 

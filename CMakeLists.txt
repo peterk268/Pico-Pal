@@ -231,23 +231,27 @@ message(STATUS "gba: recipe embedded, ${_gba_rc_len} bytes")
 
 # What VERSION the embedded app actually is, so the version gate can compare
 # against the image in its hand instead of against ESP_LINK_FW_EXPECTED_MINOR
-# alone. The ESP bakes its version in from -DESP_LINK_FW_MAJOR/MINOR, and those
-# land in its CMakeCache -- which is also where they PERSIST across builds, so
-# this is the same value the .bin was actually compiled with, stale or not.
+# alone. Read from the image itself: an ESP-IDF app starts its first segment
+# with esp_app_desc_t at file offset 0x20 (magic 0xABCD5432), whose version
+# string at 0x30 the ESP build sets from esp_link_version.h ("1.62"). So this
+# is what the .bin was actually built as, stale or not.
 # 0.0 means "could not tell" and the gate treats it as "trust the constant",
 # i.e. exactly the old behaviour.
 set(ESP_IMG_FW_MAJOR 0)
 set(ESP_IMG_FW_MINOR 0)
 set(_esp_cache ${ESP_IMG_DIR}/CMakeCache.txt)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_esp_cache})
-if(EXISTS ${_esp_cache})
-    file(STRINGS ${_esp_cache} _mj REGEX "^ESP_LINK_FW_MAJOR:[^=]*=")
-    file(STRINGS ${_esp_cache} _mn REGEX "^ESP_LINK_FW_MINOR:[^=]*=")
-    if(_mj)
-        string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_FW_MAJOR "${_mj}")
-    endif()
-    if(_mn)
-        string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_FW_MINOR "${_mn}")
+if(EXISTS ${ESP_IMG_DIR}/esp-link.bin)
+    file(READ ${ESP_IMG_DIR}/esp-link.bin _esp_magic OFFSET 32 LIMIT 4 HEX)
+    file(READ ${ESP_IMG_DIR}/esp-link.bin _esp_ver OFFSET 48 LIMIT 32 HEX)
+    # "<digits>.<digits>\0" in hex: every digit is 0x30-0x39, the dot 0x2e.
+    if(_esp_magic STREQUAL "3254cdab" AND
+       _esp_ver MATCHES "^((3[0-9])+)2e((3[0-9])+)00")
+        # Copy both captures first: string(REGEX ...) resets CMAKE_MATCH_*.
+        set(_esp_maj_hex ${CMAKE_MATCH_1})
+        set(_esp_min_hex ${CMAKE_MATCH_3})
+        string(REGEX REPLACE "3([0-9])" "\\1" ESP_IMG_FW_MAJOR "${_esp_maj_hex}")
+        string(REGEX REPLACE "3([0-9])" "\\1" ESP_IMG_FW_MINOR "${_esp_min_hex}")
     endif()
 endif()
 file(APPEND ${ESP_TESTAPP_HDR}
@@ -255,6 +259,27 @@ file(APPEND ${ESP_TESTAPP_HDR}
 file(APPEND ${ESP_TESTAPP_HDR}
      "const uint8_t  esp_link_testapp_fw_minor = ${ESP_IMG_FW_MINOR};\n")
 message(STATUS "esp_link: embedded app reports itself as fw ${ESP_IMG_FW_MAJOR}.${ESP_IMG_FW_MINOR}")
+
+# The version this firmware requires: the same esp_link_version.h. Warn here,
+# at build time, when the embedded image is older; on the device the version
+# gate refuses to install it.
+set(_esp_ver_h ${CMAKE_CURRENT_LIST_DIR}/esp_link_version.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_esp_ver_h})
+file(STRINGS ${_esp_ver_h} _esp_want REGEX "^#define ESP_LINK_FW_VERSION_(MAJOR|MINOR) +[0-9]+")
+if(_esp_want MATCHES "MAJOR +([0-9]+)")
+    set(_esp_want_major ${CMAKE_MATCH_1})
+    if(_esp_want MATCHES "MINOR +([0-9]+)")
+        set(_esp_want_minor ${CMAKE_MATCH_1})
+        math(EXPR _esp_img_v "${ESP_IMG_FW_MAJOR} * 256 + ${ESP_IMG_FW_MINOR}")
+        math(EXPR _esp_want_v "${_esp_want_major} * 256 + ${_esp_want_minor}")
+        if(_esp_img_v GREATER 0 AND _esp_img_v LESS _esp_want_v)
+            message(WARNING "esp_link: the embedded ESP image is "
+                "${ESP_IMG_FW_MAJOR}.${ESP_IMG_FW_MINOR}, but esp_link_version.h "
+                "says ${_esp_want_major}.${_esp_want_minor}. Rebuild esp32/esp-link "
+                "(idf.py build); until then the device won't install it.")
+        endif()
+    endif()
+endif()
 
 # Which BOARD the embedded app was built for. CART_RAIL_SPLIT moves the ESP's
 # fat-pipe CS and cart pins (esp32/.../esp_link_cart.h), so an image for the

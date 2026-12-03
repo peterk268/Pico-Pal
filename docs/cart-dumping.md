@@ -1387,10 +1387,12 @@ together:
 
 ```
 cd esp32/esp-link
-idf.py -DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=31 build
+idf.py build
 ```
 
-then rebuild the RP2350 firmware, which embeds the result.
+then rebuild the RP2350 firmware, which embeds the result. (In the 1.31 days
+the version was passed as `-DESP_LINK_FW_MAJOR=1 -DESP_LINK_FW_MINOR=31`; it
+now comes from `esp_link_version.h`.)
 
 This is not optional housekeeping. `esp_link_cart_status_t` grew a `crc32`
 field, so a **1.30 ESP answers `CART_STATUS` with 20 bytes where this side now
@@ -1407,8 +1409,9 @@ the *console*) → read 1.30 → flash again, forever, never reaching the rest o
 `main()` where the bring-up tests live. Two changes close it:
 
 - CMake stamps the embedded app's real version into
-  `esp_link_testapp_image.h` (read from the ESP build's own `CMakeCache.txt`,
-  which is also where `-DESP_LINK_FW_MINOR` persists). `esp_link.c` refuses to
+  `esp_link_testapp_image.h` (since 2026-12-03 read from the image's own app
+  description, which the ESP build sets from `esp_link_version.h`; before that
+  from the ESP build's `CMakeCache.txt`). `esp_link.c` refuses to
   flash an image older than it requires and prints what to rebuild instead.
   `ESP_LINK_ALLOW_DOWNGRADE` still bypasses this — flashing something older on
   purpose is that flag's entire job.

@@ -4102,12 +4102,10 @@ void esp_link_bringup_test(void)
                    "%u.%u.\n"
                    "  Flashing it would loop: flash -> reboot -> same old "
                    "version -> flash.\n"
-                   "  Fix: cd esp32/esp-link && idf.py -DESP_LINK_FW_MAJOR=%u "
-                   "-DESP_LINK_FW_MINOR=%u build\n"
-                   "  then RE-RUN CMAKE on this project (ninja alone re-embeds "
-                   "the old array).\n",
+                   "  Fix: cd esp32/esp-link && idf.py build (the version comes "
+                   "from esp_link_version.h),\n"
+                   "  then rebuild this project.\n",
                    esp_link_testapp_fw_major, esp_link_testapp_fw_minor,
-                   ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR,
                    ESP_LINK_FW_EXPECTED_MAJOR, ESP_LINK_FW_EXPECTED_MINOR);
             printf("[esp_link] continuing with the ESP as-is (running %u.%u) - "
                    "expect cart/BT commands to fail.\n", pre_major, pre_minor);
