@@ -31,7 +31,6 @@
 #define ENABLE_CAMERA_GESTURE 1
 #define ENABLE_SAVE_ON_POWER_OFF 1
 #define ENABLE_AUTO_SAVE 0
-#define ENABLE_BOOTROM 0
 
 // ---------------------------------------------------------------------------
 // Fast battery-save (.sav) auto-save — crash insurance during gameplay.

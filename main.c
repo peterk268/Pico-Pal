@@ -1076,12 +1076,6 @@ restart_rom:
 	// a stale pointer would fetch from a dead buffer. gb_init() defaults it to NULL, and
 	// NULL simply falls back to __gb_read16 for everything.
 	gb.rom_base = rom;
-#if ENABLE_BOOTROM
-	printf("Setting Boorom");
-	gb_set_bootrom(&gb, dmg_bootrom_read); // attach boot ROM
-	gb_reset(&gb); // apply boot ROM
-	printf("Resetting GB");
-#endif
 	putstdio("GB ");
 
 	if(ret != GB_INIT_NO_ERROR)
