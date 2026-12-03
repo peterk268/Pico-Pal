@@ -9,6 +9,8 @@ next up".
 **2026-11-27: the on-device translator (§18, run 40).** The first launch
 makes the image from the user's ROM; `GBA/emerald.pp` is no longer needed.
 Companion doc: `docs/gba-dumping.md` (cartridge side, phases P0–P3).
+Legal position and how the game runs, in plain English:
+[gba-emerald-legal.md](gba-emerald-legal.md).
 
 ---
 
@@ -104,6 +106,7 @@ much harder.
 - **As legal as possible.** The firmware ships **no Nintendo-derived code or
   data**. Every byte of the game comes from the user's own ROM file or their own
   cartridge. That rules out shipping a build of the pret decompilation (see §1).
+  The full reasoning: [gba-emerald-legal.md](gba-emerald-legal.md).
 - **Everything happens on the Pico Pal.** No PC step for the user.
 - **PSRAM-first storage.** Put as much of the ROM data as fits in PSRAM. Code
   stays in flash (house rule: no executing from PSRAM).
@@ -175,8 +178,8 @@ Nintendo's SDK sound engine, so we'd recompile the ROM's own m4a instead.
    - the functions to replace with HLE (BIOS calls).
 
    It is built once on a PC, using the decomp's symbol map as a guide. Function
-   addresses are facts about the ROM, not expression. (Not legal advice;
-   confirm before shipping.)
+   addresses are facts about the ROM, not expression. (Not legal advice; see
+   [gba-emerald-legal.md](gba-emerald-legal.md).)
 3. **Our own runtime**: `ppu.c`, `bios.c`, the GBA I/O emulation, saves and the
    clock.
 
