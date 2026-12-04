@@ -135,6 +135,19 @@ set(RP2350_GBC_APP_SOURCES
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
 
+# TinyUSB's HOST stack, for Notes' USB keyboard (ext_keyboard.h). Added as
+# plain sources, NOT by linking `tinyusb_host`: that library defines
+# LIB_TINYUSB_HOST, which compiles pico_stdio_usb -- USB serial and picotool's
+# reset interface -- out of the firmware. Each file is wrapped in
+# CFG_TUH_ENABLED, which usb/tusb_config.h turns on only with board_rev.h
+# ENABLE_USB_KEYBOARD, so on every other board they compile to nothing.
+target_sources(RP2350_GBC PRIVATE
+    ${PICO_TINYUSB_PATH}/src/host/usbh.c
+    ${PICO_TINYUSB_PATH}/src/host/hub.c
+    ${PICO_TINYUSB_PATH}/src/class/hid/hid_host.c
+    ${PICO_TINYUSB_PATH}/src/portable/raspberrypi/rp2040/hcd_rp2040.c
+)
+
 pico_set_linker_script(RP2350_GBC ${CMAKE_CURRENT_LIST_DIR}/linker_custom.ld)
 
 add_subdirectory(ext/FatFs_SPI)

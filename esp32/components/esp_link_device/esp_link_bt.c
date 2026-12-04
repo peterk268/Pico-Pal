@@ -31,6 +31,11 @@
 #include "esp_bt_device.h"
 #include "esp_gap_bt_api.h"
 #include "esp_a2dp_api.h"
+#include "sdkconfig.h"
+#if CONFIG_BT_HID_HOST_ENABLED
+#include "esp_hidh_api.h"
+#include "esp_random.h"
+#endif
 
 #include "esp_link_bt.h"
 #include "esp_link_device.h"   /* esp_link_event_signal() - the RP2350 doorbell */
@@ -78,6 +83,8 @@ enum { BT_SM_A2D_EVT = 0x01 };
 /* ------------------------------------------------------------ shared state */
 static volatile uint8_t s_bt_state = ESP_LINK_BT_OFF;
 static volatile bool    s_scan_active = false;
+/* What the running inquiry lists: ESP_LINK_BT_SCAN_AUDIO or _KEYBOARD. */
+static volatile uint8_t s_scan_kind = ESP_LINK_BT_SCAN_AUDIO;
 
 /* Guards s_found[]/s_found_n and s_cur_bda/s_cur_name[]. Short critical
  * sections only (small memcpys), so a portMUX spinlock is fine. */
@@ -97,6 +104,75 @@ static int32_t bt_app_a2d_data_cb(uint8_t *data, int32_t len);
 static void bt_a2d_sm(uint16_t event, void *param);
 
 uint8_t esp_link_bt_state(void) { return s_bt_state; }
+
+/* ------------------------------------------------------ keyboard state (1.63)
+ * The HID host is a second, independent role: its own state, its own peer, and
+ * a queue of 8-byte boot reports the console drains with BT_KB_POLL. Reports
+ * are written on the Bluedroid BTC task (bt_hidh_cb) and read on the UART link
+ * task, so the queue and the peer sit under s_lock like the found list. */
+#define BT_KB_QUEUE        32u                    /* ~0.5 s of fast typing      */
+
+static volatile uint8_t  s_kb_state   = ESP_LINK_KB_OFF;
+static volatile uint32_t s_kb_passkey = ESP_LINK_KB_PASSKEY_NONE;
+static volatile uint8_t  s_kb_last_err;
+static esp_bd_addr_t     s_kb_bda;                /* the keyboard asked for     */
+static uint8_t           s_kb_q[BT_KB_QUEUE][ESP_LINK_KB_REPORT_LEN];
+static uint8_t           s_kb_q_r, s_kb_q_n;      /* ring: read index, fill     */
+/* A connect that arrived while the inquiry was still winding down (1.64). A
+ * page issued before DISCOVERY_STOPPED can fail outright, so the open waits
+ * for that event. Taken exactly once, by whichever side sees it last. */
+static bool              s_kb_open_pending;
+
+/* Last keyboard failure for BT_KB_POLL.last_err: an HID open status, or
+ * KB_ERR_AUTH | the GAP status when pairing itself failed. The FIRST failure
+ * of an attempt is kept -- a failed pairing always ends in a failed open too,
+ * and that second code says less. */
+#define KB_ERR_AUTH        0x80u
+
+/* State change -> doorbell, the same way bt_set_state() does it for audio. */
+static inline void kb_set_state(uint8_t s)
+{
+    if (s == s_kb_state) return;
+    s_kb_state = s;
+    esp_link_event_signal();
+}
+
+#if CONFIG_BT_HID_HOST_ENABLED
+static bool kb_take_open_pending(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool p = s_kb_open_pending;
+    s_kb_open_pending = false;
+    portEXIT_CRITICAL(&s_lock);
+    return p;
+}
+
+/* Page s_kb_bda. The result comes back as ESP_HIDH_OPEN_EVT. */
+static void kb_open_now(void)
+{
+    esp_bd_addr_t bda;
+    portENTER_CRITICAL(&s_lock);
+    memcpy(bda, s_kb_bda, sizeof(bda));
+    portEXIT_CRITICAL(&s_lock);
+    if (esp_bt_hid_host_connect(bda) != ESP_OK) {
+        if (!s_kb_last_err) s_kb_last_err = 0xFF;
+        kb_set_state(ESP_LINK_KB_IDLE);
+    }
+}
+#endif
+
+/* Pairing IO capability. Audio sinks are NoInputNoOutput, so pairing with them
+ * is "Just Works" whatever we claim. A keyboard is KeyboardOnly: if WE claim no
+ * IO too it is Just Works as well, but many keyboards insist on the passkey
+ * entry a phone does -- show six digits, the user types them on the keyboard.
+ * DisplayOnly gets exactly that (KEY_NOTIF_EVT below) and is still Just Works
+ * against a sink, but it is only switched on for keyboard work, so the audio
+ * path pairs precisely as it always has. */
+static void bt_set_iocap(bool display)
+{
+    esp_bt_io_cap_t iocap = display ? ESP_BT_IO_CAP_OUT : ESP_BT_IO_CAP_NONE;
+    esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &iocap, sizeof(uint8_t));
+}
 
 /* Assign the coarse BT state and, on a CHANGE, ring the RP2350 doorbell (toggle
  * GPIO0 -> IOX P16 -> IOX nINT). This makes the host react to connect / stream /
@@ -196,9 +272,21 @@ static void filter_inquiry_scan_result(esp_bt_gap_cb_param_t *param)
         }
     }
 
-    /* Only offer audio sinks (rendering service class). */
-    if (!esp_bt_gap_is_valid_cod(cod) ||
-            !(esp_bt_gap_get_cod_srvc(cod) & ESP_BT_COD_SRVC_RENDERING)) {
+    if (!esp_bt_gap_is_valid_cod(cod)) {
+        return;
+    }
+    if (s_scan_kind == ESP_LINK_BT_SCAN_KEYBOARD) {
+        /* Peripherals whose minor class carries the keyboard bit (keyboards and
+         * keyboard+pointer combos), plus "uncategorised" peripherals -- some
+         * keyboards ship with a minor class of 0. Mice (pointer bit only),
+         * joysticks and remotes are left out. Minor bits 5:4 = pointer:keyboard. */
+        uint32_t minor = esp_bt_gap_get_cod_minor_dev(cod);
+        if (esp_bt_gap_get_cod_major_dev(cod) != ESP_BT_COD_MAJOR_DEV_PERIPHERAL ||
+                !((minor & 0x10u) || (minor & 0x30u) == 0)) {
+            return;
+        }
+    } else if (!(esp_bt_gap_get_cod_srvc(cod) & ESP_BT_COD_SRVC_RENDERING)) {
+        /* Audio: only offer sinks (rendering service class). */
         return;
     }
 
@@ -208,7 +296,7 @@ static void filter_inquiry_scan_result(esp_bt_gap_cb_param_t *param)
         get_name_from_eir(eir, name, &nlen);
     }
     found_add(param->disc_res.bda, rssi, name, nlen);
-    ESP_LOGI(TAG, "found sink #%u rssi=%d", esp_link_bt_found_count(), rssi);
+    ESP_LOGI(TAG, "found #%u rssi=%d", esp_link_bt_found_count(), rssi);
 }
 
 static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
@@ -229,8 +317,18 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
                 bt_set_state(ESP_LINK_BT_READY);
             }
         }
+#if CONFIG_BT_HID_HOST_ENABLED
+        if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED &&
+                kb_take_open_pending()) {
+            kb_open_now();                           /* deferred by kb_connect */
+        }
+#endif
         break;
     case ESP_BT_GAP_AUTH_CMPL_EVT:
+        if (s_kb_passkey != ESP_LINK_KB_PASSKEY_NONE) {
+            s_kb_passkey = ESP_LINK_KB_PASSKEY_NONE;   /* typed (or given up on) */
+            esp_link_event_signal();
+        }
         if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
             ESP_LOGI(TAG, "auth success: %s", param->auth_cmpl.device_name);
             /* Learn the peer name here too (covers reconnect-by-mac with no scan). */
@@ -244,11 +342,34 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
             portEXIT_CRITICAL(&s_lock);
         } else {
             ESP_LOGE(TAG, "auth failed, status: %d", param->auth_cmpl.stat);
+            if (s_kb_state == ESP_LINK_KB_CONNECTING && !s_kb_last_err) {
+                s_kb_last_err = (uint8_t)(KB_ERR_AUTH | (param->auth_cmpl.stat & 0x7Fu));
+                esp_link_event_signal();
+            }
         }
         break;
     case ESP_BT_GAP_PIN_REQ_EVT: {
         /* Legacy pairing fallback (pre-2.1 devices). */
-        if (param->pin_req.min_16_digit) {
+        if (s_kb_state == ESP_LINK_KB_CONNECTING && !param->pin_req.min_16_digit) {
+            /* A pre-2.1 KEYBOARD: the user types the PIN on it, then Enter --
+             * so it has to be one they can see. Answering a fixed PIN here
+             * (as for headphones) left the keyboard waiting for keys nobody
+             * was shown, and the console sat on "Connecting...". Random six
+             * digits, answered now (the controller holds them while the
+             * keyboard collects its half); the console shows them exactly as
+             * an SSP passkey. */
+            uint32_t pin = esp_random() % 1000000u;
+            esp_bt_pin_code_t pin_code;
+            uint32_t v = pin;
+            for (int i = 5; i >= 0; i--) {
+                pin_code[i] = (uint8_t)('0' + v % 10u);
+                v /= 10u;
+            }
+            esp_bt_gap_pin_reply(param->pin_req.bda, true, 6, pin_code);
+            s_kb_passkey = pin;
+            esp_link_event_signal();
+            ESP_LOGI(TAG, "keyboard legacy PIN shown");
+        } else if (param->pin_req.min_16_digit) {
             esp_bt_pin_code_t pin_code = {0};
             esp_bt_gap_pin_reply(param->pin_req.bda, true, 16, pin_code);
         } else {
@@ -261,8 +382,17 @@ static void bt_app_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
     case ESP_BT_GAP_CFM_REQ_EVT:
         esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
         break;
+    /* SSP passkey entry (a keyboard, with our IO cap at DisplayOnly): the
+     * keyboard wants these six digits typed on it, then Enter. The console
+     * shows them; pairing completes (AUTH_CMPL) without any reply from us. */
     case ESP_BT_GAP_KEY_NOTIF_EVT:
+        s_kb_passkey = param->key_notif.passkey;
+        esp_link_event_signal();
+        break;
+    /* We have no keypad to type a passkey on: refuse rather than stall. */
     case ESP_BT_GAP_KEY_REQ_EVT:
+        esp_bt_gap_ssp_passkey_reply(param->key_req.bda, false, 0);
+        break;
     case ESP_BT_GAP_MODE_CHG_EVT:
     default:
         break;
@@ -406,7 +536,7 @@ static void bt_a2d_sm(uint16_t event, void *param)
 
 /* --------------------------------------------------------- control API */
 
-void esp_link_bt_inquiry(bool start)
+void esp_link_bt_inquiry(bool start, uint8_t kind)
 {
     if (s_bt_state == ESP_LINK_BT_OFF) {
         return;
@@ -415,6 +545,8 @@ void esp_link_bt_inquiry(bool start)
         portENTER_CRITICAL(&s_lock);
         s_found_n = 0;
         portEXIT_CRITICAL(&s_lock);
+        s_scan_kind = (kind == ESP_LINK_BT_SCAN_KEYBOARD) ? ESP_LINK_BT_SCAN_KEYBOARD
+                                                          : ESP_LINK_BT_SCAN_AUDIO;
         s_scan_active = true;
         if (s_bt_state == ESP_LINK_BT_READY) {
             bt_set_state(ESP_LINK_BT_DISCOVERING);
@@ -446,6 +578,7 @@ bool esp_link_bt_connect(const uint8_t mac[6])
     }
     portEXIT_CRITICAL(&s_lock);
 
+    bt_set_iocap(false);         /* a keyboard session may have left DisplayOnly */
     bt_set_state(ESP_LINK_BT_CONNECTING);
     return esp_a2d_source_connect((uint8_t *)mac) == ESP_OK;
 }
@@ -479,6 +612,181 @@ void esp_link_bt_copy_status(esp_link_bt_status_t *out)
         memcpy(out->name, s_cur_name, s_cur_name_len);
     }
     portEXIT_CRITICAL(&s_lock);
+}
+
+/* ------------------------------------------------------ keyboard (1.63) */
+
+#if CONFIG_BT_HID_HOST_ENABLED
+/* Queue one 8-byte boot report; the oldest is dropped when full (a stuck key
+ * comes right in the next report, so losing the oldest is the cheap side). */
+static void kb_queue_push(const uint8_t *rpt)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (s_kb_q_n == BT_KB_QUEUE) {
+        s_kb_q_r = (uint8_t)((s_kb_q_r + 1u) % BT_KB_QUEUE);
+        s_kb_q_n--;
+    }
+    memcpy(s_kb_q[(s_kb_q_r + s_kb_q_n) % BT_KB_QUEUE], rpt, ESP_LINK_KB_REPORT_LEN);
+    s_kb_q_n++;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void kb_queue_clear(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_kb_q_r = 0;
+    s_kb_q_n = 0;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+/* Runs on the BTC task. */
+static void bt_hidh_cb(esp_hidh_cb_event_t event, esp_hidh_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_HIDH_INIT_EVT:
+        if (param->init.status == ESP_HIDH_OK) {
+            s_kb_state = ESP_LINK_KB_IDLE;     /* no doorbell: nobody is waiting */
+        }
+        ESP_LOGI(TAG, "hid host init: %d", param->init.status);
+        break;
+    case ESP_HIDH_OPEN_EVT:
+        if (param->open.status == ESP_HIDH_OK &&
+                param->open.conn_status == ESP_HIDH_CONN_STATE_CONNECTED) {
+            /* Covers both directions: our connect, and a bonded keyboard that
+             * paged US when a key was pressed (is_orig false). */
+            portENTER_CRITICAL(&s_lock);
+            memcpy(s_kb_bda, param->open.bd_addr, sizeof(esp_bd_addr_t));
+            portEXIT_CRITICAL(&s_lock);
+            kb_queue_clear();
+            s_kb_passkey = ESP_LINK_KB_PASSKEY_NONE;
+            /* Boot protocol: 8-byte reports, no report descriptor to parse --
+             * the console's one parser serves USB and Bluetooth alike. A
+             * keyboard that refuses keeps report mode; DATA_IND copes with the
+             * common [id=1][8 bytes] layout of that too. */
+            esp_bt_hid_host_set_protocol(param->open.bd_addr, ESP_HIDH_BOOT_MODE);
+            ESP_LOGI(TAG, "keyboard connected (orig=%d)", param->open.is_orig);
+            kb_set_state(ESP_LINK_KB_CONNECTED);
+        } else if (param->open.conn_status != ESP_HIDH_CONN_STATE_CONNECTING) {
+            if (!s_kb_last_err) {
+                s_kb_last_err = param->open.status ? (uint8_t)param->open.status : 0xFEu;
+            }
+            ESP_LOGW(TAG, "keyboard open failed: %d", param->open.status);
+            kb_set_state(ESP_LINK_KB_IDLE);
+        }
+        break;
+    case ESP_HIDH_CLOSE_EVT:
+        ESP_LOGI(TAG, "keyboard closed, reason %u", param->close.reason);
+        kb_queue_clear();
+        kb_set_state(ESP_LINK_KB_IDLE);
+        break;
+    case ESP_HIDH_DATA_IND_EVT: {
+        const uint8_t *d = param->data_ind.data;
+        uint16_t len = param->data_ind.len;
+        if (!d) break;
+        /* Boot protocol over Bluetooth carries the report ID first (1 =
+         * keyboard, 2 = mouse); report mode on most keyboards is the same
+         * layout. A bare 8-byte report is taken as it is. Anything else
+         * (consumer keys, a mouse) is not typing. */
+        if (len >= ESP_LINK_KB_REPORT_LEN + 1 && d[0] == 1) {
+            kb_queue_push(d + 1);
+        } else if (len == ESP_LINK_KB_REPORT_LEN) {
+            kb_queue_push(d);
+        } else {
+            break;
+        }
+        esp_link_event_signal();               /* the console drains on the edge */
+        break;
+    }
+    default:
+        break;
+    }
+}
+#endif /* CONFIG_BT_HID_HOST_ENABLED */
+
+bool esp_link_bt_kb_connect(const uint8_t mac[6])
+{
+#if CONFIG_BT_HID_HOST_ENABLED
+    if (s_bt_state == ESP_LINK_BT_OFF || s_kb_state == ESP_LINK_KB_OFF) {
+        return false;
+    }
+    if (s_kb_state == ESP_LINK_KB_CONNECTED && memcmp(s_kb_bda, mac, 6) == 0) {
+        return true;                           /* already there */
+    }
+    s_scan_active = false;
+    esp_bt_gap_cancel_discovery();
+
+    /* DisplayOnly for the passkey (see bt_set_iocap), and CONNECTABLE: most
+     * keyboards sleep within seconds and do not answer a page, but a bonded
+     * one pages US back as soon as a key is pressed -- which only works while
+     * we listen. Both are put back by esp_link_bt_kb_disconnect(). */
+    bt_set_iocap(true);
+    esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+
+    portENTER_CRITICAL(&s_lock);
+    memcpy(s_kb_bda, mac, 6);
+    portEXIT_CRITICAL(&s_lock);
+    s_kb_passkey  = ESP_LINK_KB_PASSKEY_NONE;
+    s_kb_last_err = 0;
+    kb_set_state(ESP_LINK_KB_CONNECTING);
+    /* Picked off the scan list, the inquiry is usually still stopping (the
+     * cancel above is asynchronous): open on DISCOVERY_STOPPED instead. The
+     * flag goes up FIRST, so a STOPPED landing in between still finds it. */
+    portENTER_CRITICAL(&s_lock);
+    s_kb_open_pending = true;
+    portEXIT_CRITICAL(&s_lock);
+    if (s_bt_state != ESP_LINK_BT_DISCOVERING && kb_take_open_pending()) {
+        kb_open_now();
+    }
+    return s_kb_state != ESP_LINK_KB_IDLE;
+#else
+    (void)mac;
+    return false;
+#endif
+}
+
+void esp_link_bt_kb_disconnect(void)
+{
+#if CONFIG_BT_HID_HOST_ENABLED
+    if (s_kb_state == ESP_LINK_KB_OFF) {
+        return;
+    }
+    bool never_paged = kb_take_open_pending();
+    if (s_kb_state != ESP_LINK_KB_IDLE && !never_paged) {
+        esp_bt_hid_host_disconnect(s_kb_bda);
+    }
+    esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+    bt_set_iocap(false);
+    s_kb_passkey = ESP_LINK_KB_PASSKEY_NONE;
+    kb_queue_clear();
+    kb_set_state(ESP_LINK_KB_IDLE);
+#endif
+}
+
+/* Header + up to ESP_LINK_KB_POLL_MAX queued reports into `out`. Returns the
+ * byte count to send. */
+size_t esp_link_bt_kb_poll(uint8_t *out, size_t cap)
+{
+    esp_link_bt_kb_poll_t h;
+    memset(&h, 0, sizeof(h));
+    h.state    = s_kb_state;
+    h.passkey  = s_kb_passkey;
+    h.last_err = s_kb_last_err;
+    size_t room = (cap - sizeof(h)) / ESP_LINK_KB_REPORT_LEN;
+    if (room > ESP_LINK_KB_POLL_MAX) room = ESP_LINK_KB_POLL_MAX;
+
+    portENTER_CRITICAL(&s_lock);
+    while (h.count < room && s_kb_q_n) {
+        memcpy(out + sizeof(h) + (size_t)h.count * ESP_LINK_KB_REPORT_LEN,
+               s_kb_q[s_kb_q_r], ESP_LINK_KB_REPORT_LEN);
+        s_kb_q_r = (uint8_t)((s_kb_q_r + 1u) % BT_KB_QUEUE);
+        s_kb_q_n--;
+        h.count++;
+    }
+    h.more = s_kb_q_n ? 1 : 0;
+    portEXIT_CRITICAL(&s_lock);
+
+    memcpy(out, &h, sizeof(h));
+    return sizeof(h) + (size_t)h.count * ESP_LINK_KB_REPORT_LEN;
 }
 
 /* ---------------------------------------------------------- bring-up */
@@ -581,6 +889,15 @@ static void bt_start_locked(void)
     esp_a2d_register_callback(&bt_app_a2d_cb);
     esp_a2d_source_register_data_callback(bt_app_a2d_data_cb);
 
+#if CONFIG_BT_HID_HOST_ENABLED
+    /* The keyboard role. Idle until BT_KB_CONNECT: nothing is paged and we
+     * stay non-connectable until then. INIT_EVT moves s_kb_state to IDLE. */
+    esp_bt_hid_host_register_callback(bt_hidh_cb);
+    if (esp_bt_hid_host_init() != ESP_OK) {
+        ESP_LOGE(TAG, "hid host init failed");
+    }
+#endif
+
     /* We are the source: not connectable/discoverable ourselves. */
     esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
 
@@ -657,6 +974,14 @@ void esp_link_bt_start_async(void)
 void esp_link_bt_stop(void)
 {
     bt_lock();
+#if CONFIG_BT_HID_HOST_ENABLED
+    if (s_kb_state != ESP_LINK_KB_OFF) {
+        esp_bt_hid_host_deinit();
+    }
+    s_kb_state   = ESP_LINK_KB_OFF;
+    s_kb_passkey = ESP_LINK_KB_PASSKEY_NONE;
+    kb_queue_clear();
+#endif
     esp_a2d_source_deinit();
     esp_bluedroid_disable();
     esp_bluedroid_deinit();

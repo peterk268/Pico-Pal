@@ -194,8 +194,35 @@ static void handle_get_heap(void)
 
 static void handle_bt_inquiry(const uint8_t *payload, uint8_t len)
 {
-    esp_link_bt_inquiry(len >= 1 && payload[0] != 0);
+    /* payload[1] (fw 1.63) picks what to list; a 1-byte inquiry from an
+     * older console is the audio scan it always was. */
+    esp_link_bt_inquiry(len >= 1 && payload[0] != 0,
+                        len >= 2 ? payload[1] : ESP_LINK_BT_SCAN_AUDIO);
     send_frame(ESP_LINK_RESP_BT_INQUIRY, NULL, 0);
+}
+
+/* ---- Bluetooth keyboard (fw 1.63) ---- */
+
+static void handle_bt_kb_connect(const uint8_t *payload, uint8_t len)
+{
+    if (len >= 6 && esp_link_bt_kb_connect(payload)) {
+        send_frame(ESP_LINK_RESP_BT_KB_CONNECT, NULL, 0);
+    } else {
+        send_frame(ESP_LINK_RESP_NACK, NULL, 0);
+    }
+}
+
+static void handle_bt_kb_disconnect(void)
+{
+    esp_link_bt_kb_disconnect();
+    send_frame(ESP_LINK_RESP_BT_KB_DISCONNECT, NULL, 0);
+}
+
+static void handle_bt_kb_poll(void)
+{
+    uint8_t buf[ESP_LINK_MAX_PAYLOAD];
+    size_t n = esp_link_bt_kb_poll(buf, sizeof(buf));
+    send_frame(ESP_LINK_RESP_BT_KB_POLL, buf, (uint8_t)n);
 }
 
 static void handle_bt_list_found(void)
@@ -664,6 +691,15 @@ void esp_link_device_run(const esp_link_device_cfg_t *cfg)
             break;
         case ESP_LINK_CMD_BT_FORGET:
             handle_bt_forget(payload, len);
+            break;
+        case ESP_LINK_CMD_BT_KB_CONNECT:
+            handle_bt_kb_connect(payload, len);
+            break;
+        case ESP_LINK_CMD_BT_KB_DISCONNECT:
+            handle_bt_kb_disconnect();
+            break;
+        case ESP_LINK_CMD_BT_KB_POLL:
+            handle_bt_kb_poll();
             break;
         case ESP_LINK_CMD_BT_GET_STATUS:
             handle_bt_get_status();
