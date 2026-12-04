@@ -5,7 +5,7 @@
 // container (.m4a) — neither is a self-contained format like FLAC. This header
 // is a focused MP4 box parser that drives whichever codec the file uses:
 //   - ALAC -> Apple's decoder via inc/alac_shim.h
-//   - AAC  -> the Helix AAC-LC decoder via inc/aac_shim.h (no SBR/HE-AAC)
+//   - AAC  -> the FAAD2 AAC-LC decoder via inc/aac_shim.h (no SBR/HE-AAC)
 // and exposes a dr_flac-shaped pull API so mp3.h treats it like any format:
 //
 //   m4a_open() / m4a_read_pcm_frames_s16() / m4a_read_pcm_frames_s32()
@@ -659,7 +659,7 @@ static bool m4a_open(m4a_t *m, FIL *file) {
         if (!m->aac) { m4a_close(m); return false; }
         m->sample_rate       = aac_sample_rate(m->aac);
         m->channels          = aac_channels(m->aac);
-        m->bit_depth         = 16;                       // Helix outputs int16
+        m->bit_depth         = 16;                       // aac_shim outputs int16
         m->frames_per_packet = aac_max_frames_per_packet(m->aac);  // 1024
     }
     if (m->channels == 0 || m->sample_rate == 0 || m->frames_per_packet == 0) {
