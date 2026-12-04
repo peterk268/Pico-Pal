@@ -65,6 +65,28 @@ extern "C" {
 #define CFG_TUD_VENDOR_TX_BUFSIZE (256)
 #endif
 
+// ---------------------------------------------------------------- host role
+// Notes' USB keyboard (ext_keyboard.h) turns the same port into a HOST at run
+// time: tud_deinit(), then tusb_rhport_init(0, HOST). Port 0 stays DEVICE in
+// CFG_TUSB_RHPORT0_MODE, so the SDK's tusb_init() at boot still brings up only
+// the device -- the host stack is compiled in (CFG_TUH_ENABLED forced on
+// below) but sits idle until Notes asks for it.
+//
+// The host sources are added to the target by hand in CMakeLists.txt, NOT by
+// linking `tinyusb_host`: that library defines LIB_TINYUSB_HOST, which compiles
+// pico_stdio_usb (USB serial + the reset interface) out of the whole firmware.
+#include "../board_rev.h"   // relative: SDK-compiled TinyUSB files lack the project root on their path
+#if ENABLE_USB_KEYBOARD
+#define CFG_TUH_ENABLED             (1)
+#define CFG_TUH_MAX_SPEED           (OPT_MODE_FULL_SPEED)
+#define CFG_TUH_HUB                 (1)     // a keyboard with a built-in hub enumerates behind one
+#define CFG_TUH_DEVICE_MAX          (4)
+#define CFG_TUH_HID                 (4)     // interfaces: a keyboard is often 2-3 (keys, media, mouse)
+#define CFG_TUH_ENUMERATION_BUFSIZE (256)
+#define CFG_TUH_HID_EPIN_BUFSIZE    (64)
+#define CFG_TUH_HID_EPOUT_BUFSIZE   (64)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

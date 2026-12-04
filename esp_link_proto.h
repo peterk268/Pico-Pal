@@ -115,6 +115,20 @@
 #define ESP_LINK_CMD_CART_FLASH_START   0x24u  /* payload: esp_link_cart_dump_t    */
 #define ESP_LINK_CMD_CART_GBA_PROBE     0x25u  /* -> esp_link_cart_gba_info_t (fw 1.61+) */
 
+/* ---- Bluetooth keyboard: Classic HID host (fw 1.63+, docs/notes-app.md §9) --
+ * A second Bluetooth role beside the A2DP source. The keyboard is put in BOOT
+ * protocol, so every key report is the standard 8 bytes (modifiers, reserved,
+ * six key codes) -- the same bytes a USB boot keyboard sends, and the console
+ * parses both with one parser (kb_hid.h).
+ *
+ * Finding one uses BT_INQUIRY with a second payload byte, ESP_LINK_BT_SCAN_*
+ * (an ESP older than 1.63 ignores it and lists audio sinks). The reports are
+ * queued on the ESP and drained by BT_KB_POLL; the event doorbell rings on
+ * each one, so the console polls on the edge rather than on a timer. */
+#define ESP_LINK_CMD_BT_KB_CONNECT      0x26u  /* payload: mac[6] -> ACK/NACK (result via BT_KB_POLL) */
+#define ESP_LINK_CMD_BT_KB_DISCONNECT   0x27u  /* -> ACK */
+#define ESP_LINK_CMD_BT_KB_POLL         0x28u  /* -> esp_link_bt_kb_poll_t + count x 8-byte reports */
+
 /* ESP32 -> Host responses: request cmd OR'd with 0x80 */
 #define ESP_LINK_RESP_FLAG   0x80u
 #define ESP_LINK_RESP_PONG   (ESP_LINK_CMD_PING               | ESP_LINK_RESP_FLAG) /* 0x81 */
@@ -152,6 +166,9 @@
 #define ESP_LINK_RESP_CART_POKE     (ESP_LINK_CMD_CART_POKE     | ESP_LINK_RESP_FLAG) /* 0xA3 */
 #define ESP_LINK_RESP_CART_FLASH    (ESP_LINK_CMD_CART_FLASH_START | ESP_LINK_RESP_FLAG) /* 0xA4 */
 #define ESP_LINK_RESP_CART_GBA_PROBE (ESP_LINK_CMD_CART_GBA_PROBE | ESP_LINK_RESP_FLAG) /* 0xA5 */
+#define ESP_LINK_RESP_BT_KB_CONNECT    (ESP_LINK_CMD_BT_KB_CONNECT    | ESP_LINK_RESP_FLAG) /* 0xA6 */
+#define ESP_LINK_RESP_BT_KB_DISCONNECT (ESP_LINK_CMD_BT_KB_DISCONNECT | ESP_LINK_RESP_FLAG) /* 0xA7 */
+#define ESP_LINK_RESP_BT_KB_POLL       (ESP_LINK_CMD_BT_KB_POLL       | ESP_LINK_RESP_FLAG) /* 0xA8 */
 #define ESP_LINK_RESP_NACK   0xFFu
 
 /* ---- Bluetooth link types (Phase 1) ---------------------------------------
@@ -186,6 +203,38 @@ typedef struct {
     uint8_t name_len;
     char    name[ESP_LINK_BT_NAME_MAX];
 } esp_link_bt_status_t;
+
+/* BT_INQUIRY payload[1]: what the scan lists. Absent = audio sinks. */
+#define ESP_LINK_BT_SCAN_AUDIO     0u   /* rendering devices (headphones, speakers) */
+#define ESP_LINK_BT_SCAN_KEYBOARD  1u   /* peripherals with the keyboard bit         */
+
+/* Keyboard link state (BT_KB_POLL.state). Independent of the A2DP state above. */
+enum {
+    ESP_LINK_KB_OFF        = 0,  /* HID host not up (BT stack still starting)    */
+    ESP_LINK_KB_IDLE       = 1,  /* up, no keyboard                              */
+    ESP_LINK_KB_CONNECTING = 2,  /* paging / pairing / opening the HID channels  */
+    ESP_LINK_KB_CONNECTED  = 3,  /* reports flowing                              */
+};
+
+#define ESP_LINK_KB_PASSKEY_NONE   0xFFFFFFFFu
+#define ESP_LINK_KB_REPORT_LEN     8u    /* HID boot keyboard report             */
+/* Reports one BT_KB_POLL answer carries; the ESP keeps the rest for the next. */
+#define ESP_LINK_KB_POLL_MAX       14u
+
+/* BT_KB_POLL answer header (8 bytes); `count` 8-byte reports follow it.
+ * `passkey` is the six digits the keyboard asks to have typed during an SSP
+ * "passkey entry" pairing (ESP_LINK_KB_PASSKEY_NONE when none is pending).
+ * `more` = reports still queued after these: poll again straight away. */
+typedef struct {
+    uint8_t  state;              /* ESP_LINK_KB_*                                */
+    uint8_t  count;              /* reports following this header               */
+    uint8_t  more;               /* 1 = the queue still holds reports           */
+    uint8_t  last_err;           /* esp_hidh_status_t of the last failed open   */
+    uint32_t passkey;            /* ESP_LINK_KB_PASSKEY_NONE when none           */
+} esp_link_bt_kb_poll_t;
+
+_Static_assert(sizeof(esp_link_bt_kb_poll_t) + ESP_LINK_KB_POLL_MAX * ESP_LINK_KB_REPORT_LEN
+                   <= ESP_LINK_MAX_PAYLOAD, "BT_KB_POLL must fit one frame");
 
 /* GET_HEAP response payload (16 bytes, little-endian). The RAM feasibility gate:
  * the RP2350 reads this after asking the ESP to bring up the BT stack, to see

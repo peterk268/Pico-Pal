@@ -360,6 +360,50 @@ bool esp_link_bt_inquiry(bool start)
                          ESP_LINK_RESP_BT_INQUIRY, NULL, 0, NULL, 300);
 }
 
+/* The scan's second byte picks what it lists (fw 1.63). An older ESP ignores
+ * it and lists audio sinks; the version gate keeps one from being here. */
+bool esp_link_bt_inquiry_kind(bool start, uint8_t kind)
+{
+    uint8_t p[2] = { start ? 1u : 0u, kind };
+    return esp_link_xfer(ESP_LINK_CMD_BT_INQUIRY, p, 2,
+                         ESP_LINK_RESP_BT_INQUIRY, NULL, 0, NULL, 300);
+}
+
+bool esp_link_bt_kb_connect(const uint8_t mac[6])
+{
+    return esp_link_xfer(ESP_LINK_CMD_BT_KB_CONNECT, mac, 6,
+                         ESP_LINK_RESP_BT_KB_CONNECT, NULL, 0, NULL, 500);
+}
+
+bool esp_link_bt_kb_disconnect(void)
+{
+    return esp_link_xfer(ESP_LINK_CMD_BT_KB_DISCONNECT, NULL, 0,
+                         ESP_LINK_RESP_BT_KB_DISCONNECT, NULL, 0, NULL, 500);
+}
+
+/* Short timeout: it is answered straight from the link task, and it runs on
+ * the typing path, where a dead ESP must cost little. */
+bool esp_link_bt_kb_poll(esp_link_bt_kb_poll_t *hdr, uint8_t *reports)
+{
+    uint8_t resp[ESP_LINK_MAX_PAYLOAD], rlen = 0;
+    if (!esp_link_xfer(ESP_LINK_CMD_BT_KB_POLL, NULL, 0,
+                       ESP_LINK_RESP_BT_KB_POLL, resp, sizeof(resp), &rlen, 100)) {
+        return false;
+    }
+    if (rlen < sizeof(*hdr)) {
+        return false;
+    }
+    memcpy(hdr, resp, sizeof(*hdr));
+    if (hdr->count > ESP_LINK_KB_POLL_MAX ||
+        rlen < sizeof(*hdr) + (size_t)hdr->count * ESP_LINK_KB_REPORT_LEN) {
+        hdr->count = 0;                 /* a short frame carries no usable keys */
+    }
+    if (hdr->count && reports) {
+        memcpy(reports, resp + sizeof(*hdr), (size_t)hdr->count * ESP_LINK_KB_REPORT_LEN);
+    }
+    return true;
+}
+
 uint8_t esp_link_bt_found_count(void)
 {
     uint8_t resp[4], rlen = 0;

@@ -23,7 +23,7 @@ as I drew".
 | 5: on-screen keyboard | **BUILT 2026-12-01, 2 HW runs** | Logic in `notes_kb.h`, host-tested: tiles, the origin rule, Shift / caps lock / auto-capitals, Select tap vs hold, hold repeats. Drawing in `notes_app.h`: the tray is one object drawn in a single pass. Wired into the editor (new notes open typing; A on a line types at its end; caret blinks) and into the picker's new-folder name field. Select → `Hide Keyboard`, or Select held, closes it. HW run 1: "works surprisingly well"; the tray's white frame removed, bottom pad raised. HW run 2: hold-repeat on the cursor keys works (the chatter fix, §5.4); hold A on a typed key added (§5.2). |
 | audit 2026-12-02 | **fixed, not HW-tested** | Before phase 6. (1) **Low battery** used to park straight from the poll, with the watchdog armed and nothing saved: the watchdog rebooted out of the park and up to 30 s of typing was lost. It now runs gameplay's sequence (§2.4). (2) ⏎ on an empty new-folder name made a folder called `Untitled`; it now does nothing (§3.5). (3) After `Hide Keyboard` (or a join), the editor could stay scrolled with blank rows under the note's end; the view is now held to the note (§4.2). |
 | 6: menu, delete/move, hardware pass | **BUILT 2026-12-02, not HW-tested** | §6, as built in §6.1. The item menus in the picker and the editor: Rename (the naming flow on the folder's own card), Archive / Unarchive, Move to Folder (a sub-page of target folders in tree order), Delete (asked first; a folder that isn't empty is asked twice, with deep counts). Also from the audit's decisions: the night profile ticks inside Notes (§7), and Select does nothing on the Archive's own card. New fs helpers are host-tested (431 checks). **Left for the hardware pass:** the idle decision (Decisions, open) and Peter's OK on the new wording. |
-| 7: USB + BT keyboards (v6 hardware) | not started | §9. The keyboard input layer (§5.7) is built for this from day one. |
+| 7: USB + BT keyboards (v6 hardware) | DONE 2026-12-04; BT + USB HW-OK on the mockup (ESP 1.64) | §9. `ENABLE_BT_KEYBOARD` (both v6 boards), `ENABLE_USB_KEYBOARD` (mockup only, 5 V on VBUS by hand). Parser gate: `tools/kb_host/run_tests.sh`. ESP 1.64. |
 
 Keep this table current as phases land, and record anything found on the device.
 
@@ -748,8 +748,24 @@ The hints are the existing menus' `A: Select` / `B: Back` (mockup 6).
 
 ## 9. Later
 
-- **USB keyboard** (v6 OTG host) and **Bluetooth keyboard** (HID host on the
-  ESP32), both through the §5.7 op layer.
+- ~~**USB keyboard** (v6 OTG host) and **Bluetooth keyboard** (HID host on the
+  ESP32), both through the §5.7 op layer.~~ Built 2026-12-04 (phase 7):
+  - **Shared parser** `kb_hid.h`: 8-byte HID boot reports -> key events (US
+    layout, Shift, Caps Lock, 450/40 ms repeat; Ctrl/Alt/GUI chords type
+    nothing). Tests: `tools/kb_host/run_tests.sh`.
+  - **Glue** `ext_keyboard.h`. USB: Notes turns port 0 from device into host at
+    run time (`stdio_usb_deinit`, `tud_deinit`, `tusb_rhport_init` HOST), so USB
+    serial is gone until the reboot Notes exits with. Host sources are added
+    by hand in CMakeLists.txt (linking `tinyusb_host` would compile USB serial
+    out). BT: ESP Classic HID host (link 0x26-0x28, ESP 1.63), one remembered
+    keyboard in `/settings/bt_keyboard.bin`, SSP passkey shown on screen.
+  - **Notes:** editor Select menu -> `Keyboard ->` (USB Keyboard / paired BT
+    keyboard / Pair Bluetooth Keyboard / Forget Keyboard). Typing on a
+    keyboard hides the on-screen tray; A brings the tray back, B finishes.
+    With a keyboard connected the tray never comes up by itself: not on a new
+    note, not on A on a line, not on the way back from `Keyboard ->`.
+  - Real v6 USB needs the ESP's USB_5V boost command, so `ENABLE_USB_KEYBOARD`
+    is on for the mockup only.
 - **Markdown:** `#` headings drawn bigger, and `- [ ]` / `- [x]` drawn as
   checkboxes that A toggles. That's the to-do list. Files stay plain text.
   Markdown needs `[` and `]`, which the keyboard doesn't have yet.
