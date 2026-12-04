@@ -38,7 +38,8 @@
  *     ESP, cart port and accessory port, but not every v6 rework.
  * 0 = the REAL v6 board, every rework fitted as designed.
  * This only picks the reworks marked "mockup:" below (PR1 inverter, OTG
- * boost, SD_nCS, RTC wake, GBA rail split, DPI sync order), each mockup value
+ * boost, SD_nCS, RTC wake, GBA rail split, DPI sync order, USB keyboard's
+ * 5 V), each mockup value
  * written next to its flag. A one-off -DFLAG=x still beats it. Ignored when
  * BOARD_REV_6 is 0.
  */
@@ -181,6 +182,29 @@
 #endif
 #endif
 
+/* Bluetooth keyboards in Notes (docs/notes-app.md §9): the ESP's Classic HID
+ * host (fw 1.63), nothing on the board beyond the ESP itself, so both v6
+ * variants have it. */
+#ifndef ENABLE_BT_KEYBOARD
+#define ENABLE_BT_KEYBOARD 1
+#endif
+
+/* USB keyboards in Notes: the RP2350's USB port turns HOST for the session
+ * (TinyUSB, ext_keyboard.h). The keyboard needs 5 V on VBUS, which on v6 is
+ * the BQ25616J's OTG boost raised by the ESP (docs/usb-c-otg.md, the USB_5V
+ * command) -- not written yet.
+ * 1 = 5 V is on VBUS some other way.
+ * mockup: 1 -- the bench board has 5 V injected on VBUS by hand, standing in
+ * for the boost.
+ * real v6: 0 until USB_5V exists; without it the keyboard stays unpowered. */
+#ifndef ENABLE_USB_KEYBOARD
+#if BOARD_V6_MOCKUP
+#define ENABLE_USB_KEYBOARD 1
+#else
+#define ENABLE_USB_KEYBOARD 0
+#endif
+#endif
+
 #endif /* BOARD_REV_6 */
 
 /* ---------------------------------------------------- defaults, every board
@@ -257,6 +281,14 @@
 #define BOARD_DPI_ALT_SYNC_ORDER 0
 #endif
 
+/* No ESP, no Bluetooth keyboard; no 5 V source for a USB one. */
+#ifndef ENABLE_BT_KEYBOARD
+#define ENABLE_BT_KEYBOARD 0
+#endif
+#ifndef ENABLE_USB_KEYBOARD
+#define ENABLE_USB_KEYBOARD 0
+#endif
+
 /* 1 = the accelerometer fitted is the +/-16 g LSM6DSO (or LSM6DSOX).
  * 0 = the +/-32 g LSM6DSO32, which every board so far carries.
  * Both answer WHO_AM_I 0x6C and share one register map, but each FS_XL code
@@ -316,6 +348,11 @@
 #endif
 #if BOARD_CART_RAIL_SPLIT && !BOARD_CART_PR1_INVERTED
 #error "BOARD_CART_RAIL_SPLIT needs BOARD_CART_PR1_INVERTED: RAIL_SELECT drives PR1 through the inverter (docs/cart-dumping.md 7.6)"
+#endif
+
+/* The Bluetooth keyboard IS the ESP's HID host. */
+#if ENABLE_BT_KEYBOARD && !ENABLE_ESP
+#error "ENABLE_BT_KEYBOARD needs ENABLE_ESP: the keyboard's HID host runs on the ESP32"
 #endif
 
 /* A -DPICO_SCANVIDEO_ALT_SYNC_PIN_ORDER=x on its own would move the PIO
