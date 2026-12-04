@@ -133,6 +133,17 @@ bool    esp_link_bt_get_status(esp_link_bt_status_t *out);
  * see the BOOTING phase in audio.h. */
 bool    esp_link_bt_get_status_ex(esp_link_bt_status_t *out, uint32_t timeout_ms);
 
+/* ---- Bluetooth keyboard (ESP fw 1.63+) ----
+ * Scan with esp_link_bt_inquiry_kind(start, ESP_LINK_BT_SCAN_KEYBOARD) and read
+ * the list with the found-list calls above. Connect is fire-and-forget like the
+ * audio one; esp_link_bt_kb_poll() then reports the state, a passkey to show,
+ * and drains up to ESP_LINK_KB_POLL_MAX queued 8-byte boot reports into
+ * `reports` (ESP_LINK_KB_POLL_MAX * ESP_LINK_KB_REPORT_LEN bytes). */
+bool    esp_link_bt_inquiry_kind(bool start, uint8_t kind);
+bool    esp_link_bt_kb_connect(const uint8_t mac[6]);
+bool    esp_link_bt_kb_disconnect(void);
+bool    esp_link_bt_kb_poll(esp_link_bt_kb_poll_t *hdr, uint8_t *reports);
+
 /* Bound every round trip until esp_link_cap_end() to ONE shared deadline,
  * `budget_us` from now: a reply still outstanding at it is abandoned, and a
  * call made after it has passed fails without being sent. For a caller that
