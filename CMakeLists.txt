@@ -49,6 +49,32 @@ project(RP2350_GBC C CXX ASM)
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
 
+# AAC-LC decoder for .m4a: FAAD2 2.11.4 (ext/faad2, GPL-2.0-or-later), float
+# build, with Pico Pal's stack + out-of-memory patches; driven by inc/m4a.h
+# through inc/aac_shim.h. AAC-LC only: SBR/PS (HE-AAC) are still patented and
+# their sources aren't in the tree. See ext/faad2/README.md; test gate
+# tools/aac_host/run_tests.sh.
+set(AAC_FAAD2_LIB_SOURCES
+    ext/faad2/libfaad/bits.c
+    ext/faad2/libfaad/cfft.c
+    ext/faad2/libfaad/common.c
+    ext/faad2/libfaad/decoder.c
+    ext/faad2/libfaad/drc.c
+    ext/faad2/libfaad/error.c
+    ext/faad2/libfaad/filtbank.c
+    ext/faad2/libfaad/huffman.c
+    ext/faad2/libfaad/is.c
+    ext/faad2/libfaad/mdct.c
+    ext/faad2/libfaad/mp4.c
+    ext/faad2/libfaad/ms.c
+    ext/faad2/libfaad/output.c
+    ext/faad2/libfaad/pns.c
+    ext/faad2/libfaad/pulse.c
+    ext/faad2/libfaad/specrec.c
+    ext/faad2/libfaad/syntax.c
+    ext/faad2/libfaad/tns.c
+)
+
 # Add executable. Default name is the project name, version 0.1
 
 set(RP2350_GBC_APP_SOURCES
@@ -67,28 +93,9 @@ set(RP2350_GBC_APP_SOURCES
     ext/alac/ag_dec.c
     ext/alac/dp_dec.c
     ext/alac/matrix_dec.c
-    # AAC-LC decode path — Helix AAC decoder (RPSL, decode only, NO SBR/HE-AAC:
-    # patent-clean AAC-LC) + a C shim. Driven by inc/m4a.h. See inc/aac_shim.h
-    # and LICENSE (the project's GPL carries a linking exception for these RPSL
-    # files). The sbr*.c files are deliberately NOT compiled.
-    ext/aac/aac_shim.c
-    ext/aac/aacdec.c
-    ext/aac/aactabs.c
-    ext/aac/bitstream.c
-    ext/aac/buffers.c
-    ext/aac/dequant.c
-    ext/aac/decelmnt.c
-    ext/aac/huffmanaac.c
-    ext/aac/hufftabs.c
-    ext/aac/imdct.c
-    ext/aac/noiseless.c
-    ext/aac/pns.c
-    ext/aac/stproc.c
-    ext/aac/tns.c
-    ext/aac/trigtabs.c
-    ext/aac/dct4.c
-    ext/aac/fft.c
-    ext/aac/filefmt.c
+    # AAC-LC decode path: FAAD2 + its shim (AAC_FAAD2_LIB_SOURCES, above).
+    ext/faad2/aac_shim_faad.c
+    ${AAC_FAAD2_LIB_SOURCES}
     # Baseline JPEG decode (photo viewer + .jpg wallpapers) — TJpgDec R0.03,
     # vendored from ext/lvgl/src/extra/libs/sjpg with LVGL's LV_USE_SJPG gate
     # removed and its own tjpgdcnf.h (RGB565 out, descaling on). LVGL's own
@@ -134,6 +141,14 @@ set(RP2350_GBC_APP_SOURCES
 )
 
 add_executable(RP2350_GBC ${RP2350_GBC_APP_SOURCES})
+
+# FAAD2 reads its build settings from ext/faad2/config.h (AAC-LC only, no SBR)
+# via HAVE_CONFIG_H, and includes its headers as "codebook/..." and
+# "neaacdec.h": both only for its own sources, not the whole firmware.
+set_source_files_properties(${AAC_FAAD2_LIB_SOURCES} PROPERTIES
+    COMPILE_DEFINITIONS HAVE_CONFIG_H=1
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/ext/faad2/include;${CMAKE_CURRENT_LIST_DIR}/ext/faad2/libfaad"
+)
 
 # TinyUSB's HOST stack, for Notes' USB keyboard (ext_keyboard.h). Added as
 # plain sources, NOT by linking `tinyusb_host`: that library defines
@@ -454,10 +469,6 @@ target_compile_definitions(RP2350_GBC PRIVATE
         PICO_PRINTF_SUPPORT_LONG_LONG=1
         PICO_PRINTF_SUPPORT_PTRDIFF_T=0
         DR_FLAC_NO_PICTURE_METADATA_MALLOC=1
-        # Helix AAC (ext/aac): use the standard C library (malloc/free/memcpy)
-        # instead of its Arduino "hlxclib" shims. HELIX_FEATURE_AUDIO_CODEC_AAC_SBR
-        # is intentionally NOT defined → AAC-LC only, no SBR object files.
-        USE_DEFAULT_STDLIB=1
 
         PICO_STACK_SIZE=0x2000
         PICO_CORE1_STACK_SIZE=0x2000

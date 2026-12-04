@@ -412,8 +412,7 @@
 // TIME (~24 ms -> ~12 ms) while doubling the frequency, and the max-decode
 // number is a per-buffer peak -- the spike should get smaller, not bigger.
 // Ratio is held at 1:4, same as 64/16. If the UI hitch regresses, go back to
-// 64/16 and reclaim the SRAM elsewhere instead (the 12.6 KB of AAC trig tables
-// pinned in .time_critical.data by ext/aac/trigtabs.c is the next candidate).
+// 64/16 and reclaim the SRAM elsewhere instead.
 // A previous 16/4 attempt WAS worse -- that is 4x the read frequency and a
 // 12 KB window; do not read this change as license to shrink further.
 //

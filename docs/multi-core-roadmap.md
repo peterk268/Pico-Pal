@@ -352,9 +352,11 @@ copied in by `load_game_ram()`, donated to the heap for non-game apps).
 
 ## 8. Licensing (check before vendoring anything)
 
-The firmware is **GPLv3** (§0) with an RPSL linking exception for Helix AAC
-(NOTICE.md). Anything GPL-2.0-*or-later*, LGPL, MIT, zlib, BSD or Apache-2.0
-fits; GPL-2.0-*only* and anything non-commercial does not.
+The firmware is **GPLv3** (§0), with no licence exceptions (NOTICE.md). The
+RPSL Helix AAC decoder, which needed one and conflicted with SMS Plus, was
+replaced by FAAD2 (GPL-2.0-or-later) on 2026-12-04. Anything GPL-2.0-*or-later*,
+LGPL, MIT, zlib, BSD or Apache-2.0 fits; GPL-2.0-*only*, anything non-commercial
+and anything GPL-incompatible (RPSL, the FDK-AAC licence) does not.
 
 **Audit of pico-smsplus (fhoedemakers, commit 5697fe6, 2026-11-08), done 2026-11-10:**
 

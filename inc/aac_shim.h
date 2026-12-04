@@ -1,12 +1,11 @@
 // ===================================================================
-// aac_shim.h — minimal C API over the Helix AAC-LC decoder
+// aac_shim.h — minimal C API over the FAAD2 AAC-LC decoder
 // ===================================================================
-// Helix (ext/aac/, RPSL) is pure C, so unlike the ALAC C++ decoder this shim
-// exists only to keep Helix's platform macros (AAC_MAX_NSAMPS, the aacdec.h
-// `#error No platform` guard, etc.) out of the large mp3.h translation unit.
+// Implemented in ext/faad2/aac_shim_faad.c. Keeps FAAD2's headers and build
+// settings (ext/faad2/config.h) out of the large mp3.h translation unit.
 // inc/m4a.h drives it for AAC-in-MP4 access units.
 //
-// AAC-LC ONLY (no SBR/HE-AAC): patent-clean, see ext/aac/aaccommon.h.
+// AAC-LC ONLY (no SBR/HE-AAC): patent-clean, see ext/faad2/config.h.
 #ifndef AAC_SHIM_H
 #define AAC_SHIM_H
 
