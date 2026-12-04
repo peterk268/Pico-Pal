@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "esp_link_proto.h"   /* ESP_LINK_BT_* states, esp_link_bt_dev_t/status_t */
 
@@ -48,9 +49,18 @@ void esp_link_bt_stop(void);
  * FINISHED -- every control call below treats OFF as "not yet". */
 uint8_t esp_link_bt_state(void);
 
-/* Start (start=true) or stop (false) an inquiry scan for A2DP sinks. Starting
- * clears the found list and accumulates rendering-class devices into it. */
-void esp_link_bt_inquiry(bool start);
+/* Start (start=true) or stop (false) an inquiry scan. Starting clears the
+ * found list and accumulates matching devices into it: rendering-class sinks
+ * for ESP_LINK_BT_SCAN_AUDIO, keyboards for ESP_LINK_BT_SCAN_KEYBOARD. */
+void esp_link_bt_inquiry(bool start, uint8_t kind);
+
+/* Keyboard (HID host, fw 1.63). Connect pages `mac` (pairing it first if it is
+ * new); the outcome, any passkey to type, and the queued 8-byte boot reports
+ * all come back through esp_link_bt_kb_poll(), which writes an
+ * esp_link_bt_kb_poll_t header followed by its reports and returns the length. */
+bool   esp_link_bt_kb_connect(const uint8_t mac[6]);
+void   esp_link_bt_kb_disconnect(void);
+size_t esp_link_bt_kb_poll(uint8_t *out, size_t cap);
 
 /* Number of devices in the found list, and copy one out by index (0-based).
  * copy_found returns false if idx is out of range. */

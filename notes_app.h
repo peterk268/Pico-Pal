@@ -18,6 +18,9 @@
 //   phase 6  the Select menus (§6): Rename (folders), Archive / Unarchive,
 //            Move to Folder ->, Delete (asked first) -- in the picker and the
 //            editor; the night profile ticks inside the app
+//   phase 7  USB and Bluetooth keyboards (§9, ext_keyboard.h): Keyboard ->
+//            in the editor's menu; typing on one hides the tray ("hardware
+//            typing", nu_ed_t.hw), Esc / B end it
 // Still to come: the hardware pass, and the idle decision (doc: Decisions).
 //
 // Made of proven pieces, nothing new at the system level:
@@ -47,6 +50,7 @@
 #define NOTES_FS_TICK() watchdog_update()
 #include "notes_fs.h"
 #include "notes_kb.h"
+#include "ext_keyboard.h"                    // USB / Bluetooth keyboards (§9)
 
 #ifndef NOTES_LOOP_MS
 #define NOTES_LOOP_MS 16
@@ -281,6 +285,7 @@ static void nu_body_clean(void) {
 }
 
 static void nu_tick(void) {
+    ext_kb_service();                        // USB host + BT keyboard; no-op without them
     nu_caret_blink();
     lv_tick_inc(NOTES_LOOP_MS);
     lv_timer_handler();
@@ -688,6 +693,20 @@ static void nu_modal_end(bool kb) {
     }
 }
 
+// A USB / Bluetooth keyboard driving a screen built for buttons (§9): the
+// arrows are the D-pad, Enter is A, Esc is B. One key per loop, so each lands
+// on the screen as it is after the last. NULL = that button means nothing here
+// (its key is dropped). Characters are dropped: nothing to type into.
+static void nu_kb_as_buttons(bool *up, bool *down, bool *left, bool *right, bool *a, bool *b) {
+    kb_ev_t e;
+    while (ext_kb_pop(&e)) {
+        bool *f = e.kind == KB_K_UP ? up : e.kind == KB_K_DOWN ? down :
+                  e.kind == KB_K_LEFT ? left : e.kind == KB_K_RIGHT ? right :
+                  e.kind == KB_K_ENTER ? a : e.kind == KB_K_ESC ? b : NULL;
+        if (f) { *f = true; return; }
+    }
+}
+
 // The Notes menu (§6): the shared menu look (ui_menu_list_create +
 // draw_options_list, the yellow accent, "A: Select" / "B: Back") over the
 // body, with the bottom bar back for the hints, the cursor starting on row
@@ -716,6 +735,7 @@ static int nu_menu_run(const char *const *rows, int count, int start) {
     nu_btn_read(&cur, true);
     prev = cur;
     menu_nav_hold_t hold = {0};
+    ext_kb_flush();                              // what was typed before isn't a choice
     int result;
     while (true) {
         if (nu_poll_system()) { result = -2; break; }
@@ -723,6 +743,7 @@ static int nu_menu_run(const char *const *rows, int count, int start) {
         bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
         bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
         prev = cur;
+        nu_kb_as_buttons(&up_e, &down_e, NULL, NULL, &a_e, &b_e);   // arrows, Enter, Esc
         int ns = menu_nav_next(&hold, sel, count, up_e, down_e, cur.up, cur.down);
         if (ns != sel) {
             sel = ns;
@@ -764,12 +785,14 @@ static int nu_confirm(const char *question, const char *name) {
     nu_btn_t cur, prev;
     nu_btn_read(&cur, true);
     prev = cur;                                  // the A that chose Delete is not a yes
+    ext_kb_flush();                              // nor is an Enter typed before the question
     int result;
     while (true) {
         if (nu_poll_system()) { result = -2; break; }
         nu_btn_read(&cur, false);
         bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
         prev = cur;
+        nu_kb_as_buttons(NULL, NULL, NULL, NULL, &a_e, &b_e);       // Enter, Esc
         if (a_e) { result = 1; break; }
         if (b_e) { result = 0; break; }
         nu_tick();
@@ -828,6 +851,7 @@ typedef struct {
     char         name[FF_MAX_LFN + 1];   // the file on the card; "" until a new note's first save
     bool         is_new;
     bool         kb;                     // typing: the keyboard is up
+    bool         hw;                     // ...on a USB / BT keyboard: the tray stays down
     uint16_t    *rows;                   // wrapped rows per line
     uint32_t     rows_cap;
     uint32_t     sel;                    // the highlighted line (= doc.cur while typing)
@@ -861,8 +885,9 @@ static void ne_bold_cb(lv_event_t *e) {
 static inline bool ne_is_title(uint32_t i) { return i == 0; }
 static inline lv_coord_t ne_ls(uint32_t i) { return ne_is_title(i) ? 1 : 0; }
 static inline lv_coord_t ne_wrap_w(uint32_t i) { return NE_TEXT_W - (ne_is_title(i) ? 1 : 0); }
-static inline uint32_t ne_vis_rows(const nu_ed_t *ed) { return (uint32_t)((ed->kb ? NK_BODY_H : NOTES_BODY_H) / NOTES_ROW); }
-static inline lv_coord_t ne_body_h(const nu_ed_t *ed) { return ed->kb ? NK_BODY_H : NOTES_BODY_H; }
+static inline bool ne_tray(const nu_ed_t *ed) { return ed->kb && !ed->hw; }   // the tray is up
+static inline uint32_t ne_vis_rows(const nu_ed_t *ed) { return (uint32_t)((ne_tray(ed) ? NK_BODY_H : NOTES_BODY_H) / NOTES_ROW); }
+static inline lv_coord_t ne_body_h(const nu_ed_t *ed) { return ne_tray(ed) ? NK_BODY_H : NOTES_BODY_H; }
 
 // Bytes in the next wrapped row of line `i` from offset `off` -- LVGL's own
 // breaker, so the rows match what a wrapped label would show. Always > 0.
@@ -1043,6 +1068,9 @@ static void ne_hints(const nu_ed_t *ed, const char *err) {
     } else if (ed->field >= 0) {                 // Time & Battery's date-edit hints
         lv_label_set_text(s_nu->hint_l, "Start: Save");
         lv_label_set_text(s_nu->hint_r, "B: Exit");
+    } else if (ed->kb && ed->hw) {               // hardware typing: the bar stays up
+        lv_label_set_text(s_nu->hint_l, "A: Keys");
+        lv_label_set_text(s_nu->hint_r, "B: Done");
     } else {
         lv_label_set_text(s_nu->hint_l, "A: Edit");
         lv_label_set_text(s_nu->hint_r, "B: Back");
@@ -1112,10 +1140,58 @@ static void ne_kb_open(nu_ed_t *ed, const nu_btn_t *live) {
 
 static void ne_kb_close(nu_ed_t *ed) {
     ed->kb = false;
+    ed->hw = false;
     ed->sel = ed->doc.cur;
     nk_show(false);
     ne_hints(ed, NULL);
     ne_render(ed);
+}
+
+// Hardware typing (§9): typing from a USB / Bluetooth keyboard. Same caret and
+// edit ops as the on-screen keyboard, but the tray stays down so the note gets
+// all nine rows, and the bar shows "A: Keys" (the tray, for the D-pad) /
+// "B: Done". From line select: the caret at the end of the highlighted line,
+// as A does. From the tray: the tray just goes away.
+static void ne_hw_open(nu_ed_t *ed) {
+    if (!ed->kb) {
+        if (!note_doc_set_line(&ed->doc, ed->sel)) return;
+        ed->kb = true;
+    }
+    ed->hw = true;
+    nk_show(false);
+    ne_hints(ed, NULL);
+}
+
+// The tray back up from hardware typing (A): the D-pad types again.
+static void ne_hw_to_tray(nu_ed_t *ed, const nu_btn_t *live) {
+    ed->hw = false;
+    nk_show(true);
+    nk_input_t in = nu_to_nk(live);
+    nk_reset(&s_nk, &ed->doc, &in);
+    ne_render(ed);
+}
+
+// One keyboard event while typing. True when the text or caret moved (the
+// caller renders once for the whole batch). Esc ends typing, like B.
+static bool ne_hw_key(nu_ed_t *ed, const kb_ev_t *e) {
+    if (!ed->hw) ne_hw_open(ed);                 // typed on it with the tray up: tray goes
+    bool ch = false;
+    switch (e->kind) {
+    case KB_K_CHAR:      return ne_kb_apply(ed, NOTE_OP_INSERT, e->cp);
+    case KB_K_TAB:       for (int i = 0; i < 4; i++) ch |= ne_kb_apply(ed, NOTE_OP_INSERT, ' '); return ch;
+    case KB_K_BACKSPACE: return ne_kb_apply(ed, NOTE_OP_BACKSPACE, 0);
+    case KB_K_DELETE:    // forward: step over the next character, then back over it
+        return ne_kb_apply(ed, NOTE_OP_RIGHT, 0) && ne_kb_apply(ed, NOTE_OP_BACKSPACE, 0);
+    case KB_K_ENTER:     return ne_kb_apply(ed, NOTE_OP_NEWLINE, 0);
+    case KB_K_LEFT:      return ne_kb_apply(ed, NOTE_OP_LEFT, 0);
+    case KB_K_RIGHT:     return ne_kb_apply(ed, NOTE_OP_RIGHT, 0);
+    case KB_K_UP:        return ne_kb_apply(ed, NOTE_OP_UP, 0);
+    case KB_K_DOWN:      return ne_kb_apply(ed, NOTE_OP_DOWN, 0);
+    case KB_K_HOME:      while (ne_kb_apply(ed, NOTE_OP_LEFT, 0)) ch = true;  return ch;
+    case KB_K_END:       while (ne_kb_apply(ed, NOTE_OP_RIGHT, 0)) ch = true; return ch;
+    case KB_K_ESC:       ne_kb_close(ed); return false;                       // renders itself
+    default:             return false;
+    }
 }
 
 // Switch off / low battery with a note open: lights down, save, out (§2.4).
@@ -1134,7 +1210,11 @@ static void ne_shutdown(nu_ed_t *ed) {
 //
 // True when the note has left this folder and the editor must close. `err` is
 // the editor's save error; `fail` gets a one-off "... failed" for the bar.
-enum { NE_ROW_HIDE_KB, NE_ROW_ARCHIVE, NE_ROW_MOVE, NE_ROW_DELETE };
+enum { NE_ROW_HIDE_KB, NE_ROW_KEYBOARD, NE_ROW_ARCHIVE, NE_ROW_MOVE, NE_ROW_DELETE };
+
+#if EXT_KB
+static int nu_kb_page(void);                     // Keyboard -> (§9), below the editor
+#endif
 
 static bool ne_menu(nu_ed_t *ed, const char **err, const char **fail) {
     *fail = NULL;
@@ -1142,9 +1222,12 @@ static bool ne_menu(nu_ed_t *ed, const char **err, const char **fail) {
     const bool real = ed->name[0] || !note_doc_is_blank(&ed->doc);
     notes_list_t targets;
     if (!real || !notes_fs_move_targets(ed->dir, NULL, &targets)) memset(&targets, 0, sizeof(targets));
-    const char *rows[4];
-    int act[4], n = 0;
-    if (ed->kb) { rows[n] = "Hide Keyboard"; act[n++] = NE_ROW_HIDE_KB; }
+    const char *rows[5];
+    int act[5], n = 0;
+    if (ne_tray(ed)) { rows[n] = "Hide Keyboard"; act[n++] = NE_ROW_HIDE_KB; }
+#if EXT_KB
+    rows[n] = "Keyboard ->"; act[n++] = NE_ROW_KEYBOARD;
+#endif
     if (real)   { rows[n] = in_arch ? "Unarchive Note" : "Archive Note"; act[n++] = NE_ROW_ARCHIVE; }
     if (targets.n) { rows[n] = "Move to Folder ->"; act[n++] = NE_ROW_MOVE; }
     rows[n] = "Delete Note";
@@ -1157,6 +1240,17 @@ static bool ne_menu(nu_ed_t *ed, const char **err, const char **fail) {
         if (r == -2) ne_shutdown(ed);
         if (r < 0) break;
         if (act[r] == NE_ROW_HIDE_KB) { ne_kb_close(ed); break; }
+#if EXT_KB
+        if (act[r] == NE_ROW_KEYBOARD) {
+            if (nu_kb_page() == -2) ne_shutdown(ed);
+            if (ext_kb_any_connected() && ne_tray(ed)) {
+                ne_hw_open(ed);                  // a keyboard now: the tray goes, caret stays
+                break;                           // back to the note, ready to type (ne_after_menu draws)
+            }
+            start = r;                           // B: back to this menu, on Keyboard
+            continue;
+        }
+#endif
         if (act[r] == NE_ROW_DELETE) {
             if (real) {
                 const int c = nu_confirm("Delete this note?", ed->doc.ln[0].len ? ed->doc.ln[0].s : NOTES_UNTITLED);
@@ -1237,21 +1331,84 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
     nu_btn_t cur, prev;
     nu_btn_read(&cur, true);
     prev = cur;                                  // the A that opened us is not a fresh press
-    if (ed->is_new) ne_kb_open(ed, &cur);        // §5: a new note opens with the keyboard up
+    if (ed->is_new && ext_kb_any_connected()) { ne_hw_open(ed); ne_render(ed); }   // §9: no tray needed
+    else if (ed->is_new) ne_kb_open(ed, &cur);   // §5: a new note opens with the keyboard up
     else ne_render(ed);                          // an existing one doesn't, until A on a line
+    ext_kb_flush();                              // keys typed before the note opened go nowhere
     menu_nav_hold_t hold = {0};
     const char *err = NULL;
 
     while (true) {
         if (nu_poll_system()) ne_shutdown(ed);
         nu_btn_read(&cur, false);
-        const bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
-        const bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);
-        const bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
-        const bool start_e = NU_PRESSED(prev, cur, start), select_e = NU_PRESSED(prev, cur, select);
+        bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
+        bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);
+        bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
+        bool start_e = NU_PRESSED(prev, cur, start);
+        const bool select_e = NU_PRESSED(prev, cur, select);
         prev = cur;
 
-        if (ed->kb) {
+#if EXT_KB
+        // USB / Bluetooth keyboard (§9). While typing, every key goes in as an
+        // edit op. Otherwise a key stands in for a button, one per loop so
+        // the mode it lands in is the one the next key sees: in line select
+        // the arrows move and Esc is B (save, back to the picker); in date
+        // edit the arrows are the D-pad, Enter saves (Start), Esc exits (B).
+        // Enter, a character or Backspace in line select starts hardware
+        // typing at the end of the highlighted line (Enter on the date: A).
+        {
+            kb_ev_t kev;
+            bool typed = false;
+            while (ext_kb_pop(&kev)) {
+                if (ed->kb) { typed |= ne_hw_key(ed, &kev); continue; }
+                const bool dpad = ed->field >= 0;
+                if (kev.kind == KB_K_UP)         up_e = true;
+                else if (kev.kind == KB_K_DOWN)  down_e = true;
+                else if (kev.kind == KB_K_LEFT)  { if (dpad) left_e = true; else continue; }
+                else if (kev.kind == KB_K_RIGHT) { if (dpad) right_e = true; else continue; }
+                else if (kev.kind == KB_K_ENTER) {
+                    if (dpad) start_e = true;
+                    else if (note_is_date_line(&ed->doc, ed->sel)) a_e = true;   // A: date edit
+                    else { hold.dir = 0; ne_hw_open(ed); typed = true; continue; }   // edit this line
+                }
+                else if (kev.kind == KB_K_ESC)   b_e = true;
+                else if (!dpad && !note_is_date_line(&ed->doc, ed->sel)) {
+                    hold.dir = 0;
+                    ne_hw_open(ed);              // a character: start typing on this line
+                    typed |= ne_hw_key(ed, &kev);
+                    continue;
+                } else continue;                 // nothing for it here
+                break;                           // a button edge: one per loop
+            }
+            if (typed) ne_render(ed);
+        }
+#endif
+
+        if (ed->kb && ed->hw) {
+            // ---- hardware typing (§9). The keys arrive above; the buttons
+            // still work: A brings the tray up, B (like Esc) ends typing, the
+            // D-pad moves the caret, Start is a space, Select is the menu.
+            note_op_t op = NOTE_OP_INSERT;
+            bool moved = false;
+            if (up_e) op = NOTE_OP_UP;
+            else if (down_e) op = NOTE_OP_DOWN;
+            else if (left_e) op = NOTE_OP_LEFT;
+            else if (right_e) op = NOTE_OP_RIGHT;
+            if (op != NOTE_OP_INSERT) moved = ne_kb_apply(ed, op, 0);
+            else if (start_e) moved = ne_kb_apply(ed, NOTE_OP_INSERT, ' ');
+            if (moved) ne_render(ed);
+            if (a_e) ne_hw_to_tray(ed, &cur);
+            else if (b_e) { hold.dir = 0; ne_kb_close(ed); }
+            else if (select_e) {
+                const char *fail;
+                const bool gone = ne_menu(ed, &err, &fail);
+                nu_btn_read(&cur, true);
+                prev = cur;
+                if (gone) break;
+                hold.dir = 0;
+                ne_after_menu(ed, &cur, err, fail);
+            }
+        } else if (ed->kb) {
             // ---- typing (§5). The keyboard owns every button; a Select TAP
             // asks for the menu, Select HELD on its own hides the keyboard
             // (the menu's Hide Keyboard without the menu). The Select still
@@ -1322,7 +1479,8 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
                     ne_render(ed);
                 } else {
                     hold.dir = 0;
-                    ne_kb_open(ed, &cur);        // A on a text line: type at its end
+                    if (ext_kb_any_connected()) { ne_hw_open(ed); ne_render(ed); }   // §9: A there brings the tray
+                    else ne_kb_open(ed, &cur);   // A on a text line: type at its end
                 }
             } else if (b_e) {
                 if (ne_save(ed)) break;
@@ -1354,6 +1512,281 @@ static bool nu_editor(const char *dir, const char *name, char *out_name, size_t 
     free(ed);
     return true;
 }
+
+// ================================================================ keyboards ==
+//
+// §9. "Keyboard ->" in the editor's menu: the USB keyboard (the port turns
+// host for the rest of the session), the remembered Bluetooth keyboard
+// (connect / disconnect), Pair Bluetooth Keyboard ->, and Forget Keyboard.
+// Rows carry the Bluetooth menu's dots: filled = connected, grey = on and
+// waiting for one.
+
+#if EXT_KB
+#define NU_KB_WAIT_PAIR_US  (60ULL * 1000ULL * 1000ULL)   // a passkey takes a while to type
+#define NU_KB_WAIT_CONN_US  (30ULL * 1000ULL * 1000ULL)
+#define NU_KB_HINT_KEY_US   (3ULL * 1000ULL * 1000ULL)    // then suggest waking it
+
+// Two centred lines in the body, nu_confirm's layout, with text that changes.
+static lv_obj_t *nu_panel(lv_obj_t **l0, lv_obj_t **l1) {
+    lv_obj_t *p = lv_obj_create(s_nu->cont);
+    lv_obj_remove_style_all(p);
+    lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(p, DISP_HOR_RES, NOTES_BODY_H);
+    lv_obj_align(p, LV_ALIGN_TOP_MID, 0, 7);
+    lv_obj_t **ls[2] = { l0, l1 };
+    for (int k = 0; k < 2; k++) {
+        lv_obj_t *l = nu_label(p, "", k ? NOTES_COL_GREY : NOTES_COL_TEXT);
+        lv_obj_set_size(l, NE_TEXT_W, NOTES_ROW);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(l, NE_TEXT_X, NU_CONFIRM_Y + k * NOTES_ROW);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+        *ls[k] = l;
+    }
+    return p;
+}
+
+#if ENABLE_BT_KEYBOARD
+// Connect to `mac` (pairing it if it's new, `pair`) and wait with the controls
+// locked but B, the way the Bluetooth menu does: "Connecting...", the passkey
+// to type when the keyboard asks for one, "Press a key on it" when it's slow
+// (a sleeping keyboard only answers once woken). 1 = connected, 0 = not
+// (B, or the wait ran out: the session is ended, the ESP powered down),
+// -2 = shut down.
+static int nu_kb_bt_wait(const uint8_t mac[6], const char *name, uint8_t name_len, bool pair) {
+    char nm[ESP_LINK_BT_NAME_MAX + 1];
+    uint8_t nl = name_len > ESP_LINK_BT_NAME_MAX ? ESP_LINK_BT_NAME_MAX : name_len;
+    memcpy(nm, name, nl);
+    nm[nl] = '\0';
+    if (!nl) snprintf(nm, sizeof(nm), "%02X:%02X:%02X", mac[3], mac[4], mac[5]);
+
+    const bool kb = nu_modal_begin();
+    lv_obj_t *l0, *l1;
+    lv_obj_t *p = nu_panel(&l0, &l1);
+    lv_label_set_text(l0, "Connecting...");
+    lv_label_set_text(l1, nm);
+    lv_label_set_text(s_nu->hint_l, "");
+    lv_label_set_text(s_nu->hint_r, "B: Stop");
+    lv_timer_handler();                          // on screen before the ESP's boot blocks us
+
+    int result = 0;
+    if (ext_kb_bt_connect(mac)) {
+        const uint64_t t0 = time_us_64();
+        const uint64_t limit = pair ? NU_KB_WAIT_PAIR_US : NU_KB_WAIT_CONN_US;
+        uint32_t shown_key = ESP_LINK_KB_PASSKEY_NONE;
+        uint8_t shown_tries = 1;
+        bool woke_hint = false;
+        nu_btn_t cur, prev;
+        nu_btn_read(&cur, true);
+        prev = cur;
+        while (true) {
+            if (nu_poll_system()) { result = -2; break; }
+            nu_btn_read(&cur, false);
+            const bool b_e = NU_PRESSED(prev, cur, b);
+            prev = cur;
+            if (ext_kb_bt_connected()) { result = 1; break; }
+            if (b_e || time_us_64() - t0 >= limit) break;
+            const uint32_t key = ext_kb_bt_passkey();
+            if (key != shown_key) {
+                shown_key = key;
+                if (key != ESP_LINK_KB_PASSKEY_NONE) {
+                    char d[24];
+                    snprintf(d, sizeof(d), "%06lu then Enter", (unsigned long)key);
+                    lv_label_set_text(l0, "On the keyboard, type");
+                    lv_label_set_text(l1, d);
+                } else {
+                    lv_label_set_text(l0, "Connecting...");
+                    lv_label_set_text(l1, nm);
+                    shown_tries = 1;                 // re-show the retry line below
+                }
+            }
+            // A failed page is retried (ext_kb_bt_service); say so, with the
+            // ESP's code (0x80 set = pairing refused, else the HID open status).
+            const uint8_t tries = ext_kb_bt_tries();
+            if (key == ESP_LINK_KB_PASSKEY_NONE && tries != shown_tries) {
+                shown_tries = tries;
+                char d[24];
+                snprintf(d, sizeof(d), "Try %u, error %02X", tries, ext_kb_bt_last_err());
+                lv_label_set_text(l1, d);
+            }
+            if (!woke_hint && key == ESP_LINK_KB_PASSKEY_NONE && time_us_64() - t0 >= NU_KB_HINT_KEY_US) {
+                woke_hint = true;
+                lv_label_set_text(l0, pair ? "Connecting..." : "Press a key on it");
+            }
+            nu_tick();
+        }
+    }
+    if (result == 1) {
+        ext_kb_bt_stop_paging();
+        if (pair) ext_kb_bt_remember(mac, name, name_len);
+    } else if (result == 0) {
+        ext_kb_bt_end();                         // never leave the radio up for nothing
+    }
+    ext_kb_flush();
+    lv_obj_del(p);
+    nu_modal_end(kb);
+    return result;
+}
+
+// Pair Bluetooth Keyboard ->: the ESP searches for ESP_BT_SCAN_MS and lists
+// the keyboards it hears (in pairing mode); A on one pairs and connects it,
+// B steps back. 1 = paired, 0 = not, -2 = shut down.
+static int nu_kb_bt_pair(void) {
+    typedef struct {
+        char              label[BT_FOUND_MAX][BT_UI_LABEL_LEN];
+        ig_menu_item_t    items[BT_FOUND_MAX];
+        esp_link_bt_dev_t dev[BT_FOUND_MAX];
+    } scan_t;
+    scan_t *sc = (scan_t *)calloc(1, sizeof(scan_t));   // heap: ~800 B for a rare screen
+    if (!sc) return 0;
+
+    if (ext_kb_bt_on()) ext_kb_bt_end();         // one keyboard at a time
+
+    const bool kb = nu_modal_begin();
+    lv_obj_t *list = ui_menu_list_create(s_nu->cont);
+    lv_obj_move_background(list);
+    lv_label_set_text(s_nu->hint_l, "Searching...");
+    lv_label_set_text(s_nu->hint_r, "B: Back");
+    lv_timer_handler();
+
+    int result = 0, found_n = 0, sel = 0, page = 0, pick = -1;
+    bool scanning = ext_kb_bt_esp_up() &&
+                    esp_link_bt_inquiry_kind(true, ESP_LINK_BT_SCAN_KEYBOARD);
+    if (!scanning) lv_label_set_text(s_nu->hint_l, "Bluetooth failed");
+    const uint64_t t0 = time_us_64();
+    uint64_t next_poll = 0;
+    nu_btn_t cur, prev;
+    nu_btn_read(&cur, true);
+    prev = cur;
+    menu_nav_hold_t hold = {0};
+    while (true) {
+        if (nu_poll_system()) { result = -2; break; }
+        nu_btn_read(&cur, false);
+        const bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
+        const bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
+        prev = cur;
+        if (b_e) break;
+        const uint64_t now = time_us_64();
+        if (scanning && now >= next_poll) {
+            // As the Bluetooth menu's scan (bluetooth.h): the ESP's list only
+            // grows, so a smaller count is a failed read, never a shorter list.
+            next_poll = now + 700ULL * 1000ULL;
+            int n = esp_link_bt_found_count();
+            if (n > BT_FOUND_MAX) n = BT_FOUND_MAX;
+            if (n > found_n) {
+                int got = found_n;
+                for (int i = found_n; i < n; i++) {
+                    if (!esp_link_bt_get_found((uint8_t)i, &sc->dev[i])) break;
+                    esp_link_bt_dev_t *d = &sc->dev[i];
+                    uint8_t nl = d->name_len > ESP_LINK_BT_NAME_MAX ? ESP_LINK_BT_NAME_MAX : d->name_len;
+                    if (nl) { memcpy(sc->label[i], d->name, nl); sc->label[i][nl] = '\0'; }
+                    else snprintf(sc->label[i], BT_UI_LABEL_LEN, "%02X:%02X:%02X:%02X:%02X:%02X",
+                                  d->mac[0], d->mac[1], d->mac[2], d->mac[3], d->mac[4], d->mac[5]);
+                    sc->items[i] = (ig_menu_item_t){ sc->label[i], IG_ITEM_ACTION,
+                                                     NULL, NULL, NULL, NULL, IG_ACT_NONE };
+                    got = i + 1;
+                }
+                if (got != found_n) {
+                    found_n = got;
+                    draw_options_list(list, sc->items, found_n, sel, page, NOTES_COL_HILITE);
+                    lv_label_set_text(s_nu->hint_l, "A: Pair");
+                }
+            }
+            if (now - t0 >= (uint64_t)ESP_BT_SCAN_MS * 1000ULL) {
+                esp_link_bt_inquiry_kind(false, ESP_LINK_BT_SCAN_KEYBOARD);
+                scanning = false;
+                lv_label_set_text(s_nu->hint_l, found_n ? "A: Pair" : "Nothing found");
+            }
+        }
+        if (found_n) {
+            const int ns = menu_nav_next(&hold, sel, found_n, up_e, down_e, cur.up, cur.down);
+            if (ns != sel) {
+                sel = ns;
+                page = menu_nav_page(sel, page);
+                draw_options_list(list, sc->items, found_n, sel, page, NOTES_COL_HILITE);
+            } else if (a_e) { pick = sel; break; }
+        }
+        nu_tick();
+    }
+    if (scanning) esp_link_bt_inquiry_kind(false, ESP_LINK_BT_SCAN_KEYBOARD);
+    lv_obj_del(list);
+    nu_modal_end(kb);
+
+    if (pick >= 0) {
+        const esp_link_bt_dev_t *d = &sc->dev[pick];
+        result = nu_kb_bt_wait(d->mac, d->name, d->name_len, true);
+    } else if (!ext_kb_bt_on()) {
+        bt_link_release();                       // scanned for nothing: radio off
+    }
+    ext_kb_flush();
+    free(sc);
+    return result;
+}
+#endif /* ENABLE_BT_KEYBOARD */
+
+enum { NU_KB_USB, NU_KB_BT_DEV, NU_KB_BT_PAIR, NU_KB_BT_FORGET };
+
+static int nu_kb_page(void) {
+    int start = 0;
+    while (true) {
+        char usb[40], dev[ESP_LINK_BT_NAME_MAX + 24];
+        const char *rows[4];
+        int act[4], n = 0;
+        (void)usb; (void)dev;
+#if ENABLE_USB_KEYBOARD
+        snprintf(usb, sizeof(usb), "%s USB Keyboard",
+                 !ext_kb_usb_on() ? "  " : ext_kb_usb_connected() ? "\xE2\x80\xA2" : "#808080 \xE2\x80\xA2#");
+        rows[n] = usb; act[n++] = NU_KB_USB;
+#endif
+#if ENABLE_BT_KEYBOARD
+        if (ext_kb_bt_paired()) {
+            char nm[ESP_LINK_BT_NAME_MAX + 1];
+            ext_kb_bt_name(nm, sizeof(nm));
+            snprintf(dev, sizeof(dev), "%s %s",
+                     !ext_kb_bt_on() ? "  " : ext_kb_bt_connected() ? "\xE2\x80\xA2" : "#808080 \xE2\x80\xA2#", nm);
+            rows[n] = dev; act[n++] = NU_KB_BT_DEV;
+        }
+        rows[n] = "Pair Bluetooth Keyboard ->"; act[n++] = NU_KB_BT_PAIR;
+        if (ext_kb_bt_paired()) { rows[n] = "Forget Keyboard"; act[n++] = NU_KB_BT_FORGET; }
+#endif
+        const int r = nu_menu_run(rows, n, start);
+        if (r < 0) return r;                     // B, or -2: shut down
+        start = r;
+        int w = 0;
+        switch (act[r]) {
+#if ENABLE_USB_KEYBOARD
+        case NU_KB_USB:
+            if (!ext_kb_usb_on() && ext_kb_usb_start()) {
+                // Give a keyboard that's already plugged in its enumeration
+                // (~0.5 s) so the row comes back with its dot.
+                const uint64_t t0 = time_us_64();
+                while (!ext_kb_usb_connected() && time_us_64() - t0 < 1500ULL * 1000ULL) {
+                    if (nu_poll_system()) return -2;
+                    nu_tick();
+                }
+            }
+            break;
+#endif
+#if ENABLE_BT_KEYBOARD
+        case NU_KB_BT_DEV:
+            if (ext_kb_bt_on()) ext_kb_bt_end();    // connected or waiting: off
+            else w = nu_kb_bt_wait(s_btkb.mac, s_btkb.name, s_btkb.name_len, false);
+            break;
+        case NU_KB_BT_PAIR:
+            w = nu_kb_bt_pair();
+            if (w == 1) start = 0;                  // back on the keyboard's own row
+            break;
+        case NU_KB_BT_FORGET:
+            ext_kb_bt_forget();
+            start = 0;
+            break;
+#endif
+        default: break;
+        }
+        if (w == -2) return -2;
+        ext_kb_flush();
+    }
+}
+#endif /* EXT_KB */
 
 // =================================================================== picker ==
 
@@ -1659,6 +2092,9 @@ void run_notes_app(void) {
     if (s_nu->mounted) {
         notes_fs_mkdirs(NOTES_ROOT);             // cards formatted before Notes existed
         s_nu->by_name = notes_fs_load_sort_by_name();
+#if ENABLE_BT_KEYBOARD
+        ext_kb_bt_load();                        // the remembered Bluetooth keyboard (§9)
+#endif
     }
 
     // --- LVGL bring-up: the launcher tore LVGL down before dispatching us. ---
@@ -1720,12 +2156,36 @@ void run_notes_app(void) {
     while (true) {
         if (nu_poll_system()) { notes_lights_down(); notes_power_off(); }
         nu_btn_read(&cur, false);
-        const bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
-        const bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);
-        const bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
+        bool up_e = NU_PRESSED(prev, cur, up), down_e = NU_PRESSED(prev, cur, down);
+        bool left_e = NU_PRESSED(prev, cur, left), right_e = NU_PRESSED(prev, cur, right);
+        bool a_e = NU_PRESSED(prev, cur, a), b_e = NU_PRESSED(prev, cur, b);
         const bool start_e = NU_PRESSED(prev, cur, start), select_e = NU_PRESSED(prev, cur, select);
         prev = cur;
         bool reseed = false;                     // a sub-screen ran its own loop
+
+#if EXT_KB
+        // A USB / Bluetooth keyboard (§9): a folder's name is typed straight
+        // in (Enter makes it, Esc cancels); everywhere else in the picker the
+        // arrows, Enter and Esc stand in for the D-pad, A and B.
+        if (s_nu->naming) {
+            kb_ev_t kev;
+            bool typed = false;
+            while (!s_nu->naming_done && ext_kb_pop(&kev)) {
+                switch (kev.kind) {
+                case KB_K_CHAR:      typed |= nu_fn_apply(NULL, NOTE_OP_INSERT, kev.cp); break;
+                case KB_K_BACKSPACE: typed |= nu_fn_apply(NULL, NOTE_OP_BACKSPACE, 0); break;
+                case KB_K_LEFT:      typed |= nu_fn_apply(NULL, NOTE_OP_LEFT, 0); break;
+                case KB_K_RIGHT:     typed |= nu_fn_apply(NULL, NOTE_OP_RIGHT, 0); break;
+                case KB_K_ENTER:     nu_fn_apply(NULL, NOTE_OP_NEWLINE, 0); break;
+                case KB_K_ESC:       s_nu->naming_done = -1; break;
+                default: break;
+                }
+            }
+            if (typed && !s_nu->naming_done) nu_render();
+        } else {
+            nu_kb_as_buttons(&up_e, &down_e, &left_e, &right_e, &a_e, &b_e);
+        }
+#endif
 
         if (s_nu->naming) {
             // A new folder's name: the keyboard owns every button (no menu here,
