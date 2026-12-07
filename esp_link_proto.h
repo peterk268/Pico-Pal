@@ -572,7 +572,7 @@ typedef struct {
  * (board_rev.h BOARD_CART_RAIL_SPLIT), sent on EVERY CART_POWER.
  *
  * Unlike PR1_INV and OTG this one is ALSO compiled into the ESP image
- * (idf.py -DCART_RAIL_SPLIT=1), because the fat-pipe CS is claimed at boot,
+ * (the ESP build reads board_rev.h too), because the fat-pipe CS is claimed at boot,
  * before any CART_POWER can say which board this is. The ESP refuses every
  * CART_POWER whose flag disagrees with its build (ERR_BOARD) and drives none of
  * the moved pins until one agrees. */

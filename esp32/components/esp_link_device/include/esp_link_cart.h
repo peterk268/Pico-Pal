@@ -57,12 +57,13 @@ extern "C" {
 /* The real v6 board's GBA rail split (docs/cart-dumping.md 7.6). A BUILD
  * property of this image, not just a CART_POWER flag like PR1_INV and OTG: the
  * fat-pipe CS moves from GPIO27 to GPIO38 with it (esp_link_spi.h), and that
- * pin is claimed at boot, before the console has said anything. Build the real
- * v6 image with `idf.py -DCART_RAIL_SPLIT=1`. The console sends
- * ESP_LINK_CART_PWRF_RAIL_SPLIT on every CART_POWER and this image refuses any
- * that disagrees (ERR_BOARD), so a mismatched image never drives a moved pin. */
+ * pin is claimed at boot, before the console has said anything. Set by the
+ * component's CMakeLists.txt from board_rev.h BOARD_CART_RAIL_SPLIT, never by
+ * hand. The console sends ESP_LINK_CART_PWRF_RAIL_SPLIT on every CART_POWER and
+ * this image refuses any that disagrees (ERR_BOARD), so a mismatched image
+ * never drives a moved pin. */
 #ifndef CART_RAIL_SPLIT
-#define CART_RAIL_SPLIT 0
+#error "CART_RAIL_SPLIT comes from board_rev.h via esp_link_device's CMakeLists.txt; this file was compiled without it"
 #endif
 
 #if CART_RAIL_SPLIT

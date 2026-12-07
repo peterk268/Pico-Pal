@@ -19,8 +19,8 @@ accessory contract: `docs/accessory-port.md` §3.3.1.
 
 **Written, built, never run (ESP fw 1.61, `BOARD_CART_RAIL_SPLIT`):**
 
-- The ESP image is built per board: `idf.py -DCART_RAIL_SPLIT=1` moves the
-  fat-pipe CS to GPIO38 and enables the v6 cart pin map. The console build fails
+- The ESP image is built per board: `BOARD_CART_RAIL_SPLIT` 1 in `board_rev.h`
+  (which the ESP build reads) moves the fat-pipe CS to GPIO38 and enables the v6 cart pin map. The console build fails
   if the embedded image is for the other board, and the ESP refuses any
   CART_POWER whose board flag disagrees with its build.
 - `ESP_LINK_CART_PWR_GBA`: 3.3 V with the shift registers on the slot.
@@ -46,10 +46,8 @@ U5 does (`esp_link_cart.c` `gba_read_rom`). P0.6 checks this.
 
 ## P0. Foundation bring-up on the real v6 (the gate for everything below)
 
-Build: ESP `idf.py -DESP_LINK_SPI_SLAVE_ENABLE=1 -DESP_LINK_BT_ENABLE=1
--DESP_LINK_IR_ENABLE=0 -DCART_SPLIT_MISO=1 -DCART_RAIL_SPLIT=1 build` (the
-version comes from `esp_link_version.h`), then the console with
-`BOARD_REV_6 1`, `BOARD_V6_MOCKUP 0`. The console's cmake must print
+Build: the console with `BOARD_REV_6 1`, `BOARD_V6_MOCKUP 0`; it builds the
+ESP image to match (the version comes from `esp_link_version.h`). The console's cmake must print
 `embedded app built for CART_RAIL_SPLIT=1`.
 
 | Step | What | Pass |

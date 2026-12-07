@@ -38,15 +38,20 @@ Key config (in `esp-link/sdkconfig.defaults`):
 
 ## Build
 
+The RP2350 build builds this project for you before embedding it (see the
+top-level README). To build it on its own:
+
 ```bash
 cd esp32/esp-link
-idf.py -DCART_RAIL_SPLIT=1 -DESP_LINK_BT_ENABLE=1 build    # -> build/esp-link.bin
+idf.py -DESP_LINK_BT_ENABLE=1 build    # -> build/esp-link.bin
 ```
 
 The committed `sdkconfig` already targets the ESP32, so there's no
-`idf.py set-target` step (it would regenerate `sdkconfig`). `CART_RAIL_SPLIT`
-must match `BOARD_CART_RAIL_SPLIT` in `board_rev.h`; the top-level README
-has the details.
+`idf.py set-target` step (it would regenerate `sdkconfig`). The board is not a
+flag: `components/esp_link_device/CMakeLists.txt` reads
+`BOARD_CART_RAIL_SPLIT` from the repo-root `board_rev.h`, the header the
+RP2350 build uses, so the two can't be built for different boards. The old
+`-DCART_RAIL_SPLIT` is ignored, with a warning.
 
 The firmware **version** is set in `esp_link_version.h` in the repo root, and
 nowhere else. Bump `ESP_LINK_FW_VERSION_MINOR` there for any ESP change: the

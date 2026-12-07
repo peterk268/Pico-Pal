@@ -191,6 +191,96 @@ add_subdirectory(ext/esp-serial-flasher)
 # dependencies makes ninja re-run cmake whenever one of them changes.
 set(ESP_IMG_DIR ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link/build)
 set(ESP_TESTAPP_HDR ${CMAKE_BINARY_DIR}/esp_link_testapp_image.h)
+
+# Build the ESP32 firmware first, so one build makes BOTH halves for the board
+# board_rev.h names. The ESP build reads the board from board_rev.h itself
+# (esp32/components/esp_link_device/CMakeLists.txt); this only runs idf.py.
+# It runs HERE, at configure time, because the embed below happens at configure
+# time: a build-time step would embed the previous image and only catch up on
+# the next build. So every ESP source, and the repo-root headers the ESP
+# compiles (board_rev.h, esp_link_version.h, the two protocol headers), is a
+# configure dependency: touch one and the next build re-runs cmake, which runs
+# idf.py (incremental), then embeds the fresh image. Nothing ESP-side changed =
+# no re-run, no cost.
+#   ESP_LINK_AUTOBUILD=OFF  embed whatever is in esp32/esp-link/build, as before.
+#   ESP_IDF_PATH            the ESP-IDF checkout (default $IDF_PATH, else ~/esp/esp-idf).
+#   ESP_LINK_IDF_ARGS       feature flags for idf.py; NOT the board.
+# Skipped when board_rev.h says there is no ESP (v5 and earlier).
+option(ESP_LINK_AUTOBUILD "Build esp32/esp-link with idf.py before embedding its image" ON)
+set(_esp_idf_default "$ENV{IDF_PATH}")
+if(NOT _esp_idf_default)
+    set(_esp_idf_default "$ENV{HOME}/esp/esp-idf")
+endif()
+set(ESP_IDF_PATH "${_esp_idf_default}" CACHE PATH "ESP-IDF checkout used to build esp32/esp-link")
+set(ESP_LINK_IDF_ARGS
+    "-DESP_LINK_SPI_SLAVE_ENABLE=1;-DESP_LINK_BT_ENABLE=1;-DESP_LINK_IR_ENABLE=0;-DCART_SPLIT_MISO=1"
+    CACHE STRING "Feature flags passed to idf.py for the embedded ESP image (the board comes from board_rev.h)")
+
+# Does this board have an ESP at all? board_rev.h through the same compiler the
+# firmware uses, so its #if logic is evaluated exactly as main.c sees it.
+execute_process(
+    COMMAND ${CMAKE_C_COMPILER} -E -dM -x c ${CMAKE_CURRENT_LIST_DIR}/board_rev.h
+    OUTPUT_VARIABLE _board_macros
+    ERROR_VARIABLE _board_err
+    RESULT_VARIABLE _board_rc)
+if(NOT _board_rc EQUAL 0)
+    message(FATAL_ERROR "board_rev.h did not preprocess:\n${_board_err}")
+endif()
+set(_board_has_esp 0)
+if(_board_macros MATCHES "#define ENABLE_ESP 1\n")
+    set(_board_has_esp 1)
+endif()
+
+set(_esp_link_dir ${CMAKE_CURRENT_LIST_DIR}/esp32/esp-link)
+file(GLOB_RECURSE _esp_srcs CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_LIST_DIR}/esp32/components/*
+     ${_esp_link_dir}/main/*)
+list(APPEND _esp_srcs
+     ${_esp_link_dir}/CMakeLists.txt
+     ${_esp_link_dir}/sdkconfig
+     ${_esp_link_dir}/sdkconfig.defaults
+     ${_esp_link_dir}/partitions.csv
+     ${CMAKE_CURRENT_LIST_DIR}/board_rev.h
+     ${CMAKE_CURRENT_LIST_DIR}/esp_link_version.h
+     ${CMAKE_CURRENT_LIST_DIR}/esp_link_proto.h
+     ${CMAKE_CURRENT_LIST_DIR}/esp_link_spi_proto.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_esp_srcs})
+
+if(NOT ESP_LINK_AUTOBUILD)
+    message(STATUS "esp_link: ESP_LINK_AUTOBUILD=OFF, embedding esp32/esp-link/build as it stands")
+elseif(NOT _board_has_esp)
+    message(STATUS "esp_link: board_rev.h has no ESP on this board, not building it")
+elseif(CMAKE_HOST_WIN32)
+    message(WARNING "esp_link: ESP_LINK_AUTOBUILD runs export.sh, which needs a Unix "
+        "host; build esp32/esp-link by hand, or pass -DESP_LINK_AUTOBUILD=OFF.")
+elseif(NOT EXISTS ${ESP_IDF_PATH}/export.sh)
+    message(FATAL_ERROR "esp_link: no ESP-IDF at ESP_IDF_PATH=${ESP_IDF_PATH} "
+        "(no export.sh), so the ESP firmware can't be built to match board_rev.h. "
+        "Point -DESP_IDF_PATH=... at your ESP-IDF, or pass -DESP_LINK_AUTOBUILD=OFF "
+        "to embed esp32/esp-link/build as it stands.")
+else()
+    set(_esp_idf_log ${CMAKE_BINARY_DIR}/esp_link_idf_build.log)
+    message(STATUS "esp_link: building esp32/esp-link (idf.py, log: ${_esp_idf_log})")
+    # $1 = ESP-IDF, $2 = project, the rest = idf.py flags. export.sh puts the
+    # IDF python and the xtensa toolchain on PATH for this one shell only.
+    execute_process(
+        COMMAND bash -c "source \"$1/export.sh\" >/dev/null 2>&1 && idf.py -C \"$2\" \"\${@:3}\" build"
+                esp-idf ${ESP_IDF_PATH} ${_esp_link_dir} ${ESP_LINK_IDF_ARGS}
+        OUTPUT_FILE ${_esp_idf_log}
+        ERROR_FILE ${_esp_idf_log}
+        RESULT_VARIABLE _esp_idf_rc)
+    if(NOT _esp_idf_rc EQUAL 0)
+        file(STRINGS ${_esp_idf_log} _esp_idf_lines)
+        list(LENGTH _esp_idf_lines _n)
+        if(_n GREATER 40)
+            math(EXPR _from "${_n} - 40")
+            list(SUBLIST _esp_idf_lines ${_from} 40 _esp_idf_lines)
+        endif()
+        list(JOIN _esp_idf_lines "\n" _esp_idf_tail)
+        message(FATAL_ERROR "esp_link: the ESP firmware build failed (full log: "
+            "${_esp_idf_log}). Last lines:\n${_esp_idf_tail}")
+    endif()
+endif()
 # name / path pairs, flashed at their standard single-app offsets.
 set(_esp_imgs
     "esp_link_bootloader=${ESP_IMG_DIR}/bootloader/bootloader.bin"
@@ -312,14 +402,21 @@ endif()
 # Which BOARD the embedded app was built for. CART_RAIL_SPLIT moves the ESP's
 # fat-pipe CS and cart pins (esp32/.../esp_link_cart.h), so an image for the
 # other board is not just stale but wrong; esp_link.c compares this against
-# board_rev.h BOARD_CART_RAIL_SPLIT and fails the build on a mismatch. Read from
-# the same CMakeCache as the version, where an idf.py -D persists. Never set
-# there = the default, 0. No app image at all = -1, nothing to compare.
+# board_rev.h BOARD_CART_RAIL_SPLIT and fails the build on a mismatch. With
+# ESP_LINK_AUTOBUILD the two always agree; the check is for images built by hand
+# or with autobuild off. Read from the same CMakeCache as the version: the ESP
+# build stores what it took from board_rev.h as ESP_LINK_CART_RAIL_SPLIT. A
+# cache from before that (built with the retired idf.py -DCART_RAIL_SPLIT) is
+# read the old way; never set there = the old default, 0. No app image at all =
+# -1, nothing to compare.
 set(ESP_IMG_RAIL_SPLIT 0)
 if(NOT EXISTS ${ESP_IMG_DIR}/esp-link.bin)
     set(ESP_IMG_RAIL_SPLIT -1)
 elseif(EXISTS ${_esp_cache})
-    file(STRINGS ${_esp_cache} _rs REGEX "^CART_RAIL_SPLIT:[^=]*=")
+    file(STRINGS ${_esp_cache} _rs REGEX "^ESP_LINK_CART_RAIL_SPLIT:[^=]*=")
+    if(NOT _rs)
+        file(STRINGS ${_esp_cache} _rs REGEX "^CART_RAIL_SPLIT:[^=]*=")
+    endif()
     if(_rs)
         string(REGEX REPLACE "^[^=]*=" "" ESP_IMG_RAIL_SPLIT "${_rs}")
     endif()

@@ -81,31 +81,29 @@ You need:
 - ESP-IDF 5.4, for the co-processor firmware;
 - CMake, Ninja and Python 3.
 
-Build the ESP32 firmware first. The RP2350 firmware embeds it and installs it
-on the co-processor. With ESP-IDF's environment active:
-
-```bash
-cd esp32/esp-link
-idf.py -DCART_RAIL_SPLIT=1 -DESP_LINK_BT_ENABLE=1 build
-```
-
-- `CART_RAIL_SPLIT` must match `BOARD_CART_RAIL_SPLIT` in
-  [board_rev.h](board_rev.h): 1 for the production board. The RP2350 build
-  stops if they disagree.
-- `ESP_LINK_BT_ENABLE=1` turns on Bluetooth audio.
-- The firmware version comes from [esp_link_version.h](esp_link_version.h),
-  which both builds read. Bump it there whenever the ESP32 firmware changes.
-
-See [esp32/README.md](esp32/README.md) for more on the co-processor.
-
-Then build the RP2350 firmware from the repository root:
+Build from the repository root:
 
 ```bash
 cmake -B build -G Ninja
 cmake --build build
 ```
 
-This writes `build/RP2350_GBC.uf2`. To install it, hold SELECT while you
+This writes `build/RP2350_GBC.uf2`. The RP2350 firmware embeds the ESP32
+firmware and installs it on the co-processor, so the build builds that too:
+
+- Both halves take the board from [board_rev.h](board_rev.h). Change the board
+  there and the next build rebuilds the ESP32 firmware to match.
+- The ESP32 firmware is rebuilt whenever one of its sources changes, before
+  it is embedded. ESP-IDF is found at `$IDF_PATH`, else `~/esp/esp-idf`; set
+  `-DESP_IDF_PATH=...` if yours is elsewhere. Its build log is
+  `build/esp_link_idf_build.log`.
+- `-DESP_LINK_AUTOBUILD=OFF` skips that and embeds whatever is already in
+  `esp32/esp-link/build`. The build then stops if that image was built for a
+  different board.
+- The firmware version comes from [esp_link_version.h](esp_link_version.h),
+  which both builds read. Bump it there whenever the ESP32 firmware changes.
+
+See [esp32/README.md](esp32/README.md) for more on the co-processor. To install it, hold SELECT while you
 switch Pico Pal on. It starts in USB boot mode and shows up as a drive on your
 computer. Copy the `.uf2` file onto that drive.
 

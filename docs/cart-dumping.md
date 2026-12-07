@@ -1162,9 +1162,9 @@ only, so a `.gba` dump is for a PC or another device.
   first runs the probe ladder (accessory-port.md §3.3.1), so 5 V never goes on
   unseen.
 - **Build:** the ESP image is board-specific because the fat-pipe CS moved:
-  `idf.py -DCART_RAIL_SPLIT=1` for the real v6, and 0 or unset for everything
-  else. The console build fails if the embedded image disagrees with
-  `BOARD_CART_RAIL_SPLIT`, and the ESP refuses any CART_POWER whose
+  the ESP build takes `BOARD_CART_RAIL_SPLIT` from `board_rev.h` (1 for the
+  real v6, 0 for everything else), and the console build rebuilds it whenever
+  that changes. The console build fails if the embedded image still disagrees, and the ESP refuses any CART_POWER whose
   `PWRF_RAIL_SPLIT` bit disagrees with its build.
 - **Status (fw 1.61):** GBA mode, the GBA header probe and the ladder are
   written. Nothing has run on hardware. GBA ROM dumping, ROM size detection and

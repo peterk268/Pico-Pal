@@ -28,11 +28,13 @@
 /* The embedded ESP app must be built for THIS board: CART_RAIL_SPLIT moves its
  * fat-pipe CS and cart pins, so flashing the other board's image would put the
  * ESP's MISO on the shared spi0 bus and drive pins that are not what it thinks
- * they are. -1 = no app image to compare. Fix by rebuilding esp32/esp-link with
- * -DCART_RAIL_SPLIT=<BOARD_CART_RAIL_SPLIT>, then re-running cmake here. */
+ * they are. -1 = no app image to compare. The ESP build takes the board from
+ * board_rev.h and CMake (ESP_LINK_AUTOBUILD) rebuilds it on every board_rev.h
+ * change, so this only fires with autobuild off, or with a -DBOARD_... override
+ * on this compile line that the ESP build never saw. */
 #if ENABLE_CART_PORT && ESP_LINK_TESTAPP_RAIL_SPLIT >= 0 && \
     ESP_LINK_TESTAPP_RAIL_SPLIT != BOARD_CART_RAIL_SPLIT
-#error "Embedded ESP image's CART_RAIL_SPLIT disagrees with board_rev.h BOARD_CART_RAIL_SPLIT - rebuild esp32/esp-link with idf.py -DCART_RAIL_SPLIT=<0|1>"
+#error "Embedded ESP image was built for another board than board_rev.h - rebuild esp32/esp-link (idf.py build, or ESP_LINK_AUTOBUILD=ON) and re-run cmake"
 #endif
 #endif
 

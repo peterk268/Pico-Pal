@@ -155,8 +155,9 @@
  * into U5, and the ESP's fat-pipe CS moved from GPIO27 to GPIO38.
  * With it, nothing puts 5 V on the slot until the probe ladder in
  * esp_link_cart_identify() has looked at 3.3 V first (docs/accessory-port.md
- * 3.3.1). Sent to the ESP with every CART_POWER, AND compiled into the ESP image
- * (idf.py -DCART_RAIL_SPLIT=1): the build fails if the embedded image disagrees.
+ * 3.3.1). Sent to the ESP with every CART_POWER, AND compiled into the ESP image:
+ * the ESP build reads it from this file, and the build fails if the embedded
+ * image still disagrees.
  * 1 = v6 as designed.
  * mockup: 0 -- the bench board has none of it. */
 #ifndef BOARD_CART_RAIL_SPLIT

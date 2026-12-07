@@ -3,9 +3,10 @@
 # The single resident firmware on the ESP32 co-processor. It services the
 # RP2350 link (ping / info / reboot-to-download) over UART0.
 #
-# Build:  idf.py -DCART_RAIL_SPLIT=<0|1> -DESP_LINK_BT_ENABLE=1 build
-#   (README.md has the flags for each board; the RP2350 bring-up test embeds
-#    build/esp-link.bin and flashes it.)
+# Built automatically by the RP2350 build (top-level CMakeLists.txt,
+# ESP_LINK_AUTOBUILD), which embeds build/esp-link.bin. By hand:
+#   idf.py -DESP_LINK_BT_ENABLE=1 build
+# The BOARD is not a flag: it is read from board_rev.h in the repo root.
 #
 # The firmware VERSION is set in esp_link_version.h in the repo root, and
 # nowhere else. The C code compiles it in (GET_INFO reports it), and it is
@@ -39,6 +40,19 @@ foreach(_old ESP_LINK_FW_MAJOR ESP_LINK_FW_MINOR)
         unset(${_old})
     endif()
 endforeach()
+
+# -DCART_RAIL_SPLIT used to pick the board, and stayed in the build cache. The
+# board now comes from board_rev.h (components/esp_link_device/CMakeLists.txt),
+# so drop the flag the same way, and re-configure whenever board_rev.h changes.
+if(DEFINED CART_RAIL_SPLIT)
+    message(WARNING "CART_RAIL_SPLIT=${CART_RAIL_SPLIT} is ignored, and removed from "
+                    "the build cache: the board is set in board_rev.h "
+                    "(BOARD_REV_6 / BOARD_V6_MOCKUP).")
+    unset(CART_RAIL_SPLIT CACHE)
+    unset(CART_RAIL_SPLIT)
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_LIST_DIR}/../../board_rev.h")
 
 set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../components")
 
