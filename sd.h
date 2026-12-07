@@ -4836,11 +4836,12 @@ static void status_flash_timer_cb(lv_timer_t *t) {
         const uint32_t FADE = STEP_FLASH_FADE_MS;
         const uint32_t HOLD = STEP_FLASH_HOLD_MS;
         const uint32_t WIN  = 4u * FADE + HOLD;           // full steps-flash window
-        uint32_t ph = (uint32_t)((time_us_64() / 1000ULL) % (uint64_t)STEP_FLASH_PERIOD_MS);
-        if (ph + WIN <= STEP_FLASH_PERIOD_MS) {           // resting: time shown solid
+        const uint32_t PERIOD = g_step_flash_period_ms;   // 10 s, or 30 s in Notes
+        uint32_t ph = (uint32_t)((time_us_64() / 1000ULL) % (uint64_t)PERIOD);
+        if (ph + WIN <= PERIOD) {                         // resting: time shown solid
             steps = false; opa = 255;
         } else {
-            uint32_t w = ph - (STEP_FLASH_PERIOD_MS - WIN);
+            uint32_t w = ph - (PERIOD - WIN);
             if (w < FADE)                 { steps = false; opa = 255u * (FADE - w) / FADE; }        // time fade out
             else if (w < 2u*FADE)         { steps = true;  opa = 255u * (w - FADE) / FADE; }        // steps fade in
             else if (w < 2u*FADE + HOLD)  { steps = true;  opa = 255; }                             // steps hold

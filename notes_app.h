@@ -2135,6 +2135,7 @@ void run_notes_app(void) {
     lv_obj_set_style_bg_color(s_nu->body, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(s_nu->body, LV_OPA_COVER, 0);
 
+    g_step_flash_period_ms = STEP_FLASH_NOTES_PERIOD_MS;   // steps flash every 30 s here
     lv_obj_t *top = create_top_bar(s_nu->cont, &s_nu->status);
     update_status_label(s_nu->status);
 

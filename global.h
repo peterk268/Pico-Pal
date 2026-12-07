@@ -405,6 +405,11 @@ volatile bool g_bt_scanning = false;
 #define STEP_FLASH_FADE_MS      250   // fade in / fade out duration
 #define STEP_FLASH_HOLD_MS     3500   // steps held fully visible
 #define STEP_FLASH_TICK_MS       33   // timer granularity (~30 fps fade)
+// Notes is for writing, so the steps flash would only distract there: same
+// fade + hold, but every 30 s. run_notes_app() sets the period below; Notes
+// leaves through a reboot, so nothing has to put it back.
+#define STEP_FLASH_NOTES_PERIOD_MS 30000
+uint32_t g_step_flash_period_ms = STEP_FLASH_PERIOD_MS;   // live period, read by status_flash_timer_cb
 
 // MARK: - Overclock
 // Not stable. Unpredictable and heat is a problem. 320MHz is most I'll go.
